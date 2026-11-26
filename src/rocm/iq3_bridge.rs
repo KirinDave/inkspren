@@ -7,7 +7,6 @@ use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
-const BATCH_MAX: usize = super::WIDE_PREFILL_WIDTH;
 const EVENT_SLOTS: usize = 256;
 const GUARD_WIDTH: usize = 512;
 
@@ -156,10 +155,14 @@ pub(super) struct ExpertRows {
 }
 
 impl ExpertRows {
-    fn validate(self, len: usize) -> Result<()> {
+    fn validate(self, len: usize, capacity: usize) -> Result<()> {
         let invalid = "invalid IQ3 activation arena rows";
-        if !(1..=BATCH_MAX).contains(&self.tokens) {
-            return Err(invalid.into());
+        if !(1..=capacity).contains(&self.tokens) {
+            return Err(format!(
+                "{invalid}: {} tokens exceed bridge capacity {capacity}",
+                self.tokens
+            )
+            .into());
         }
         let mut spans = [
             self.x..self.x.checked_add(E).ok_or(invalid)?,
@@ -223,6 +226,7 @@ pub(super) struct Bridge {
     api: BridgeApi,
     raw: NonNull<c_void>,
     stream: Arc<HipStream>,
+    capacity: usize,
     events: Vec<Events>,
     next: usize,
 }
@@ -252,6 +256,7 @@ impl Bridge {
             api,
             raw: NonNull::new(raw).ok_or("IQ3 bridge open returned no handle")?,
             stream: Arc::clone(stream),
+            capacity,
             events,
             next: 0,
         })
@@ -282,7 +287,7 @@ impl Bridge {
         {
             return Err("IQ3 expert bridge buffers must belong to its native stream".into());
         }
-        rows.validate(arena.len())?;
+        rows.validate(arena.len(), self.capacity)?;
         let (gu, down, scales) = match *experts {
             Iq3Experts::Scaled {
                 gu,
@@ -363,5 +368,43 @@ impl Drop for Bridge {
         }
         // Drain the private stream and free its scratch before dropping events.
         unsafe { (self.api.close)(self.raw.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rocm::arena::Arena;
+    use crate::rocm::prefill::PrefillPolicy;
+
+    #[test]
+    fn reversed_fast_rows_fit_the_opened_bridge_and_native_arena() {
+        let count = PrefillPolicy::Fast.width();
+        for arena in [Arena::new(8, 200_064), Arena::new(8, 200_064).with_loopcd()] {
+            let stride = arena.total as usize;
+            let oldest = (count - 1) * stride;
+            let rows = ExpertRows {
+                x: oldest + arena.finc as usize,
+                routes: oldest + arena.sel_log as usize + 47 * 2 * TOPK,
+                y: oldest + arena.part as usize,
+                stride: -(stride as i32),
+                tokens: count,
+            };
+            assert!(rows.validate(count * stride, count).is_ok());
+            assert!(rows.validate(count * stride, 32).is_err());
+            assert!(rows.validate((count - 1) * stride, count).is_err());
+            assert!(ExpertRows {
+                stride: 2 * rows.stride,
+                ..rows
+            }
+            .validate(count * stride, count)
+            .is_err());
+            assert!(ExpertRows {
+                y: rows.x + E - 1,
+                ..rows
+            }
+            .validate(count * stride, count)
+            .is_err());
+        }
     }
 }

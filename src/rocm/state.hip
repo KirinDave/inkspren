@@ -161,11 +161,9 @@ INK_KERNEL(k_norm) {
     const NormJob J = a.job[blockIdx.x];
     const uint tok = blockIdx.y, toff = tok * a.tstride;
     const uint tid = threadIdx.x;
-    float ss = 0;
-    for (uint i = 0; i < a.nparts; i++) ss += A[J.ss_off + tok * 128 + i];
-    const float r = rsqrtf(ss / E + a.eps);
+    const float r = rms_gain(A + J.ss_off + toff, a.nparts, a.eps);
     const float * w = (const float *) (PB + J.w_off);
-    for (uint i = tid; i < E; i += 256) A[J.out_off + toff + i] = A[J.in_off + toff + i] * r * w[i];
+    for (uint i = tid; i < E; i += 256) A[J.out_off + toff + i] = rms_weighted(A[J.in_off + toff + i], r, w[i]);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -182,7 +180,7 @@ INK_KERNEL(k_ctrl_apply) {
     const uint ch = tg * 32 + sg * 4 + lane / 8;
     const uint p = lane % 8;
     float g[8];
-    for (int i = 0; i < 8; i++) g[i] = A[J.out_off + tok * 64 + p * 8 + i];
+    for (int i = 0; i < 8; i++) g[i] = A[J.out_off + toff + p * 8 + i];
     ushort4 ga = *(const ushort4 *) (PB + J.gain_off + ch * 128 + p * 16);
     ushort4 gb = *(const ushort4 *) (PB + J.gain_off + ch * 128 + p * 16 + 8);
     ushort4 fa = *(const ushort4 *) (PB + J.forget_off + ch * 128 + p * 16);
@@ -200,14 +198,13 @@ INK_KERNEL(k_ctrl_apply) {
         A[J.res_out + toff + ch] = o;
     }
     const float ss = tg_sum(o * o, sh, sg, lane, 8);
-    if (tid == 0) A[J.ss_off + tok * 128 + tg] = ss;
+    if (tid == 0) A[J.ss_off + toff + tg] = ss;
 }
 
 // ---------------------------------------------------------------------------------------------
 // top-k over NEXP router logits (sigmoid scores + selection bias), normalized weights * wscale. one wave32.
 
-INK_KERNEL(k_topk) {
-    const MoeArgs a = arg<MoeArgs>(packed_args);
+static __device__ __forceinline__ void topk(const MoeArgs &a, float *A, const uchar *PB) {
     const uint lane = threadIdx.x;
     const float * lg = A + a.logits_off;
     const float * bias = (const float *) (PB + a.bias_off);
@@ -228,6 +225,15 @@ INK_KERNEL(k_topk) {
         A[a.sel_off + lane] = (float) myid;
         A[a.sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
     }
+}
+
+INK_KERNEL(k_topk) {
+    topk(arg<MoeArgs>(packed_args), A, PB);
+}
+
+INK_KERNEL(k_topk_batch) {
+    const MoeBatchArgs args = arg<MoeBatchArgs>(packed_args);
+    topk(args.moe, A + blockIdx.y * args.arena_stride, PB);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -265,4 +271,12 @@ INK_KERNEL(k_argmax2) {
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
     if (lane == 0) toks[a.out_index] = c;
+}
+
+INK_KERNEL(k_gather_routes) {
+    const auto args = arg<MoeBatchArgs>(packed_args);
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= args.token_count * TOPK) return;
+    const uint row = i / TOPK;
+    A[args.sum_off + i] = args.arena(A, row)[args.moe.sel_off + i % TOPK];
 }

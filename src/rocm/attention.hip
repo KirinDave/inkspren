@@ -20,7 +20,7 @@
 //  * Shared arrays read as float4 are 16-byte aligned and every such index is a multiple of 4 floats.
 //    K/V rows are half at HD strides, so the 8-byte vector loads stay aligned; PB tables are 256-byte
 //    aligned, which keeps the relative-bias float4 loads 16-byte aligned.
-//  * This token's K/V is read back only through shared memory (kc / vc), and only by the workgroup
+//  * In scalar k_attn, this token's K/V is read back only through shared memory (kc / vc), and only by the workgroup
 //    whose key range ends at pos, the one that computed and stored it: a non-owner's range stops short
 //    of pos, so it never touches that row. A plain global store is not ordered against another
 //    workgroup's load on HIP, and nothing here asks it to be.
@@ -31,6 +31,13 @@
 //    split is still reading, with no in-kernel way to observe the ordering.
 #include "decode_common.h"
 
+static constexpr uint PREFILL_WIDTH = 128;
+
+// mirrors abi.rs CombineArgs
+struct alignas(4) CombineArgs { uint part_off, nsplit, gate_off, out_off; };
+static_assert(sizeof(CombineArgs) == 16);
+
+#ifndef INK_BATCH_COMBINE_ONLY
 // mirrors engine.rs AttnArgs: 34 32-bit fields
 struct alignas(4) AttnArgs {
     uint pos, nkeys, first_pos, ring, cap, k_base, v_base, cs_off;
@@ -40,10 +47,6 @@ struct alignas(4) AttnArgs {
     uint sp0, noown, gstr, istr, idx0; float lastbias;
 };
 static_assert(sizeof(AttnArgs) == 136);
-
-// mirrors engine.rs CombineArgs
-struct alignas(4) CombineArgs { uint part_off, nsplit, gate_off, out_off; };
-static_assert(sizeof(CombineArgs) == 16);
 
 // row (g, idx) of the bound K/V cache, and the slot a position lives in
 #define KVROW(g, idx) ((g) * a.gstr + (idx) * a.istr)
@@ -63,17 +66,175 @@ __device__ __forceinline__ float4 fma4(float4 a, float s, float4 b) {
     return make_float4(a.x + s * b.x, a.y + s * b.y, a.z + s * b.z, a.w + s * b.w);
 }
 
-INK_KERNEL(k_attn) {
-    const AttnArgs a = arg<AttnArgs>(packed_args);
-    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
-    const uint sp = blockIdx.x, g = blockIdx.y;
+// Load and advance the original raw-projection convolution taps. A grouped
+// workgroup keeps these taps in registers for its head until the final row.
+struct ConvTaps {
+    float h0, h1, h2;
 
-    __shared__ __align__(16) float4 qs4[3][HD / 4];
-    __shared__ __align__(16) float rs[3][NREL];
-    __shared__ __align__(16) float kc[HD], vc[HD];
+    __device__ __forceinline__ static ConvTaps load(const float *p) {
+        return {p[0], p[1], p[2]};
+    }
+    __device__ __forceinline__ void store(float *p) const {
+        p[0] = h0; p[1] = h1; p[2] = h2;
+    }
+    __device__ __forceinline__ float advance(float x, const float *w, const float *dyn) {
+        float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
+        if (dyn) acc += dyn[0] * x + dyn[1] * h2 + dyn[2] * h1 + dyn[3] * h0;
+        h0 = h1; h1 = h2; h2 = x;
+        return acc;
+    }
+};
+
+__device__ __forceinline__ float conv_kv(
+    const float *A, const uchar *PB, uint off, uint weight, int dyn,
+    uint g, uint c, float scale, ConvTaps &taps
+) {
+    const float x = A[off + c];
+    const float acc = taps.advance(x, reinterpret_cast<const float *>(PB + weight) + c * 4,
+                                  dyn >= 0 ? A + dyn + g * 4 : nullptr);
+    return (x + acc) * scale;
+}
+
+__device__ __forceinline__ float sum_waves(const float red[4][8], uint i) {
+    return red[0][i] + red[1][i] + red[2][i] + red[3][i];
+}
+
+__device__ __forceinline__ void reduce_kv(float kx, float vx, float red[4][8], uint sg, uint lane) {
+    const float k2 = simd_sum(kx * kx), v2 = simd_sum(vx * vx);
+    if (lane == 0) { red[sg][3] = k2; red[sg][4] = v2; }
+}
+
+__device__ __forceinline__ float2 normalize_kv(float kx, float vx, const float red[4][8]) {
+    const float kf = clamp(QK_CLIP / (sqrtf(sum_waves(red, 3)) + 1e-6f), 0.0f, 1.0f);
+    const float vf = rsqrtf(sum_waves(red, 4) / (float) HD + 1e-6f);
+    return make_float2(kx * kf, vx * vf);
+}
+
+__device__ __forceinline__ void store_kv(
+    const AttnArgs &a, half *KV, uint g, uint tid, float kx, float vx,
+    const float red[4][8], float *kc, float *vc
+) {
+    const auto [k, v] = normalize_kv(kx, vx, red);
+    const uint idx = KVIDX(a.pos);
+    kc[tid] = k; vc[tid] = v;
+    KV[a.k_base + KVROW(g, idx) + tid] = __float2half_rn(k);
+    KV[a.v_base + KVROW(g, idx) + tid] = __float2half_rn(v);
+}
+
+#if defined(INK_FULL_ATTN_ONLY) || defined(INK_SWA_ATTN_ONLY)
+static constexpr uint PARTITION_SPLIT_MASK = 0xf;
+#endif
+// Mirrors abi.rs FullAttentionArgs. Full slots use first_pos=0 and nkeys=pos+1.
+struct FullAttentionArgs {
+    AttnArgs attn;
+    uint arena_base, arena_stride, tokens;
+    float tau[PREFILL_WIDTH];
+    uint16_t partition[PREFILL_WIDTH];
+
+    __device__ __forceinline__ float *arena(float *A, uint row) const {
+        return A + (arena_base - row * arena_stride);
+    }
+};
+static_assert(sizeof(FullAttentionArgs) == 916);
+static_assert(__builtin_offsetof(FullAttentionArgs, tau) == 148);
+static_assert(__builtin_offsetof(FullAttentionArgs, partition) == 660);
+
+#if defined(INK_SWA_ATTN_ONLY) || defined(INK_SWA_TENSOR)
+// Mirrors abi.rs SlidingAttentionArgs. Staging borrows dead expert activation.
+struct SlidingAttentionArgs {
+    FullAttentionArgs chunk;
+    uint kv_stage_off;
+};
+static_assert(sizeof(SlidingAttentionArgs) == 920);
+static_assert(__builtin_offsetof(SlidingAttentionArgs, kv_stage_off) == 916);
+#endif
+
+struct SlidingHistory {
+    const float *stage;
+    uint start, stride;
+
+    __device__ __forceinline__ const half *row(uint pos) const {
+        return reinterpret_cast<const half *>(stage - (pos - start) * stride);
+    }
+};
+
+#if defined(INK_FULL_ATTN_ONLY) || defined(INK_SWA_ATTN_ONLY)
+// One block per KV head advances raw taps oldest-first. The consumed projection
+// pair becomes that query's FP32 current row. SWA stages FP16 separately until
+// every query has finished reading the old ring.
+template<bool Sliding>
+__device__ __forceinline__ void kv_prepare(
+    const FullAttentionArgs &chunk, uint stage_off, const uchar *PB, float *A, half *KV, float *CS
+) {
+    AttnArgs a = chunk.attn;
+    const uint tid = threadIdx.x, g = blockIdx.x, c = g * HD + tid;
+    const uint sg = tid >> 5, lane = tid & 31;
+    float *kh = CS + a.cs_off + c * 3, *vh = kh + NKV * HD * 3;
+    ConvTaps kt = ConvTaps::load(kh), vt = ConvTaps::load(vh);
     __shared__ float red[4][8];
-    __shared__ float ms_[4][3], ls_[4][3];
-    __shared__ __align__(16) float4 os_[4][3][32];
+    for (uint row = 0; row < chunk.tokens; ++row, ++a.pos) {
+        float *arena = chunk.arena(A, row);
+        constexpr float scale = Sliding ? 0.4472135954999579f : 1.0f / 3.0f;
+        const float kx = conv_kv(arena, PB, a.k_off, a.kconv_w, a.kdyn_off, g, c, scale, kt);
+        const float vx = conv_kv(arena, PB, a.v_off, a.vconv_w, a.vdyn_off, g, c, scale, vt);
+        reduce_kv(kx, vx, red, sg, lane);
+        __syncthreads();
+        if constexpr (Sliding) {
+            const auto [k, v] = normalize_kv(kx, vx, red);
+            arena[a.k_off + c] = k;
+            arena[a.v_off + c] = v;
+            half *stage = reinterpret_cast<half *>(arena + stage_off);
+            stage[c] = __float2half_rn(k);
+            stage[NKV * HD + c] = __float2half_rn(v);
+        } else {
+            store_kv(a, KV, g, tid, kx, vx, red, arena + a.k_off + g * HD, arena + a.v_off + g * HD);
+        }
+        // No wave may overwrite this row's reduction while another wave reads it.
+        __syncthreads();
+    }
+    kt.store(kh); vt.store(vh);
+}
+
+#if defined(INK_FULL_ATTN_ONLY) && !defined(INK_TENSOR_ATTN_ONLY)
+INK_KERNEL(k_full_kv_prepare) {
+    kv_prepare<false>(arg<FullAttentionArgs>(packed_args), 0, PB, A, KV, CS);
+}
+#elif defined(INK_SWA_ATTN_ONLY)
+INK_KERNEL(k_swa_kv_prepare) {
+    const auto a = arg<SlidingAttentionArgs>(packed_args);
+    kv_prepare<true>(a.chunk, a.kv_stage_off, PB, A, KV, CS);
+}
+#endif
+#endif
+
+struct AttentionLds {
+    float4 qs4[3][HD / 4];
+    alignas(16) float rs[3][NREL];
+    alignas(16) float kc[HD], vc[HD];
+    float red[4][8];
+    float ms[4][3], ls[4][3];
+    float4 os[4][3][32];
+};
+
+template<bool Sliding>
+__device__ __forceinline__ const hv4 *history_row(
+    const AttnArgs &a, const half *KV, uint g, uint pos, uint offset, bool value, SlidingHistory history
+) {
+    if constexpr (Sliding) {
+        if (pos >= history.start) {
+            return reinterpret_cast<const hv4 *>(history.row(pos) + (value ? NKV * HD : 0) + g * HD + offset);
+        }
+    }
+    return reinterpret_cast<const hv4 *>(KV + (value ? a.v_base : a.k_base) + KVROW(g, KVIDX(pos)) + offset);
+}
+
+template<bool Prepared, bool Sliding = false>
+__device__ __forceinline__ void attn_partial(
+    const AttnArgs &a, uint sp, uint g, const uchar *PB, float *A, half *KV, float *CS,
+    AttentionLds &lds, SlidingHistory history = {}
+) {
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
+    auto &[qs4, rs, kc, vc, red, ms_, ls_, os_] = lds;
 
     const uint j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
     const bool owns = (j1 == a.nkeys) && a.noown == 0;
@@ -83,19 +244,15 @@ INK_KERNEL(k_attn) {
     float q[3];
     for (int h = 0; h < 3; h++) { const uint H = g * 3 + h; q[h] = A[a.q_off + H * HD + tid] * qclip[H * HD + tid]; }
     float kx = 0.0f, vx = 0.0f;
-    if (owns) {
-        const uint c = g * HD + tid;
-        const float scl = a.kdyn_off >= 0 ? (1.0f / 3.0f) : 0.4472135954999579f;
-        for (int which = 0; which < 2; which++) {
-            const uint ch = which * (NKV * HD) + c;
-            const float *w = (const float *) (PB + (which == 0 ? a.kconv_w : a.vconv_w)) + c * 4;
-            float *hh = CS + a.cs_off + ch * 3;
-            const float x = A[(which == 0 ? a.k_off : a.v_off) + c], h0 = hh[0], h1 = hh[1], h2 = hh[2];
-            float acc = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * x;
-            const int dyn = which == 0 ? a.kdyn_off : a.vdyn_off;
-            if (dyn >= 0) { const float *t = A + dyn + g * 4; acc += t[0] * x + t[1] * h2 + t[2] * h1 + t[3] * h0; }
-            hh[0] = h1; hh[1] = h2; hh[2] = x;
-            if (which == 0) kx = (x + acc) * scl; else vx = (x + acc) * scl;
+    if constexpr (!Prepared) {
+        if (owns) {
+            const uint c = g * HD + tid;
+            float *kh = CS + a.cs_off + c * 3, *vh = kh + NKV * HD * 3;
+            ConvTaps kt = ConvTaps::load(kh), vt = ConvTaps::load(vh);
+            const float scale = a.kdyn_off >= 0 ? 1.0f / 3.0f : 0.4472135954999579f;
+            kx = conv_kv(A, PB, a.k_off, a.kconv_w, a.kdyn_off, g, c, scale, kt);
+            vx = conv_kv(A, PB, a.v_off, a.vconv_w, a.vdyn_off, g, c, scale, vt);
+            kt.store(kh); vt.store(vh);
         }
     }
     float r = 0.0f;
@@ -108,26 +265,23 @@ INK_KERNEL(k_attn) {
     rn += simd_shuffle_xor(rn, 1); rn += simd_shuffle_xor(rn, 2); rn += simd_shuffle_xor(rn, 4); rn += simd_shuffle_xor(rn, 8);
     {
         const float s0 = simd_sum(q[0] * q[0]), s1 = simd_sum(q[1] * q[1]), s2 = simd_sum(q[2] * q[2]);
-        const float s3 = simd_sum(kx * kx), s4 = simd_sum(vx * vx);
-        const float s5 = simd_max(fabsf(kx)), s6 = simd_max(fabsf(vx));
-        if (lane == 0) { red[sg][0] = s0; red[sg][1] = s1; red[sg][2] = s2; red[sg][3] = s3; red[sg][4] = s4; red[sg][5] = s5; red[sg][6] = s6; }
+        if (lane == 0) { red[sg][0] = s0; red[sg][1] = s1; red[sg][2] = s2; }
+        if constexpr (!Prepared) reduce_kv(kx, vx, red, sg, lane);
     }
     __syncthreads();
-    float tot[5];
-    for (int i = 0; i < 5; i++) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
     // logit = (q.k)/sqrt(HD) + r.B[d] - sink  (bias + sink are unscaled, as llama.cpp folds them into the mask)
     for (int h = 0; h < 3; h++) {
-        const float f = clamp(QK_CLIP / (sqrtf(tot[h]) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
+        const float f = clamp(QK_CLIP / (sqrtf(sum_waves(red, h)) + 1e-6f), 0.0f, 1.0f) * a.tau * 0.08838834764831845f;
         reinterpret_cast<float *>(qs4[h])[tid] = q[h] * f;
     }
     if (tid < 48) rs[tid / 16][tid % 16] = r * clamp(REL_CLIP / (sqrtf(rn) + 1e-6f), 0.0f, 1.0f) * a.tau;
     if (owns) {
-        const float kf = clamp(QK_CLIP / (sqrtf(tot[3]) + 1e-6f), 0.0f, 1.0f), vf = rsqrtf(tot[4] / (float) HD + 1e-6f);
-        const float k = kx * kf, v = vx * vf;
-        const uint idx = KVIDX(a.pos);
-        kc[tid] = k; vc[tid] = v;
-        KV[a.k_base + KVROW(g, idx) + tid] = __float2half_rn(k);
-        KV[a.v_base + KVROW(g, idx) + tid] = __float2half_rn(v);
+        if constexpr (Prepared) {
+            kc[tid] = A[a.k_off + g * HD + tid];
+            vc[tid] = A[a.v_off + g * HD + tid];
+        } else {
+            store_kv(a, KV, g, tid, kx, vx, red, kc, vc);
+        }
     }
     float sink[3];
     for (int h = 0; h < 3; h++) sink[h] = A[a.sink_off + g * 3 + h];
@@ -145,7 +299,6 @@ INK_KERNEL(k_attn) {
         const uint j = jb + kk;
         const bool valid = j < j1;
         const uint p = a.first_pos + min(j, j1 - 1);
-        const uint idx = KVIDX(p);
         float acc[3] = {0.0f, 0.0f, 0.0f};
         if (p == a.pos) {
             for (int c = 0; c < 8; c++) {
@@ -153,7 +306,7 @@ INK_KERNEL(k_attn) {
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         } else {
-            const hv4 *kr = reinterpret_cast<const hv4 *>(KV + a.k_base + KVROW(g, idx) + pp * 32);
+            const hv4 *kr = history_row<Sliding>(a, KV, g, p, pp * 32, false, history);
             for (int c = 0; c < 8; c++) {
                 const float4 kf = to_f4(kr[c]);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
@@ -182,10 +335,9 @@ INK_KERNEL(k_attn) {
             const uint jq = jb + ks;
             if (jq >= j1) break;                    // true in every lane
             const uint pq = a.first_pos + jq;
-            const uint iq = KVIDX(pq);
             const float4 v = (pq == a.pos)
                 ? *reinterpret_cast<const float4 *>(&vc[lane * 4])
-                : to_f4(*reinterpret_cast<const hv4 *>(KV + a.v_base + KVROW(g, iq) + lane * 4));
+                : to_f4(*history_row<Sliding>(a, KV, g, pq, lane * 4, true, history));
             for (int h = 0; h < 3; h++) o[h] = fma4(o[h], simd_shuffle(pr[h], (int) (ks * 4)), v);
         }
     }
@@ -208,10 +360,71 @@ INK_KERNEL(k_attn) {
     }
 }
 
-// merge split partials (+ zero-logit sink) and apply the sigmoid output gate. grid: NH workgroups x 128 threads
-INK_KERNEL(k_attn_combine) {
-    const CombineArgs a = arg<CombineArgs>(packed_args);
-    const uint h = blockIdx.x, tid = threadIdx.x;
+#if defined(INK_TENSOR_ATTN_ONLY)
+#elif defined(INK_FULL_ATTN_ONLY)
+// Put independent queries of the same KV head/split next to one another in the
+// grid. This does not share loads in LDS; overlapping historical rows may hit L2.
+INK_KERNEL(k_full_attn_chunk) {
+    const auto chunk = arg<FullAttentionArgs>(packed_args);
+    const uint row = blockIdx.x, sp = blockIdx.y;
+    const uint partition = chunk.partition[row];
+    const uint nsplit = partition & PARTITION_SPLIT_MASK;
+    if (sp >= nsplit) return;
+    AttnArgs a = chunk.attn;
+    a.pos += row;
+    a.nkeys = a.pos + 1;
+    a.tau = chunk.tau[row];
+    a.kps = partition & ~PARTITION_SPLIT_MASK;
+    a.nsplit = nsplit;
+    __shared__ AttentionLds lds;
+    attn_partial<true>(a, sp, blockIdx.z, PB, chunk.arena(A, row), KV, CS, lds);
+}
+#elif defined(INK_SWA_ATTN_ONLY)
+INK_KERNEL(k_swa_attn_chunk) {
+    const auto args = arg<SlidingAttentionArgs>(packed_args);
+    const auto &chunk = args.chunk;
+    const uint row = blockIdx.x, sp = blockIdx.y;
+    const uint partition = chunk.partition[row];
+    const uint nsplit = partition & PARTITION_SPLIT_MASK;
+    if (sp >= nsplit) return;
+    AttnArgs a = chunk.attn;
+    a.pos += row;
+    a.nkeys = min(a.pos + 1, (uint) EXT);
+    a.first_pos = a.pos + 1 - a.nkeys;
+    a.tau = chunk.tau[row];
+    a.kps = partition & ~PARTITION_SPLIT_MASK;
+    a.nsplit = nsplit;
+    const SlidingHistory history{chunk.arena(A, 0) + args.kv_stage_off, chunk.attn.pos, chunk.arena_stride};
+    __shared__ AttentionLds lds;
+    attn_partial<true, true>(a, sp, blockIdx.z, PB, chunk.arena(A, row), KV, CS, lds, history);
+}
+
+// Same-stream after the query grid. Each row in this chunk maps to a distinct
+// physical slot; no old reader remains and the next chunk sees all new rows.
+INK_KERNEL(k_swa_kv_commit) {
+    const auto args = arg<SlidingAttentionArgs>(packed_args);
+    const auto &chunk = args.chunk;
+    const auto &a = chunk.attn;
+    const uint row = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
+    const uint c = g * HD + tid, idx = (a.pos + row) % a.cap;
+    const half *stage = reinterpret_cast<const half *>(chunk.arena(A, row) + args.kv_stage_off);
+    KV[a.k_base + KVROW(g, idx) + tid] = stage[c];
+    KV[a.v_base + KVROW(g, idx) + tid] = stage[NKV * HD + c];
+}
+#else
+INK_KERNEL(k_attn) {
+    __shared__ AttentionLds lds;
+    attn_partial<false>(arg<AttnArgs>(packed_args), blockIdx.x, blockIdx.y, PB, A, KV, CS, lds);
+}
+#endif
+
+#undef KVROW
+#undef KVIDX
+#endif
+
+#if !defined(INK_FULL_ATTN_ONLY) && !defined(INK_SWA_ATTN_ONLY)
+// Merge split partials (+ zero-logit sink) and apply the sigmoid output gate.
+__device__ __forceinline__ void attn_combine(float *A, const CombineArgs a, uint h, uint tid) {
     const float *P = A + a.part_off + h * a.nsplit * (HD + 2);
     float M = 0.0f;  // sink logit
     for (uint s = 0; s < a.nsplit; s++) M = max(M, P[s * (HD + 2)]);
@@ -225,5 +438,25 @@ INK_KERNEL(k_attn_combine) {
     A[a.out_off + i] = o / L * sigm(A[a.gate_off + i]);
 }
 
-#undef KVROW
-#undef KVIDX
+#ifdef INK_BATCH_COMBINE_ONLY
+// Mirrors abi.rs CombineChunkArgs. Grid (NH, actual tokens), 128 threads.
+struct CombineChunkArgs {
+    uint part_off, gate_off, out_off, arena_base, arena_stride;
+    uint nsplit[PREFILL_WIDTH];
+};
+static_assert(sizeof(CombineChunkArgs) == 532);
+static_assert(__builtin_offsetof(CombineChunkArgs, nsplit) == 20);
+
+INK_KERNEL(k_attn_combine_chunk) {
+    const auto a = arg<CombineChunkArgs>(packed_args);
+    const uint token = blockIdx.y;
+    float *arena = A + (a.arena_base - token * a.arena_stride);
+    attn_combine(arena, {a.part_off, a.nsplit[token], a.gate_off, a.out_off},
+                 blockIdx.x, threadIdx.x);
+}
+#else
+INK_KERNEL(k_attn_combine) {
+    attn_combine(A, arg<CombineArgs>(packed_args), blockIdx.x, threadIdx.x);
+}
+#endif
+#endif

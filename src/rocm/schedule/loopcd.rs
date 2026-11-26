@@ -66,6 +66,7 @@ impl Step<'_> {
             (E.div_ceil(256), 2, rows),
             256,
             0..rows * stride as usize,
+            0,
         )
     }
 }

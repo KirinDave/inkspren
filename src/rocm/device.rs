@@ -9,7 +9,9 @@ use super::{
     model::Iq3Experts,
 };
 use rocmrc::hiprtc::Hsaco;
-use rocmrc::{HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
+use rocmrc::{
+    HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg,
+};
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
 
 const GIB: usize = 1 << 30;
@@ -24,6 +26,8 @@ const MODULES: &[(&[u8], &[&str])] = &[
             "k_ctrl_apply",
             "k_norm",
             "k_topk",
+            "k_topk_batch",
+            "k_gather_routes",
             "k_argmax1",
             "k_argmax2",
         ],
@@ -32,6 +36,11 @@ const MODULES: &[(&[u8], &[&str])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/matvec.hsaco")),
         &[
             "k_mv",
+            "k_ffn_norm_router",
+            "k_mv_ffn_ctrl",
+            "k_mv_q8_proj",
+            "k_mv_qk_proj",
+            "k_moe_post_chunk",
             "k_moe_gu",
             "k_moe_down",
             "k_moe_gu_batch",
@@ -44,6 +53,63 @@ const MODULES: &[(&[u8], &[&str])] = &[
         &["k_attn", "k_attn_combine"],
     ),
 ];
+const FAST_MODULES: &[(&[u8], &[&str])] = &[
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.hsaco")),
+        &["k_attn_post_chunk"],
+    ),
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine.hsaco")),
+        &["k_attn_combine_chunk"],
+    ),
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.hsaco")),
+        &["k_full_kv_prepare", "k_full_attn_chunk"],
+    ),
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.hsaco")),
+        &["k_swa_kv_prepare", "k_swa_attn_chunk", "k_swa_kv_commit"],
+    ),
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/tensor_attention.hsaco")),
+        &["k_full_attn_tensor"],
+    ),
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/swa_tensor_attention.hsaco")),
+        &["k_swa_attn_tensor"],
+    ),
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/q8_wmma.hsaco")),
+        &["k_mv_q8_wmma"],
+    ),
+];
+
+fn expert_runs(mut selected: u128) -> impl Iterator<Item = std::ops::Range<usize>> {
+    std::iter::from_fn(move || {
+        if selected == 0 {
+            return None;
+        }
+        let start = selected.trailing_zeros();
+        let tail = selected >> start;
+        let len = tail.trailing_ones();
+        let end = start + len;
+        selected &= u128::MAX.checked_shl(end).unwrap_or(0);
+        Some(start as usize..end as usize)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn expert_staging_coalesces_only_selected_consecutive_runs() {
+    assert_eq!(expert_runs(0).next(), None);
+    assert_eq!(expert_runs(u128::MAX).collect::<Vec<_>>(), [0..128]);
+    let ids = [0, 1, 4, 6, 7, 8, 125, 126, 127];
+    let selected = ids.iter().fold(0, |mask, &i| mask | 1u128 << i);
+    assert_eq!(
+        expert_runs(selected).collect::<Vec<_>>(),
+        [0..2, 4..5, 6..9, 125..128]
+    );
+}
 
 struct WeightCache {
     resident: Vec<Option<HipSlice<u8>>>,
@@ -94,13 +160,18 @@ impl WeightCache {
             }
         }
         let staged = cacheable.filter(|(index, _)| resident[*index].is_none());
+        let resident_ids: Vec<_> = resident
+            .iter()
+            .enumerate()
+            .filter_map(|(index, set)| set.as_ref().map(|_| index))
+            .collect();
         let staging_size = staged
             .clone()
             .map(|(_, weights)| weights.size())
             .max()
             .unwrap_or(1);
         eprintln!(
-            "[inkling] {:.2} GiB packed weights resident, {} of {} sets staged ({} MiB buffer)",
+            "[inkling] {:.2} GiB packed weights resident, {} of {} sets staged ({} MiB buffer), resident sets {resident_ids:?}",
             load_bytes as f64 / GIB as f64,
             staged.count(),
             resident.len() - 1,
@@ -256,7 +327,12 @@ impl Device {
         ));
         let stream = ctx.new_stream()?;
         let mut functions = HashMap::new();
-        for &(bytes, names) in MODULES {
+        let fast = if prefill_width == 256 {
+            FAST_MODULES
+        } else {
+            &[]
+        };
+        for &(bytes, names) in MODULES.iter().chain(fast) {
             let module = ctx.load_module(Hsaco::from_binary(bytes.to_vec(), ctx.gfx_version()?))?;
             for &name in names {
                 functions.insert(name, module.load_function(name)?);
@@ -350,6 +426,73 @@ impl Device {
             }
             weights.staged_experts |= bit;
         }
+        Ok(())
+    }
+
+    pub(super) fn stage_expert_batch(
+        &mut self,
+        model: &RuntimeModel,
+        index: usize,
+        batch: super::abi::MoeBatchArgs,
+        dest: u32,
+    ) -> Result<()> {
+        let cache = match &self.weights {
+            WeightStorage::Q4(cache) => cache,
+            #[cfg(feature = "rocm-iq3")]
+            _ => unreachable!("Q4 batch staging"),
+        };
+        if cache.resident[index].is_some() {
+            return Ok(());
+        }
+        assert_eq!(cache.active_cold, Some(index));
+        let count = batch.token_count as usize * TOPK;
+        assert!(
+            batch.moe.sel_off + TOPK as u32 <= dest
+                && dest as usize + count <= batch.arena_stride as usize
+        );
+        let args = super::abi::MoeBatchArgs {
+            sum_off: dest,
+            ..batch
+        };
+        self.dispatch(
+            "k_gather_routes",
+            &ArgPack::new(&[args]),
+            LaunchConfig {
+                grid_dim: (count.div_ceil(256) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            index,
+            true,
+            0..batch.token_count as usize * batch.arena_stride as usize,
+        )?;
+        let mut ids = [0f32; 256 * TOPK];
+        let start = dest as usize;
+        self.stream
+            .memcpy_dtoh(&self.act.slice(start..start + count), &mut ids[..count])?;
+        let wanted = ids[..count].iter().fold(0u128, |mask, &id| {
+            let expert = id as usize;
+            assert!(expert < NEXP && id == expert as f32);
+            mask | (1u128 << expert)
+        });
+        let cache = match &mut self.weights {
+            WeightStorage::Q4(cache) => cache,
+            #[cfg(feature = "rocm-iq3")]
+            _ => unreachable!("Q4 batch staging"),
+        };
+        let new = wanted & !cache.staged_experts;
+        let experts = model.layers[index].experts.q4().unwrap();
+        for run in expert_runs(new) {
+            for stack in [experts.gu, experts.dn] {
+                let bytes = stack.expert_bytes as usize;
+                let offset = stack.off as usize + run.start * bytes;
+                let len = run.len() * bytes;
+                let data = model.weights[index].packed_span(&model.g, offset, len);
+                self.stream
+                    .memcpy_htod(data, &mut cache.staging.slice_mut(offset..offset + len))?;
+            }
+        }
+        cache.staged_experts |= wanted;
         Ok(())
     }
 

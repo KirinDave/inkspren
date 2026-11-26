@@ -1,8 +1,8 @@
 // Inkling 2 Mini (inkling2_loop) decode matvec and MoE experts for ROCm/HIP.
 //
 // Port of k_mv, k_moe_gu and k_moe_down from kernels.metal. k_mv multiplies one pre-normalized
-// activation by a chain of matrix segments (Q4_K, Q6_K or BF16 rows; wtype 30 reads BF16 rows from
-// PB, the router) and writes each output row straight out or through the short-conv + residual
+// activation by a chain of Q4_K, Q5_K, Q6_K, Q8_0 or BF16 matrix segments. Each segment selects W
+// or PB and writes each output row straight out or through the short-conv + residual
 // epilogue. k_moe_gu computes the gate and up rows of the TOPK routed experts (SiTU activation);
 // k_moe_down down-projects them, sums the weighted expert outputs and applies the same post-conv +
 // residual epilogue.
@@ -33,27 +33,16 @@
 #include "decode_common.h"
 #ifdef INK_ROCM_IQ3
 #include "ggml-cuda/dequantize.cuh"
+#else
+constexpr int QK8_0 = 32, QK_K = 256;
 #endif
 
-// mirrors engine.rs Seg: 20 32-bit fields (in2_off/norm_off/ss_* are packed for other dispatches)
-struct alignas(4) Seg {
-    uint w_lo, w_hi, row_bytes, wtype;
-    uint nrows, K, tg_start, in_off;
-    int in2_off, norm_off, ss_off, ss_n;
-    uint out_off, epi; int res_off; uint cs_off;
-    uint convw_off, from_pb, pad1, pad2;
-};
-static_assert(sizeof(Seg) == 80);
-
-// mirrors engine.rs MvArgs; eps and the post/ctr/bias_off/sel_off/wscale half feed the dropped
-// fused top-k, kept for the engine.rs layout
-struct alignas(4) MvArgs {
-    uint nseg; float eps; uint post, ctr, bias_off, sel_off; float wscale; uint pad;
-    Seg seg[12];
-};
-static_assert(sizeof(MvArgs) == 992);
-
 namespace {
+
+using ink_quant::block_q4_K;
+using ink_quant::block_q6_K;
+using ink_quant::block_q8_0;
+using ink_quant::block_q5_0;
 
 using ink_quant::block_q4_K;
 using ink_quant::block_q6_K;
@@ -156,6 +145,18 @@ __device__ void dot_q5k(const uchar *const *w, int nb, const float *x, uint lane
     }
 }
 
+#endif
+
+__device__ __forceinline__ void load_q8_pair(const uchar *w, uint block, uint i, float2 &out) {
+#ifdef INK_ROCM_IQ3
+    dequantize_q8_0(w, block, i, out);
+#else
+    const auto &b = reinterpret_cast<const block_q8_0 *>(w)[block];
+    const float d = __half2float(b.d);
+    out = make_float2(b.qs[i] * d, b.qs[i + 1] * d);
+#endif
+}
+
 template <int NR>
 __device__ void dot_q8_0(const uchar *const *w, int nb, const float *x, uint lane, float *sumf) {
     const int pair = lane % 16;
@@ -163,13 +164,11 @@ __device__ void dot_q8_0(const uchar *const *w, int nb, const float *x, uint lan
         const float2 v = *(const float2 *) (x + ib * QK8_0 + 2 * pair);
         for (int row = 0; row < NR; ++row) {
             float2 q;
-            dequantize_q8_0(w[row], ib, 2 * pair, q);
+            load_q8_pair(w[row], ib, 2 * pair, q);
             sumf[row] += v.x * q.x + v.y * q.y;
         }
     }
 }
-
-#endif
 
 template <int NR>
 __device__ void dot_bf16(const uchar *const *w, int K, const float *x, uint lane, float *sumf) {
@@ -243,11 +242,8 @@ __device__ void mv_epilogue(const Seg &S, uint row, float y, float *A, float *CS
 #define MV_ROWS (MV_NSG * MV_NR)
 
 // inputs are pre-normalized; x is read straight from device memory (L1/L2 cached), no staging/barriers
-INK_KERNEL(k_mv) {
-    const MvArgs args = arg<MvArgs>(packed_args);
-#ifdef INK_ROCM_IQ3
-    extern __shared__ float quant_tiles[];
-#endif
+static __device__ __forceinline__ void mv(const MvArgs &args, const uchar *W, const uchar *PB,
+                                          float *A, float *CS, [[maybe_unused]] float *quant_tiles) {
     const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
     uint si = 0;
     while (si + 1 < args.nseg && tg >= args.seg[si + 1].tg_start) si++;
@@ -255,23 +251,227 @@ INK_KERNEL(k_mv) {
     const uint row0 = (tg - S.tg_start) * MV_ROWS + sg * MV_NR;
     if (row0 < S.nrows) {
         const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
-        const uchar *base = S.from_pb ? PB : W;
+        const uchar *base = S.weight_src == 1 ? PB : W;
         const uchar *wp[MV_NR];
         for (int rr = 0; rr < MV_NR; rr++) wp[rr] = base + wbase + (ulong) min(row0 + rr, S.nrows - 1) * S.row_bytes;
         float sumf[MV_NR] = {0.0f, 0.0f};
         const float *x = A + S.in_off;
         if (S.wtype == 12) dot_q4k<MV_NR>(wp, S.K / 256, x, lane, sumf);
-        else if (S.wtype == 14) dot_q6k<MV_NR>(wp, S.K / 256, x, lane, sumf);
 #ifdef INK_ROCM_IQ3
         else if (S.wtype == 13) dot_q5k<MV_NR>(wp, S.K / QK_K, x, lane, quant_tiles + sg * QK_K, sumf);
-        else if (S.wtype == 8) dot_q8_0<MV_NR>(wp, S.K / QK8_0, x, lane, sumf);
 #endif
+        else if (S.wtype == 14) dot_q6k<MV_NR>(wp, S.K / 256, x, lane, sumf);
+        else if (S.wtype == 8) dot_q8_0<MV_NR>(wp, S.K / QK8_0, x, lane, sumf);
         else if (S.wtype == 30) dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
         else __builtin_trap();
         for (int rr = 0; rr < MV_NR; rr++) {
             const float y = simd_sum(sumf[rr]);
             if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, A, CS, PB);
         }
+    }
+}
+
+INK_KERNEL(k_mv) {
+    extern __shared__ float quant_tiles[];
+    mv(arg<MvArgs>(packed_args), W, PB, A, CS, quant_tiles);
+}
+
+// Controlled B1 FFN only. Each router CTA independently normalizes the
+// controller vector; CTA 0 also publishes it for the later expert consumer.
+INK_KERNEL(k_ffn_norm_router) {
+    const FfnRouterArgs args = arg<FfnRouterArgs>(packed_args);
+    const Seg &S = args.router;
+    const uint tid = threadIdx.x;
+    const float r = rms_gain(A + args.ss_off, E / 32, 1e-6f);
+    const float *w = (const float *) (PB + args.norm_w);
+    alignas(16) __shared__ float x[E];
+    for (uint i = tid; i < E; i += 128) {
+        const float y = rms_weighted(A[S.in_off + i], r, w[i]);
+        x[i] = y;
+        if (blockIdx.x == 0) A[args.expert_x_off + i] = y;
+    }
+    __syncthreads();
+    const uint lane = tid & 31;
+    const uint row0 = blockIdx.x * MV_ROWS + (tid >> 5) * MV_NR;
+    const uchar *wp[MV_NR];
+    for (int rr = 0; rr < MV_NR; rr++) wp[rr] = PB + S.w_lo + (row0 + rr) * S.row_bytes;
+    float sumf[MV_NR] = {};
+    dot_bf16<MV_NR>(wp, E, x, lane, sumf);
+    for (int rr = 0; rr < MV_NR; rr++) {
+        const float y = simd_sum(sumf[rr]);
+        if (lane == 0) A[S.out_off + row0 + rr] = y;
+    }
+}
+
+// Grouped FFN controller-down only. Use the same workgroup and arithmetic per arena.
+INK_KERNEL(k_mv_ffn_ctrl) {
+    extern __shared__ float quant_tiles[];
+    const MvArgs args = arg<MvArgs>(packed_args);
+    mv(args, W, PB, A + blockIdx.y * args.tstride, CS, quant_tiles);
+}
+
+namespace {
+
+// Each lane decodes its part of the weight tile once, keeping it in registers for
+// all RHS arenas. The pair order, lane totals and wave reduction are those of dot_q8_0.
+template <int RHS>
+__device__ __forceinline__ void mv_q8_tile(const Seg &s, uint row0, uint stride, const uchar *base,
+                                          const uchar *PB, float *A, float *CS, uint lane) {
+    const uchar *w[MV_NR];
+    for (int r = 0; r < MV_NR; ++r) {
+        w[r] = base + ulong(min(row0 + r, s.nrows - 1)) * s.row_bytes;
+    }
+    const int pair = lane % 16;
+    float sum[RHS][MV_NR] = {};
+    for (int ib = lane / 16; ib < int(s.K / QK8_0); ib += 2) {
+        float2 q[MV_NR];
+        for (int r = 0; r < MV_NR; ++r) load_q8_pair(w[r], ib, 2 * pair, q[r]);
+        const float *x = A + s.in_off + ib * QK8_0 + 2 * pair;
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) {
+            const float2 v = *(const float2 *) (x + t * stride);
+            for (int r = 0; r < MV_NR; ++r) sum[t][r] += v.x * q[r].x + v.y * q[r].y;
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < RHS; ++t) {
+        for (int r = 0; r < MV_NR; ++r) {
+            const float y = simd_sum(sum[t][r]);
+            if (lane == 0 && row0 + r < s.nrows) mv_epilogue(s, row0 + r, y, A + t * stride, CS, PB);
+        }
+    }
+}
+
+} // namespace
+
+INK_KERNEL(k_mv_q8_proj) {
+    const auto batch = arg<MvQ8Args>(packed_args);
+    const auto &args = batch.mv;
+    uint si = 0;
+    while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tg_start) ++si;
+    const Seg &s = args.seg[si];
+    const uint row0 = (blockIdx.x - s.tg_start) * MV_ROWS + (threadIdx.x >> 5) * MV_NR;
+    if (row0 >= s.nrows) return;
+    constexpr uint tile_width = 8;
+    const uint token = blockIdx.y * tile_width;
+    const uint lane = threadIdx.x & 31;
+    const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
+    // As in k_mv_ffn_ctrl, physical rows are addressed from the lowest arena.
+    float *arena = A + token * args.tstride;
+    switch (min(tile_width, batch.tokens - token)) {
+        case 8: mv_q8_tile<8>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
+        case 7: mv_q8_tile<7>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
+        case 6: mv_q8_tile<6>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
+        case 5: mv_q8_tile<5>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
+        case 4: mv_q8_tile<4>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
+        case 3: mv_q8_tile<3>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
+        case 2: mv_q8_tile<2>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
+        case 1: mv_q8_tile<1>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
+    }
+}
+
+namespace {
+
+// Same lane ownership, per-block arithmetic and wave sum as the generic
+// projection. Only independent RHS are interleaved; scale Q6_K after its four sums.
+template <int RHS>
+__device__ __forceinline__ void q6k_rhs(const uchar *w, int nb, const float *x, uint stride,
+                                       uint lane, float (&acc)[RHS]) {
+    const int tid = lane / 2, ip = tid / 8, l0 = 4 * (tid % 8), is = 8 * ip + l0 / 16;
+    for (int ib = lane % 2; ib < nb; ib += 2) {
+        const auto &b = ((const block_q6_K *) w)[ib];
+        const uchar *q1 = b.ql + 64 * ip + l0;
+        const uchar *q2 = q1 + 32;
+        const uchar *qh = b.qh + 32 * ip + l0;
+        const int8_t *sc = b.scales + is;
+        float sums[RHS][4] = {};
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float q0 = ((q1[l] & 0xF) | ((qh[l] & 0x03) << 4)) - 32;
+            const float q1h = ((q2[l] & 0xF) | ((qh[l] & 0x0C) << 2)) - 32;
+            const float q2h = ((q1[l] >> 4) | (qh[l] & 0x30)) - 32;
+            const float q3 = ((q2[l] >> 4) | ((qh[l] & 0xC0) >> 2)) - 32;
+            #pragma unroll
+            for (int t = 0; t < RHS; ++t) {
+                const float *v = x + ib * QK_K + 128 * ip + l0 + l + t * stride;
+                sums[t][0] += v[0] * q0;
+                sums[t][1] += v[32] * q1h;
+                sums[t][2] += v[64] * q2h;
+                sums[t][3] += v[96] * q3;
+            }
+        }
+        const float d = __half2float(b.d);
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) {
+            acc[t] += d * (sums[t][0] * sc[0] + sums[t][1] * sc[2] + sums[t][2] * sc[4] + sums[t][3] * sc[6]);
+        }
+    }
+}
+
+#ifdef INK_ROCM_IQ3
+template <int RHS>
+__device__ __forceinline__ void q5k_rhs(const uchar *w, int nb, const float *x, uint stride,
+                                       uint lane, float *tile, float (&acc)[RHS]) {
+    const uint i = 64 * (lane / 8) + 4 * (lane % 8);
+    for (int ib = 0; ib < nb; ++ib) {
+        dequantize_q5_K(w, ib, tile, 2 * lane);
+        dequantize_q5_K(w, ib, tile, 2 * lane + 1);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float lo = tile[i + j], hi = tile[i + j + 32];
+            #pragma unroll
+            for (int t = 0; t < RHS; ++t) {
+                const float *v = x + ib * QK_K + i + j + t * stride;
+                acc[t] += v[0] * lo;
+                acc[t] += v[32] * hi;
+            }
+        }
+    }
+}
+
+#endif
+
+template <int RHS>
+__device__ __forceinline__ void mv_qk_tile(const Seg &s, uint row0, uint stride, const uchar *base,
+                                          float *arena, uint lane, [[maybe_unused]] float *tile) {
+    for (uint row = row0; row < min(row0 + MV_NR, s.nrows); ++row) {
+        const uchar *w = base + ulong(row) * s.row_bytes;
+        const float *x = arena + s.in_off;
+        float acc[RHS] = {};
+        #ifdef INK_ROCM_IQ3
+        if (s.wtype == 13) q5k_rhs(w, s.K / QK_K, x, stride, lane, tile, acc);
+        else
+        #endif
+        q6k_rhs(w, s.K / QK_K, x, stride, lane, acc);
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) {
+            const float y = simd_sum(acc[t]);
+            if (lane == 0) arena[t * stride + s.out_off + row] = y;
+        }
+    }
+}
+
+} // namespace
+
+INK_KERNEL(k_mv_qk_proj) {
+    extern __shared__ float quant_tiles[];
+    const auto batch = arg<MvQ8Args>(packed_args);
+    const auto &args = batch.mv;
+    uint si = 0;
+    while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tg_start) ++si;
+    const Seg &s = args.seg[si];
+    const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint row0 = (blockIdx.x - s.tg_start) * MV_ROWS + sg * MV_NR;
+    if (row0 >= s.nrows) return;
+    const uint token = blockIdx.y * 4;
+    const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
+    float *arena = A + token * args.tstride;
+    float *tile = quant_tiles + sg * QK_K;
+    switch (min(4u, batch.tokens - token)) {
+        case 4: mv_qk_tile<4>(s, row0, args.tstride, base, arena, lane, tile); break;
+        case 3: mv_qk_tile<3>(s, row0, args.tstride, base, arena, lane, tile); break;
+        case 2: mv_qk_tile<2>(s, row0, args.tstride, base, arena, lane, tile); break;
+        case 1: mv_qk_tile<1>(s, row0, args.tstride, base, arena, lane, tile); break;
     }
 }
 
@@ -297,12 +497,17 @@ __device__ __forceinline__ void moe_gu(const MoeArgs &a, const uchar *W, float *
     }
 }
 
+__device__ __forceinline__ float moe_post_conv(const float *w, float h0, float h1, float h2,
+                                              float y) {
+    return w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
+}
+
 __device__ __forceinline__ void moe_post(const MoeArgs &a, const uchar *PB, float *A,
                                          float *CS, uint row, float y) {
     float *h = CS + a.cs_off + row * 3;
     const float *w = (const float *) (PB + a.convw_off) + row * 4;
     const float h0 = h[0], h1 = h[1], h2 = h[2];
-    const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
+    const float conv = moe_post_conv(w, h0, h1, h2, y);
     h[0] = h1; h[1] = h2; h[2] = y;
     A[a.out_off + row] = A[a.res_off + row] + (y + conv) * 0.4472135954999579f;
 }
@@ -364,4 +569,22 @@ INK_KERNEL(k_moe_post_batch) {
     const uint row = blockIdx.x * blockDim.x + threadIdx.x;
     float *arena = batch.arena(A, 0);
     moe_post(batch.moe, PB, arena, CS, row, arena[batch.sum_off + row]);
+}
+
+// A thread owns one channel, keeping its oldest-to-newest taps through the whole chunk.
+INK_KERNEL(k_moe_post_chunk) {
+    const MoeBatchArgs batch = arg<MoeBatchArgs>(packed_args);
+    const MoeArgs &a = batch.moe;
+    const uint row = blockIdx.x * blockDim.x + threadIdx.x;
+    float *h = CS + a.cs_off + row * 3;
+    const float *w = (const float *) (PB + a.convw_off) + row * 4;
+    float h0 = h[0], h1 = h[1], h2 = h[2];
+    for (uint token = 0; token < batch.token_count; ++token) {
+        float *arena = batch.arena(A, token);
+        const float y = arena[batch.sum_off + row];
+        const float conv = moe_post_conv(w, h0, h1, h2, y);
+        h0 = h1; h1 = h2; h2 = y;
+        arena[a.out_off + row] = arena[a.res_off + row] + (y + conv) * 0.4472135954999579f;
+    }
+    h[0] = h0; h[1] = h1; h[2] = h2;
 }

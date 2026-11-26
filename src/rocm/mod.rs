@@ -9,6 +9,7 @@ mod embedding;
 mod iq3_bridge;
 mod model;
 mod paged_attention;
+mod prefill;
 mod private_chat;
 mod schedule;
 #[cfg(feature = "serve")]
@@ -18,7 +19,9 @@ use self::arena::Arena;
 use self::cache::{Geometry, Layout};
 use self::device::Device;
 use self::model::{RuntimeModel, NCH, N_SLOT};
-use self::schedule::{Step, MAX_SPLIT};
+use self::prefill::PrefillPolicy;
+use self::schedule::Step;
+const MAX_SPLIT: usize = 256;
 use crate::cli_runtime::{self, InferenceSession, Stats};
 use crate::guidance::Guidance;
 use crate::sampler::Sampler;
@@ -57,6 +60,7 @@ struct Engine {
     pager_policy: PagerPolicy,
     max_ctx: usize,
     prefill_width: usize,
+    prefill: PrefillPolicy,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -67,12 +71,31 @@ struct PagerPolicy {
 }
 
 impl Engine {
+    #[cfg(test)]
     fn load(
         path: &str,
         max_ctx: usize,
         ordinal: usize,
         kind: SessionKind,
         guidance: Guidance,
+    ) -> Result<Self> {
+        Self::load_with_prefill(
+            path,
+            max_ctx,
+            ordinal,
+            kind,
+            guidance,
+            PrefillPolicy::Reference,
+        )
+    }
+
+    fn load_with_prefill(
+        path: &str,
+        max_ctx: usize,
+        ordinal: usize,
+        kind: SessionKind,
+        guidance: Guidance,
+        requested: PrefillPolicy,
     ) -> Result<Self> {
         let started = Instant::now();
         let model = RuntimeModel::load_runtime(path)?;
@@ -87,12 +110,23 @@ impl Engine {
             )
             .into());
         }
-        let arena = Arena::new(MAX_SPLIT, model.output.rows as usize);
+        let (layout, reference_width) = kind.plan(max_ctx);
+        let prefill = if requested.is_fast() {
+            requested
+        } else if reference_width == WIDE_PREFILL_WIDTH {
+            PrefillPolicy::ReferenceWide
+        } else {
+            PrefillPolicy::Reference
+        };
+        let prefill_width = prefill.width();
+        let arena = Arena::new(
+            if prefill.is_fast() { 8 } else { MAX_SPLIT },
+            model.output.rows as usize,
+        );
         let arena = match guidance {
             Guidance::Off => arena,
             Guidance::Hidden => arena.with_loopcd(),
         };
-        let (layout, prefill_width) = kind.plan(max_ctx);
         let cache = Geometry::new(&model, max_ctx, layout);
         let device = Device::new(
             &model,
@@ -118,6 +152,7 @@ impl Engine {
             pager_policy: PagerPolicy::default(),
             max_ctx,
             prefill_width,
+            prefill,
         })
     }
 
@@ -236,9 +271,15 @@ impl Engine {
     ) -> Result<()> {
         self.device.reserve_tokens(pos + 2, self.max_ctx + 1)?;
         self.prepare_range(pos, pos + 1)?;
-        let mut step = Step::new(&self.model, &mut self.device, &self.cache, self.arena);
-        step.use_pager(self.pager.as_mut(), generation);
-        step.decode(pos, token, logits, argmax)
+        let mut step = Step::new(
+            &self.model,
+            &mut self.device,
+            &self.cache,
+            self.arena,
+            self.prefill,
+        );
+        step.use_pager(self.pager.as_mut());
+        step.decode(pos, token, logits, argmax, generation)
     }
 
     fn next_token(&self, pos: usize) -> Result<u32> {
@@ -325,13 +366,10 @@ impl Session<'_> {
                     &mut engine.device,
                     &engine.cache,
                     engine.arena,
+                    engine.prefill,
                 );
-                step.use_pager(engine.pager.as_mut(), false);
-                if width == WIDE_PREFILL_WIDTH {
-                    step.prefill_chunk::<true>(start, ids, emit)?;
-                } else {
-                    step.prefill_chunk::<false>(start, ids, emit)?;
-                }
+                step.use_pager(engine.pager.as_mut());
+                step.prefill_chunk(start, ids, emit)?;
             }
             // A cancellable caller must not queue more than one chunk ahead of the GPU.
             // The final chunk is drained by the existing host readback.
@@ -576,7 +614,25 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         "chat" if options.reuse_prefix_tokens.is_some() => SessionKind::PrivateChat,
         _ => SessionKind::Command,
     };
-    let mut engine = Engine::load(&options.model, options.ctx, device, kind, options.guidance)?;
+    let prefill = if options.fast_prefill {
+        if !matches!(cmd, "chat" | "run") || options.reuse_prefix_tokens.is_some() {
+            return Err(
+                "--profile fast requires native ROCm run/chat without a private prefix".into(),
+            );
+        }
+        eprintln!("[inkling] native prefill: fast B256");
+        PrefillPolicy::Fast
+    } else {
+        PrefillPolicy::Reference
+    };
+    let mut engine = Engine::load_with_prefill(
+        &options.model,
+        options.ctx,
+        device,
+        kind,
+        options.guidance,
+        prefill,
+    )?;
     if options.guidance == Guidance::Hidden {
         eprintln!("[inkling] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
     }

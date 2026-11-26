@@ -64,6 +64,8 @@ struct Opts {
     reuse_prefix_tokens: Option<usize>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     guidance: guidance::Guidance,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    fast_prefill: bool,
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
 }
@@ -76,6 +78,9 @@ fn print_usage(command: &str) {
     println!("{USAGE}");
     if cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")) {
         println!("  --loopcd hidden|off  ROCm run/chat/serve guidance (default: hidden, alpha=0.30)");
+        if matches!(command, "run" | "chat") {
+            println!("  --profile reference|fast  native ROCm prefill (default: reference)");
+        }
     }
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     if command == "serve" {
@@ -103,9 +108,13 @@ fn parse() -> (String, Opts) {
         reuse_prefix_tokens: None,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         guidance: guidance::Guidance::Off,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        fast_prefill: false,
         kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    let mut profile_seen = false;
     while let Some(a) = args.next() {
         if cmd == "serve" && matches!(a.as_str(), "--system" | "--raw" | "-p" | "--prompt" | "-f" | "--file" | "-q" | "--hide-thinking" | "--ref" | "--stop") {
             eprintln!("{a} is not supported by serve");
@@ -119,6 +128,15 @@ fn parse() -> (String, Opts) {
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => {
                 o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+            "--profile" if matches!(cmd.as_str(), "run" | "chat") && !profile_seen => {
+                profile_seen = true;
+                o.fast_prefill = match v().as_str() {
+                    "reference" => false,
+                    "fast" => true,
+                    _ => { eprintln!("--profile expects reference or fast"); std::process::exit(2); }
+                };
             }
             "--loopcd" => {
                 if guidance.is_some() {

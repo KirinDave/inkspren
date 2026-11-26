@@ -50,9 +50,22 @@ pub(super) struct Seg {
     pub(super) res_off: i32,
     pub(super) cs_off: u32,
     pub(super) convw_off: u32,
-    pub(super) from_pb: u32,
+    pub(super) weight_src: u32,
     pub(super) pad: [u32; 2],
 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct AttnPostArgs {
+    pub(super) out_off: u32,
+    pub(super) res_off: i32,
+    pub(super) cs_off: u32,
+    pub(super) convw_off: u32,
+    pub(super) arena_stride: u32,
+    pub(super) tokens: u32,
+}
+pub(super) const MV_WEIGHT_PB: u32 = 1;
+const _: () = assert!(std::mem::offset_of!(Seg, weight_src) == 68);
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct MvArgs {
@@ -63,8 +76,24 @@ pub(super) struct MvArgs {
     pub(super) bias_off: u32,
     pub(super) sel_off: u32,
     pub(super) wscale: f32,
-    pub(super) pad: u32,
+    pub(super) tstride: u32,
     pub(super) seg: [Seg; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct FfnRouterArgs {
+    pub(super) router: Seg,
+    pub(super) ss_off: u32,
+    pub(super) norm_w: u32,
+    pub(super) expert_x_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct MvQ8Args {
+    pub(super) mv: MvArgs,
+    pub(super) tokens: u32,
 }
 
 #[repr(C)]
@@ -136,6 +165,53 @@ pub(super) struct CombineArgs {
     pub(super) gate_off: u32,
     pub(super) out_off: u32,
 }
+
+// Grouped partitions store kps (a multiple of 32) and nsplit in one word.
+pub(super) const PARTITION_SPLIT_MASK: u16 = 0xf;
+
+pub(super) fn pack_partition(kps: u32, nsplit: u32) -> u16 {
+    debug_assert!(kps <= u16::MAX as u32 && kps & PARTITION_SPLIT_MASK as u32 == 0);
+    debug_assert!(nsplit <= PARTITION_SPLIT_MASK as u32);
+    kps as u16 | nsplit as u16
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct FullAttentionArgs {
+    pub(super) attn: AttnArgs,
+    pub(super) arena_base: u32,
+    pub(super) arena_stride: u32,
+    pub(super) tokens: u32,
+    pub(super) tau: [f32; super::prefill::ATTENTION_PREFILL_WIDTH],
+    pub(super) partition: [u16; super::prefill::ATTENTION_PREFILL_WIDTH],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct SlidingAttentionArgs {
+    pub(super) chunk: FullAttentionArgs,
+    pub(super) kv_stage_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct CombineChunkArgs {
+    pub(super) part_off: u32,
+    pub(super) gate_off: u32,
+    pub(super) out_off: u32,
+    pub(super) arena_base: u32,
+    pub(super) arena_stride: u32,
+    pub(super) nsplit: [u32; super::prefill::ATTENTION_PREFILL_WIDTH],
+}
+
+const _: () = {
+    assert!(std::mem::offset_of!(FullAttentionArgs, tau) == 148);
+    assert!(std::mem::offset_of!(FullAttentionArgs, partition) == 660);
+    assert!(std::mem::offset_of!(SlidingAttentionArgs, kv_stage_off) == 916);
+    assert!(std::mem::offset_of!(CombineChunkArgs, nsplit) == 20);
+    assert!(size_of::<SlidingAttentionArgs>() <= size_of::<ArgPack>());
+    assert!(size_of::<CombineChunkArgs>() <= size_of::<ArgPack>());
+};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -220,8 +296,10 @@ macro_rules! arguments {
         unsafe impl Argument for $ty {}
     )+};
 }
-arguments!(EmbedArgs:32, MixJob:200, MvArgs:992, CtrlArgs:176,
+arguments!(EmbedArgs:32, MixJob:200, MvArgs:992, MvQ8Args:996, FfnRouterArgs:92, CtrlArgs:176,
            AttnArgs:136, CombineArgs:16, MoeArgs:112, MoeBatchArgs:128, NormArgs:80, ArgmaxArgs:32);
+
+arguments!(AttnPostArgs:24, CombineChunkArgs:532, FullAttentionArgs:916, SlidingAttentionArgs:920);
 
 impl ArgPack {
     pub(super) fn new<T: Argument>(values: &[T]) -> Self {
@@ -238,6 +316,31 @@ impl ArgPack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packs_the_last_wide_swa_row_with_stage_offset_and_zero_tail() {
+        const WIDTH: usize = super::super::prefill::ATTENTION_PREFILL_WIDTH;
+        let mut tau = [0.; WIDTH];
+        let mut partition = [0; WIDTH];
+        tau[WIDTH - 1] = 0.125;
+        partition[WIDTH - 1] = pack_partition(64, 7);
+        let args = SlidingAttentionArgs {
+            chunk: FullAttentionArgs {
+                attn: AttnArgs::default(),
+                arena_base: 127 * 1000,
+                arena_stride: 1000,
+                tokens: WIDTH as u32,
+                tau,
+                partition,
+            },
+            kv_stage_off: 0x1122_3344,
+        };
+        let packed = ArgPack::new(&[args]);
+        assert_eq!(packed.0[656..660], 0.125f32.to_le_bytes());
+        assert_eq!(packed.0[914..916], 71u16.to_le_bytes());
+        assert_eq!(packed.0[916..920], 0x1122_3344u32.to_le_bytes());
+        assert!(packed.0[920..].iter().all(|&b| b == 0));
+    }
 
     #[test]
     fn packs_distinct_jobs_at_the_device_stride() {

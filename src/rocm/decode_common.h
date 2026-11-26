@@ -2,6 +2,7 @@
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <cstddef>
 #include <cstdint>
 
 using uchar = unsigned char;
@@ -13,6 +14,16 @@ using kv_t = half;
 
 constexpr int E = 2304, NH = 24, NKV = 8, HD = 128, NREL = 16;
 constexpr int EXT = 1024, NEXP = 128, TOPK = 8, FF = 1152;
+__device__ __forceinline__ float rms_gain(const float *partials, uint n, float eps) {
+    float ss = 0;
+    for (uint i = 0; i < n; i++) ss += partials[i];
+    return rsqrtf(ss / E + eps);
+}
+
+__device__ __forceinline__ float rms_weighted(float x, float gain, float w) {
+    return x * gain * w;
+}
+
 constexpr float QK_CLIP = 22.627416610717773f, REL_CLIP = 8.0f;
 
 namespace ink_quant {
@@ -23,6 +34,36 @@ struct block_q5_0 { half d; uchar qh[4], qs[16]; };
 static_assert(sizeof(block_q4_K) == 144 && sizeof(block_q6_K) == 210);
 static_assert(sizeof(block_q8_0) == 34 && sizeof(block_q5_0) == 22);
 } // namespace ink_quant
+
+// Mirrors abi.rs Seg: 20 32-bit fields (in2_off/norm_off/ss_* are packed for other dispatches)
+struct alignas(4) Seg {
+    uint w_lo, w_hi, row_bytes, wtype;
+    uint nrows, K, tg_start, in_off;
+    int in2_off, norm_off, ss_off, ss_n;
+    uint out_off, epi; int res_off; uint cs_off;
+    uint convw_off, weight_src, pad1, pad2;
+};
+static_assert(sizeof(Seg) == 80 && offsetof(Seg, weight_src) == 68);
+
+// Mirrors abi.rs MvArgs; eps and the post/ctr/bias_off/sel_off/wscale half feed the dropped
+// fused top-k, kept for the Rust layout
+struct alignas(4) MvArgs {
+    uint nseg; float eps; uint post, ctr, bias_off, sel_off; float wscale; uint tstride;
+    Seg seg[12];
+};
+static_assert(sizeof(MvArgs) == 992);
+
+struct FfnRouterArgs {
+    Seg router;
+    uint ss_off, norm_w, expert_x_off;
+};
+static_assert(sizeof(FfnRouterArgs) == 92);
+
+struct MvQ8Args {
+    MvArgs mv;
+    uint tokens;
+};
+static_assert(sizeof(MvQ8Args) == 996);
 
 // Mirrors abi.rs. Routing and expert projections share the scalar layout.
 struct MoeArgs {

@@ -22,7 +22,6 @@ pub struct Arena {
     pub finc: u32,
     pub fout: u32,
     pub rlog: u32,
-    pub sel: u32,
     pub sel_log: u32,
     pub act: u32,
     pub part: u32,
@@ -60,7 +59,6 @@ impl Arena {
         let finc = take(E);
         let fout = take(E);
         let rlog = take(NEXP);
-        let sel = take(2 * TOPK);
         let sel_log = take(64 * 16);
         let act = take(TOPK * FF);
         let part = take(NH * max_split * (HD + 2));
@@ -86,7 +84,6 @@ impl Arena {
             finc,
             fout,
             rlog,
-            sel,
             sel_log,
             act,
             part,

@@ -10,6 +10,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/rocm/decode_common.h");
     println!("cargo:rerun-if-changed=src/rocm/paged_attention.h");
+    println!("cargo:rerun-if-changed=src/rocm/attention.hip");
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     let compiler = env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into());
@@ -41,15 +42,34 @@ fn main() {
         source
     });
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    for module in [
-        "state",
-        "matvec",
-        "attention",
-        "loopcd",
-        "paged_attention",
-        "paged_tensor",
+    for (module, stem, defines) in [
+        ("state", "state", &[][..]),
+        ("matvec", "matvec", &[][..]),
+        ("attention", "attention", &[][..]),
+        ("loopcd", "loopcd", &[][..]),
+        ("paged_attention", "paged_attention", &[][..]),
+        ("paged_tensor", "paged_tensor", &[][..]),
+        ("attn_output", "attn_output", &[][..]),
+        ("q8_wmma", "q8_wmma", &[][..]),
+        (
+            "attn_combine",
+            "attention",
+            &["-DINK_BATCH_COMBINE_ONLY"][..],
+        ),
+        ("full_attention", "attention", &["-DINK_FULL_ATTN_ONLY"][..]),
+        (
+            "sliding_attention",
+            "attention",
+            &["-DINK_SWA_ATTN_ONLY"][..],
+        ),
+        ("tensor_attention", "tensor_attention", &[][..]),
+        (
+            "swa_tensor_attention",
+            "tensor_attention",
+            &["-DINK_SWA_TENSOR"][..],
+        ),
     ] {
-        let source = format!("src/rocm/{module}.hip");
+        let source = format!("src/rocm/{stem}.hip");
         println!("cargo:rerun-if-changed={source}");
         let mut command = Command::new(&compiler);
         if let Some(root) = ggml.as_ref().filter(|_| module == "matvec") {
@@ -66,6 +86,7 @@ fn main() {
             }
         }
         let status = command
+            .args(defines)
             .args([
                 "--genco",
                 "--offload-arch=gfx1201",
