@@ -9,6 +9,7 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=src/rocm/decode_common.h");
+    println!("cargo:rerun-if-changed=src/rocm/controller_common.h");
     println!("cargo:rerun-if-changed=src/rocm/paged_attention.h");
     println!("cargo:rerun-if-changed=src/rocm/attention.hip");
     println!("cargo:rerun-if-env-changed=HIPCC");
@@ -47,6 +48,9 @@ fn main() {
         ("matvec", "matvec", &[][..]),
         ("attention", "attention", &[][..]),
         ("loopcd", "loopcd", &[][..]),
+        ("ctrl_b1", "ctrl_b1", &[][..]),
+        ("ctrl_row", "ctrl_row", &[][..]),
+        ("mix_b1", "mix_b1", &[][..]),
         ("paged_attention", "paged_attention", &[][..]),
         ("paged_tensor", "paged_tensor", &[][..]),
         ("attn_output", "attn_output", &[][..]),

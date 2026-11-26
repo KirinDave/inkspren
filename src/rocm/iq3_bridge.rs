@@ -19,6 +19,14 @@ struct PostDesc {
     out: *mut f32,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct PostOffsets {
+    pub history: usize,
+    pub convw: usize,
+    pub residual: usize,
+    pub out: usize,
+}
+
 #[repr(C)]
 struct WeightDesc {
     gu: *const c_void,
@@ -270,6 +278,8 @@ impl Bridge {
     /// `experts`, including the exact zero guard following each expert stack.
     /// Each route row must come from the native top-k producer: eight distinct
     /// integral physical IDs in [0, NEXP) followed by eight route weights.
+    /// Fused singleton post output and residual must be distinct from each other
+    /// and from the routed input, weights and sum spans in the activation arena.
     pub unsafe fn submit(
         &mut self,
         weights: &HipSlice<u8>,
@@ -279,6 +289,7 @@ impl Bridge {
         rows: ExpertRows,
         beta: f32,
         linear_beta: f32,
+        post: Option<(&mut HipSlice<f32>, PostOffsets)>,
     ) -> Result<()> {
         let stream = &self.stream;
         if ![weights.stream(), pb.stream(), arena.stream()]
@@ -316,7 +327,7 @@ impl Bridge {
             ),
             None => (ptr::null(), ptr::null()),
         };
-        let desc = WeightDesc {
+        let mut desc = WeightDesc {
             gu: w.cast::<u8>().wrapping_add(gu_span.start).cast(),
             down: w.cast::<u8>().wrapping_add(down_span.start).cast(),
             gu_bytes: gu_span.len(),
@@ -333,8 +344,45 @@ impl Bridge {
         if events.used && !events.retired.is_complete()? {
             events.retired.synchronize()?;
         }
+        let arena_len = arena.len();
         let (a, _arena_access) = arena.device_ptr_mut(stream);
         let a = a.cast::<f32>();
+        // CS is a native-stream operand as well, held through the retirement wait.
+        let _history_access = if let Some((cs, post)) = post {
+            let fits =
+                |offset: usize, width, len| offset.checked_add(width).is_some_and(|end| end <= len);
+            if rows.tokens != 1
+                || !Arc::ptr_eq(cs.stream(), stream)
+                || !fits(post.history, 3 * E, cs.len())
+                || !post.convw.is_multiple_of(size_of::<f32>())
+                || !fits(post.convw, 4 * E * size_of::<f32>(), pb.len())
+                || !fits(post.residual, E, arena_len)
+                || !fits(post.out, E, arena_len)
+                || [post.residual..post.residual + E, post.out..post.out + E]
+                    .iter()
+                    .enumerate()
+                    .any(|(i, span)| {
+                        let overlaps =
+                            |start, width| span.start < start + width && start < span.end;
+                        overlaps(rows.x, E)
+                            || overlaps(rows.routes, 2 * TOPK)
+                            || overlaps(rows.y, E)
+                            || (i == 0 && overlaps(post.out, E))
+                    })
+            {
+                return Err("invalid IQ3 fused post operands".into());
+            }
+            let (h, access) = cs.device_ptr_mut(stream);
+            desc.post = PostDesc {
+                history: h.cast::<f32>().wrapping_add(post.history),
+                convw: pb_ptr.cast::<u8>().wrapping_add(post.convw).cast(),
+                residual: a.wrapping_add(post.residual),
+                out: a.wrapping_add(post.out),
+            };
+            Some(access)
+        } else {
+            None
+        };
         // All pointer guards live until the native wait has been enqueued.
         // Retiring on the native stream proves both records and waits completed.
         let status = unsafe {

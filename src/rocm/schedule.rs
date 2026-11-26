@@ -4,7 +4,7 @@ use super::cache::Geometry;
 use super::decode_graph::GraphBuilder;
 use super::device::{DecodeBindings, Device};
 #[cfg(feature = "rocm-iq3")]
-use super::iq3_bridge::ExpertRows;
+use super::iq3_bridge::{ExpertRows, PostOffsets};
 use super::model::*;
 use super::prefill::PrefillPolicy;
 use super::Result;
@@ -13,6 +13,7 @@ use crate::traversal::Visit;
 use rocmrc::LaunchConfig;
 use std::ops::Range;
 
+mod controller;
 mod loopcd;
 
 const SPLIT_TARGET: usize = 8;
@@ -538,8 +539,12 @@ impl<'a> Step<'a> {
     }
 
     fn mix_rows(&mut self, jobs: &[MixJob], tokens: usize) -> Result<()> {
+        self.mix_rows_with("k_mix", jobs, tokens)
+    }
+
+    fn mix_rows_with(&mut self, kernel: &str, jobs: &[MixJob], tokens: usize) -> Result<()> {
         self.go_packed(
-            "k_mix",
+            kernel,
             &ArgPack::new(jobs),
             (jobs.len(), tokens, 1),
             768,
@@ -576,7 +581,7 @@ impl<'a> Step<'a> {
         job
     }
 
-    fn ctrl_apply(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
+    fn ctrl_down(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
         let ar = self.ar;
         let segs: Vec<_> = jobs
             .iter()
@@ -585,14 +590,13 @@ impl<'a> Step<'a> {
                 Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[c], j.out_off)
             })
             .collect();
-        self.mv_rows(&segs, tokens)?;
+        self.mv_rows(&segs, tokens)
+    }
+
+    fn ctrl_apply(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
+        self.ctrl_down(jobs, tokens)?;
         let (arenas, tstride) = self.act_rows(tokens);
-        let mut apply = CtrlArgs {
-            n_c: jobs.len() as u32,
-            tstride,
-            ..Default::default()
-        };
-        apply.job[..jobs.len()].copy_from_slice(jobs);
+        let apply = Self::ctrl_args(jobs, tstride);
         self.go_in(
             "k_ctrl_apply",
             &apply,
@@ -603,7 +607,40 @@ impl<'a> Step<'a> {
         )
     }
 
+    fn ctrl_args(jobs: &[CtrlJob], tstride: u32) -> CtrlArgs {
+        let mut apply = CtrlArgs {
+            n_c: jobs.len() as u32,
+            tstride,
+            ..Default::default()
+        };
+        apply.job[..jobs.len()].copy_from_slice(jobs);
+        apply
+    }
+
     fn ctrl(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
+        self.ctrl_norm(jobs, tokens, controller::Site::Ffn)
+    }
+
+    fn ctrl_norm(&mut self, jobs: &[CtrlJob], tokens: usize, site: controller::Site) -> Result<()> {
+        let fused = match controller::select(self.prefill, self.generation, tokens, site) {
+            controller::Norm::Split => None,
+            controller::Norm::LastArrival => Some(("k_ctrl_norm_b1", (E / 32, jobs.len(), 1), 256)),
+            controller::Norm::Row(threads) => {
+                Some(("k_ctrl_norm_row", (tokens, jobs.len(), 1), threads))
+            }
+        };
+        if let Some((kernel, grid, threads)) = fused {
+            self.ctrl_down(jobs, tokens)?;
+            let (arenas, tstride) = self.act_rows(tokens);
+            return self.go_in(
+                kernel,
+                &Self::ctrl_args(jobs, tstride),
+                grid,
+                threads,
+                arenas,
+                0,
+            );
+        }
         self.ctrl_apply(jobs, tokens)?;
         let (arenas, tstride) = self.act_rows(tokens);
         let mut norm = NormArgs {
@@ -711,6 +748,15 @@ impl<'a> Step<'a> {
         let l = &model.layers[ip];
         let ar = self.ar;
         let tstride = self.act_rows(tokens).1;
+        #[cfg(feature = "rocm-iq3")]
+        let iq3 = model.is_iq3();
+        #[cfg(not(feature = "rocm-iq3"))]
+        let iq3 = false;
+        let mix = if controller::iq3_bundle(self.prefill, self.generation, tokens, iq3) {
+            "k_mix_b1_attn"
+        } else {
+            "k_mix"
+        };
 
         // ---- attention inputs: depth mix (+ loop control) -> normalized q/k/v inputs
         let norms: [i32; 3] = if l.swa {
@@ -738,7 +784,7 @@ impl<'a> Step<'a> {
             }
             ja.tstride = tstride;
             jm.tstride = tstride;
-            self.mix_rows(&[ja, jm], tokens)?;
+            self.mix_rows_with(mix, &[ja, jm], tokens)?;
             let mut cj = Vec::new();
             for j in 0..3 {
                 let u = if l.swa { ar.inp[0] } else { ar.inp[j] };
@@ -755,7 +801,7 @@ impl<'a> Step<'a> {
                     ctr: 8 + j as u32,
                 });
             }
-            self.ctrl(&cj, tokens)?;
+            self.ctrl_norm(&cj, tokens, controller::Site::Attention)?;
             ar.cin
         } else {
             let nn: Vec<i32> = if l.swa {
@@ -765,7 +811,7 @@ impl<'a> Step<'a> {
             };
             let mut ja = self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn);
             ja.tstride = tstride;
-            self.mix_rows(&[ja], tokens)?;
+            self.mix_rows_with(mix, &[ja], tokens)?;
             if l.swa {
                 [ar.inp[0]; 3]
             } else {
@@ -1468,6 +1514,14 @@ impl<'a> Step<'a> {
         let stride = self.ar.total as usize;
         let oldest = (count - 1) * stride;
         let first = routed[0];
+        let post = controller::iq3_bundle(self.prefill, self.generation, count, true).then_some(
+            PostOffsets {
+                history: first.cs_off as usize,
+                convw: first.convw_off as usize,
+                residual: first.res_off as usize,
+                out: first.out_off as usize,
+            },
+        );
         // The last token is arena zero. All arenas use the same visit's vector layout.
         debug_assert!(routed
             .iter()
@@ -1483,7 +1537,11 @@ impl<'a> Step<'a> {
                 stride: -(stride as i32),
                 tokens: count,
             },
+            post,
         )?;
+        if post.is_some() {
+            return Ok(());
+        }
         let mut args = MoeBatchArgs {
             moe: first,
             arena_base: if count > 1 && self.prefill.is_fast() {

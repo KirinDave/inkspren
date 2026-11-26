@@ -6,7 +6,7 @@ use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_SLOT, 
 use super::{abi::ArgPack, Result};
 #[cfg(feature = "rocm-iq3")]
 use super::{
-    iq3_bridge::{Bridge, BridgeApi, ExpertRows},
+    iq3_bridge::{Bridge, BridgeApi, ExpertRows, PostOffsets},
     model::Iq3Experts,
 };
 use rocmrc::hiprtc::Hsaco;
@@ -55,6 +55,14 @@ const MODULES: &[(&[u8], &[&str])] = &[
     ),
 ];
 const FAST_MODULES: &[(&[u8], &[&str])] = &[
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/ctrl_b1.hsaco")),
+        &["k_ctrl_norm_b1"],
+    ),
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/ctrl_row.hsaco")),
+        &["k_ctrl_norm_row"],
+    ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.hsaco")),
         &["k_attn_post_chunk"],
@@ -341,7 +349,14 @@ impl Device {
         } else {
             &[]
         };
-        for &(bytes, names) in MODULES.iter().chain(fast) {
+        #[cfg(feature = "rocm-iq3")]
+        let mix_b1 = (prefill_width == 256 && model.is_iq3()).then_some((
+            include_bytes!(concat!(env!("OUT_DIR"), "/mix_b1.hsaco")).as_slice(),
+            ["k_mix_b1_attn"].as_slice(),
+        ));
+        #[cfg(not(feature = "rocm-iq3"))]
+        let mix_b1 = None;
+        for &(bytes, names) in MODULES.iter().chain(fast).chain(mix_b1.iter()) {
             let module = ctx.load_module(Hsaco::from_binary(bytes.to_vec(), ctx.gfx_version()?))?;
             for &name in names {
                 functions.insert(name, module.load_function(name)?);
@@ -559,6 +574,7 @@ impl Device {
         layer: usize,
         experts: &Iq3Experts,
         rows: ExpertRows,
+        post: Option<PostOffsets>,
     ) -> Result<()> {
         let WeightStorage::Iq3 { bridge, sets } = &mut self.weights else {
             unreachable!("IQ3 operands require resident IQ3 weights")
@@ -573,6 +589,7 @@ impl Device {
                 rows,
                 model.situ_beta,
                 model.situ_lbeta,
+                post.map(|offsets| (&mut self.cs, offsets)),
             )
         }
     }
