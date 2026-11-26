@@ -60,7 +60,7 @@ impl Engine {
             return Err("ROCm context must be between 64 and 131072 tokens".into());
         }
         let started = Instant::now();
-        let model = RuntimeModel::load_runtime(path, kind)?;
+        let model = RuntimeModel::load_runtime(path)?;
         let arena = Arena::new(MAX_SPLIT, model.output.rows as usize);
         let arena = match guidance {
             Guidance::Off => arena,

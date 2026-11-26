@@ -29,7 +29,7 @@ shorter reasoning pass. `inkling --help` lists the other options.
 `--loopcd off` for unguided generation. `INK_ROCM_DEVICE` selects the device
 ordinal (default `0`). For IQ3 weights, see [IQ3 setup](docs/iq3.md).
 
-To reuse a fixed prefix in Q4 chat, add `--reuse-prefix-tokens 1024`. Enter
+To reuse a fixed prefix in ROCm chat, add `--reuse-prefix-tokens 1024`. Enter
 `/reuse` before sending a new prompt with the same first 1,024 tokens. The
 prefix length must be a multiple of 16 and leave room for a suffix. `/reset`
 discards the checkpoint.

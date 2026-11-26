@@ -1,6 +1,5 @@
 use super::*;
 use crate::gguf::T_IQ2_XXS;
-use crate::rocm::SessionKind;
 
 /// Registration is explicit; the discriminator chooses a binder, not a fallback.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -23,17 +22,10 @@ impl RuntimeModel {
         self.layers[0].experts.q4().is_none()
     }
 
-    pub(in crate::rocm) fn load_runtime(path: &str, kind: SessionKind) -> Result<Self, Er> {
+    pub(in crate::rocm) fn load_runtime(path: &str) -> Result<Self, Er> {
         let g = Gguf::open(path)?;
         if !matches!(g.opt("blk.0.ffn_gate_up_exps.weight"), Some(t) if t.ty == T_IQ2_XXS) {
             return bind_format(g, RuntimeFormat::Q4);
-        }
-        match kind {
-            SessionKind::Command => {}
-            SessionKind::PrivateChat => {
-                return Err("IQ3 does not support --reuse-prefix-tokens".into())
-            }
-            SessionKind::Messages => return Err("IQ3 does not support serve".into()),
         }
         #[cfg(feature = "rocm-iq3")]
         return bind_format(g, RuntimeFormat::Iq3);
