@@ -8,6 +8,7 @@ description = "Native inference engine for Thinking Machines Inkling 2 Mini (ink
 default = ["metal", "rocm"]
 metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:block2"]
 rocm = ["dep:rocmrc"]
+rocm-iq3 = ["rocm"]
 serve = ["rocm", "dep:axum", "dep:futures-util", "dep:serde_json", "dep:tokio"]
 
 [dependencies]

@@ -42,12 +42,12 @@ INK_KERNEL(k_embed) {
     __shared__ float sh[32];
     const int t = toks[a.tok_index + tok];
     const ulong off = ((ulong) a.emb_hi << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
-    const block_q4_K * row = (const block_q4_K *) (W + off);
+    const ink_quant::block_q4_K * row = (const ink_quant::block_q4_K *) (W + off);
     float v[9];
     float ss = 0.0f;
     for (int k = 0; k < 9; k++) {
         const int j = tid, pair = j / 64, l = j % 64;
-        const block_q4_K & b = row[k];
+        const ink_quant::block_q4_K & b = row[k];
         const int sub = pair * 2 + (l >= 32 ? 1 : 0);
         const uchar q = b.qs[pair * 32 + (l & 31)];
         const int qv = l >= 32 ? (q >> 4) : (q & 0xF);

@@ -31,6 +31,9 @@
 //    even), so the ushort casts of the reference remain. Q8_0 / Q5_0 payload quads sit at 2-mod-4
 //    offsets inside their 34/22-byte blocks and are read as bytes.
 #include "decode_common.h"
+#ifdef INK_ROCM_IQ3
+#include "ggml-cuda/dequantize.cuh"
+#endif
 
 // mirrors engine.rs Seg: 20 32-bit fields (in2_off/norm_off/ss_* are packed for other dispatches)
 struct alignas(4) Seg {
@@ -38,7 +41,7 @@ struct alignas(4) Seg {
     uint nrows, K, tg_start, in_off;
     int in2_off, norm_off, ss_off, ss_n;
     uint out_off, epi; int res_off; uint cs_off;
-    uint convw_off, pad0, pad1, pad2;
+    uint convw_off, from_pb, pad1, pad2;
 };
 static_assert(sizeof(Seg) == 80);
 
@@ -51,6 +54,11 @@ struct alignas(4) MvArgs {
 static_assert(sizeof(MvArgs) == 992);
 
 namespace {
+
+using ink_quant::block_q4_K;
+using ink_quant::block_q6_K;
+using ink_quant::block_q8_0;
+using ink_quant::block_q5_0;
 
 // quantized row dot products against x in device memory. NR rows, row pointers w[r]. all 32 lanes
 // participate; leaves per-lane partial sums in sumf[r] (caller simd_sums).
@@ -128,6 +136,41 @@ __device__ void dot_q6k(const uchar *const *w, int nb, const float *x, uint lane
     }
 }
 
+#ifdef INK_ROCM_IQ3
+template <int NR>
+__device__ void dot_q5k(const uchar *const *w, int nb, const float *x, uint lane,
+                        float *tile, float *sumf) {
+    // Each lane owns the eight tile entries written by two pinned 64-thread decoder lanes.
+    // The tile is private to the wave; no lane reads or writes another lane's entries.
+    const uint i = 64 * (lane / 8) + 4 * (lane % 8);
+    for (int ib = 0; ib < nb; ++ib) {
+        const float *v = x + ib * QK_K + i;
+        for (int row = 0; row < NR; ++row) {
+            dequantize_q5_K(w[row], ib, tile, 2 * lane);
+            dequantize_q5_K(w[row], ib, tile, 2 * lane + 1);
+            for (int j = 0; j < 4; ++j) {
+                sumf[row] += v[j] * tile[i + j];
+                sumf[row] += v[j + 32] * tile[i + j + 32];
+            }
+        }
+    }
+}
+
+template <int NR>
+__device__ void dot_q8_0(const uchar *const *w, int nb, const float *x, uint lane, float *sumf) {
+    const int pair = lane % 16;
+    for (int ib = lane / 16; ib < nb; ib += 2) {
+        const float2 v = *(const float2 *) (x + ib * QK8_0 + 2 * pair);
+        for (int row = 0; row < NR; ++row) {
+            float2 q;
+            dequantize_q8_0(w[row], ib, 2 * pair, q);
+            sumf[row] += v.x * q.x + v.y * q.y;
+        }
+    }
+}
+
+#endif
+
 template <int NR>
 __device__ void dot_bf16(const uchar *const *w, int K, const float *x, uint lane, float *sumf) {
     for (int i = lane * 8; i < K; i += 256) {
@@ -202,6 +245,9 @@ __device__ void mv_epilogue(const Seg &S, uint row, float y, float *A, float *CS
 // inputs are pre-normalized; x is read straight from device memory (L1/L2 cached), no staging/barriers
 INK_KERNEL(k_mv) {
     const MvArgs args = arg<MvArgs>(packed_args);
+#ifdef INK_ROCM_IQ3
+    extern __shared__ float quant_tiles[];
+#endif
     const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
     uint si = 0;
     while (si + 1 < args.nseg && tg >= args.seg[si + 1].tg_start) si++;
@@ -209,14 +255,19 @@ INK_KERNEL(k_mv) {
     const uint row0 = (tg - S.tg_start) * MV_ROWS + sg * MV_NR;
     if (row0 < S.nrows) {
         const ulong wbase = ulong(S.w_hi) << 32 | S.w_lo;
-        const uchar *base = (S.wtype == 30) ? PB : W;
+        const uchar *base = S.from_pb ? PB : W;
         const uchar *wp[MV_NR];
         for (int rr = 0; rr < MV_NR; rr++) wp[rr] = base + wbase + (ulong) min(row0 + rr, S.nrows - 1) * S.row_bytes;
         float sumf[MV_NR] = {0.0f, 0.0f};
         const float *x = A + S.in_off;
         if (S.wtype == 12) dot_q4k<MV_NR>(wp, S.K / 256, x, lane, sumf);
         else if (S.wtype == 14) dot_q6k<MV_NR>(wp, S.K / 256, x, lane, sumf);
-        else dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
+#ifdef INK_ROCM_IQ3
+        else if (S.wtype == 13) dot_q5k<MV_NR>(wp, S.K / QK_K, x, lane, quant_tiles + sg * QK_K, sumf);
+        else if (S.wtype == 8) dot_q8_0<MV_NR>(wp, S.K / QK8_0, x, lane, sumf);
+#endif
+        else if (S.wtype == 30) dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
+        else __builtin_trap();
         for (int rr = 0; rr < MV_NR; rr++) {
             const float y = simd_sum(sumf[rr]);
             if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, A, CS, PB);

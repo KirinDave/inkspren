@@ -1,7 +1,12 @@
 use super::arena::Arena;
 use super::embedding::EmbeddingStage;
-use super::model::{Model, EMBED_SET, LOOP_END, LOOP_START, NEXP, OUTPUT_SET, TOPK};
+use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, OUTPUT_SET, TOPK};
 use super::{abi::ArgPack, Result};
+#[cfg(feature = "rocm-iq3")]
+use super::{
+    iq3_bridge::{Bridge, BridgeApi, ExpertRows},
+    model::Iq3Experts,
+};
 use rocmrc::hiprtc::Hsaco;
 use rocmrc::{HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
@@ -48,7 +53,7 @@ struct WeightCache {
 }
 
 impl WeightCache {
-    fn load(model: &Model, stream: &Arc<HipStream>, budget: usize) -> Result<Self> {
+    fn load(model: &RuntimeModel, stream: &Arc<HipStream>, budget: usize) -> Result<Self> {
         let cacheable = model
             .weights
             .iter()
@@ -62,7 +67,11 @@ impl WeightCache {
         if budget < largest {
             return Err("insufficient VRAM for one staged weight set".into());
         }
-        let fit_all = cacheable.clone().map(|(_, weights)| weights.size()).sum::<usize>() <= budget;
+        let fit_all = cacheable
+            .clone()
+            .map(|(_, weights)| weights.size())
+            .sum::<usize>()
+            <= budget;
         let mut left = if fit_all { budget } else { budget - largest };
         let mut resident: Vec<_> = (0..model.weights.len()).map(|_| None).collect();
         let order = [OUTPUT_SET]
@@ -105,13 +114,12 @@ impl WeightCache {
         })
     }
 
-    fn bind(&mut self, index: usize, model: &Model, stream: &Arc<HipStream>) -> Result<()> {
+    fn bind(&mut self, index: usize, model: &RuntimeModel, stream: &Arc<HipStream>) -> Result<()> {
         if self.resident[index].is_none() && self.active_cold != Some(index) {
             let weights = &model.weights[index];
-            let dense = model
-                .layers
-                .get(index)
-                .map_or(weights.size(), |layer| layer.gu.off as usize);
+            let dense = model.layers.get(index).map_or(weights.size(), |layer| {
+                layer.experts.q4().unwrap().gu.off as usize
+            });
             self.upload(model, index, 0, dense, stream)?;
             self.active_cold = Some(index);
             self.staged_experts = 0;
@@ -121,7 +129,7 @@ impl WeightCache {
 
     fn upload(
         &mut self,
-        model: &Model,
+        model: &RuntimeModel,
         index: usize,
         offset: usize,
         length: usize,
@@ -141,12 +149,65 @@ impl WeightCache {
     }
 }
 
+enum WeightStorage {
+    Q4(WeightCache),
+    #[cfg(feature = "rocm-iq3")]
+    Iq3 {
+        bridge: Bridge,
+        sets: Vec<Option<HipSlice<u8>>>,
+    },
+}
+
+impl WeightStorage {
+    fn get(&self, index: usize) -> &HipSlice<u8> {
+        match self {
+            Self::Q4(cache) => cache.get(index),
+            #[cfg(feature = "rocm-iq3")]
+            Self::Iq3 { sets, .. } => sets[index]
+                .as_ref()
+                .expect("input embedding uses its own tile"),
+        }
+    }
+}
+
+#[cfg(feature = "rocm-iq3")]
+fn load_iq3(
+    model: &RuntimeModel,
+    stream: &Arc<HipStream>,
+    width: usize,
+    api: BridgeApi,
+) -> Result<WeightStorage> {
+    let bridge = Bridge::new(stream, width, api)?;
+    let mut host = Vec::new();
+    let mut total = 0;
+    let mut sets = Vec::with_capacity(model.weights.len());
+    for (index, set) in model.weights.iter().enumerate() {
+        if index == EMBED_SET {
+            sets.push(None);
+            continue;
+        }
+        host.resize(set.size(), 0);
+        set.pack(&model.g, &mut host);
+        sets.push(Some(stream.clone_htod(&host).map_err(|error| {
+            format!(
+                "IQ3 resident weight set {index} ({} bytes): {error}",
+                set.size()
+            )
+        })?));
+        total += set.size();
+    }
+    eprintln!(
+        "[inkling] {total} packed IQ3 weight bytes resident, no staging; input embedding in RAM"
+    );
+    Ok(WeightStorage::Iq3 { bridge, sets })
+}
+
 pub(super) struct Device {
     pub stream: Arc<HipStream>,
     ctx: Arc<HipContext>,
     sysfs: PathBuf,
     functions: HashMap<&'static str, HipFunction>,
-    weights: WeightCache,
+    weights: WeightStorage,
     embedding: EmbeddingStage,
     pb: HipSlice<u8>,
     pub act: HipSlice<f32>,
@@ -158,7 +219,7 @@ pub(super) struct Device {
 
 impl Device {
     pub fn new(
-        model: &Model,
+        model: &RuntimeModel,
         ordinal: usize,
         arena: Arena,
         cs: usize,
@@ -167,6 +228,16 @@ impl Device {
         kv_workspace_bytes: usize,
         prefill_width: usize,
     ) -> Result<Self> {
+        #[cfg(feature = "rocm-iq3")]
+        let iq3_api = model
+            .is_iq3()
+            .then(|| {
+                let path = std::env::var_os("INK_IQ3_BRIDGE").ok_or(
+                "IQ3 requires INK_IQ3_BRIDGE pointing to a locally built, pinned expert companion",
+            )?;
+                BridgeApi::load(std::path::Path::new(&path))
+            })
+            .transpose()?;
         let ctx = HipContext::new(ordinal)?;
         let arch = ctx.gfx_arch()?;
         let props = ctx.properties()?;
@@ -201,16 +272,20 @@ impl Device {
         let act = arena.total as usize * prefill_width;
         let row_bytes = model.tok_embd.row_bytes as usize;
         let tile_bytes = prefill_width * row_bytes;
-        let workspace = model.pb.len()
-            + (act + cs + max_ctx + 8) * 4
-            + kv_workspace_bytes
-            + tile_bytes;
+        let workspace =
+            model.pb.len() + (act + cs + max_ctx + 8) * 4 + kv_workspace_bytes + tile_bytes;
         let gpu_available = free_vram(&ctx, &sysfs)?;
         let budget = gpu_available
             .checked_sub(RESERVE + DRIVER_HEADROOM + workspace)
             .ok_or("insufficient VRAM for the cache and a 2 GiB reserve; lower --ctx")?;
         let embedding = EmbeddingStage::new(&stream, tile_bytes, row_bytes)?;
-        let weights = WeightCache::load(model, &stream, budget)?;
+        #[cfg(feature = "rocm-iq3")]
+        let weights = match iq3_api {
+            Some(api) => load_iq3(model, &stream, prefill_width, api)?,
+            None => WeightStorage::Q4(WeightCache::load(model, &stream, budget)?),
+        };
+        #[cfg(not(feature = "rocm-iq3"))]
+        let weights = WeightStorage::Q4(WeightCache::load(model, &stream, budget)?);
         Ok(Self {
             pb: stream.clone_htod(&model.pb)?,
             act: stream.alloc_zeros(act)?,
@@ -229,36 +304,42 @@ impl Device {
 
     pub fn stage_experts(
         &mut self,
-        model: &Model,
+        model: &RuntimeModel,
         index: usize,
         route: usize,
         reuse: bool,
     ) -> Result<()> {
-        if self.weights.resident[index].is_some() {
+        let weights = match &mut self.weights {
+            WeightStorage::Q4(cache) => cache,
+            #[cfg(feature = "rocm-iq3")]
+            WeightStorage::Iq3 { .. } => return Ok(()),
+        };
+        if weights.resident[index].is_some() {
             return Ok(());
         }
-        assert_eq!(self.weights.active_cold, Some(index));
+        assert_eq!(weights.active_cold, Some(index));
         let mut ids = [0f32; TOPK];
         self.stream
             .memcpy_dtoh(&self.act.slice(route..route + TOPK), &mut ids[..])?;
-        let layer = &model.layers[index];
+        let experts = model.layers[index]
+            .experts
+            .q4()
+            .expect("Q4 staging uses Q4 weights");
         for id in ids {
             let expert = id as usize;
             assert!(expert < NEXP && id == expert as f32);
             let bit = 1u128 << expert;
-            if reuse && self.weights.staged_experts & bit != 0 {
+            if reuse && weights.staged_experts & bit != 0 {
                 continue;
             }
-            for stack in [layer.gu, layer.dn] {
+            for stack in [experts.gu, experts.dn] {
                 let bytes = stack.expert_bytes as usize;
                 let offset = stack.off as usize + expert * bytes;
                 let data = model.weights[index].packed_span(&model.g, offset, bytes);
-                self.stream.memcpy_htod(
-                    data,
-                    &mut self.weights.staging.slice_mut(offset..offset + bytes),
-                )?;
+                self.stream
+                    .memcpy_htod(data, &mut weights.staging.slice_mut(offset..offset + bytes))?;
             }
-            self.weights.staged_experts |= bit;
+            weights.staged_experts |= bit;
         }
         Ok(())
     }
@@ -276,12 +357,41 @@ impl Device {
         Ok(())
     }
 
-    pub(super) fn stage_embedding(&mut self, model: &Model, ids: &[u32]) -> Result<()> {
+    pub(super) fn stage_embedding(&mut self, model: &RuntimeModel, ids: &[u32]) -> Result<()> {
         self.embedding.upload(&self.stream, model, ids)
     }
 
-    pub fn bind(&mut self, model: &Model, weight: usize) -> Result<()> {
-        self.weights.bind(weight, model, &self.stream)
+    pub fn bind(&mut self, model: &RuntimeModel, weight: usize) -> Result<()> {
+        match &mut self.weights {
+            WeightStorage::Q4(cache) => cache.bind(weight, model, &self.stream),
+            #[cfg(feature = "rocm-iq3")]
+            WeightStorage::Iq3 { .. } => Ok(()),
+        }
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn iq3_experts(
+        &mut self,
+        model: &RuntimeModel,
+        layer: usize,
+        experts: &Iq3Experts,
+        rows: ExpertRows,
+    ) -> Result<()> {
+        let WeightStorage::Iq3 { bridge, sets } = &mut self.weights else {
+            unreachable!("IQ3 operands require resident IQ3 weights")
+        };
+        // Only the native router supplies the ordered top-k operands.
+        unsafe {
+            bridge.submit(
+                sets[layer].as_ref().unwrap(),
+                &self.pb,
+                experts,
+                &mut self.act,
+                rows,
+                model.situ_beta,
+                model.situ_lbeta,
+            )
+        }
     }
 
     pub fn dispatch(

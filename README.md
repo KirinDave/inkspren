@@ -257,3 +257,42 @@ omit it for a single JSON response. For client-side tools, declare `tools` with
 object input schemas and leave tool choice automatic. When `stop_reason` is
 `tool_use`, replay the assistant content followed by a user `tool_result`
 with the matching `tool_use_id`. The server never executes tools.
+
+### Optional local IQ3
+
+The `rocm-iq3` feature adds the mixed Inkling 2 Mini UD-IQ3_XXS binding for
+local `run`, `chat`, `bench`, and `check` on `gfx1201`. It uses native FP16
+attention, RAM input embeddings, and a resident expert bank. The first port
+uses the existing cache/schedule, not the later Fast B256 or paged paths. IQ3
+`run` and ordinary `chat` default to Hidden at every supported context;
+`--loopcd off` disables it. IQ3 does not support `serve` or private-prefix
+checkpoints. The ordinary Q4 build does not require these inputs.
+
+Enter `nix develop --offline "path:$PWD#iq3"`, set `INK_GGML_SOURCE` to the
+pinned source tree (`llama.cpp` revision `8a97fa98ab1a454709bbf5ac979661feaeadec40`
+with the qualified local build inputs), `INK_GGML_LIB_DIR` to its pinned GGML
+library directory, and `INK_IQ3_COMPANION_SOURCE` to the qualified local
+`bridge.hip` and `bridge.h` source directory. The recipes check the consumed
+GGML headers and accepted bridge/library hashes. A system GGML is not a
+substitute for the pinned build. All these inputs and the GGUF are supplied
+locally; this checkout does not vendor or install them.
+
+```sh
+cargo build --offline --locked --release --features rocm-iq3
+tools/build-iq3-companion.sh target/iq3-companion
+export INK_IQ3_BRIDGE="$PWD/target/iq3-companion/liberisinky-iq3-bridge.so"
+export LD_LIBRARY_PATH="$INK_GGML_LIB_DIR:$INK_IQ3_RUNTIME_LIBS"
+./target/release/inkling chat -m "$IQ3_MODEL" --greedy
+```
+
+CPU-only layout checks with locally supplied models (no HIP context or bridge):
+
+```sh
+INK_TEST_IQ3_MODEL="$IQ3_MODEL" INK_TEST_MODEL="$Q4_MODEL" \
+  cargo test --offline --locked --release rocm::model::binding_tests:: \
+  -- --ignored --test-threads=1
+```
+
+Before distributing any IQ3 runtime or companion, review project and bridge
+source rights, the GGML notice, the linked ROCm dependency closure, and model
+rights separately. The local recipe is not distribution approval.

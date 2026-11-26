@@ -1,5 +1,5 @@
 use super::device::Device;
-use super::model::{Model, EXT, HD, NKV, N_SLOT};
+use super::model::{RuntimeModel, EXT, HD, NKV, N_SLOT};
 use super::Result;
 use crate::traversal::physical_layer;
 use rocmrc::{HipSlice, HipStream};
@@ -33,7 +33,7 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
-    pub fn new(model: &Model, max_ctx: usize, layout: Layout) -> Self {
+    pub fn new(model: &RuntimeModel, max_ctx: usize, layout: Layout) -> Self {
         Self::for_layers(max_ctx, layout, |layer| model.layers[layer].swa)
     }
 

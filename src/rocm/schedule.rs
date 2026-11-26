@@ -2,6 +2,8 @@ use super::abi::*;
 use super::arena::{Arena, VecAlloc, N_VEC};
 use super::cache::Geometry;
 use super::device::Device;
+#[cfg(feature = "rocm-iq3")]
+use super::iq3_bridge::ExpertRows;
 use super::model::*;
 use super::Result;
 use crate::gguf::T_BF16;
@@ -14,7 +16,7 @@ pub(super) const MAX_SPLIT: usize = 256;
 mod loopcd;
 
 pub(super) struct Step<'a> {
-    model: &'a Model,
+    model: &'a RuntimeModel,
     device: &'a mut Device,
     cache: &'a Geometry,
     ar: Arena,
@@ -27,7 +29,7 @@ pub(super) struct Step<'a> {
 
 impl<'a> Step<'a> {
     pub(super) fn new(
-        model: &'a Model,
+        model: &'a RuntimeModel,
         device: &'a mut Device,
         cache: &'a Geometry,
         ar: Arena,
@@ -104,7 +106,8 @@ impl<'a> Step<'a> {
             self.embed(pos, tile_row)?;
         }
         let mut va = VecAlloc { next: 1, n: N_VEC };
-        let mut routed = Vec::with_capacity(if GROUPED { positions.len() } else { 0 });
+        let grouped = GROUPED || self.model.is_iq3();
+        let mut routed = Vec::with_capacity(if grouped { positions.len() } else { 0 });
         let (cur, mut blocks) =
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 self.loopcd_before(visit, positions.len(), blocks, cur)?;
@@ -117,7 +120,7 @@ impl<'a> Step<'a> {
                     step.arena_index = last - pos;
                     step.visit = old_visit;
                     let (out, moe) = step.layer_inputs(pos, visit, cur, blocks, msg, va, pinned)?;
-                    if GROUPED {
+                    if grouped {
                         routed.push(moe);
                     } else {
                         step.experts(&moe)?;
@@ -130,7 +133,7 @@ impl<'a> Step<'a> {
                     issue(self, pos, &mut blocks.clone(), &mut token_va)?;
                 }
                 let out = issue(self, last, blocks, &mut va)?;
-                if GROUPED {
+                if grouped {
                     self.grouped_experts(&routed)?;
                     routed.clear();
                 }
@@ -238,6 +241,7 @@ impl<'a> Step<'a> {
             w_lo: off,
             row_bytes: k * 2,
             wtype: T_BF16,
+            from_pb: 1,
             nrows: rows,
             k,
             in_off,
@@ -255,7 +259,7 @@ impl<'a> Step<'a> {
             eps: self.model.eps,
             ..Default::default()
         };
-        let mut blocks = 0;
+        let mut blocks = 0u32;
         for (dst, &seg) in args.seg.iter_mut().zip(segs) {
             *dst = Seg {
                 tg_start: blocks,
@@ -263,7 +267,23 @@ impl<'a> Step<'a> {
             };
             blocks += seg.nrows.div_ceil(8);
         }
-        self.go("k_mv", &args, (blocks as usize, 1, 1), 128)
+        let shared_mem_bytes = if segs.iter().any(|s| s.wtype == crate::gguf::T_Q5_K) {
+            (4 * 256 * size_of::<f32>()) as u32
+        } else {
+            0
+        };
+        self.device.dispatch(
+            "k_mv",
+            &ArgPack::new(std::slice::from_ref(&args)),
+            LaunchConfig {
+                grid_dim: (blocks, 1, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes,
+            },
+            self.weight,
+            self.sliding,
+            self.act_range(),
+        )
     }
 
     fn mix(&mut self, jobs: &[MixJob]) -> Result<()> {
@@ -561,7 +581,7 @@ impl<'a> Step<'a> {
         let route = self.act_range().start + sel as usize;
         self.device
             .stage_experts(model, ip, route, self.reuse_experts)?;
-        let ma = MoeArgs {
+        let mut ma = MoeArgs {
             logits_off: ar.rlog,
             bias_off: l.exp_bias,
             sel_off: sel,
@@ -570,34 +590,44 @@ impl<'a> Step<'a> {
             ss_off: -1,
             ss_n: 0,
             eps: model.eps,
-            gu_lo: l.gu.off as u32,
-            gu_hi: (l.gu.off >> 32) as u32,
-            gu_expert_bytes: l.gu.expert_bytes as u32,
-            gu_row_bytes: l.gu.row_bytes,
             act_off: ar.act,
             wscale: model.wscale,
             beta: model.situ_beta,
             lbeta: model.situ_lbeta,
-            dn_lo: l.dn.off as u32,
-            dn_hi: (l.dn.off >> 32) as u32,
-            dn_expert_bytes: l.dn.expert_bytes as u32,
-            dn_row_bytes: l.dn.row_bytes,
-            dn_type: l.dn.ty,
             out_off: Arena::vec(out),
             res_off: Arena::vec(mid) as i32,
             cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
             convw_off: l.ffn_post_conv,
-            pad: [0; 3],
+            ..Default::default()
         };
+        if let Some(experts) = l.experts.q4() {
+            ma.gu_lo = experts.gu.off as u32;
+            ma.gu_hi = (experts.gu.off >> 32) as u32;
+            ma.gu_expert_bytes = experts.gu.expert_bytes as u32;
+            ma.gu_row_bytes = experts.gu.row_bytes;
+            ma.dn_lo = experts.dn.off as u32;
+            ma.dn_hi = (experts.dn.off >> 32) as u32;
+            ma.dn_expert_bytes = experts.dn.expert_bytes as u32;
+            ma.dn_row_bytes = experts.dn.row_bytes;
+            ma.dn_type = experts.dn.ty;
+        }
         Ok((out, ma))
     }
 
     fn experts(&mut self, moe: &MoeArgs) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        if self.model.is_iq3() {
+            return self.iq3_experts(std::slice::from_ref(moe));
+        }
         self.go("k_moe_gu", moe, (FF / 4, TOPK, 1), 128)?;
         self.go("k_moe_down", moe, (E / 4, 1, 1), 64)
     }
 
     fn grouped_experts(&mut self, routed: &[MoeArgs]) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        if self.model.is_iq3() {
+            return self.iq3_experts(routed);
+        }
         let count = routed.len();
         let stride = self.ar.total;
         let mut args = MoeBatchArgs {
@@ -623,6 +653,46 @@ impl<'a> Step<'a> {
         args.token_count = 1;
         for (i, &moe) in routed.iter().enumerate() {
             self.arena_index = count - 1 - i;
+            args.moe = moe;
+            self.go("k_moe_post_batch", &args, (E / 128, 1, 1), 128)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    fn iq3_experts(&mut self, routed: &[MoeArgs]) -> Result<()> {
+        let RuntimeExperts::Iq3(experts) = &self.model.layers[self.weight].experts else {
+            unreachable!("IQ3 dispatch requires IQ3 operands")
+        };
+        let count = routed.len();
+        let stride = self.ar.total as usize;
+        let oldest = (count - 1) * stride;
+        let first = routed[0];
+        // The last token is arena zero. All arenas use the same visit's vector layout.
+        debug_assert!(routed
+            .iter()
+            .all(|m| m.x_off == first.x_off && m.sel_off == first.sel_off));
+        self.device.iq3_experts(
+            self.model,
+            self.weight,
+            experts,
+            ExpertRows {
+                x: oldest + first.x_off as usize,
+                routes: oldest + first.sel_off as usize,
+                y: oldest + self.ar.part as usize,
+                stride: -(stride as i32),
+                tokens: count,
+            },
+        )?;
+        let mut args = MoeBatchArgs {
+            moe: first,
+            arena_base: 0,
+            arena_stride: self.ar.total,
+            token_count: 1,
+            sum_off: self.ar.part,
+        };
+        for (index, &moe) in routed.iter().enumerate() {
+            self.arena_index = count - 1 - index;
             args.moe = moe;
             self.go("k_moe_post_batch", &args, (E / 128, 1, 1), 128)?;
         }

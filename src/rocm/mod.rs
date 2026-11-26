@@ -3,6 +3,8 @@ mod arena;
 mod cache;
 mod device;
 mod embedding;
+#[cfg(feature = "rocm-iq3")]
+mod iq3_bridge;
 mod model;
 mod private_chat;
 mod schedule;
@@ -12,7 +14,7 @@ mod serve;
 use self::arena::Arena;
 use self::cache::{Geometry, Layout};
 use self::device::Device;
-use self::model::{Model, NCH, N_SLOT};
+use self::model::{RuntimeModel, NCH, N_SLOT};
 use self::schedule::{Step, MAX_SPLIT};
 use crate::cli_runtime::{self, InferenceSession, Stats};
 use crate::guidance::Guidance;
@@ -44,7 +46,7 @@ impl SessionKind {
 }
 
 struct Engine {
-    model: Model,
+    model: RuntimeModel,
     device: Device,
     arena: Arena,
     cache: Geometry,
@@ -58,7 +60,7 @@ impl Engine {
             return Err("ROCm context must be between 64 and 131072 tokens".into());
         }
         let started = Instant::now();
-        let model = Model::load(path)?;
+        let model = RuntimeModel::load_runtime(path, matches!(kind, SessionKind::Command))?;
         let arena = Arena::new(MAX_SPLIT, model.output.rows as usize);
         let arena = match guidance {
             Guidance::Off => arena,

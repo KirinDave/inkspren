@@ -15,12 +15,14 @@ constexpr int E = 2304, NH = 24, NKV = 8, HD = 128, NREL = 16;
 constexpr int EXT = 1024, NEXP = 128, TOPK = 8, FF = 1152;
 constexpr float QK_CLIP = 22.627416610717773f, REL_CLIP = 8.0f;
 
+namespace ink_quant {
 struct block_q4_K { half d, dmin; uchar scales[12], qs[128]; };
 struct block_q6_K { uchar ql[128], qh[64]; int8_t scales[16]; half d; };
 struct block_q8_0 { half d; int8_t qs[32]; };
 struct block_q5_0 { half d; uchar qh[4], qs[16]; };
 static_assert(sizeof(block_q4_K) == 144 && sizeof(block_q6_K) == 210);
 static_assert(sizeof(block_q8_0) == 34 && sizeof(block_q5_0) == 22);
+} // namespace ink_quant
 
 // Mirrors abi.rs. Routing and expert projections share the scalar layout.
 struct MoeArgs {

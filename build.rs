@@ -12,11 +12,52 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     let compiler = env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into());
+    println!("cargo:rerun-if-env-changed=INK_GGML_SOURCE");
+    println!("cargo:rerun-if-env-changed=INK_IQ3_ROCM_INCLUDES");
+    let ggml = env::var_os("CARGO_FEATURE_ROCM_IQ3").map(|_| {
+        let source = PathBuf::from(
+            env::var_os("INK_GGML_SOURCE")
+                .expect("rocm-iq3 requires a local pinned GGML source tree (INK_GGML_SOURCE)"),
+        );
+        const PINS: &str = "tools/iq3-ggml-headers.sha256";
+        println!("cargo:rerun-if-changed={PINS}");
+        let manifest =
+            PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest dir"));
+        let status = Command::new("sha256sum")
+            .args(["--strict", "--quiet", "-c"])
+            .arg(manifest.join(PINS))
+            .current_dir(&source)
+            .status()
+            .expect("run sha256sum for the IQ3 source headers");
+        assert!(
+            status.success(),
+            "INK_GGML_SOURCE does not match the IQ3 header pins"
+        );
+        for line in include_str!("tools/iq3-ggml-headers.sha256").lines() {
+            let (_, header) = line.split_once("  ").unwrap();
+            println!("cargo:rerun-if-changed={}", source.join(header).display());
+        }
+        source
+    });
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     for module in ["state", "matvec", "attention", "loopcd"] {
         let source = format!("src/rocm/{module}.hip");
         println!("cargo:rerun-if-changed={source}");
-        let status = Command::new(&compiler)
+        let mut command = Command::new(&compiler);
+        if let Some(root) = ggml.as_ref().filter(|_| module == "matvec") {
+            command
+                .args(["-DINK_ROCM_IQ3", "-DGGML_USE_HIP"])
+                .arg("-isystem")
+                .arg(root.join("ggml/include"))
+                .arg("-isystem")
+                .arg(root.join("ggml/src"));
+            if let Some(paths) = env::var_os("INK_IQ3_ROCM_INCLUDES") {
+                for path in env::split_paths(&paths) {
+                    command.arg("-isystem").arg(path);
+                }
+            }
+        }
+        let status = command
             .args([
                 "--genco",
                 "--offload-arch=gfx1201",

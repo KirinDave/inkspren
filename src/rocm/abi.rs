@@ -50,7 +50,8 @@ pub(super) struct Seg {
     pub(super) res_off: i32,
     pub(super) cs_off: u32,
     pub(super) convw_off: u32,
-    pub(super) pad: [u32; 3],
+    pub(super) from_pb: u32,
+    pub(super) pad: [u32; 2],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

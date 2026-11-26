@@ -1,5 +1,5 @@
 use super::{
-    model::{Model, EMBED_SET},
+    model::{RuntimeModel, EMBED_SET},
     Result,
 };
 use rocmrc::{HipSlice, HipStream, PinnedHostSlice};
@@ -33,7 +33,7 @@ impl EmbeddingStage {
     pub(super) fn upload(
         &mut self,
         stream: &Arc<HipStream>,
-        model: &Model,
+        model: &RuntimeModel,
         ids: &[u32],
     ) -> Result<()> {
         let stride = model.tok_embd.row_bytes as usize;

@@ -1,0 +1,367 @@
+use super::model::{ExpertScale, Iq3Experts, E, FF, NEXP, QW, TOPK};
+use super::Result;
+use crate::gguf::{type_block, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_XXS, T_IQ4_NL, T_NVFP4};
+use rocmrc::{DevicePtr, DevicePtrMut, HipEvent, HipSlice, HipStream};
+use std::ffi::{c_char, c_void, CStr};
+use std::ops::Range;
+use std::ptr::{self, NonNull};
+use std::sync::Arc;
+
+const BATCH_MAX: usize = super::WIDE_PREFILL_WIDTH;
+const EVENT_SLOTS: usize = 256;
+const GUARD_WIDTH: usize = 512;
+
+#[repr(C)]
+#[derive(Default)]
+struct PostDesc {
+    history: *mut f32,
+    convw: *const f32,
+    residual: *const f32,
+    out: *mut f32,
+}
+
+#[repr(C)]
+struct WeightDesc {
+    gu: *const c_void,
+    down: *const c_void,
+    gu_bytes: usize,
+    down_bytes: usize,
+    gu_scale: *const f32,
+    down_scale: *const f32,
+    gu_type: u32,
+    down_type: u32,
+    beta: f32,
+    linear_beta: f32,
+    post: PostDesc,
+}
+
+type OpenFn = unsafe extern "C" fn(ordinal: i32, capacity: i32, out: *mut *mut c_void) -> i32;
+type CloseFn = unsafe extern "C" fn(handle: *mut c_void);
+type ErrorFn = unsafe extern "C" fn(status: i32) -> *const c_char;
+type SubmitFn = unsafe extern "C" fn(
+    handle: *mut c_void,
+    weights: *const WeightDesc,
+    native_stream: *mut c_void,
+    ready: *mut c_void,
+    done: *mut c_void,
+    retired: *mut c_void,
+    x: *const f32,
+    x_stride: i32,
+    routes: *const f32,
+    route_stride: i32,
+    y: *mut f32,
+    y_stride: i32,
+    tokens: i32,
+) -> i32;
+
+struct Library(NonNull<c_void>);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // The owning bridge drains work and closes its native handle first.
+        unsafe { libc::dlclose(self.0.as_ptr()) };
+    }
+}
+
+pub(super) struct BridgeApi {
+    _library: Library,
+    open: OpenFn,
+    close: CloseFn,
+    error: ErrorFn,
+    submit: SubmitFn,
+}
+
+impl BridgeApi {
+    pub(super) fn load(path: &std::path::Path) -> Result<Self> {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let path = path
+            .canonicalize()
+            .map_err(|error| format!("open IQ3 expert bridge {}: {error}", path.display()))?;
+        let filename = CString::new(path.as_os_str().as_bytes())?;
+        let library = Library(
+            NonNull::new(unsafe {
+                // The GGML companion registers a process-global C++ terminate
+                // handler. Keep its code mapped after the per-model handle closes.
+                libc::dlopen(
+                    filename.as_ptr(),
+                    libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+                )
+            })
+            .ok_or_else(|| {
+                format!(
+                    "open IQ3 expert bridge {}: {}",
+                    path.display(),
+                    loader_error()
+                )
+            })?,
+        );
+        macro_rules! symbol {
+            ($ty:ty, $name:expr) => {{
+                let ptr = unsafe { libc::dlsym(library.0.as_ptr(), $name.as_ptr()) };
+                if ptr.is_null() {
+                    return Err(format!(
+                        "IQ3 expert bridge {}: {}",
+                        path.display(),
+                        loader_error()
+                    )
+                    .into());
+                }
+                // The companion uses the corresponding exported C ABI. Its
+                // library stays open for the lifetime of every function pointer.
+                unsafe { std::mem::transmute::<*mut c_void, $ty>(ptr) }
+            }};
+        }
+        let abi = symbol!(unsafe extern "C" fn() -> u32, c"erisinky_iq3_abi");
+        if unsafe { abi() } != 1 {
+            return Err(format!("IQ3 expert bridge {}: unsupported ABI", path.display()).into());
+        }
+        Ok(Self {
+            open: symbol!(OpenFn, c"erisinky_iq3_open"),
+            close: symbol!(CloseFn, c"erisinky_iq3_close"),
+            error: symbol!(ErrorFn, c"erisinky_iq3_error"),
+            submit: symbol!(SubmitFn, c"erisinky_iq3_submit"),
+            _library: library,
+        })
+    }
+}
+
+fn loader_error() -> String {
+    let error = unsafe { libc::dlerror() };
+    if error.is_null() {
+        "unknown loader error".into()
+    } else {
+        unsafe { CStr::from_ptr(error) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn check(api: &BridgeApi, status: i32, op: &str) -> Result<()> {
+    if status == 0 {
+        return Ok(());
+    }
+    // HIP and the bridge return process-lifetime NUL-terminated error strings.
+    let message = unsafe { CStr::from_ptr((api.error)(status)) }.to_string_lossy();
+    Err(format!("IQ3 expert bridge {op}: {message} ({status})").into())
+}
+
+/// F32 element offsets for the oldest token in the native arena.
+#[derive(Clone, Copy)]
+pub(super) struct ExpertRows {
+    pub x: usize,
+    pub routes: usize,
+    pub y: usize,
+    pub stride: i32,
+    pub tokens: usize,
+}
+
+impl ExpertRows {
+    fn validate(self, len: usize) -> Result<()> {
+        let invalid = "invalid IQ3 activation arena rows";
+        if !(1..=BATCH_MAX).contains(&self.tokens) {
+            return Err(invalid.into());
+        }
+        let mut spans = [
+            self.x..self.x.checked_add(E).ok_or(invalid)?,
+            self.routes..self.routes.checked_add(2 * TOPK).ok_or(invalid)?,
+            self.y..self.y.checked_add(E).ok_or(invalid)?,
+        ];
+        spans.sort_unstable_by_key(|r| r.start);
+        let first = spans[0].start;
+        let end = spans[2].end;
+        let stride = self.stride as isize;
+        let last = stride * (self.tokens as isize - 1);
+        if spans.windows(2).any(|pair| pair[0].end > pair[1].start)
+            || (self.tokens > 1 && end - first > stride.unsigned_abs())
+            || first.checked_add_signed(last.min(0)).is_none()
+            || !end
+                .checked_add_signed(last.max(0))
+                .is_some_and(|e| e <= len)
+        {
+            return Err(invalid.into());
+        }
+        Ok(())
+    }
+}
+
+fn stack_span(w: QW, k: usize, len: usize) -> Result<Range<usize>> {
+    let invalid = "invalid guarded IQ3 expert stack";
+    let start = usize::try_from(w.off)?;
+    let (bytes, block) = type_block(w.ty);
+    let row = k / block * bytes;
+    let expert = row * E;
+    let guard = (GUARD_WIDTH - k % GUARD_WIDTH) / block * bytes;
+    let end = start.checked_add(expert * NEXP + guard).ok_or(invalid)?;
+    if w.k as usize != k
+        || w.rows as usize != E
+        || w.row_bytes as usize != row
+        || w.expert_bytes != expert as u64
+        || start % 128 != 0
+        || end > len
+    {
+        return Err(invalid.into());
+    }
+    Ok(start..end)
+}
+
+fn scale_pointer(scale: ExpertScale, base: *const u8, len: usize) -> Result<*const f32> {
+    let off = scale.pb_offset() as usize;
+    if off % size_of::<f32>() != 0 || off + NEXP * size_of::<f32>() > len {
+        return Err("invalid IQ3 expert scale table".into());
+    }
+    Ok(base.wrapping_add(off).cast())
+}
+
+struct Events {
+    ready: HipEvent,
+    done: HipEvent,
+    retired: HipEvent,
+    used: bool,
+}
+
+pub(super) struct Bridge {
+    api: BridgeApi,
+    raw: NonNull<c_void>,
+    stream: Arc<HipStream>,
+    events: Vec<Events>,
+    next: usize,
+}
+
+impl Bridge {
+    pub fn new(stream: &Arc<HipStream>, capacity: usize, api: BridgeApi) -> Result<Self> {
+        let ctx = stream.context();
+        let ordinal = i32::try_from(ctx.ordinal())?;
+        let events = (0..EVENT_SLOTS)
+            .map(|_| -> Result<_> {
+                Ok(Events {
+                    ready: ctx.new_event(None)?,
+                    done: ctx.new_event(None)?,
+                    retired: ctx.new_event(None)?,
+                    used: false,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut raw = ptr::null_mut();
+        // The handle is exclusive to this Bridge and released in Drop.
+        check(
+            &api,
+            unsafe { (api.open)(ordinal, i32::try_from(capacity)?, &mut raw) },
+            "open",
+        )?;
+        Ok(Self {
+            api,
+            raw: NonNull::new(raw).ok_or("IQ3 bridge open returned no handle")?,
+            stream: Arc::clone(stream),
+            events,
+            next: 0,
+        })
+    }
+
+    /// Enqueue resident GU → SITU → down → routed sum on the bridge, ordered
+    /// after native producers and before every later consumer on this stream.
+    ///
+    /// # Safety
+    /// `weights` and `pb` must contain the initialized, resident data for
+    /// `experts`, including the exact zero guard following each expert stack.
+    /// Each route row must come from the native top-k producer: eight distinct
+    /// integral physical IDs in [0, NEXP) followed by eight route weights.
+    pub unsafe fn submit(
+        &mut self,
+        weights: &HipSlice<u8>,
+        pb: &HipSlice<u8>,
+        experts: &Iq3Experts,
+        arena: &mut HipSlice<f32>,
+        rows: ExpertRows,
+        beta: f32,
+        linear_beta: f32,
+    ) -> Result<()> {
+        let stream = &self.stream;
+        if ![weights.stream(), pb.stream(), arena.stream()]
+            .into_iter()
+            .all(|owner| Arc::ptr_eq(owner, stream))
+        {
+            return Err("IQ3 expert bridge buffers must belong to its native stream".into());
+        }
+        rows.validate(arena.len())?;
+        let (gu, down, scales) = match *experts {
+            Iq3Experts::Scaled {
+                gu,
+                gu_scale,
+                down,
+                down_scale,
+            } => (gu.matrix(), down.matrix(), Some((gu_scale, down_scale))),
+            Iq3Experts::Unscaled { gu, down } => (gu.matrix(), down.matrix(), None),
+        };
+        if !matches!(gu.ty, T_IQ2_XXS | T_IQ2_XS | T_IQ2_S | T_IQ3_XXS)
+            || !matches!(down.ty, T_NVFP4 | T_IQ4_NL)
+        {
+            return Err("unsupported IQ3 expert stack format".into());
+        }
+        let gu_span = stack_span(gu, E, weights.len())?;
+        let down_span = stack_span(down, FF, weights.len())?;
+        if gu_span.start < down_span.end && down_span.start < gu_span.end {
+            return Err("overlapping IQ3 expert stacks".into());
+        }
+        let (w, _weights_read) = weights.device_ptr(stream);
+        let (pb_ptr, _pb_read) = pb.device_ptr(stream);
+        let (gu_scale, down_scale) = match scales {
+            Some((gs, ds)) => (
+                scale_pointer(gs, pb_ptr.cast(), pb.len())?,
+                scale_pointer(ds, pb_ptr.cast(), pb.len())?,
+            ),
+            None => (ptr::null(), ptr::null()),
+        };
+        let desc = WeightDesc {
+            gu: w.cast::<u8>().wrapping_add(gu_span.start).cast(),
+            down: w.cast::<u8>().wrapping_add(down_span.start).cast(),
+            gu_bytes: gu_span.len(),
+            down_bytes: down_span.len(),
+            gu_scale,
+            down_scale,
+            gu_type: gu.ty,
+            down_type: down.ty,
+            beta,
+            linear_beta,
+            post: PostDesc::default(),
+        };
+        let events = &mut self.events[self.next];
+        if events.used && !events.retired.is_complete()? {
+            events.retired.synchronize()?;
+        }
+        let (a, _arena_access) = arena.device_ptr_mut(stream);
+        let a = a.cast::<f32>();
+        // All pointer guards live until the native wait has been enqueued.
+        // Retiring on the native stream proves both records and waits completed.
+        let status = unsafe {
+            (self.api.submit)(
+                self.raw.as_ptr(),
+                &desc,
+                stream.hip_stream().cast(),
+                events.ready.hip_event().cast(),
+                events.done.hip_event().cast(),
+                events.retired.hip_event().cast(),
+                a.wrapping_add(rows.x),
+                rows.stride,
+                a.wrapping_add(rows.routes),
+                rows.stride,
+                a.wrapping_add(rows.y),
+                rows.stride,
+                rows.tokens as i32,
+            )
+        };
+        check(&self.api, status, "submit")?;
+        events.used = true;
+        self.next = (self.next + 1) % self.events.len();
+        Ok(())
+    }
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        if let Err(err) = self.stream.synchronize() {
+            eprintln!("IQ3 expert bridge drain: {err}");
+        }
+        // Drain the private stream and free its scratch before dropping events.
+        unsafe { (self.api.close)(self.raw.as_ptr()) };
+    }
+}
