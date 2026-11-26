@@ -1,0 +1,56 @@
+--- a/bridge.hip
++++ b/bridge.hip
+@@ -269,16 +269,17 @@
+     }
+ }
+
+-int erisinky_iq3_submit(erisinky_iq3_bridge * block, const iq3_expert_weights * w,
++static int submit(erisinky_iq3_bridge * block, const iq3_expert_weights * w,
+                         void * native_stream, void * ready_event, void * done_event, void * retired_event,
+                         const float * x, int32_t xs, const float * routes, int32_t rs,
+-                        float * y, int32_t ys, int32_t tokens) {
++                        float * y, int32_t ys, int32_t tokens, const float *native_gu) {
+     if (!block || !w || !native_stream || !ready_event || !done_event || !retired_event ||
+         ready_event == done_event || ready_event == retired_event || done_event == retired_event ||
+         !aligned(x, 4) || !aligned(routes, 4) || !aligned(y, 4) ||
+         !std::isfinite(w->beta) || w->beta <= 0 || !std::isfinite(w->linear_beta) || w->linear_beta <= 0 ||
+         tokens < 1 || tokens > block->capacity ||
+         !stride_ok(xs, IQ3_E, tokens) || !stride_ok(rs, 2 * IQ3_TOPK, tokens) || !stride_ok(ys, IQ3_E, tokens)) return -1;
++    if (native_gu && (tokens != 1 || !aligned(native_gu, 4))) return -1;
+     if (w->post.history && (tokens != 1 || !aligned(w->post.history, 4) ||
+         !aligned(w->post.convw, 4) || !aligned(w->post.residual, 4) || !aligned(w->post.out, 4))) return -1;
+     const bool scaled = w->down_type == GGML_TYPE_NVFP4 && gu_type(w->gu_type) &&
+@@ -317,10 +318,10 @@
+         err = hipGetLastError();
+         if (err != hipSuccess) return err;
+         if ((err = mark(1)) != hipSuccess) return err;
+-        block->project(true, w->gu_type, w->gu, block->x, block->gu, tokens);
++        if (!native_gu) block->project(true, w->gu_type, w->gu, block->x, block->gu, tokens);
+         if ((err = mark(2)) != hipSuccess) return err;
+         situ<<<dim3((IQ3_FF + threads - 1) / threads, tokens * IQ3_TOPK), threads, 0, block->stream>>>(
+-            block->gu, block->ids, w->gu_scale, w->beta, 1.0f / w->beta, w->linear_beta,
++            native_gu ? native_gu : block->gu, block->ids, w->gu_scale, w->beta, 1.0f / w->beta, w->linear_beta,
+             1.0f / w->linear_beta, block->act);
+         if ((err = hipGetLastError()) != hipSuccess) return err;
+         if ((err = mark(3)) != hipSuccess) return err;
+@@ -348,3 +349,20 @@
+     }
+     return status;
+ }
++
++int erisinky_iq3_submit(erisinky_iq3_bridge * block, const iq3_expert_weights * w,
++                        void * stream, void * ready, void * done, void * retired,
++                        const float * x, int32_t xs, const float * routes, int32_t rs,
++                        float * y, int32_t ys, int32_t tokens) {
++    return submit(block, w, stream, ready, done, retired, x, xs, routes, rs, y, ys, tokens, nullptr);
++}
++
++// Native GU is one unscaled [route slot][gate; up] F32 tile on the native stream.
++// The original ready/done/retired sequence bounds its lifetime; SiTU still applies scales.
++extern "C" int erisinky_iq3_submit_gu_v1(erisinky_iq3_bridge * block, const iq3_expert_weights * w,
++                        void * stream, void * ready, void * done, void * retired,
++                        const float * x, int32_t xs, const float * routes, int32_t rs,
++                        float * y, int32_t ys, int32_t tokens, const float *native_gu) {
++    if (!native_gu) return -1;
++    return submit(block, w, stream, ready, done, retired, x, xs, routes, rs, y, ys, tokens, native_gu);
++}

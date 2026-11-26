@@ -29,3 +29,20 @@ With `rocm-iq3,serve`, start the [Messages API](../README.md#messages-api):
 ```sh
 ./target/release/inkling serve -m "$IQ3_MODEL" --port 8899
 ```
+### Experimental native gate/up for IQ3_XXS
+
+The default uses the pinned GGML companion for all expert projections. To
+try the native wave32 kernel, build the companion with its optional GU-input
+entry point, then set `INK_IQ3_NATIVE_GU`:
+
+```sh
+tools/build-iq3-companion.sh target/iq3-companion --native-gu
+INK_IQ3_NATIVE_GU=iq3-xxs ./target/release/inkling chat -m "$IQ3_MODEL" --profile fast
+```
+
+This only replaces IQ3_XXS gate/up during single-token generation. It uses
+the IQ3_XXS magnitude codebook from the SHA-256-pinned MIT-licensed GGML
+header. The kernel and wave reduction are native; they keep activations in
+FP32 instead of quantizing to Q8, so outputs need not match GGML bitwise.
+Other gate/up types, all down projections, scales, and prefill still use
+the same companion code. Unset `INK_IQ3_NATIVE_GU` to restore GGML.

@@ -43,9 +43,20 @@ fn main() {
         source
     });
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    if let Some(root) = &ggml {
+        let table = std::fs::read_to_string(root.join("ggml/src/ggml-common.h"))
+            .expect("read pinned GGML format tables");
+        let (_, tail) = table
+            .split_once("GGML_TABLE_BEGIN(uint32_t, iq3xxs_grid, 256)")
+            .expect("pinned IQ3_XXS codebook");
+        let (data, _) = tail.split_once("GGML_TABLE_END()").expect("codebook end");
+        std::fs::write(out.join("iq3-xxs-grid.inc"), data).expect("write IQ3_XXS codebook");
+        println!("cargo:rerun-if-changed=src/rocm/routed_gu_layout.h");
+    }
     for (module, stem, defines) in [
         ("state", "state", &[][..]),
         ("matvec", "matvec", &[][..]),
+        ("routed_gu", "routed_gu", &[][..]),
         ("attention", "attention", &[][..]),
         ("loopcd", "loopcd", &[][..]),
         ("ctrl_b1", "ctrl_b1", &[][..]),
@@ -76,6 +87,12 @@ fn main() {
         let source = format!("src/rocm/{stem}.hip");
         println!("cargo:rerun-if-changed={source}");
         let mut command = Command::new(&compiler);
+        if module == "routed_gu" {
+            if ggml.is_none() {
+                continue;
+            }
+            command.arg("-I").arg(&out);
+        }
         if let Some(root) = ggml.as_ref().filter(|_| module == "matvec") {
             command
                 .args(["-DINK_ROCM_IQ3", "-DGGML_USE_HIP"])

@@ -1538,6 +1538,7 @@ impl<'a> Step<'a> {
                 tokens: count,
             },
             post,
+            self.generation,
         )?;
         if post.is_some() {
             return Ok(());

@@ -575,6 +575,7 @@ impl Device {
         experts: &Iq3Experts,
         rows: ExpertRows,
         post: Option<PostOffsets>,
+        generation: bool,
     ) -> Result<()> {
         let WeightStorage::Iq3 { bridge, sets } = &mut self.weights else {
             unreachable!("IQ3 operands require resident IQ3 weights")
@@ -590,6 +591,7 @@ impl Device {
                 model.situ_beta,
                 model.situ_lbeta,
                 post.map(|offsets| (&mut self.cs, offsets)),
+                generation,
             )
         }
     }
