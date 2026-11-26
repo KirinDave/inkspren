@@ -1,7 +1,8 @@
 use super::abi::*;
 use super::arena::{Arena, VecAlloc, N_VEC};
 use super::cache::Geometry;
-use super::device::Device;
+use super::decode_graph::GraphBuilder;
+use super::device::{DecodeBindings, Device};
 #[cfg(feature = "rocm-iq3")]
 use super::iq3_bridge::ExpertRows;
 use super::model::*;
@@ -34,6 +35,7 @@ pub(super) struct Step<'a> {
     arena_index: usize,
     reuse_experts: bool,
     generation: bool,
+    recording: Option<(GraphBuilder, DecodeBindings)>,
     prefill: PrefillPolicy,
 }
 
@@ -57,6 +59,7 @@ impl<'a> Step<'a> {
             arena_index: 0,
             reuse_experts: false,
             generation: false,
+            recording: None,
             prefill,
         }
     }
@@ -438,7 +441,21 @@ impl<'a> Step<'a> {
             block_dim: (threads, 1, 1),
             shared_mem_bytes,
         };
-        self.device.dispatch(name, args, config, self.weight, self.sliding, act_range)
+        if let Some((graph, bindings)) = &mut self.recording {
+            self.device.add_decode_node(
+                graph,
+                bindings,
+                name,
+                args,
+                config,
+                self.weight,
+                self.sliding,
+                act_range.start,
+            )
+        } else {
+            self.device
+                .dispatch(name, args, config, self.weight, self.sliding, act_range)
+        }
     }
 
     fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
@@ -620,7 +637,30 @@ impl<'a> Step<'a> {
     ) -> Result<(usize, MoeArgs)> {
         self.layer_attention_head(pos, visit, cur, blocks, msg)?;
         let (mid, output) = self.attention_tail_layout(pos, visit, cur, blocks, va, pinned)?;
-        self.after_attention(pos, visit, (mid, output), blocks, msg.is_some(), va, pinned)
+        // No route-dependent copies in this region. A staged set aliases the
+        // next cold bind, so only a stable per-layer allocation can be recorded.
+        if self.generation && self.device.can_record_decode(self.weight) {
+            if let Some(graph) = &self.device.decode_graphs().unwrap()[visit.slot] {
+                graph.launch()?;
+                va.next = graph.next_vec;
+                return Ok(graph.route);
+            }
+            let bindings = self.device.decode_bindings(self.weight, self.sliding);
+            self.recording = Some((GraphBuilder::new(&self.device.stream)?, bindings));
+        }
+        let submitted =
+            self.after_attention(pos, visit, (mid, output), blocks, msg.is_some(), va, pinned);
+        if let Some((builder, _)) = self.recording.take() {
+            let routed = submitted?;
+            assert_eq!(builder.node_count(), if msg.is_some() { 6 } else { 4 });
+            let graph = builder.finish(routed, va.next)?;
+            let routed = graph.route;
+            let graph = self.device.decode_graphs().unwrap()[visit.slot].insert(graph);
+            graph.launch()?;
+            Ok(routed)
+        } else {
+            submitted
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

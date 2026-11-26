@@ -240,6 +240,7 @@ impl Geometry {
                 * 2;
         }
         stream.synchronize()?;
+        device.invalidate_decode_graphs();
         if let Some(swa) = swa {
             device.swa = swa;
         }

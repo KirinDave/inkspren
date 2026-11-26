@@ -3,6 +3,7 @@ mod abi;
 mod acceptance_hooks;
 mod arena;
 mod cache;
+mod decode_graph;
 mod device;
 mod embedding;
 #[cfg(feature = "rocm-iq3")]

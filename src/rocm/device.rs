@@ -1,7 +1,8 @@
 use super::arena::Arena;
 use super::cache::{Geometry, PrefixLayout, PrefixPlane};
+use super::decode_graph::{DecodeGraph, GraphBuilder};
 use super::embedding::EmbeddingStage;
-use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, OUTPUT_SET, TOPK};
+use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_SLOT, OUTPUT_SET, TOPK};
 use super::{abi::ArgPack, Result};
 #[cfg(feature = "rocm-iq3")]
 use super::{
@@ -10,7 +11,7 @@ use super::{
 };
 use rocmrc::hiprtc::Hsaco;
 use rocmrc::{
-    HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg,
+    DevicePtr, HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg,
 };
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
 
@@ -274,7 +275,15 @@ fn load_iq3(
     Ok(WeightStorage::Iq3 { bridge, sets })
 }
 
+pub(super) struct DecodeBindings {
+    weight: usize,
+    sliding: bool,
+    ptrs: [usize; 6],
+}
+
 pub(super) struct Device {
+    // Drop graph handles before the functions, stream, or captured allocations.
+    decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
     pub stream: Arc<HipStream>,
     ctx: Arc<HipContext>,
     sysfs: PathBuf,
@@ -370,6 +379,7 @@ impl Device {
         #[cfg(not(feature = "rocm-iq3"))]
         let (embedding, weights) = load_q4()?;
         Ok(Self {
+            decode_graphs: (prefill_width == 256).then(|| Box::new(std::array::from_fn(|_| None))),
             pb: stream.clone_htod(&model.pb)?,
             act: stream.alloc_zeros(act)?,
             swa: stream.alloc_zeros(kv[0])?,
@@ -507,6 +517,10 @@ impl Device {
         let mut next = self.stream.alloc_zeros(cap)?;
         self.stream
             .memcpy_dtod(&self.toks, &mut next.slice_mut(..self.toks.len()))?;
+        if self.has_decode_graphs() {
+            self.stream.synchronize()?;
+            self.invalidate_decode_graphs();
+        }
         self.toks = next;
         Ok(())
     }
@@ -678,6 +692,75 @@ impl Device {
         Ok(())
     }
 
+    pub(super) fn decode_graphs(&mut self) -> Option<&mut [Option<DecodeGraph>; N_SLOT]> {
+        self.decode_graphs.as_deref_mut()
+    }
+
+    fn has_decode_graphs(&self) -> bool {
+        self.decode_graphs
+            .as_ref()
+            .is_some_and(|graphs| graphs.iter().any(Option::is_some))
+    }
+
+    // Called after the stream fence, before captured KV or token storage is replaced.
+    pub(super) fn invalidate_decode_graphs(&mut self) {
+        if let Some(graphs) = &mut self.decode_graphs {
+            for graph in graphs.iter_mut() {
+                *graph = None;
+            }
+        }
+    }
+
+    fn stable_weight_set(&self, weight: usize) -> bool {
+        match &self.weights {
+            WeightStorage::Q4(cache) => cache.resident[weight].is_some(),
+            #[cfg(feature = "rocm-iq3")]
+            WeightStorage::Iq3 { .. } => true,
+        }
+    }
+
+    pub(super) fn can_record_decode(&self, weight: usize) -> bool {
+        self.decode_graphs.is_some() && self.stable_weight_set(weight)
+    }
+
+    // The six operands are only used on this native stream or via the bridge's
+    // explicit event trio. The graph stores their addresses, not slice guards.
+    pub(super) fn decode_bindings(&self, weight: usize, sliding: bool) -> DecodeBindings {
+        assert!(self.can_record_decode(weight));
+        let stream = &self.stream;
+        let kv = if sliding { &self.swa } else { &self.full };
+        DecodeBindings {
+            weight,
+            sliding,
+            ptrs: [
+                self.weights.get(weight).device_ptr(stream).0 as usize,
+                self.pb.device_ptr(stream).0 as usize,
+                self.act.device_ptr(stream).0 as usize,
+                kv.device_ptr(stream).0 as usize,
+                self.cs.device_ptr(stream).0 as usize,
+                self.toks.device_ptr(stream).0 as usize,
+            ],
+        }
+    }
+
+    pub(super) fn add_decode_node(
+        &self,
+        graph: &mut GraphBuilder,
+        bindings: &DecodeBindings,
+        name: &str,
+        args: &ArgPack,
+        config: LaunchConfig,
+        weight: usize,
+        sliding: bool,
+        act_start: usize,
+    ) -> Result<()> {
+        assert_eq!(
+            (weight, sliding, act_start),
+            (bindings.weight, bindings.sliding, 0)
+        );
+        graph.add(&self.functions[name], config, &bindings.ptrs, args)
+    }
+
     pub fn dispatch(
         &mut self,
         name: &str,
@@ -736,6 +819,17 @@ impl Device {
     }
 }
 
+impl Drop for Device {
+    fn drop(&mut self) {
+        if self.has_decode_graphs() {
+            if let Err(err) = self.stream.synchronize() {
+                eprintln!("native decode graph drain: {err}");
+            }
+        }
+    }
+}
+
+// Allocation shape is checked here; session ownership and token identity belong to PrivateChat.
 pub(super) const PREFIX_BUDGET: usize = 512 << 20;
 
 pub(super) fn within_prefix_budget(prefix_tokens: usize, state_bytes: usize) -> bool {
