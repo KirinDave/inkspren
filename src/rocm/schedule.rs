@@ -43,14 +43,14 @@ impl<'a> Step<'a> {
         }
     }
 
-    fn embed(&mut self, pos: usize) -> Result<()> {
+    fn embed(&mut self, pos: usize, tile_row: usize) -> Result<()> {
         let model = self.model;
         self.weight = EMBED_SET;
-        self.device.bind(model, EMBED_SET)?;
+        // Stride zero makes the existing kernel use the selected tile row, not the token ID.
         let embed = EmbedArgs {
-            emb_lo: model.tok_embd.off as u32,
-            emb_hi: (model.tok_embd.off >> 32) as u32,
-            row_bytes: model.tok_embd.row_bytes,
+            emb_lo: tile_row as u32 * model.tok_embd.row_bytes,
+            emb_hi: 0,
+            row_bytes: 0,
             norm_off: model.tok_norm,
             out0: Arena::vec(0),
             out1: Arena::vec(0),
@@ -60,8 +60,15 @@ impl<'a> Step<'a> {
         self.go("k_embed", &embed, (1, 1, 1), 256)
     }
 
-    pub(super) fn decode(&mut self, pos: usize, logits: bool, argmax: bool) -> Result<()> {
-        self.embed(pos)?;
+    pub(super) fn decode(
+        &mut self,
+        pos: usize,
+        token: u32,
+        logits: bool,
+        argmax: bool,
+    ) -> Result<()> {
+        self.device.stage_embedding(self.model, &[token])?;
+        self.embed(pos, 0)?;
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let (cur, mut blocks) =
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
@@ -80,14 +87,17 @@ impl<'a> Step<'a> {
 
     pub(super) fn prefill_chunk<const GROUPED: bool>(
         &mut self,
-        positions: Range<usize>,
+        start: usize,
+        tokens: &[u32],
         emit: bool,
     ) -> Result<()> {
+        let positions = start..start + tokens.len();
         let last = positions.end - 1;
         self.reuse_experts = true;
-        for pos in positions.clone() {
+        self.device.stage_embedding(self.model, tokens)?;
+        for (tile_row, pos) in positions.clone().enumerate() {
             self.arena_index = last - pos;
-            self.embed(pos)?;
+            self.embed(pos, tile_row)?;
         }
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let mut routed = Vec::with_capacity(if GROUPED { positions.len() } else { 0 });

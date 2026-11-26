@@ -2,6 +2,7 @@ mod abi;
 mod arena;
 mod cache;
 mod device;
+mod embedding;
 mod model;
 mod private_chat;
 mod schedule;
@@ -68,6 +69,7 @@ impl Engine {
             max_ctx,
             cache.allocation(),
             cache.workspace_bytes(max_ctx)?,
+            prefill_width,
         )?;
         device.stream.synchronize()?;
         eprintln!(
@@ -111,9 +113,9 @@ impl Engine {
         Ok(())
     }
 
-    fn step(&mut self, pos: usize, logits: bool, argmax: bool) -> Result<()> {
+    fn step(&mut self, pos: usize, token: u32, logits: bool, argmax: bool) -> Result<()> {
         Step::new(&self.model, &mut self.device, &self.cache, self.arena)
-            .decode(pos, logits, argmax)
+            .decode(pos, token, logits, argmax)
     }
 
     fn next_token(&self, pos: usize) -> Result<u32> {
@@ -189,8 +191,9 @@ impl Session<'_> {
             }
             let stop = (start + width).min(end);
             let emit = emit_last && stop == end;
-            if stop - start == 1 {
-                self.engine.step(start, emit, emit)?;
+            let ids = &tokens[start - pos..stop - pos];
+            if let [id] = ids {
+                self.engine.step(start, *id, emit, emit)?;
             } else {
                 let engine = &mut self.engine;
                 let mut step = Step::new(
@@ -200,9 +203,9 @@ impl Session<'_> {
                     engine.arena,
                 );
                 if width == WIDE_PREFILL_WIDTH {
-                    step.prefill_chunk::<true>(start..stop, emit)?;
+                    step.prefill_chunk::<true>(start, ids, emit)?;
                 } else {
-                    step.prefill_chunk::<false>(start..stop, emit)?;
+                    step.prefill_chunk::<false>(start, ids, emit)?;
                 }
             }
             // A cancellable caller must not queue more than one chunk ahead of the GPU.
@@ -279,7 +282,7 @@ impl InferenceSession for Session<'_> {
             if !greedy {
                 self.engine.set_tokens(self.pos, &[token])?;
             }
-            self.engine.step(self.pos, true, greedy)?;
+            self.engine.step(self.pos, token, true, greedy)?;
             self.pos += 1;
             token = if greedy {
                 self.engine.next_token(self.pos)?
@@ -330,7 +333,7 @@ fn check(engine: &mut Engine, prefix: &str) -> Result<()> {
     engine.set_tokens(0, &tokens)?;
     let mut passed = true;
     for (pos, token) in tokens.into_iter().enumerate() {
-        engine.step(pos, pos >= from, false)?;
+        engine.step(pos, token, pos >= from, false)?;
         if pos < from {
             continue;
         }

@@ -1,3 +1,4 @@
+use super::embedding::EmbeddingStage;
 use super::model::{Model, EMBED_SET, LOOP_END, LOOP_START, NEXP, OUTPUT_SET, TOPK};
 use super::{abi::ArgPack, Result};
 use rocmrc::hiprtc::Hsaco;
@@ -47,14 +48,23 @@ struct WeightCache {
 
 impl WeightCache {
     fn load(model: &Model, stream: &Arc<HipStream>, budget: usize) -> Result<Self> {
-        let largest = model.weights.iter().map(|w| w.size()).max().unwrap();
+        let cacheable = model
+            .weights
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| *index != EMBED_SET);
+        let largest = cacheable
+            .clone()
+            .map(|(_, weights)| weights.size())
+            .max()
+            .unwrap();
         if budget < largest {
             return Err("insufficient VRAM for one staged weight set".into());
         }
-        let fit_all = model.weights.iter().map(|w| w.size()).sum::<usize>() <= budget;
+        let fit_all = cacheable.clone().map(|(_, weights)| weights.size()).sum::<usize>() <= budget;
         let mut left = if fit_all { budget } else { budget - largest };
         let mut resident: Vec<_> = (0..model.weights.len()).map(|_| None).collect();
-        let order = [EMBED_SET, OUTPUT_SET]
+        let order = [OUTPUT_SET]
             .into_iter()
             .chain(LOOP_START..LOOP_END)
             .chain(0..LOOP_START)
@@ -72,19 +82,17 @@ impl WeightCache {
                 load_bytes += length;
             }
         }
-        let staging_size = model
-            .weights
-            .iter()
-            .zip(&resident)
-            .filter(|(_, slot)| slot.is_none())
-            .map(|(w, _)| w.size())
+        let staged = cacheable.filter(|(index, _)| resident[*index].is_none());
+        let staging_size = staged
+            .clone()
+            .map(|(_, weights)| weights.size())
             .max()
             .unwrap_or(1);
         eprintln!(
             "[inkling] {:.2} GiB packed weights resident, {} of {} sets staged ({} MiB buffer)",
             load_bytes as f64 / GIB as f64,
-            resident.iter().filter(|slot| slot.is_none()).count(),
-            resident.len(),
+            staged.count(),
+            resident.len() - 1,
             staging_size.div_ceil(1 << 20)
         );
         Ok(Self {
@@ -138,6 +146,7 @@ pub(super) struct Device {
     sysfs: PathBuf,
     functions: HashMap<&'static str, HipFunction>,
     weights: WeightCache,
+    embedding: EmbeddingStage,
     pb: HipSlice<u8>,
     pub act: HipSlice<f32>,
     pub swa: HipSlice<u16>,
@@ -155,6 +164,7 @@ impl Device {
         max_ctx: usize,
         kv: [usize; 2],
         kv_workspace_bytes: usize,
+        prefill_width: usize,
     ) -> Result<Self> {
         let ctx = HipContext::new(ordinal)?;
         let arch = ctx.gfx_arch()?;
@@ -178,11 +188,17 @@ impl Device {
                 functions.insert(name, module.load_function(name)?);
             }
         }
-        let workspace = model.pb.len() + (act + cs + max_ctx + 8) * 4 + kv_workspace_bytes;
+        let row_bytes = model.tok_embd.row_bytes as usize;
+        let tile_bytes = prefill_width * row_bytes;
+        let workspace = model.pb.len()
+            + (act + cs + max_ctx + 8) * 4
+            + kv_workspace_bytes
+            + tile_bytes;
         let gpu_available = free_vram(&ctx, &sysfs)?;
         let budget = gpu_available
             .checked_sub(RESERVE + DRIVER_HEADROOM + workspace)
             .ok_or("insufficient VRAM for the cache and a 2 GiB reserve; lower --ctx")?;
+        let embedding = EmbeddingStage::new(&stream, tile_bytes, row_bytes)?;
         let weights = WeightCache::load(model, &stream, budget)?;
         Ok(Self {
             pb: stream.clone_htod(&model.pb)?,
@@ -196,6 +212,7 @@ impl Device {
             sysfs,
             functions,
             weights,
+            embedding,
         })
     }
 
@@ -248,6 +265,10 @@ impl Device {
         Ok(())
     }
 
+    pub(super) fn stage_embedding(&mut self, model: &Model, ids: &[u32]) -> Result<()> {
+        self.embedding.upload(&self.stream, model, ids)
+    }
+
     pub fn bind(&mut self, model: &Model, weight: usize) -> Result<()> {
         self.weights.bind(weight, model, &self.stream)
     }
@@ -261,7 +282,11 @@ impl Device {
         sliding: bool,
         act_range: std::ops::Range<usize>,
     ) -> Result<()> {
-        let weights = self.weights.get(weight);
+        let weights = if weight == EMBED_SET {
+            &self.embedding.tile
+        } else {
+            self.weights.get(weight)
+        };
         let kv = if sliding {
             &mut self.swa
         } else {

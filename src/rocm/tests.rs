@@ -147,7 +147,7 @@ fn elastic_cache_matches_preallocated_after_reset() -> Result<()> {
         engine.set_tokens(0, &tokens)?;
         for pos in 0..tokens.len() {
             engine.reserve(pos + 1)?;
-            engine.step(pos, pos + 1 == tokens.len(), false)?;
+            engine.step(pos, tokens[pos], pos + 1 == tokens.len(), false)?;
         }
         engine.logits()
     };
@@ -193,7 +193,7 @@ fn check_prefill_across_wrap_and_reset(ctx: usize) -> Result<()> {
         engine.set_tokens(PREFIX, &tokens[PREFIX..])?;
         (PREFIX..tokens.len())
             .map(|pos| {
-                engine.step(pos, true, false)?;
+                engine.step(pos, tokens[pos], true, false)?;
                 engine.logits()
             })
             .collect()
@@ -201,7 +201,7 @@ fn check_prefill_across_wrap_and_reset(ctx: usize) -> Result<()> {
     engine.set_tokens(0, &tokens[..PREFIX])?;
     for pos in 0..PREFIX {
         let last = pos + 1 == PREFIX;
-        engine.step(pos, last, last)?;
+        engine.step(pos, tokens[pos], last, last)?;
     }
     let first = engine.next_token(PREFIX)?;
     let logits = engine.logits()?;
