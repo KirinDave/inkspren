@@ -146,7 +146,7 @@ fn private_chat_prefix_replay() -> Result<()> {
         .map(|s| s.parse())
         .transpose()?
         .unwrap_or(0);
-    let mut engine = Engine::load(&model, CTX, ordinal, super::super::SessionKind::PrivateChat)?;
+    let mut engine = Engine::load(&model, CTX, ordinal, super::super::SessionKind::PrivateChat, crate::guidance::Guidance::Off)?;
     let tk = Tokenizer::load(&engine.model.g);
     let mut s = Session {
         engine: &mut engine,

@@ -28,6 +28,7 @@ pub struct Arena {
     pub part: u32,
     pub logits: u32,
     pub amax: u32,
+    pub loopcd_reference: Option<u32>,
     pub total: u32,
 }
 pub(super) const N_VEC: usize = 16;
@@ -91,9 +92,16 @@ impl Arena {
             part,
             logits,
             amax,
+            loopcd_reference: None,
             total: o,
         }
     }
+    pub(super) fn with_loopcd(mut self) -> Self {
+        self.loopcd_reference = Some(self.total);
+        self.total += (2 * E) as u32;
+        self
+    }
+
     pub fn vec(i: usize) -> u32 {
         (i * E) as u32
     }

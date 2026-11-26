@@ -232,6 +232,11 @@ other contexts, private-prefix chat and the Messages server keep groups of 16.
 `INK_ROCM_DEVICE` selects the HIP device ordinal (default 0).
 `--kv8`, `--kv-disk` and the Metal profiling commands are Metal-only.
 
+Local ROCm `run` and ordinary `chat` at exactly 16,384 context default to
+paired LoopCD-Hidden guidance (`--loopcd hidden`, alpha 0.30). Use
+`--loopcd off` for the original unguided path. Other contexts, private prefix
+reuse, `serve`, `bench`, `check`, and Metal stay unguided.
+
 For repeated prompts in one ROCm `chat` process, pass `--reuse-prefix-tokens 1024`
 (or another positive multiple of 16 below the context limit). Enter `/reuse`
 to start a new conversation while keeping its prefix checkpoint, or `/reset`

@@ -2,6 +2,7 @@ mod cli_runtime;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod engine;
 mod gguf;
+mod guidance;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal;
 #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -59,6 +60,8 @@ struct Opts {
     port: u16,
     kv8: bool, kv_disk: bool,
     reuse_prefix_tokens: Option<usize>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    guidance: guidance::Guidance,
     model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
 }
@@ -67,15 +70,29 @@ fn supports_chat_prefix(command: &str) -> bool {
     cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")) && command == "chat"
 }
 
+fn print_usage(command: &str) {
+    println!("{USAGE}");
+    if cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")) {
+        println!("  --loopcd hidden|off  ROCm 16384-context run/chat guidance (default: hidden, alpha=0.30)");
+    }
+    if supports_chat_prefix(command) {
+        println!("  --reuse-prefix-tokens N  keep N tokens' state across /reuse (positive multiple of 16, less than context length)");
+    }
+}
+
 fn parse() -> (String, Opts) {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
     let home = std::env::var("HOME").unwrap_or_default();
+    let mut requested_ctx = guidance::CONTEXT;
+    let mut guidance = None;
     let mut o = Opts {
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         port: 8899,
         reuse_prefix_tokens: None,
-        kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        guidance: guidance::Guidance::Off,
+        kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: requested_ctx,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
     while let Some(a) = args.next() {
@@ -89,7 +106,20 @@ fn parse() -> (String, Opts) {
             "-p" | "--prompt" => o.prompt = v(),
             "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
-            "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
+            "-c" | "--ctx" => {
+                requested_ctx = v().parse::<usize>().unwrap();
+                o.ctx = requested_ctx.div_ceil(64) * 64;
+            }
+            "--loopcd" => {
+                if guidance.is_some() {
+                    eprintln!("--loopcd may only be specified once");
+                    std::process::exit(2);
+                }
+                guidance = Some(v().parse().unwrap_or_else(|error| {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                }));
+            }
             "--raw" => o.raw = true,
             #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
             "--port" if cmd == "serve" => o.port = v().parse().unwrap_or_else(|_| { eprintln!("--port expects an integer from 0 to 65535"); std::process::exit(2) }),
@@ -121,11 +151,7 @@ fn parse() -> (String, Opts) {
             "-q" => o.quiet = true,
             "--stop" => o.stop = v().parse().unwrap(),
             "-h" | "--help" => {
-                println!("{USAGE}");
-                if supports_chat_prefix(&cmd) {
-                    println!("  --reuse-prefix-tokens N  keep N tokens' state across /reuse \
-                              (positive multiple of 16, less than context length)");
-                }
+                print_usage(&cmd);
                 std::process::exit(0);
             }
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
@@ -135,6 +161,18 @@ fn parse() -> (String, Opts) {
         eprintln!("--reuse-prefix-tokens must be less than the context length ({})", o.ctx);
         std::process::exit(2);
     }
+    let _selected = guidance::select(
+        guidance,
+        cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")),
+        &cmd,
+        requested_ctx,
+        o.reuse_prefix_tokens.is_some(),
+    ).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(2);
+    });
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    { o.guidance = _selected; }
     if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
     (cmd, o)
 }
@@ -161,7 +199,7 @@ fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x }
 fn main() -> Result<()> {
     let (command, options) = parse();
     if matches!(command.as_str(), "help" | "--help" | "-h") {
-        println!("{USAGE}");
+        print_usage(&command);
         return Ok(());
     }
     if options.kv8 && options.kv_disk {

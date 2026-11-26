@@ -141,7 +141,7 @@ fn elastic_cache_matches_preallocated_after_reset() -> Result<()> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
     assert_eq!(tokens.len(), 64);
     tokens.push(tokens[63]);
-    let mut engine = super::Engine::load(&model, 128, 0, super::SessionKind::Command)?;
+    let mut engine = super::Engine::load(&model, 128, 0, super::SessionKind::Command, crate::guidance::Guidance::Off)?;
     assert_eq!(engine.cache.slot(0).2, 64);
     let replay = |engine: &mut super::Engine| -> Result<Vec<f32>> {
         engine.set_tokens(0, &tokens)?;
@@ -187,7 +187,7 @@ fn check_prefill_across_wrap_and_reset(ctx: usize) -> Result<()> {
     const PREFIX: usize = 1033;
     const FIRST_TURN: usize = 3;
 
-    let mut engine = Engine::load(&model, ctx, 0, super::SessionKind::Command)?;
+    let mut engine = Engine::load(&model, ctx, 0, super::SessionKind::Command, crate::guidance::Guidance::Off)?;
     engine.reserve(tokens.len())?;
     let tail = |engine: &mut Engine| -> Result<Vec<Vec<f32>>> {
         engine.set_tokens(PREFIX, &tokens[PREFIX..])?;

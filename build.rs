@@ -13,7 +13,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     let compiler = env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into());
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    for module in ["state", "matvec", "attention"] {
+    for module in ["state", "matvec", "attention", "loopcd"] {
         let source = format!("src/rocm/{module}.hip");
         println!("cargo:rerun-if-changed={source}");
         let status = Command::new(&compiler)

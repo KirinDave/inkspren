@@ -1,3 +1,4 @@
+use super::arena::Arena;
 use super::embedding::EmbeddingStage;
 use super::model::{Model, EMBED_SET, LOOP_END, LOOP_START, NEXP, OUTPUT_SET, TOPK};
 use super::{abi::ArgPack, Result};
@@ -159,7 +160,7 @@ impl Device {
     pub fn new(
         model: &Model,
         ordinal: usize,
-        act: usize,
+        arena: Arena,
         cs: usize,
         max_ctx: usize,
         kv: [usize; 2],
@@ -188,6 +189,16 @@ impl Device {
                 functions.insert(name, module.load_function(name)?);
             }
         }
+        if arena.loopcd_reference.is_some() {
+            let module = ctx.load_module(Hsaco::from_binary(
+                include_bytes!(concat!(env!("OUT_DIR"), "/loopcd.hsaco")).to_vec(),
+                ctx.gfx_version()?,
+            ))?;
+            for name in ["k_loopcd_reference", "k_loopcd_hidden"] {
+                functions.insert(name, module.load_function(name)?);
+            }
+        }
+        let act = arena.total as usize * prefill_width;
         let row_bytes = model.tok_embd.row_bytes as usize;
         let tile_bytes = prefill_width * row_bytes;
         let workspace = model.pb.len()

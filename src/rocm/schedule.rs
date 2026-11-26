@@ -11,6 +11,8 @@ use std::ops::Range;
 
 pub(super) const MAX_SPLIT: usize = 256;
 
+mod loopcd;
+
 pub(super) struct Step<'a> {
     model: &'a Model,
     device: &'a mut Device,
@@ -72,9 +74,11 @@ impl<'a> Step<'a> {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let (cur, mut blocks) =
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
+                self.loopcd_before(visit, 1, blocks, cur)?;
                 let (out, moe) =
                     self.layer_inputs(pos, visit, cur, blocks, msg, &mut va, pinned)?;
                 self.experts(&moe)?;
+                self.loopcd_after(visit, 1, blocks, out)?;
                 Ok(out)
             })?;
         if logits {
@@ -103,6 +107,7 @@ impl<'a> Step<'a> {
         let mut routed = Vec::with_capacity(if GROUPED { positions.len() } else { 0 });
         let (cur, mut blocks) =
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
+                self.loopcd_before(visit, positions.len(), blocks, cur)?;
                 let old_visit = self.visit;
                 let mut issue = |step: &mut Self,
                                  pos,
@@ -129,6 +134,7 @@ impl<'a> Step<'a> {
                     self.grouped_experts(&routed)?;
                     routed.clear();
                 }
+                self.loopcd_after(visit, positions.len(), blocks, out)?;
                 Ok(out)
             })?;
         if emit {

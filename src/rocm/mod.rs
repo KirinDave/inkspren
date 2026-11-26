@@ -15,6 +15,7 @@ use self::device::Device;
 use self::model::{Model, NCH, N_SLOT};
 use self::schedule::{Step, MAX_SPLIT};
 use crate::cli_runtime::{self, InferenceSession, Stats};
+use crate::guidance::Guidance;
 use crate::sampler::Sampler;
 use crate::{softcap, Opts, Result, Tokenizer};
 use std::fs::{self, File};
@@ -52,19 +53,23 @@ struct Engine {
 }
 
 impl Engine {
-    fn load(path: &str, max_ctx: usize, ordinal: usize, kind: SessionKind) -> Result<Self> {
+    fn load(path: &str, max_ctx: usize, ordinal: usize, kind: SessionKind, guidance: Guidance) -> Result<Self> {
         if !(64..=131_072).contains(&max_ctx) {
             return Err("ROCm context must be between 64 and 131072 tokens".into());
         }
         let started = Instant::now();
         let model = Model::load(path)?;
         let arena = Arena::new(MAX_SPLIT, model.output.rows as usize);
+        let arena = match guidance {
+            Guidance::Off => arena,
+            Guidance::Hidden => arena.with_loopcd(),
+        };
         let (layout, prefill_width) = kind.plan(max_ctx);
         let cache = Geometry::new(&model, max_ctx, layout);
         let device = Device::new(
             &model,
             ordinal,
-            arena.total as usize * prefill_width,
+            arena,
             N_SLOT * NCH * 3,
             max_ctx,
             cache.allocation(),
@@ -444,7 +449,10 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         "chat" if options.reuse_prefix_tokens.is_some() => SessionKind::PrivateChat,
         _ => SessionKind::Command,
     };
-    let mut engine = Engine::load(&options.model, options.ctx, device, kind)?;
+    let mut engine = Engine::load(&options.model, options.ctx, device, kind, options.guidance)?;
+    if options.guidance == Guidance::Hidden {
+        eprintln!("[inkling] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
+    }
     if cmd == "check" {
         return check(&mut engine, &options.reference);
     }
