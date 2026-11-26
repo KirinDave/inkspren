@@ -110,6 +110,13 @@ impl Cache {
         }
         let before = session.engine.cache.full_cap();
         session.engine.reserve(tokens.len())?;
+        if !session.engine.dense_covers(tokens.len()) {
+            let first = session.prefill_inner(tokens, Some(cancelled))?;
+            if first.is_some() {
+                eprintln!("[inkling] Messages prefix: outcome=paged_cold logical={} processed={} prefill_ms={:.3}", tokens.len(),tokens.len(),started.elapsed().as_secs_f64()*1000.0);
+            }
+            return Ok(first);
+        }
         let after = session.engine.cache.full_cap();
         let mode = session.engine.guidance();
         let outcome = lookup(self.0.as_ref(), scope.as_ref(), tokens, mode, |state| {

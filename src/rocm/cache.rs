@@ -1,7 +1,13 @@
 use super::device::Device;
+mod backing;
+mod device_page;
+pub(super) mod pager;
+mod placement;
 use super::model::{RuntimeModel, EXT, HD, NKV, N_SLOT};
 use super::Result;
 use crate::traversal::physical_layer;
+pub(super) use placement::Headroom;
+use placement::{DensePlan, KvShape};
 use rocmrc::{HipSlice, HipStream};
 use std::sync::Arc;
 
@@ -27,7 +33,6 @@ impl Layout {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PrefixLayout {
-    layout: Layout,
     slots: [(usize, usize); N_SLOT],
 }
 
@@ -49,8 +54,11 @@ impl PrefixPlane {
 }
 
 pub(super) struct Geometry {
-    layout: Layout,
     cap: [usize; 2],
+    #[cfg(all(test, feature = "serve"))]
+    pub growth: Vec<serde_json::Value>,
+    #[cfg(all(test, feature = "serve"))]
+    pub growth_d2d: u64,
     count: [usize; 2],
     slots: [(usize, usize); N_SLOT],
 }
@@ -60,7 +68,7 @@ impl Geometry {
         Self::for_layers(max_ctx, layout, |layer| model.layers[layer].swa)
     }
 
-    fn for_layers(max_ctx: usize, layout: Layout, mut is_swa: impl FnMut(usize) -> bool) -> Self {
+    fn for_layers(max_ctx: usize, _layout: Layout, mut is_swa: impl FnMut(usize) -> bool) -> Self {
         let mut count = [0, 0];
         let slots = std::array::from_fn(|slot| {
             let kind = usize::from(!is_swa(physical_layer(slot)));
@@ -69,11 +77,11 @@ impl Geometry {
             (kind, index)
         });
         Self {
-            layout,
-            cap: match layout {
-                Layout::Elastic => [max_ctx.min(MIN_CAP); 2],
-                Layout::Exact64k => Self::capacities(max_ctx),
-            },
+            cap: [max_ctx.min(MIN_CAP); 2],
+            #[cfg(all(test, feature = "serve"))]
+            growth: Vec::new(),
+            #[cfg(all(test, feature = "serve"))]
+            growth_d2d: 0,
             count,
             slots,
         }
@@ -99,10 +107,7 @@ impl Geometry {
     }
 
     pub(super) fn prefix_layout(&self) -> PrefixLayout {
-        PrefixLayout {
-            layout: self.layout,
-            slots: self.slots,
-        }
+        PrefixLayout { slots: self.slots }
     }
 
     pub(super) fn prefix_planes(&self, pos: usize) -> [PrefixPlane; 2] {
@@ -130,49 +135,110 @@ impl Geometry {
         self.elements(self.cap)
     }
 
-    pub fn workspace_bytes(&self, max_ctx: usize) -> Result<usize> {
-        let elements = match self.layout {
-            Layout::Elastic => self.elements(Self::capacities(max_ctx)),
-            Layout::Exact64k => self.allocation(),
-        };
-        if elements.iter().any(|&n| n > u32::MAX as usize) {
-            return Err("context too large for device cache offsets".into());
-        }
-        let bytes = elements.iter().sum::<usize>() * size_of::<u16>();
-        // Elastic growth holds both the old and new buffers until copying finishes.
-        Ok(match self.layout {
-            Layout::Elastic => 2 * bytes,
-            Layout::Exact64k => bytes,
-        })
+    pub fn capacities_now(&self) -> [usize; 2] {
+        self.cap
     }
 
-    pub fn reserve(&mut self, required: usize, max_ctx: usize, device: &mut Device) -> Result<()> {
-        if self.layout == Layout::Exact64k {
-            return Ok(());
+    pub fn is_full(&self, slot: usize) -> bool {
+        self.slots[slot].0 == 1
+    }
+
+    pub fn reserve_dense(
+        &mut self,
+        required: usize,
+        max_ctx: usize,
+        device: &mut Device,
+        cap: Option<usize>,
+        reserve: usize,
+    ) -> Result<bool> {
+        if self.cap[1] >= required && self.cap[0] >= required.min(EXT) {
+            return Ok(true);
         }
-        let n = (required + required / 16)
+        let preferred = (required + required / 16)
             .next_multiple_of(MIN_CAP)
             .min(max_ctx);
-        let min_caps = Self::capacities(required);
-        let headroom = Self::capacities(n);
-        let new = std::array::from_fn(|kind| {
-            if self.cap[kind] < min_caps[kind] {
-                headroom[kind]
-            } else {
-                self.cap[kind]
-            }
+        let cap_rows = cap.map_or(max_ctx, |bytes| {
+            bytes / (self.count[1] * pager::ROW_WORDS * size_of::<u16>())
         });
-        let extra: usize = (0..2)
-            .filter(|&kind| new[kind] > self.cap[kind])
-            .map(|kind| new[kind] * self.count[kind] * HEAD_ROWS * HD * size_of::<u16>())
-            .sum();
-        if extra == 0 {
-            return Ok(());
+        let shape = KvShape {
+            heads: NKV,
+            head_width: HD,
+            dtype_bytes: size_of::<u16>(),
+            window_visits: self.count[0],
+            full_visits: self.count[1],
+            window_rows: EXT,
+        };
+        let headroom = device.cache_headroom(reserve)?;
+        #[cfg(all(test, feature = "serve"))]
+        let old = self.allocation();
+        let plan = if required > cap_rows {
+            DensePlan::Spill(placement::DenseLimit::Memory)
+        } else {
+            shape.plan_dense(self.cap, required, preferred.min(cap_rows), headroom)?
+        };
+        let (result, _target, _extra, _outcome) = match plan {
+            DensePlan::Keep => return Ok(true),
+            DensePlan::Spill(reason) => (
+                false,
+                self.cap,
+                0,
+                if required > cap_rows {
+                    "test_cap"
+                } else {
+                    match reason {
+                        placement::DenseLimit::Addressing => "dense_addressing",
+                        placement::DenseLimit::Memory => "device_pressure",
+                    }
+                },
+            ),
+            DensePlan::Resize {
+                capacities,
+                additional_bytes,
+            } => {
+                let ok = self.resize(device, capacities)?;
+                (
+                    ok,
+                    capacities,
+                    additional_bytes,
+                    if ok { "resized" } else { "hip_oom" },
+                )
+            }
+        };
+        #[cfg(all(test, feature = "serve"))]
+        if self.growth.len() < 512 {
+            self.growth.push(serde_json::json!({
+                "at_position":required,"old_full_bytes":old[1]*2,
+                "new_full_bytes":self.elements(_target)[1]*2,
+                "overlap_peak_bytes":old.iter().sum::<usize>()*2+_extra,
+                "free_device_bytes":headroom.hip_free.min(headroom.pci_free),"outcome":_outcome
+            }));
         }
-        device.require_vram(extra)?;
+        Ok(result)
+    }
+
+    pub fn reserve_swa(&mut self, required: usize, device: &mut Device) -> Result<()> {
+        let to = required.min(EXT);
+        if to > self.cap[0] && !self.resize(device, [to, self.cap[1]])? {
+            return Err("HIP allocation failed for the live SWA ring".into());
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, device: &mut Device, new: [usize; 2]) -> Result<bool> {
         let stream = &device.stream;
-        let swa = grow(stream, &device.swa, self.cap[0], new[0], self.count[0])?;
-        let full = grow(stream, &device.full, self.cap[1], new[1], self.count[1])?;
+        let (true, swa) = grow(stream, &device.swa, self.cap[0], new[0], self.count[0])? else {
+            return Ok(false);
+        };
+        let (true, full) = grow(stream, &device.full, self.cap[1], new[1], self.count[1])? else {
+            return Ok(false);
+        };
+        #[cfg(all(test, feature = "serve"))]
+        {
+            let old = self.allocation();
+            self.growth_d2d += (usize::from(swa.is_some()) * old[0]
+                + usize::from(full.is_some()) * old[1]) as u64
+                * 2;
+        }
         stream.synchronize()?;
         if let Some(swa) = swa {
             device.swa = swa;
@@ -181,7 +247,7 @@ impl Geometry {
             device.full = full;
         }
         self.cap = new;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -191,18 +257,21 @@ fn grow(
     from: usize,
     to: usize,
     slots: usize,
-) -> Result<Option<HipSlice<u16>>> {
+) -> Result<(bool, Option<HipSlice<u16>>)> {
     if from == to {
-        return Ok(None);
+        return Ok((true, None));
     }
     let heads = slots * HEAD_ROWS;
-    let mut new = stream.alloc_zeros(heads * to * HD)?;
+    let words = heads * to * HD;
+    let Some(mut new) = device_page::optional_dense(stream, words)? else {
+        return Ok((false, None));
+    };
     for row in 0..heads {
         let begin = row * to * HD;
         let slice = old.slice(row * from * HD..(row + 1) * from * HD);
         stream.memcpy_dtod(&slice, &mut new.slice_mut(begin..begin + slice.len()))?;
     }
-    Ok(Some(new))
+    Ok((true, Some(new)))
 }
 
 #[cfg(test)]
@@ -219,46 +288,17 @@ mod tests {
     }
 
     #[test]
-    fn exact_64k_starts_at_maximum_without_a_second_workspace_copy() {
-        let geometry = |layout| Geometry::for_layers(EXACT_CTX, layout, |layer| layer % 2 == 0);
-        let fixed = geometry(Layout::Exact64k);
-        let elastic = geometry(Layout::Elastic);
-        let plane = |cap| cap * NKV * HD;
-        let per_kind = N_SLOT / 2;
-        let [swa, full] = [plane(EXT), plane(EXACT_CTX)];
-        assert_eq!(fixed.allocation(), [swa, full].map(|n| per_kind * 2 * n));
-        assert_eq!(
-            fixed.slot(N_SLOT - 2),
-            (
-                (2 * (per_kind - 1) * swa) as u32,
-                ((2 * per_kind - 1) * swa) as u32,
-                EXT as u32,
-            )
-        );
-        assert_eq!(
-            fixed.slot(N_SLOT - 1),
-            (
-                (2 * (per_kind - 1) * full) as u32,
-                ((2 * per_kind - 1) * full) as u32,
-                EXACT_CTX as u32,
-            )
-        );
-        assert_eq!(elastic.allocation(), [per_kind * 2 * plane(MIN_CAP); 2]);
-        let max_bytes = (swa + full) * per_kind * 2 * size_of::<u16>();
-        assert_eq!(fixed.workspace_bytes(EXACT_CTX).unwrap(), max_bytes);
-        assert_eq!(elastic.workspace_bytes(EXACT_CTX).unwrap(), 2 * max_bytes);
-    }
-
-    #[test]
-    fn small_context_keeps_the_elastic_workspace() {
-        let max_ctx = 512;
-        let cache = Geometry::for_layers(max_ctx, Layout::select(max_ctx, false), |_| true);
-        let elements_per_token = N_SLOT * HEAD_ROWS * HD;
-        assert_eq!(cache.allocation(), [MIN_CAP * elements_per_token, 0]);
-        assert_eq!(
-            cache.workspace_bytes(max_ctx).unwrap(),
-            2 * max_ctx * elements_per_token * size_of::<u16>(),
-        );
+    fn prompt_ceiling_and_profile_do_not_preallocate_full_history() {
+        for max_ctx in [64, 65_536, 1_048_576] {
+            for layout in [Layout::Elastic, Layout::Exact64k] {
+                let g = Geometry::for_layers(max_ctx, layout, |layer| layer % 2 == 0);
+                assert_eq!(g.capacities_now(), [64, 64]);
+                assert_eq!(
+                    g.allocation(),
+                    [g.count[0], g.count[1]].map(|n| n * HEAD_ROWS * HD * 64)
+                );
+            }
+        }
     }
 
     #[test]

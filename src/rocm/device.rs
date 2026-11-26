@@ -209,6 +209,8 @@ pub(super) struct Device {
     sysfs: PathBuf,
     functions: HashMap<&'static str, HipFunction>,
     weights: WeightStorage,
+    #[cfg(all(test, feature = "serve"))]
+    pub paged_calls: std::collections::BTreeMap<String, u64>,
     embedding: EmbeddingStage,
     pb: HipSlice<u8>,
     pub act: HipSlice<f32>,
@@ -224,7 +226,6 @@ impl Device {
         ordinal: usize,
         arena: Arena,
         cs: usize,
-        max_ctx: usize,
         kv: [usize; 2],
         kv_workspace_bytes: usize,
         prefill_width: usize,
@@ -273,10 +274,11 @@ impl Device {
         let act = arena.total as usize * prefill_width;
         let row_bytes = model.tok_embd.row_bytes as usize;
         let tile_bytes = prefill_width * row_bytes;
+        let token_capacity = 65;
         let embed = || EmbeddingStage::new(&stream, tile_bytes, row_bytes);
         let load_q4 = || -> Result<_> {
             let workspace =
-                model.pb.len() + (act + cs + max_ctx + 8) * 4 + kv_workspace_bytes + tile_bytes;
+                model.pb.len() + (act + cs + token_capacity) * 4 + kv_workspace_bytes + tile_bytes;
             let budget = free_vram(&ctx, &sysfs)?
                 .checked_sub(RESERVE + DRIVER_HEADROOM + workspace)
                 .ok_or("insufficient VRAM for the cache and a 2 GiB reserve; lower --ctx")?;
@@ -297,12 +299,14 @@ impl Device {
             swa: stream.alloc_zeros(kv[0])?,
             full: stream.alloc_zeros(kv[1])?,
             cs: stream.alloc_zeros(cs)?,
-            toks: stream.alloc_zeros(max_ctx + 8)?,
+            toks: stream.alloc_zeros(token_capacity)?,
             stream,
             ctx,
             sysfs,
             functions,
             weights,
+            #[cfg(all(test, feature = "serve"))]
+            paged_calls: Default::default(),
             embedding,
         })
     }
@@ -349,11 +353,28 @@ impl Device {
         Ok(())
     }
 
-    pub fn require_vram(&self, bytes: usize) -> Result<()> {
-        if free_vram(&self.ctx, &self.sysfs)? < RESERVE + bytes {
-            return Err("insufficient VRAM to grow the K/V cache with a 2 GiB reserve".into());
+    pub(super) fn reserve_tokens(&mut self, required: usize, limit: usize) -> Result<()> {
+        if required > limit {
+            return Err("token buffer request exceeds context".into());
         }
+        if required <= self.toks.len() {
+            return Ok(());
+        }
+        let cap = required.max(self.toks.len() * 2).min(limit);
+        let mut next = self.stream.alloc_zeros(cap)?;
+        self.stream
+            .memcpy_dtod(&self.toks, &mut next.slice_mut(..self.toks.len()))?;
+        self.toks = next;
         Ok(())
+    }
+
+    pub(super) fn cache_headroom(&self, reserve: usize) -> Result<super::cache::Headroom> {
+        let (hip_free, pci_free) = device_free(&self.ctx, &self.sysfs)?;
+        Ok(super::cache::Headroom {
+            hip_free,
+            pci_free,
+            reserve_bytes: DRIVER_HEADROOM + reserve,
+        })
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -399,6 +420,121 @@ impl Device {
         }
     }
 
+    #[cfg(all(test, feature = "serve"))]
+    pub(super) fn weight_report(&self) -> (Vec<usize>, usize, usize, usize) {
+        let (sets, stage) = match &self.weights {
+            WeightStorage::Q4(w) => (&w.resident, w.staging.len()),
+            #[cfg(feature = "rocm-iq3")]
+            WeightStorage::Iq3 { sets, .. } => (sets, 0),
+        };
+        let ids = sets
+            .iter()
+            .enumerate()
+            .filter_map(|(i, w)| w.as_ref().map(|_| i))
+            .collect();
+        let resident = sets.iter().flatten().map(|s| s.len()).sum();
+        (ids, resident, stage, self.embedding.tile.len())
+    }
+
+    pub(super) fn load_paged(&mut self) -> Result<()> {
+        if self.functions.contains_key("k_paged_kv_prepare") {
+            return Ok(());
+        }
+        let module = self.ctx.load_module(Hsaco::from_binary(
+            include_bytes!(concat!(env!("OUT_DIR"), "/paged_attention.hsaco")).to_vec(),
+            self.ctx.gfx_version()?,
+        ))?;
+        for name in [
+            "k_paged_kv_prepare",
+            "k_paged_attn_history",
+            "k_paged_attn_current",
+            "k_paged_attn_finish",
+            "k_paged_kv_pack",
+            "k_paged_publish",
+            "k_paged_attn_pages",
+            "k_paged_attn_merge",
+        ] {
+            self.functions.insert(name, module.load_function(name)?);
+        }
+        let tensor = self.ctx.load_module(Hsaco::from_binary(
+            include_bytes!(concat!(env!("OUT_DIR"), "/paged_tensor.hsaco")).to_vec(),
+            self.ctx.gfx_version()?,
+        ))?;
+        for name in ["k_paged_tensor_history", "k_paged_tensor_current"] {
+            self.functions.insert(name, tensor.load_function(name)?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_page(
+        &self,
+        page: &HipSlice<u16>,
+        table: &mut HipSlice<u64>,
+        index: usize,
+    ) -> Result<()> {
+        let index = u32::try_from(index)?;
+        assert!((index as usize) < table.len());
+        let mut call = self
+            .stream
+            .launch_builder(&self.functions["k_paged_publish"]);
+        call.arg(page).arg(table).arg(&index);
+        // The slot is in bounds and the pager retains the page through every table reader.
+        unsafe {
+            call.launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (1, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn paged_window(
+        &mut self,
+        args: &super::paged_attention::MultiArgs,
+        count: usize,
+        act_range: std::ops::Range<usize>,
+        table: &HipSlice<u64>,
+        scratch: &mut HipSlice<f32>,
+    ) -> Result<()> {
+        use super::model::NKV;
+        use super::paged_attention::{FOLD_GROUPS, SPLITS, STATE_WORDS, WINDOW_PAGES};
+        assert!((1..=WINDOW_PAGES).contains(&count) && scratch.len() >= count * STATE_WORDS);
+        let args = ArgPack::new(std::slice::from_ref(args));
+        let mut act = self.act.slice_mut(act_range);
+        let config = |grid_dim| LaunchConfig {
+            grid_dim,
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut read = self
+            .stream
+            .launch_builder(&self.functions["k_paged_attn_pages"]);
+        read.arg(&self.pb)
+            .arg(&mut act)
+            .arg(&self.full)
+            .arg(&self.cs)
+            .arg(table)
+            .arg(&mut *scratch)
+            .arg(&args);
+        // The pager publishes all selected pointers on this stream before the read.
+        unsafe {
+            read.launch(config((count as u32, SPLITS as u32, NKV as u32)))?;
+        }
+        let mut merge = self
+            .stream
+            .launch_builder(&self.functions["k_paged_attn_merge"]);
+        merge.arg(&mut act).arg(&*scratch).arg(&args);
+        unsafe {
+            merge.launch(config((FOLD_GROUPS as u32, 1, 1)))?;
+        }
+        #[cfg(all(test, feature = "serve"))]
+        for name in ["k_paged_attn_pages", "k_paged_attn_merge"] {
+            *self.paged_calls.entry(name.into()).or_default() += 1;
+        }
+        Ok(())
+    }
+
     pub fn dispatch(
         &mut self,
         name: &str,
@@ -408,12 +544,28 @@ impl Device {
         sliding: bool,
         act_range: std::ops::Range<usize>,
     ) -> Result<()> {
+        self.dispatch_kv(name, args, config, weight, sliding, act_range, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_kv(
+        &mut self,
+        name: &str,
+        args: &ArgPack,
+        config: LaunchConfig,
+        weight: usize,
+        sliding: bool,
+        act_range: std::ops::Range<usize>,
+        override_kv: Option<&mut HipSlice<u16>>,
+    ) -> Result<()> {
         let weights = if weight == EMBED_SET {
             &self.embedding.tile
         } else {
             self.weights.get(weight)
         };
-        let kv = if sliding {
+        let kv = if let Some(kv) = override_kv {
+            kv
+        } else if sliding {
             &mut self.swa
         } else {
             &mut self.full
@@ -429,6 +581,14 @@ impl Device {
             .arg(args);
         // Only the model's schedule calls this, with validated dimensions and the matching POD ABI.
         unsafe { call.launch(config)? };
+        #[cfg(all(test, feature = "serve"))]
+        if name.starts_with("k_paged_") {
+            let key = format!(
+                "{name}:{}x{}x{}",
+                config.grid_dim.0, config.grid_dim.1, config.grid_dim.2
+            );
+            *self.paged_calls.entry(key).or_default() += 1;
+        }
         Ok(())
     }
 }
@@ -551,11 +711,16 @@ fn state_buffer_bytes(swa: usize, full: usize, cs: usize, toks: usize) -> usize 
 }
 
 fn free_vram(ctx: &HipContext, sysfs: &std::path::Path) -> Result<usize> {
+    let (hip, pci) = device_free(ctx, sysfs)?;
+    Ok(hip.min(pci))
+}
+
+fn device_free(ctx: &HipContext, sysfs: &std::path::Path) -> Result<(usize, usize)> {
     let (hip_free, _) = ctx.mem_get_info()?;
     let read =
         |name| -> Result<usize> { Ok(fs::read_to_string(sysfs.join(name))?.trim().parse()?) };
     let total = read("mem_info_vram_total")?;
     let used = read("mem_info_vram_used")?;
     // HIP can report substantially more free memory than the desktop has left on the card.
-    Ok(hip_free.min(total.saturating_sub(used)))
+    Ok((hip_free, total.saturating_sub(used)))
 }

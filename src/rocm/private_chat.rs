@@ -132,6 +132,11 @@ impl<'a> PrivateChat<'a> {
         // Reserve for the whole prompt before inspecting the layout. Neither a
         // lookup nor a restore may resize the working cache to a past layout.
         session.engine.reserve(tokens.len())?;
+        if !session.engine.dense_covers(tokens.len()) {
+            self.outcome = PrefixOutcome::ShapeMismatch;
+            self.slot.clear();
+            return session.prefill(tokens);
+        }
         let layout = std::array::from_fn(|slot| session.engine.cache.slot(slot));
         self.outcome = self.slot.lookup(prefix, &layout, |state| {
             session

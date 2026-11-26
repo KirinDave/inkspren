@@ -1,4 +1,6 @@
 mod abi;
+#[cfg(all(test, feature = "serve"))]
+mod acceptance_hooks;
 mod arena;
 mod cache;
 mod device;
@@ -6,6 +8,7 @@ mod embedding;
 #[cfg(feature = "rocm-iq3")]
 mod iq3_bridge;
 mod model;
+mod paged_attention;
 mod private_chat;
 mod schedule;
 #[cfg(feature = "serve")]
@@ -50,17 +53,40 @@ struct Engine {
     device: Device,
     arena: Arena,
     cache: Geometry,
+    pager: Option<cache::pager::Pager>,
+    pager_policy: PagerPolicy,
     max_ctx: usize,
     prefill_width: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct PagerPolicy {
+    contiguous_cap: Option<usize>,
+    page_device_cap: Option<usize>,
+    contiguous_only: bool,
+}
+
 impl Engine {
-    fn load(path: &str, max_ctx: usize, ordinal: usize, kind: SessionKind, guidance: Guidance) -> Result<Self> {
-        if !(64..=131_072).contains(&max_ctx) {
-            return Err("ROCm context must be between 64 and 131072 tokens".into());
-        }
+    fn load(
+        path: &str,
+        max_ctx: usize,
+        ordinal: usize,
+        kind: SessionKind,
+        guidance: Guidance,
+    ) -> Result<Self> {
         let started = Instant::now();
         let model = RuntimeModel::load_runtime(path)?;
+        let declared = match model.g.kv.get("inkling2_loop.context_length") {
+            Some(crate::gguf::Value::U(n)) => usize::try_from(*n)?,
+            Some(crate::gguf::Value::I(n)) if *n > 0 => usize::try_from(*n)?,
+            _ => return Err("missing or invalid GGUF inkling2_loop.context_length".into()),
+        };
+        if !(64..=declared.min(u32::MAX as usize - 8)).contains(&max_ctx) {
+            return Err(format!(
+                "ROCm context must be between 64 and {declared} tokens (GGUF limit)"
+            )
+            .into());
+        }
         let arena = Arena::new(MAX_SPLIT, model.output.rows as usize);
         let arena = match guidance {
             Guidance::Off => arena,
@@ -73,9 +99,9 @@ impl Engine {
             ordinal,
             arena,
             N_SLOT * NCH * 3,
-            max_ctx,
             cache.allocation(),
-            cache.workspace_bytes(max_ctx)?,
+            cache.allocation().iter().sum::<usize>() * size_of::<u16>()
+                + Self::pager_workspace(prefill_width),
             prefill_width,
         )?;
         device.stream.synchronize()?;
@@ -88,6 +114,8 @@ impl Engine {
             device,
             arena,
             cache,
+            pager: None,
+            pager_policy: PagerPolicy::default(),
             max_ctx,
             prefill_width,
         })
@@ -101,11 +129,76 @@ impl Engine {
         }
     }
 
+    fn pager_workspace(width: usize) -> usize {
+        // One pack buffer and a bounded pair of host-spill device stages.
+        cache::pager::Pager::device_workspace_bytes(width)
+    }
+
     fn reserve(&mut self, n: usize) -> Result<()> {
         if n > self.max_ctx {
             return Err(format!("context full ({} tokens)", self.max_ctx).into());
         }
-        self.cache.reserve(n, self.max_ctx, &mut self.device)
+        if self.pager.is_none() {
+            let _ = self.cache.reserve_dense(
+                n,
+                self.max_ctx,
+                &mut self.device,
+                self.pager_policy.contiguous_cap,
+                Self::pager_workspace(self.prefill_width),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn dense_covers(&self, end: usize) -> bool {
+        let [swa, full] = self.cache.capacities_now();
+        self.pager.is_none() && end <= full && end.min(self::model::EXT) <= swa
+    }
+
+    fn prepare_range(&mut self, start: usize, end: usize) -> Result<()> {
+        if end > self.max_ctx {
+            return Err("FP16 cache step exceeds context".into());
+        }
+        if self.pager.is_some() {
+            return self.cache.reserve_swa(end, &mut self.device);
+        }
+        if self.cache.reserve_dense(
+            end,
+            self.max_ctx,
+            &mut self.device,
+            self.pager_policy.contiguous_cap,
+            Self::pager_workspace(self.prefill_width),
+        )? {
+            return Ok(());
+        }
+        if self.pager_policy.contiguous_only {
+            return Err("contiguous-only acceptance arm cannot grow".into());
+        }
+        assert!(start <= self.cache.capacities_now()[1]);
+        self.cache.reserve_swa(end, &mut self.device)?;
+        self.device.load_paged()?;
+        self.pager = Some(cache::pager::Pager::new(
+            &self.device,
+            start,
+            self.max_ctx,
+            self.prefill_width,
+            |slot| self.cache.is_full(slot),
+            self.pager_policy.page_device_cap,
+        )?);
+        eprintln!(
+            "[inkling] FP16 paging from logical row {start}, immutable dense stride {}",
+            self.cache.capacities_now()[1]
+        );
+        Ok(())
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        // Retire every asynchronous page reader before dropping its allocation owner.
+        if self.pager.is_some() {
+            self.device.stream.synchronize()?;
+            self.pager = None;
+        }
+        self.device.reset()
     }
 
     fn set_tokens(&mut self, pos: usize, tokens: &[u32]) -> Result<()> {
@@ -121,6 +214,7 @@ impl Engine {
         if end > self.max_ctx {
             return Err("tokens exceed context".into());
         }
+        self.device.reserve_tokens(end + 1, self.max_ctx + 1)?;
         let signed: Vec<_> = tokens.iter().map(|&token| token as i32).collect();
         self.device
             .stream
@@ -129,8 +223,22 @@ impl Engine {
     }
 
     fn step(&mut self, pos: usize, token: u32, logits: bool, argmax: bool) -> Result<()> {
-        Step::new(&self.model, &mut self.device, &self.cache, self.arena)
-            .decode(pos, token, logits, argmax)
+        self.step_inner(pos, token, logits, argmax, false)
+    }
+
+    fn step_inner(
+        &mut self,
+        pos: usize,
+        token: u32,
+        logits: bool,
+        argmax: bool,
+        generation: bool,
+    ) -> Result<()> {
+        self.device.reserve_tokens(pos + 2, self.max_ctx + 1)?;
+        self.prepare_range(pos, pos + 1)?;
+        let mut step = Step::new(&self.model, &mut self.device, &self.cache, self.arena);
+        step.use_pager(self.pager.as_mut(), generation);
+        step.decode(pos, token, logits, argmax)
     }
 
     fn next_token(&self, pos: usize) -> Result<u32> {
@@ -211,12 +319,14 @@ impl Session<'_> {
                 self.engine.step(start, *id, emit, emit)?;
             } else {
                 let engine = &mut self.engine;
+                engine.prepare_range(start, stop)?;
                 let mut step = Step::new(
                     &engine.model,
                     &mut engine.device,
                     &engine.cache,
                     engine.arena,
                 );
+                step.use_pager(engine.pager.as_mut(), false);
                 if width == WIDE_PREFILL_WIDTH {
                     step.prefill_chunk::<true>(start, ids, emit)?;
                 } else {
@@ -242,7 +352,7 @@ impl Session<'_> {
 
 impl InferenceSession for Session<'_> {
     fn reset(&mut self) -> Result<()> {
-        self.engine.device.reset()?;
+        self.engine.reset()?;
         self.stats = Stats::default();
         self.pos = 0;
         self.pending = None;
@@ -293,11 +403,11 @@ impl InferenceSession for Session<'_> {
                 self.pending = Some(token);
                 break;
             }
-            self.engine.reserve(self.pos + 1)?;
             if !greedy {
                 self.engine.set_tokens(self.pos, &[token])?;
             }
-            self.engine.step(self.pos, token, true, greedy)?;
+            self.engine
+                .step_inner(self.pos, token, true, greedy, true)?;
             self.pos += 1;
             token = if greedy {
                 self.engine.next_token(self.pos)?
@@ -316,7 +426,14 @@ impl InferenceSession for Session<'_> {
     fn memory_note(&self, bench: bool) -> String {
         let mib = |bytes| bytes as f64 / 1048576.0;
         let bytes = self.engine.cache.allocation().iter().sum::<usize>() * 2;
-        let mut note = format!("K/V cache {:.1} MiB", mib(bytes));
+        let mut note = format!("K/V cache {:.1} MiB dense", mib(bytes));
+        if let Some(pager) = &self.engine.pager {
+            let t = &pager.traffic;
+            note.push_str(&format!(
+                " | paged origin {}: {} GPU, {} RAM, {} disk tiles",
+                pager.resident_rows, t.gpu_pages, t.ram_pages, t.disk_pages
+            ));
+        }
         if bench {
             note.push_str(&format!(
                 " | activation scratch {:.1} MiB; {}-token prefill chunks",

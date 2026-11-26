@@ -9,6 +9,7 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=src/rocm/decode_common.h");
+    println!("cargo:rerun-if-changed=src/rocm/paged_attention.h");
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     let compiler = env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into());
@@ -40,7 +41,14 @@ fn main() {
         source
     });
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    for module in ["state", "matvec", "attention", "loopcd"] {
+    for module in [
+        "state",
+        "matvec",
+        "attention",
+        "loopcd",
+        "paged_attention",
+        "paged_tensor",
+    ] {
         let source = format!("src/rocm/{module}.hip");
         println!("cargo:rerun-if-changed={source}");
         let mut command = Command::new(&compiler);

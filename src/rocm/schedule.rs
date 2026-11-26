@@ -19,12 +19,14 @@ pub(super) struct Step<'a> {
     model: &'a RuntimeModel,
     device: &'a mut Device,
     cache: &'a Geometry,
+    pager: Option<&'a mut super::cache::pager::Pager>,
     ar: Arena,
     weight: usize,
     sliding: bool,
     visit: usize,
     arena_index: usize,
     reuse_experts: bool,
+    generation: bool,
 }
 
 impl<'a> Step<'a> {
@@ -38,13 +40,148 @@ impl<'a> Step<'a> {
             model,
             device,
             cache,
+            pager: None,
             ar,
             weight: EMBED_SET,
             sliding: true,
             visit: 0,
             arena_index: 0,
             reuse_experts: false,
+            generation: false,
         }
+    }
+
+    pub(super) fn use_pager(
+        &mut self,
+        pager: Option<&'a mut super::cache::pager::Pager>,
+        generation: bool,
+    ) {
+        self.pager = pager;
+        self.generation = generation;
+    }
+
+    fn paged_attention(&mut self, slot: usize, base: AttnArgs, rows: usize) -> Result<()> {
+        use super::cache::pager::TILE_ROWS;
+        use super::paged_attention::{windows, HistoryTile, MultiArgs, PagedArgs, SPLITS};
+        let stride = self.ar.total as usize;
+        let act = if rows == 1 {
+            self.act_range()
+        } else {
+            0..rows * stride
+        };
+        let arena_base = u32::try_from((rows - 1) * stride)?;
+        let weight = self.weight;
+        let tau = |pos| full_tau(self.model, pos);
+        let pos = base.pos as usize;
+        let tau: Vec<_> = (pos..pos + rows).map(tau).collect();
+        let args = PagedArgs::new(base, arena_base, u32::try_from(stride)?, &tau);
+        let pager = self.pager.as_deref_mut().expect("paged full attention");
+        let issue = |device: &mut Device,
+                     name: &str,
+                     args: &PagedArgs,
+                     (x, y, z): (usize, usize, usize),
+                     kv: Option<&mut rocmrc::HipSlice<u16>>| {
+            let config = LaunchConfig {
+                grid_dim: (x as u32, y as u32, z as u32),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            device.dispatch_kv(
+                name,
+                &ArgPack::new(std::slice::from_ref(args)),
+                config,
+                weight,
+                false,
+                act.clone(),
+                kv,
+            )
+        };
+        let tensor = rows >= 16;
+        let (history, current, grid) = if tensor {
+            (
+                "k_paged_tensor_history",
+                "k_paged_tensor_current",
+                (rows.div_ceil(16), NH, 1),
+            )
+        } else {
+            (
+                "k_paged_attn_history",
+                "k_paged_attn_current",
+                (rows, SPLITS, NKV),
+            )
+        };
+        pager.check_start(slot, pos)?;
+        issue(self.device, "k_paged_kv_prepare", &args, (NKV, 1, 1), None)?;
+        let origin = pager.resident_rows;
+        let head_stride = base.cap as usize * HD;
+        let mut start = 0;
+        let mut page_index = 0;
+        if self.generation && rows == 1 {
+            page_index = pager.device_pages(slot);
+            let prefix = HistoryTile::prefix(
+                0,
+                origin,
+                base.k_base as usize,
+                base.v_base as usize,
+                head_stride,
+            );
+            for (first, count) in windows(origin.div_ceil(TILE_ROWS) + page_index) {
+                let multi = MultiArgs::new(args, origin, prefix, first, count, 0);
+                let (table, scratch) = pager.window(slot);
+                self.device
+                    .paged_window(&multi, count, act.clone(), table, scratch)?;
+            }
+            start = (origin + page_index * TILE_ROWS).min(pos);
+        } else {
+            while start < origin {
+                let n = (origin - start).min(TILE_ROWS);
+                let tile = HistoryTile::prefix(
+                    start,
+                    n,
+                    base.k_base as usize + start * HD,
+                    base.v_base as usize + start * HD,
+                    head_stride,
+                );
+                issue(
+                    self.device,
+                    history,
+                    &args.history(tile, start == 0),
+                    grid,
+                    None,
+                )?;
+                start += n;
+            }
+        }
+        for i in page_index..pager.page_count(slot) {
+            let (page, n) = pager.page(self.device, slot, i, i % 2)?;
+            issue(
+                self.device,
+                history,
+                &args.history(HistoryTile::packed(start, n), start == 0),
+                grid,
+                Some(page),
+            )?;
+            start += n;
+        }
+        assert_eq!(start, pos);
+        issue(self.device, current, &args.current(start == 0), grid, None)?;
+        if !tensor {
+            issue(
+                self.device,
+                "k_paged_attn_finish",
+                &args,
+                (NH, rows, 1),
+                None,
+            )?;
+        }
+        issue(
+            self.device,
+            "k_paged_kv_pack",
+            &args.pack(0),
+            (rows, NKV, 1),
+            Some(&mut pager.current),
+        )?;
+        pager.commit(self.device, slot, pos..pos + rows)
     }
 
     fn embed(&mut self, pos: usize, tile_row: usize) -> Result<()> {
@@ -112,14 +249,29 @@ impl<'a> Step<'a> {
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 self.loopcd_before(visit, positions.len(), blocks, cur)?;
                 let old_visit = self.visit;
+                let batched = self.pager.is_some() && !self.model.layers[visit.layer].swa;
+                if batched {
+                    let mut first = None;
+                    for pos in positions.clone() {
+                        self.arena_index = last - pos;
+                        self.visit = old_visit;
+                        let args = self.project_attention(pos, visit, cur, blocks, msg)?;
+                        first.get_or_insert(args);
+                    }
+                    self.paged_attention(visit.slot, first.unwrap(), positions.len())?;
+                }
                 let mut issue = |step: &mut Self,
                                  pos,
                                  blocks: &mut Vec<_>,
                                  va: &mut VecAlloc|
                  -> Result<usize> {
                     step.arena_index = last - pos;
-                    step.visit = old_visit;
-                    let (out, moe) = step.layer_inputs(pos, visit, cur, blocks, msg, va, pinned)?;
+                    let (out, moe) = if batched {
+                        step.layer_after_attention(visit, cur, blocks, msg, va, pinned)?
+                    } else {
+                        step.visit = old_visit;
+                        step.layer_inputs(pos, visit, cur, blocks, msg, va, pinned)?
+                    };
                     if grouped {
                         routed.push(moe);
                     } else {
@@ -373,6 +525,23 @@ impl<'a> Step<'a> {
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> Result<(usize, MoeArgs)> {
+        let attention = self.project_attention(pos, Visit { layer: ip, slot }, cur, blocks, msg)?;
+        if !self.sliding && self.pager.is_some() {
+            self.paged_attention(slot, attention, 1)?;
+        } else {
+            self.contiguous_attention(attention)?;
+        }
+        self.layer_after_attention(Visit { layer: ip, slot }, cur, blocks, msg, va, pinned)
+    }
+
+    fn project_attention(
+        &mut self,
+        pos: usize,
+        Visit { layer: ip, slot }: Visit,
+        cur: usize,
+        blocks: &[usize],
+        msg: Option<(usize, usize)>,
+    ) -> Result<AttnArgs> {
         self.visit += 1;
         self.weight = ip;
         let model = self.model;
@@ -389,7 +558,7 @@ impl<'a> Step<'a> {
         } else {
             [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm]
         };
-        let mut st = blocks.clone();
+        let mut st = blocks.to_vec();
         st.push(cur);
         let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
         let xin: [u32; 3];
@@ -456,12 +625,8 @@ impl<'a> Step<'a> {
         self.mv(&segs)?;
         // ---- attention (split-K) with the split combine + output gate fused into the last split per kv group
         let (kb, vb, kcap) = self.cache.slot(slot);
-        let tau = if l.swa {
-            1.0
-        } else {
-            1.0 + model.log_alpha * (((pos + 1) as f32 / model.log_floor).max(1.0)).ln()
-        };
-        let base = AttnArgs {
+        let tau = if l.swa { 1.0 } else { full_tau(model, pos) };
+        Ok(AttnArgs {
             pos: pos as u32,
             cap: kcap,
             k_base: kb,
@@ -487,14 +652,23 @@ impl<'a> Step<'a> {
             gstr: kcap * HD as u32,
             istr: HD as u32,
             ..Default::default()
+        })
+    }
+
+    fn contiguous_attention(&mut self, base: AttnArgs) -> Result<()> {
+        let pos = base.pos as usize;
+        let ar = self.ar;
+        let nkeys = if self.sliding {
+            (pos + 1).min(EXT)
+        } else {
+            pos + 1
         };
-        let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
         let kps = 32 * nkeys.div_ceil(32 * 8).max(nkeys.div_ceil(32 * MAX_SPLIT));
         let nsplit = nkeys.div_ceil(kps);
         let aa = AttnArgs {
             nkeys: nkeys as u32,
             first_pos: (pos + 1 - nkeys) as u32,
-            ring: l.swa as u32,
+            ring: self.sliding as u32,
             kps: kps as u32,
             nsplit: nsplit as u32,
             pad: 1,
@@ -508,6 +682,24 @@ impl<'a> Step<'a> {
             out_off: ar.attn_g,
         };
         self.go("k_attn_combine", &ca, (NH, 1, 1), 128)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_after_attention(
+        &mut self,
+        Visit { layer: ip, slot }: Visit,
+        cur: usize,
+        blocks: &mut Vec<usize>,
+        msg: Option<(usize, usize)>,
+        va: &mut VecAlloc,
+        pinned: &[usize],
+    ) -> Result<(usize, MoeArgs)> {
+        let model = self.model;
+        let l = &model.layers[ip];
+        let ar = self.ar;
+        let cs_slot = (slot * NCH * 3) as u32;
+        let ctl = msg.map(|_| &model.loops[ip - LOOP_START]);
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone();
@@ -698,4 +890,8 @@ impl<'a> Step<'a> {
         }
         Ok(())
     }
+}
+
+fn full_tau(model: &RuntimeModel, pos: usize) -> f32 {
+    1.0 + model.log_alpha * (((pos + 1) as f32 / model.log_floor).max(1.0)).ln()
 }
