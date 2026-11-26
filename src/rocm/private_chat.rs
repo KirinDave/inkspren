@@ -1,11 +1,12 @@
 use super::device::PrefixState;
 use super::{InferenceSession, Result, Sampler, Session, Stats, BASE_PREFILL_WIDTH, N_SLOT};
+use crate::guidance::Guidance;
 use std::time::Instant;
 
 const BUDGET: usize = 512 * 1024 * 1024;
 
-// A slot belongs to the same borrowed Engine for its entire life. The model,
-// backend, and cache policy cannot change; the per-slot offsets and row strides can.
+// The private slot is local to this model and backend; its checkpoint also
+// carries the guidance mode that produced its KV and convolution state.
 type Layout = [(u32, u32, u32); N_SLOT];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -15,6 +16,7 @@ pub(super) enum PrefixOutcome {
     Empty,
     TokenMismatch,
     ShapeMismatch,
+    ModeMismatch,
     TooShort,
     OverBudget,
 }
@@ -22,6 +24,7 @@ pub(super) enum PrefixOutcome {
 struct Checkpoint<S> {
     tokens: Box<[u32]>,
     layout: Layout,
+    mode: Guidance,
     state: S,
 }
 
@@ -44,6 +47,14 @@ impl<S> Slot<S> {
         }
     }
 
+    fn evict_other_mode(&mut self, mode: Guidance) -> bool {
+        if self.0.as_ref().is_some_and(|entry| entry.mode != mode) {
+            self.clear();
+            return true;
+        }
+        false
+    }
+
     fn clear(&mut self) {
         self.0 = None;
     }
@@ -52,6 +63,7 @@ impl<S> Slot<S> {
         &mut self,
         prefix: &[u32],
         layout: Layout,
+        mode: Guidance,
         build: impl FnOnce() -> Result<(T, S)>,
     ) -> Result<T> {
         self.clear();
@@ -59,6 +71,7 @@ impl<S> Slot<S> {
         self.0 = Some(Checkpoint {
             tokens: prefix.into(),
             layout,
+            mode,
             state,
         });
         Ok(result)
@@ -112,6 +125,11 @@ impl<'a> PrivateChat<'a> {
     }
 
     fn prefill_first(&mut self, tokens: &[u32]) -> Result<u32> {
+        if self.slot.evict_other_mode(self.session.engine.guidance()) {
+            self.outcome = PrefixOutcome::ModeMismatch;
+            self.session.reset()?;
+            return self.session.prefill(tokens);
+        }
         let started = Instant::now();
         let Some((prefix, suffix)) = split_prompt(tokens, self.prefix_tokens) else {
             self.outcome = PrefixOutcome::TooShort;
@@ -134,14 +152,15 @@ impl<'a> PrivateChat<'a> {
             self.slot.clear();
             Self::prefill_and_read(session, 0, tokens)?
         } else {
-            self.slot.replace(prefix, layout, || {
-                session.prefill_range(0, prefix, false, None::<&fn() -> bool>)?;
-                let state = session.engine.device.capture_prefix_state()?;
-                let first = Self::prefill_and_read(session, prefix.len(), suffix)?;
-                // A failed suffix or final readback drops the staged state.
-                // Ctrl-C terminates the owner; there is no in-process CLI cancellation.
-                Ok((first, state))
-            })?
+            self.slot
+                .replace(prefix, layout, session.engine.guidance(), || {
+                    session.prefill_range(0, prefix, false, None::<&fn() -> bool>)?;
+                    let state = session.engine.device.capture_prefix_state()?;
+                    let first = Self::prefill_and_read(session, prefix.len(), suffix)?;
+                    // A failed suffix or final readback drops the staged state.
+                    // Ctrl-C terminates the owner; there is no in-process CLI cancellation.
+                    Ok((first, state))
+                })?
         };
         session.commit_prefill(tokens.len(), tokens.len(), started);
         Ok(first)
@@ -242,7 +261,7 @@ mod tests {
         assert_eq!(split_prompt(&[1, 2], 3), None);
         assert_eq!(split_prompt(&[1, 2, 3], 3), None);
         let (prefix, _) = split_prompt(&[1, 2, 3, 4], 3).unwrap();
-        slot.replace(prefix, LAYOUT, || Ok(((), 64)))?;
+        slot.replace(prefix, LAYOUT, Guidance::Off, || Ok(((), 64)))?;
         let (prefix, suffix) = split_prompt(&[1, 2, 3, 5, 6], 3).unwrap();
         assert_eq!(suffix, &[5, 6]);
         assert_eq!(
@@ -267,6 +286,31 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_mode_match_preserves_state_and_mismatch_evicts_it() -> Result<()> {
+        for (saved, target) in [
+            (Guidance::Off, Guidance::Hidden),
+            (Guidance::Hidden, Guidance::Off),
+        ] {
+            let mut slot = Slot(None);
+            slot.replace(&[1, 2], LAYOUT, saved, || Ok(((), 64)))?;
+            assert!(!slot.evict_other_mode(saved));
+            assert_eq!(
+                slot.lookup(&[1, 2], &LAYOUT, |state| *state == 64),
+                PrefixOutcome::Hit
+            );
+            assert!(slot.evict_other_mode(target));
+            assert_eq!(
+                slot.lookup(&[1, 2], &LAYOUT, |_| panic!(
+                    "evicted state must not be inspected"
+                )),
+                PrefixOutcome::Empty
+            );
+            assert!(!slot.evict_other_mode(target));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn checkpoint_is_evicted_before_replacing_and_not_published_on_error() -> Result<()> {
         struct State<'a>(&'a Cell<usize>);
         impl Drop for State<'_> {
@@ -282,22 +326,25 @@ mod tests {
         };
         let mut slot = Slot(None);
         let other = Slot::<State<'_>>(None);
-        slot.replace(&[1], LAYOUT, || Ok(((), allocate())))?;
+        slot.replace(&[1], LAYOUT, Guidance::Off, || Ok(((), allocate())))?;
         assert_eq!(other.lookup(&[1], &LAYOUT, |_| true), PrefixOutcome::Empty);
-        let failed: Result<()> = slot.replace(&[2], LAYOUT, || {
+        let failed: Result<()> = slot.replace(&[2], LAYOUT, Guidance::Off, || {
             let _pending = allocate();
             Err("interrupted before suffix completion".into())
         });
         assert!(failed.is_err());
         assert_eq!(slot.lookup(&[2], &LAYOUT, |_| true), PrefixOutcome::Empty);
         assert_eq!(live.get(), 0);
-        slot.replace(&[2], LAYOUT, || Ok(((), allocate())))?;
+        slot.replace(&[2], LAYOUT, Guidance::Off, || Ok(((), allocate())))?;
         slot.clear();
         assert_eq!(slot.lookup(&[2], &LAYOUT, |_| true), PrefixOutcome::Empty);
         assert_eq!(live.get(), 0);
-        slot.replace(&[2], LAYOUT, || Ok(((), allocate())))?;
+        slot.replace(&[2], LAYOUT, Guidance::Off, || Ok(((), allocate())))?;
         drop(slot);
         assert_eq!(live.get(), 0);
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod mode_tests;

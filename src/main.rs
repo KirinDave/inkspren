@@ -73,7 +73,7 @@ fn supports_chat_prefix(command: &str) -> bool {
 fn print_usage(command: &str) {
     println!("{USAGE}");
     if cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")) {
-        println!("  --loopcd hidden|off  ROCm 16384-context run/chat guidance (default: hidden, alpha=0.30)");
+        println!("  --loopcd hidden|off  ROCm run/chat/serve guidance (default: hidden, alpha=0.30)");
     }
     if supports_chat_prefix(command) {
         println!("  --reuse-prefix-tokens N  keep N tokens' state across /reuse (positive multiple of 16, less than context length)");
@@ -84,7 +84,6 @@ fn parse() -> (String, Opts) {
     let mut args = std::env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "help".into());
     let home = std::env::var("HOME").unwrap_or_default();
-    let mut requested_ctx = guidance::CONTEXT;
     let mut guidance = None;
     let mut o = Opts {
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
@@ -92,7 +91,7 @@ fn parse() -> (String, Opts) {
         reuse_prefix_tokens: None,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         guidance: guidance::Guidance::Off,
-        kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: requested_ctx,
+        kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
     while let Some(a) = args.next() {
@@ -107,8 +106,7 @@ fn parse() -> (String, Opts) {
             "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => {
-                requested_ctx = v().parse::<usize>().unwrap();
-                o.ctx = requested_ctx.div_ceil(64) * 64;
+                o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64;
             }
             "--loopcd" => {
                 if guidance.is_some() {
@@ -165,8 +163,6 @@ fn parse() -> (String, Opts) {
         guidance,
         cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")),
         &cmd,
-        requested_ctx,
-        o.reuse_prefix_tokens.is_some(),
     ).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(2);

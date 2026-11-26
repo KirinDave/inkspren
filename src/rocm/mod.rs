@@ -91,6 +91,14 @@ impl Engine {
         })
     }
 
+    fn guidance(&self) -> Guidance {
+        if self.arena.loopcd_reference.is_some() {
+            Guidance::Hidden
+        } else {
+            Guidance::Off
+        }
+    }
+
     fn reserve(&mut self, n: usize) -> Result<()> {
         if n > self.max_ctx {
             return Err(format!("context full ({} tokens)", self.max_ctx).into());
