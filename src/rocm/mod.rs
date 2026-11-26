@@ -237,6 +237,26 @@ impl Engine {
         self.device.reset()
     }
 
+    #[cfg(feature = "serve")]
+    fn release_idle_kv(&mut self) -> Result<()> {
+        let started = Instant::now();
+        self.device.stream.synchronize()?;
+        let before = self.device.cache_headroom(0)?;
+        let pager_bytes = self
+            .pager
+            .take()
+            .map_or(0, |pager| pager.allocated_device_bytes());
+        let dense_bytes = self.cache.release_dense(&mut self.device)?;
+        // Dense resize can retire asynchronous allocations; measure only after
+        // the stream has processed the frees. A pool may still reserve memory.
+        self.device.stream.synchronize()?;
+        let after = self.device.cache_headroom(0)?;
+        eprintln!("[inkling] Messages idle KV: retired_dense_bytes={dense_bytes} retired_pager_bytes={pager_bytes} hip_free_before={} hip_free_after={} pci_free_before={} pci_free_after={} elapsed_ms={:.3}",
+            before.hip_free, after.hip_free, before.pci_free, after.pci_free,
+            started.elapsed().as_secs_f64() * 1000.);
+        Ok(())
+    }
+
     fn set_tokens(&mut self, pos: usize, tokens: &[u32]) -> Result<()> {
         if tokens
             .iter()

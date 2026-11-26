@@ -86,6 +86,7 @@ fn print_usage(command: &str) {
     if command == "serve" {
         println!("  --parking-ram-mib N    total host checkpoint budget (default 512; 0 disables)
   --parking-sessions N   retained checkpoint count (default 8, max 64)
+  --parking-device-after S release idle device KV after S seconds (default 60; 0 disables)
   --parking-disk DIR     opt in to anonymous temporary checkpoints in DIR
   --parking-disk-mib N   total temporary checkpoint budget (default 2048)
   --parking-disk-after S demote after S seconds idle, or under RAM pressure (default 900)");
@@ -152,7 +153,7 @@ fn parse() -> (String, Opts) {
             #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
             "--port" if cmd == "serve" => o.port = v().parse().unwrap_or_else(|_| { eprintln!("--port expects an integer from 0 to 65535"); std::process::exit(2) }),
             #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-            "--parking-ram-mib" | "--parking-sessions" | "--parking-disk" | "--parking-disk-mib" | "--parking-disk-after" if cmd == "serve" => {
+            "--parking-ram-mib" | "--parking-sessions" | "--parking-device-after" | "--parking-disk" | "--parking-disk-mib" | "--parking-disk-after" if cmd == "serve" => {
                 let value = v();
                 let number = || value.parse::<u64>().unwrap_or_else(|_| {
                     eprintln!("{a} expects a nonnegative integer");
@@ -161,6 +162,7 @@ fn parse() -> (String, Opts) {
                 match a.as_str() {
                     "--parking-ram-mib" => o.parking.ram_mib = number(),
                     "--parking-sessions" => o.parking.sessions = number().try_into().unwrap(),
+                    "--parking-device-after" => o.parking.device_after_s = number(),
                     "--parking-disk" => o.parking.disk_dir = Some(value.into()),
                     "--parking-disk-mib" => o.parking.disk_mib = number(),
                     "--parking-disk-after" => o.parking.disk_after_s = number(),

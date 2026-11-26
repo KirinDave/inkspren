@@ -63,7 +63,9 @@ turns reuse off). `--parking-disk DIR` allows anonymous temporary checkpoints
 on a filesystem that supports `O_TMPFILE`, under RAM pressure or after
 `--parking-disk-after` seconds without a completed turn (default 900).
 `--parking-disk-mib` caps that tier (default 2048 MiB). Closing the server
-loses all checkpoints. Disk parking does not free the shared GPU workspace.
+loses all checkpoints. `--parking-device-after` sets the separate shared GPU
+KV idle timeout (default 60 seconds; zero keeps the allocations). Model
+weights stay loaded.
 
 ## Metal
 

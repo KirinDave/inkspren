@@ -17,6 +17,7 @@ pub(crate) struct Disk {
 pub(crate) struct Options {
     pub(crate) ram_mib: u64,
     pub(crate) sessions: usize,
+    pub(crate) device_after_s: u64,
     pub(crate) disk_dir: Option<PathBuf>,
     pub(crate) disk_mib: u64,
     pub(crate) disk_after_s: u64,
@@ -27,6 +28,7 @@ impl Default for Options {
         Self {
             ram_mib: 512,
             sessions: 8,
+            device_after_s: 60,
             disk_dir: None,
             disk_mib: 2048,
             disk_after_s: 900,
@@ -35,6 +37,13 @@ impl Default for Options {
 }
 
 impl Options {
+    pub(crate) fn device_idle_after(&self) -> crate::Result<Option<Duration>> {
+        if self.device_after_s > 365 * 24 * 60 * 60 {
+            return Err("--parking-device-after must be no more than one year in seconds".into());
+        }
+        Ok((self.device_after_s != 0).then(|| Duration::from_secs(self.device_after_s)))
+    }
+
     pub(crate) fn limits(&self) -> crate::Result<Limits> {
         let ram_bytes = self
             .ram_mib

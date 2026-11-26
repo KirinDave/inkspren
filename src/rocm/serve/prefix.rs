@@ -98,11 +98,13 @@ pub(super) fn prefill(
         return Ok(None);
     }
     let before = session.engine.cache.full_cap();
+    let reserve_started = Instant::now();
     session.engine.reserve(tokens.len())?;
+    let reserve_ms = reserve_started.elapsed().as_secs_f64() * 1000.;
     if !session.engine.dense_covers(tokens.len()) {
         let first = session.prefill_inner(tokens, Some(cancelled))?;
         if first.is_some() {
-            eprintln!("[inkling] Messages prefix: outcome=paged_cold logical={} processed={} prefill_ms={:.3}",
+            eprintln!("[inkling] Messages prefix: outcome=paged_cold logical={} processed={} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
                 tokens.len(), tokens.len(), started.elapsed().as_secs_f64() * 1000.0);
         }
         return Ok(first);
@@ -174,7 +176,7 @@ pub(super) fn prefill(
         return Ok(None);
     }
     session.commit_prefill(tokens.len(), tokens.len(), started);
-    eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} full_cap_before={before} full_cap_after={after} prefill_ms={:.3}",
+    eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
         outcome.label(), tokens.len(), tokens.len() - reused,
         capture.as_secs_f64() * 1000., restore.as_secs_f64() * 1000., started.elapsed().as_secs_f64() * 1000.);
     Ok(Some(first))

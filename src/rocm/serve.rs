@@ -201,11 +201,13 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     let internal = |err: Box<dyn std::error::Error>| Failure::Internal(err.to_string());
     let origin = std::time::Instant::now();
     let cache = prefix::cache(options.parking.limits()?);
+    let device_after = options.parking.device_idle_after()?;
+    let device_idle = DeviceIdle::new(device_after);
     crate::serve::run(
         options.port,
-        (&mut *session, cache),
+        (&mut *session, cache, device_idle),
         |state, mut request, output| {
-            let (session, cache) = state;
+            let (session, cache, device_idle) = state;
             let tokens = protocol.prompt(&request, &effort, |text| {
                 // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
                 let tokens = tk.encode(text, true);
@@ -225,71 +227,125 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
             if !output.start(tokens.len()) {
                 return Err(Failure::Cancelled);
             }
-            // Always reset before reuse, including after an interrupted prefill or decode.
-            session.reset().map_err(internal)?;
-            let mut parked = request.prefix_scope.take().map(|scope| {
-                let bytes = scope.bytes();
-                cache.turn(scope, bytes)
-            });
-            let first = prefix::prefill(session, parked.as_mut(), &tokens, || output.cancelled())
-                .map_err(internal)?
-                .ok_or(Failure::Cancelled)?;
-            let mut sampler = Sampler::new(
-                options.temp,
-                options.top_k,
-                options.top_p,
-                session.softcap(),
-                options.seed,
-            );
-            let mut decoder = tool_codec::Decoder::new(&request.tools);
-            let mut status = Ok(());
-            session
-                .generate(first, request.max_tokens, &mut sampler, |token| {
-                    status = if output.cancelled() {
-                        Err(Failure::Cancelled)
-                    } else {
-                        decoder
-                            .push(
-                                &protocol,
-                                token,
-                                tk.is_special(token),
-                                || tk.decode_bytes(token),
-                                |delta| output.delta(delta),
-                            )
-                            .and_then(|keep_going| {
-                                keep_going.then_some(()).ok_or(Failure::Cancelled)
-                            })
-                    };
-                    status.is_ok()
-                })
-                .map_err(internal)?;
-            status?;
-            if output.cancelled() {
-                return Err(Failure::Cancelled);
-            }
-            let reply = protocol.reply(decoder, session.stats(), session.pending, |delta| {
-                output.delta(delta)
-            })?;
-            if output.cancelled() {
-                return Err(Failure::Cancelled);
-            }
-            if let Some(parked) = parked {
-                parked.complete(origin.elapsed());
-            }
-            Ok(reply)
+            let result = (|| {
+                // Always reset before reuse, including after an interrupted prefill or decode.
+                session.reset().map_err(internal)?;
+                let mut parked = request.prefix_scope.take().map(|scope| {
+                    let bytes = scope.bytes();
+                    cache.turn(scope, bytes)
+                });
+                let first =
+                    prefix::prefill(session, parked.as_mut(), &tokens, || output.cancelled())
+                        .map_err(internal)?
+                        .ok_or(Failure::Cancelled)?;
+                let mut sampler = Sampler::new(
+                    options.temp,
+                    options.top_k,
+                    options.top_p,
+                    session.softcap(),
+                    options.seed,
+                );
+                let mut decoder = tool_codec::Decoder::new(&request.tools);
+                let mut status = Ok(());
+                session
+                    .generate(first, request.max_tokens, &mut sampler, |token| {
+                        status = if output.cancelled() {
+                            Err(Failure::Cancelled)
+                        } else {
+                            decoder
+                                .push(
+                                    &protocol,
+                                    token,
+                                    tk.is_special(token),
+                                    || tk.decode_bytes(token),
+                                    |delta| output.delta(delta),
+                                )
+                                .and_then(|keep_going| {
+                                    keep_going.then_some(()).ok_or(Failure::Cancelled)
+                                })
+                        };
+                        status.is_ok()
+                    })
+                    .map_err(internal)?;
+                status?;
+                if output.cancelled() {
+                    return Err(Failure::Cancelled);
+                }
+                let reply = protocol.reply(decoder, session.stats(), session.pending, |delta| {
+                    output.delta(delta)
+                })?;
+                if output.cancelled() {
+                    return Err(Failure::Cancelled);
+                }
+                if let Some(parked) = parked {
+                    parked.complete(origin.elapsed());
+                }
+                Ok(reply)
+            })();
+            // Even an interrupted engine request held the workspace until this point.
+            device_idle.finish(origin.elapsed());
+            result
         },
-        |(_, cache)| {
-            cache.maintain(origin.elapsed());
-            cache
+        |(session, cache, device_idle)| {
+            let now = origin.elapsed();
+            if device_idle.take_due(now) {
+                session.engine.release_idle_kv()?;
+            }
+            cache.maintain(now);
+            Ok(cache
                 .next_deadline()
-                .and_then(|deadline| origin.checked_add(deadline))
+                .into_iter()
+                .chain(device_idle.deadline)
+                .min()
+                .and_then(|deadline| origin.checked_add(deadline)))
         },
     )
+}
+
+struct DeviceIdle {
+    after: Option<std::time::Duration>,
+    deadline: Option<std::time::Duration>,
+}
+
+impl DeviceIdle {
+    fn new(after: Option<std::time::Duration>) -> Self {
+        Self {
+            after,
+            deadline: after,
+        }
+    }
+
+    fn finish(&mut self, now: std::time::Duration) {
+        self.deadline = self.after.map(|after| now.saturating_add(after));
+    }
+
+    fn take_due(&mut self, now: std::time::Duration) -> bool {
+        if self.deadline.is_some_and(|at| now >= at) {
+            self.deadline = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_idle_release_is_once_until_the_next_request_finishes() {
+        let sec = std::time::Duration::from_secs;
+        let mut idle = DeviceIdle::new(Some(sec(5)));
+        assert!(!idle.take_due(sec(4)));
+        idle.finish(sec(4));
+        assert!(!idle.take_due(sec(5)));
+        assert!(idle.take_due(sec(9)));
+        assert!(!idle.take_due(sec(10)));
+        idle.finish(sec(31));
+        assert_eq!(idle.deadline, Some(sec(36)));
+        assert!(!DeviceIdle::new(None).take_due(sec(100)));
+    }
 
     const SYSTEM: u32 = 1;
     const USER: u32 = 2;

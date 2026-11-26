@@ -224,19 +224,34 @@ impl Geometry {
         Ok(())
     }
 
+    #[cfg(feature = "serve")]
+    pub(super) fn release_dense(&mut self, device: &mut Device) -> Result<usize> {
+        if self.cap == [0, 0] {
+            return Ok(0);
+        }
+        let before = device.swa.num_bytes() + device.full.num_bytes();
+        if !self.resize(device, [0, 0])? {
+            return Err("could not allocate idle KV ABI sentinels".into());
+        }
+        Ok(before - device.swa.num_bytes() - device.full.num_bytes())
+    }
+
     fn resize(&mut self, device: &mut Device, new: [usize; 2]) -> Result<bool> {
         let stream = &device.stream;
-        let (true, swa) = grow(stream, &device.swa, self.cap[0], new[0], self.count[0])? else {
+        let (true, swa) = resize_plane(stream, &device.swa, self.cap[0], new[0], self.count[0])?
+        else {
             return Ok(false);
         };
-        let (true, full) = grow(stream, &device.full, self.cap[1], new[1], self.count[1])? else {
+        let (true, full) = resize_plane(stream, &device.full, self.cap[1], new[1], self.count[1])?
+        else {
             return Ok(false);
         };
         #[cfg(all(test, feature = "serve"))]
         {
             let old = self.allocation();
-            self.growth_d2d += (usize::from(swa.is_some()) * old[0]
-                + usize::from(full.is_some()) * old[1]) as u64
+            self.growth_d2d += (usize::from(swa.is_some() && new[0] > 0) * old[0]
+                + usize::from(full.is_some() && new[1] > 0) * old[1])
+                as u64
                 * 2;
         }
         stream.synchronize()?;
@@ -252,7 +267,7 @@ impl Geometry {
     }
 }
 
-fn grow(
+fn resize_plane(
     stream: &Arc<HipStream>,
     old: &HipSlice<u16>,
     from: usize,
@@ -263,10 +278,14 @@ fn grow(
         return Ok((true, None));
     }
     let heads = slots * HEAD_ROWS;
-    let words = heads * to * HD;
+    // Keep a non-null kernel operand even when no dense rows are addressable.
+    let words = (heads * to * HD).max(1);
     let Some(mut new) = device_page::optional_dense(stream, words)? else {
         return Ok((false, None));
     };
+    if from == 0 || to == 0 {
+        return Ok((true, Some(new)));
+    }
     for row in 0..heads {
         let begin = row * to * HD;
         let slice = old.slice(row * from * HD..(row + 1) * from * HD);

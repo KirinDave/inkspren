@@ -154,7 +154,7 @@ pub(crate) fn run<T>(
     port: u16,
     mut state: T,
     mut infer: impl FnMut(&mut T, Request, &mut Output) -> Outcome,
-    mut idle: impl FnMut(&mut T) -> Option<Instant>,
+    mut idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
 ) -> crate::Result<()> {
     let (sender, mut receiver) = mpsc::channel(1);
     let wait = tokio::runtime::Builder::new_current_thread()
@@ -182,7 +182,7 @@ pub(crate) fn run<T>(
         let job = match receiver.try_recv() {
             Ok(job) => Some(job),
             Err(TryRecvError::Disconnected) => break,
-            Err(TryRecvError::Empty) => match idle(&mut state) {
+            Err(TryRecvError::Empty) => match idle(&mut state)? {
                 Some(deadline) => {
                     let result = wait.block_on(async {
                         tokio::time::timeout_at(deadline.into(), receiver.recv()).await

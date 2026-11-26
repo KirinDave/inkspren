@@ -1,8 +1,8 @@
 use super::backing::PageBacking;
-use super::device_page::{DevicePage, fence_for_drop};
-use crate::rocm::Result;
+use super::device_page::{fence_for_drop, DevicePage};
 use crate::rocm::device::Device;
-use crate::rocm::model::{HD, N_SLOT, NKV};
+use crate::rocm::model::{HD, NKV, N_SLOT};
+use crate::rocm::Result;
 use rocmrc::{HipSlice, PinnedHostSlice};
 use std::{io, num::NonZeroUsize, ops::Range, path::PathBuf};
 
@@ -158,7 +158,7 @@ impl Pager {
         rows
     }
 
-    #[cfg(all(test, feature = "serve"))]
+    #[cfg(feature = "serve")]
     pub fn allocated_workspace(&self) -> (usize, usize) {
         let tables = self
             .visits
@@ -175,6 +175,17 @@ impl Pager {
             Some(_) => (device + 2 * TILE_BYTES, 3 * TILE_BYTES),
             None => (device, 0),
         }
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::rocm) fn allocated_device_bytes(&self) -> usize {
+        self.allocated_workspace().0
+            + self
+                .visits
+                .iter()
+                .flatten()
+                .map(|visit| visit.device_pages * TILE_BYTES)
+                .sum::<usize>()
     }
 
     fn visit(&self, slot: usize) -> &Visit {
