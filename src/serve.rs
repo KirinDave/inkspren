@@ -2,6 +2,7 @@
 //! Supports text and automatic client tools. No tool execution, images, or beta options.
 //! Limits: 256 KiB JSON body, 1–4096 requested tokens, one request in flight, no queue.
 //! Native clients on this machine are trusted; browser requests are not supported.
+//! The provider's `X-Polytoken-Session`/`-Conversation` headers name a conversation scope.
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request as HttpRequest, State};
 use axum::http::{header::HOST, uri::Authority, HeaderValue, StatusCode};
@@ -18,8 +19,11 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
+pub(crate) mod prefix;
 mod stream;
 pub(crate) mod tools;
+
+pub(crate) use prefix::PrefixScope;
 
 use tools::{Call, Tool, Turn};
 
@@ -35,6 +39,8 @@ pub(crate) struct Request {
     pub messages: Vec<Turn>,
     pub tools: Vec<Tool>,
     pub max_tokens: usize,
+    /// Conversation scope for prefix reuse; `None` when the request is cold.
+    pub prefix_scope: Option<PrefixScope>,
 }
 
 pub(crate) struct Reply {
@@ -225,6 +231,8 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
             "anthropic-beta options are not supported",
         ));
     }
+    // Borrow the conversation scope before the body; a request without one is cold.
+    let prefix_scope = PrefixScope::from_headers(req.headers());
     // Admit before consuming the body so concurrent requests cannot queue or buffer large inputs.
     let permit = app.admission.try_acquire_owned().map_err(|_| {
         ApiError::new(
@@ -250,7 +258,7 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
             };
             ApiError::new(err.status(), kind, err.body_text())
         })?;
-    let (request, streaming) = decode_request(&body)?;
+    let (request, streaming) = decode_request(&body, prefix_scope)?;
     let tools_enabled = !request.tools.is_empty();
     let (reply, completion) = oneshot::channel();
     let (stream, response) = if streaming {
@@ -274,7 +282,10 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
     Ok(message_response(reply))
 }
 
-fn decode_request(body: &Value) -> Result<(Request, bool), ApiError> {
+fn decode_request(
+    body: &Value,
+    prefix_scope: Option<PrefixScope>,
+) -> Result<(Request, bool), ApiError> {
     let obj = object(body, "request body")?;
     check_fields(
         obj,
@@ -321,6 +332,7 @@ fn decode_request(body: &Value) -> Result<(Request, bool), ApiError> {
             messages,
             tools,
             max_tokens: max_tokens as usize,
+            prefix_scope,
         },
         streaming,
     ))
@@ -592,6 +604,45 @@ mod tests {
             .unwrap()
     }
 
+    fn scope_headers(mut request: HttpRequest, values: &[(&'static str, &[u8])]) -> HttpRequest {
+        for (name, value) in values {
+            request
+                .headers_mut()
+                .append(*name, HeaderValue::from_bytes(value).unwrap());
+        }
+        request
+    }
+
+    fn scope_request(request: HttpRequest, session: &str, conversation: &str) -> HttpRequest {
+        scope_headers(
+            request,
+            &[
+                (prefix::SESSION_HEADER, session.as_bytes()),
+                (prefix::CONVERSATION_HEADER, conversation.as_bytes()),
+            ],
+        )
+    }
+
+    fn header_names(response: &Response) -> Vec<String> {
+        let mut names: Vec<String> = response
+            .headers()
+            .keys()
+            .map(|name| name.as_str().to_owned())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    fn reply(text: &str) -> Reply {
+        Reply {
+            text: text.into(),
+            calls: Vec::new(),
+            input_tokens: 56,
+            output_tokens: 1,
+            capped: false,
+        }
+    }
+
     async fn json_body(response: Response) -> Value {
         let bytes = to_bytes(response.into_body(), MAX_BODY_BYTES)
             .await
@@ -846,6 +897,144 @@ mod tests {
         let response = client.await.unwrap().unwrap();
         let err = assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
         assert_eq!(err["error"]["message"], "context cannot fit request");
+    }
+
+    #[tokio::test]
+    async fn polytoken_headers_name_a_conversation_scope() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        // Without both headers the request is cold, and the response says nothing about scopes.
+        let answer = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
+        let job = within(worker.recv()).await.unwrap();
+        assert!(job.request.prefix_scope.is_none());
+        job.execute(&mut |_, _| Ok(reply("plain")));
+        let cold = within(answer).await.unwrap().unwrap();
+        assert_eq!(cold.status(), StatusCode::OK);
+        let cold_json = header_names(&cold);
+
+        let answer = tokio::spawn(app.clone().oneshot(stream_request()));
+        let job = within(worker.recv()).await.unwrap();
+        job.execute(&mut |_, output| {
+            assert!(output.start(56));
+            Ok(reply("plain"))
+        });
+        let cold_sse = header_names(&within(answer).await.unwrap().unwrap());
+
+        // Both headers: the worker gets the scope and the response keeps its exact header set.
+        let answer = tokio::spawn(app.clone().oneshot(scope_request(
+            post_request(valid_body()),
+            "s-1",
+            "c-1",
+        )));
+        let job = within(worker.recv()).await.unwrap();
+        let scope = job
+            .request
+            .prefix_scope
+            .clone()
+            .expect("conversation scope");
+        job.execute(&mut |_, _| Ok(reply("warm")));
+        let warm = within(answer).await.unwrap().unwrap();
+        assert_eq!(header_names(&warm), cold_json);
+
+        // The same pair is the same scope, and streaming responses are unchanged too.
+        let answer = tokio::spawn(app.clone().oneshot(scope_request(
+            stream_request(),
+            "s-1",
+            "c-1",
+        )));
+        let job = within(worker.recv()).await.unwrap();
+        assert_eq!(job.request.prefix_scope.as_ref(), Some(&scope));
+        job.execute(&mut |_, output| {
+            assert!(output.start(56));
+            Ok(reply("streamed"))
+        });
+        let streamed = within(answer).await.unwrap().unwrap();
+        assert_eq!(header_names(&streamed), cold_sse);
+
+        // A different conversation is a different scope.
+        let answer = tokio::spawn(app.clone().oneshot(scope_request(
+            post_request(valid_body()),
+            "s-1",
+            "c-2",
+        )));
+        let job = within(worker.recv()).await.unwrap();
+        assert_ne!(job.request.prefix_scope.as_ref(), Some(&scope));
+        job.execute(&mut |_, _| Ok(reply("other")));
+        within(answer).await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_without_one_bounded_pair_is_cold() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let too_long = "x".repeat(129);
+        let cold = [
+            vec![],
+            vec![(prefix::SESSION_HEADER, b"s-1".as_slice())],
+            vec![(prefix::CONVERSATION_HEADER, b"c-1".as_slice())],
+            vec![
+                (prefix::SESSION_HEADER, b"s-1".as_slice()),
+                (prefix::SESSION_HEADER, b"s-1".as_slice()),
+                (prefix::CONVERSATION_HEADER, b"c-1".as_slice()),
+            ],
+            vec![
+                (prefix::SESSION_HEADER, b"s-1".as_slice()),
+                (prefix::CONVERSATION_HEADER, b"c-1".as_slice()),
+                (prefix::CONVERSATION_HEADER, b"c-1".as_slice()),
+            ],
+            vec![
+                (prefix::SESSION_HEADER, b"".as_slice()),
+                (prefix::CONVERSATION_HEADER, b"c-1".as_slice()),
+            ],
+            vec![
+                (prefix::SESSION_HEADER, b"s-1".as_slice()),
+                (prefix::CONVERSATION_HEADER, too_long.as_bytes()),
+            ],
+            vec![
+                (prefix::SESSION_HEADER, b"s-1".as_slice()),
+                (prefix::CONVERSATION_HEADER, b"c,1".as_slice()),
+            ],
+            // Not ASCII: the provider's ids are opaque text, never raw bytes.
+            vec![
+                (prefix::SESSION_HEADER, b"\xff".as_slice()),
+                (prefix::CONVERSATION_HEADER, b"c-1".as_slice()),
+            ],
+        ];
+        for values in cold {
+            let request = scope_headers(post_request(valid_body()), &values);
+            let answer = tokio::spawn(app.clone().oneshot(request));
+            let job = within(worker.recv()).await.unwrap();
+            assert!(job.request.prefix_scope.is_none(), "accepted {values:?}");
+            job.execute(&mut |_, _| Ok(reply("cold")));
+            // A missing or ambiguous scope is cold, never a request error.
+            let response = within(answer).await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert!(worker.try_recv().is_err());
+    }
+
+    #[test]
+    fn request_debug_redacts_the_conversation_scope() {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            (prefix::SESSION_HEADER, "secret-session"),
+            (prefix::CONVERSATION_HEADER, "secret-conversation"),
+        ] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        let scope = prefix::PrefixScope::from_headers(&headers).expect("scope");
+        assert_eq!(format!("{scope:?}"), "PrefixScope(<opaque>)");
+        let request = Request {
+            system: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            max_tokens: 1,
+            prefix_scope: Some(scope),
+        };
+        let debug = format!("{request:?}");
+        assert!(debug.contains("PrefixScope(<opaque>)"), "{debug}");
+        assert!(!debug.contains("secret-session"), "{debug}");
+        assert!(!debug.contains("secret-conversation"), "{debug}");
     }
 
     fn stream_request() -> HttpRequest {

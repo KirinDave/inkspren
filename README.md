@@ -51,6 +51,13 @@ curl http://127.0.0.1:8899/v1/messages -H 'content-type: application/json' \
 Set `"stream": true` for server-sent events. For tool use, the client runs
 the requested tool and returns a `tool_result` with its `tool_use_id`.
 
+Send the full conversation history with every request. The server can reuse
+an exact prompt prefix when both `X-Polytoken-Session` and
+`X-Polytoken-Conversation` match the saved conversation. Missing headers or
+an incompatible prefix trigger a fresh prefill. The server keeps one
+checkpoint in RAM until replaced or restarted. Input token usage still
+counts the full prompt.
+
 ## Metal
 
 `--kv-disk` trades generation speed for lower memory use without changing

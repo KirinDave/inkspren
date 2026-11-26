@@ -35,7 +35,11 @@ fn stale_checkpoint(
         .expect("stale fixture captured a prefix");
     assert_ne!(entry.tokens.as_ref(), matching_prefix);
     entry.tokens.copy_from_slice(matching_prefix);
-    assert!(chat.session.engine.device.prefix_state_fits(&entry.state));
+    assert!(chat
+        .session
+        .engine
+        .device
+        .prefix_state_fits(&chat.session.engine.cache, &entry.state));
     Ok(())
 }
 

@@ -1,9 +1,9 @@
-use super::device::PrefixState;
+#[cfg(test)]
+use super::device::PREFIX_BUDGET;
+use super::device::{within_prefix_budget, PrefixState};
 use super::{InferenceSession, Result, Sampler, Session, Stats, BASE_PREFILL_WIDTH, N_SLOT};
 use crate::guidance::Guidance;
 use std::time::Instant;
-
-const BUDGET: usize = 512 * 1024 * 1024;
 
 // The private slot is local to this model and backend; its checkpoint also
 // carries the guidance mode that produced its KV and convolution state.
@@ -82,13 +82,6 @@ fn split_prompt(tokens: &[u32], prefix_tokens: usize) -> Option<(&[u32], &[u32])
     (tokens.len() > prefix_tokens).then(|| tokens.split_at(prefix_tokens))
 }
 
-fn within_budget(prefix_tokens: usize, state_bytes: usize) -> bool {
-    prefix_tokens
-        .checked_mul(size_of::<u32>())
-        .and_then(|key_bytes| key_bytes.checked_add(state_bytes))
-        .is_some_and(|bytes| bytes <= BUDGET)
-}
-
 pub(super) struct PrivateChat<'a> {
     pub(super) session: Session<'a>,
     prefix_tokens: usize,
@@ -141,13 +134,25 @@ impl<'a> PrivateChat<'a> {
         session.engine.reserve(tokens.len())?;
         let layout = std::array::from_fn(|slot| session.engine.cache.slot(slot));
         self.outcome = self.slot.lookup(prefix, &layout, |state| {
-            session.engine.device.prefix_state_fits(state)
+            session
+                .engine
+                .device
+                .prefix_state_fits(&session.engine.cache, state)
         });
         let first = if self.outcome == PrefixOutcome::Hit {
             let entry = self.slot.0.as_ref().expect("hit requires an entry");
-            session.engine.device.restore_prefix_state(&entry.state)?;
+            session
+                .engine
+                .device
+                .restore_prefix_state(&session.engine.cache, &entry.state)?;
             Self::prefill_and_read(session, prefix.len(), suffix)?
-        } else if !within_budget(prefix.len(), session.engine.device.prefix_state_bytes()) {
+        } else if !within_prefix_budget(
+            prefix.len(),
+            session
+                .engine
+                .device
+                .prefix_state_bytes(&session.engine.cache, prefix.len()),
+        ) {
             self.outcome = PrefixOutcome::OverBudget;
             self.slot.clear();
             Self::prefill_and_read(session, 0, tokens)?
@@ -155,7 +160,10 @@ impl<'a> PrivateChat<'a> {
             self.slot
                 .replace(prefix, layout, session.engine.guidance(), || {
                     session.prefill_range(0, prefix, false, None::<&fn() -> bool>)?;
-                    let state = session.engine.device.capture_prefix_state()?;
+                    let state = session
+                        .engine
+                        .device
+                        .capture_prefix_state(&session.engine.cache, prefix.len())?;
                     let first = Self::prefill_and_read(session, prefix.len(), suffix)?;
                     // A failed suffix or final readback drops the staged state.
                     // Ctrl-C terminates the owner; there is no in-process CLI cancellation.
@@ -249,10 +257,13 @@ mod tests {
     fn checkpoint_budget_counts_key_and_state_and_rejects_overflow() {
         let key_len = 1024;
         let key_bytes = key_len * size_of::<u32>();
-        assert!(within_budget(key_len, BUDGET - key_bytes));
-        assert!(!within_budget(key_len, BUDGET - key_bytes + 1));
-        assert!(!within_budget(usize::MAX, 0));
-        assert!(!within_budget(key_len, usize::MAX));
+        assert!(within_prefix_budget(key_len, PREFIX_BUDGET - key_bytes));
+        assert!(!within_prefix_budget(
+            key_len,
+            PREFIX_BUDGET - key_bytes + 1
+        ));
+        assert!(!within_prefix_budget(usize::MAX, 0));
+        assert!(!within_prefix_budget(key_len, usize::MAX));
     }
 
     #[test]

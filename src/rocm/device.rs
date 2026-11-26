@@ -1,4 +1,5 @@
 use super::arena::Arena;
+use super::cache::{Geometry, PrefixLayout, PrefixPlane};
 use super::embedding::EmbeddingStage;
 use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, OUTPUT_SET, TOPK};
 use super::{abi::ArgPack, Result};
@@ -432,8 +433,18 @@ impl Device {
     }
 }
 
-// Allocation shape is checked here; session ownership and token identity belong to PrivateChat.
+pub(super) const PREFIX_BUDGET: usize = 512 << 20;
+
+pub(super) fn within_prefix_budget(prefix_tokens: usize, state_bytes: usize) -> bool {
+    prefix_tokens
+        .checked_mul(size_of::<u32>())
+        .and_then(|key_bytes| key_bytes.checked_add(state_bytes))
+        .is_some_and(|bytes| bytes <= PREFIX_BUDGET)
+}
+
 pub(super) struct PrefixState {
+    layout: PrefixLayout,
+    pos: usize,
     swa: Vec<u16>,
     full: Vec<u16>,
     cs: Vec<f32>,
@@ -452,57 +463,83 @@ impl PrefixState {
 }
 
 impl Device {
-    // Bytes a capture would hold for the current buffers, computed without
-    // capturing: the caller's budget check before it commits to a slot.
-    pub(super) fn prefix_state_bytes(&self) -> usize {
-        state_buffer_bytes(
-            self.swa.len(),
-            self.full.len(),
-            self.cs.len(),
-            self.toks.len(),
-        )
+    pub(super) fn prefix_state_bytes(&self, cache: &Geometry, pos: usize) -> usize {
+        let [swa, full] = cache.prefix_planes(pos);
+        state_buffer_bytes(swa.words(), full.words(), self.cs.len(), pos)
     }
 
-    // Geometry only: a snapshot is restorable iff every buffer length still
-    // matches. Token-ID and config equality are the caller's policy.
-    pub(super) fn prefix_state_fits(&self, state: &PrefixState) -> bool {
-        state.swa.len() == self.swa.len()
-            && state.full.len() == self.full.len()
-            && state.cs.len() == self.cs.len()
-            && state.toks.len() == self.toks.len()
+    pub(super) fn prefix_state_fits(&self, cache: &Geometry, state: &PrefixState) -> bool {
+        state.layout == cache.prefix_layout()
+            && cache.has_prefix_room(state.pos)
+            && self.cs.len() == state.cs.len()
+            && self.toks.len() >= state.pos
     }
 
-    // Whole-buffer device-to-host copy with no new GPU allocation and no
-    // format conversion; synchronized before returning so a caller's timer
-    // covers the transfer.
-    pub(super) fn capture_prefix_state(&self) -> Result<PrefixState> {
+    pub(super) fn capture_prefix_state(&self, cache: &Geometry, pos: usize) -> Result<PrefixState> {
+        assert!(cache.has_prefix_room(pos));
+        let [swa, full] = cache.prefix_planes(pos);
         let state = PrefixState {
-            swa: self.stream.clone_dtoh(&self.swa)?,
-            full: self.stream.clone_dtoh(&self.full)?,
+            layout: cache.prefix_layout(),
+            pos,
+            swa: capture_kv(&self.stream, &self.swa, swa)?,
+            full: capture_kv(&self.stream, &self.full, full)?,
             cs: self.stream.clone_dtoh(&self.cs)?,
-            toks: self.stream.clone_dtoh(&self.toks)?,
+            toks: self.stream.clone_dtoh(&self.toks.slice(..pos))?,
         };
         self.stream.synchronize()?;
         Ok(state)
     }
 
-    // Uploads back into the same preallocated buffers, exact same lengths
-    // only: cache growth between capture and restore is an error, never a
-    // resize, and a snapshot that does not fit leaves the buffers
-    // untouched. Sequence position and the pending token are not device
-    // state; the caller guards them. Synchronized so a caller's timer
-    // covers the upload.
-    pub(super) fn restore_prefix_state(&mut self, state: &PrefixState) -> Result<()> {
-        if !self.prefix_state_fits(state) {
+    pub(super) fn restore_prefix_state(
+        &mut self,
+        cache: &Geometry,
+        state: &PrefixState,
+    ) -> Result<()> {
+        if !self.prefix_state_fits(cache, state) {
             return Err("prefix snapshot no longer matches the cache geometry".into());
         }
-        self.stream.memcpy_htod(&state.swa, &mut self.swa)?;
-        self.stream.memcpy_htod(&state.full, &mut self.full)?;
+        let [swa, full] = cache.prefix_planes(state.pos);
+        restore_kv(&self.stream, &mut self.swa, swa, &state.swa)?;
+        restore_kv(&self.stream, &mut self.full, full, &state.full)?;
         self.stream.memcpy_htod(&state.cs, &mut self.cs)?;
-        self.stream.memcpy_htod(&state.toks, &mut self.toks)?;
+        self.stream
+            .memcpy_htod(&state.toks, &mut self.toks.slice_mut(..state.pos))?;
         self.stream.synchronize()?;
         Ok(())
     }
+}
+
+// The K and V heads are strided by allocated capacity. Copy only live rows,
+// in physical order, so a snapshot can survive an elastic allocation growth.
+fn capture_kv(
+    stream: &Arc<HipStream>,
+    src: &HipSlice<u16>,
+    plane: PrefixPlane,
+) -> Result<Vec<u16>> {
+    if plane.width == plane.pitch {
+        return Ok(stream.clone_dtoh(src)?);
+    }
+    let mut host = vec![0; plane.words()];
+    for (range, dst) in plane.ranges().zip(host.chunks_exact_mut(plane.width)) {
+        stream.memcpy_dtoh(&src.slice(range), dst)?;
+    }
+    Ok(host)
+}
+
+fn restore_kv(
+    stream: &Arc<HipStream>,
+    dst: &mut HipSlice<u16>,
+    plane: PrefixPlane,
+    host: &[u16],
+) -> Result<()> {
+    if plane.width == plane.pitch {
+        stream.memcpy_htod(host, dst)?;
+    } else {
+        for (range, src) in plane.ranges().zip(host.chunks_exact(plane.width)) {
+            stream.memcpy_htod(src, &mut dst.slice_mut(range))?;
+        }
+    }
+    Ok(())
 }
 
 // The one size calculation shared by a snapshot and the live device.

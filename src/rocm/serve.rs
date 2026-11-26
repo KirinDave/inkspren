@@ -5,6 +5,7 @@ use crate::serve::tools::Turn;
 use crate::serve::{Failure, Reply, Request};
 use crate::{effort_str, Opts, Result, Tokenizer};
 
+mod prefix;
 mod tool_codec;
 
 struct Protocol {
@@ -197,7 +198,8 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     let protocol = Protocol::load(tk)?;
     let effort = effort_str(&options.effort);
     let internal = |err: Box<dyn std::error::Error>| Failure::Internal(err.to_string());
-    crate::serve::run(options.port, |request, output| {
+    let mut prefix_cache = prefix::Cache::default();
+    crate::serve::run(options.port, |mut request, output| {
         let tokens = protocol.prompt(&request, &effort, |text| {
             // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
             let tokens = tk.encode(text, true);
@@ -219,8 +221,10 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
         }
         // Always reset before reuse, including after an interrupted prefill or decode.
         session.reset().map_err(internal)?;
-        let first = session
-            .prefill_inner(&tokens, Some(|| output.cancelled()))
+        let first = prefix_cache
+            .prefill(session, request.prefix_scope.take(), &tokens, || {
+                output.cancelled()
+            })
             .map_err(internal)?
             .ok_or(Failure::Cancelled)?;
         let mut sampler = Sampler::new(
@@ -290,6 +294,7 @@ mod tests {
     #[test]
     fn text_only_template_preserves_completed_assistant_turns() {
         let request = Request {
+            prefix_scope: None,
             system: Some(" stance ".into()),
             messages: vec![
                 Turn::User("first".into()),
@@ -338,6 +343,7 @@ mod tests {
             input: json!({}),
         };
         let request = Request {
+            prefix_scope: None,
             system: Some("rules".into()),
             messages: vec![
                 Turn::User("ask".into()),
@@ -416,6 +422,7 @@ mod tests {
 
         let marker = "<|content_model_end_sampling|>";
         let request = Request {
+            prefix_scope: None,
             system: None,
             messages: vec![Turn::Assistant {
                 text: String::new(),

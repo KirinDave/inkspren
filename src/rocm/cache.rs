@@ -25,6 +25,29 @@ impl Layout {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PrefixLayout {
+    layout: Layout,
+    slots: [(usize, usize); N_SLOT],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PrefixPlane {
+    pub(super) heads: usize,
+    pub(super) pitch: usize,
+    pub(super) width: usize,
+}
+
+impl PrefixPlane {
+    pub(super) fn words(self) -> usize {
+        self.heads * self.width
+    }
+
+    pub(super) fn ranges(self) -> impl Iterator<Item = std::ops::Range<usize>> {
+        (0..self.heads).map(move |head| head * self.pitch..head * self.pitch + self.width)
+    }
+}
+
 pub(super) struct Geometry {
     layout: Layout,
     cap: [usize; 2],
@@ -73,6 +96,34 @@ impl Geometry {
 
     fn elements(&self, cap: [usize; 2]) -> [usize; 2] {
         std::array::from_fn(|kind| self.count[kind] * HEAD_ROWS * HD * cap[kind])
+    }
+
+    pub(super) fn prefix_layout(&self) -> PrefixLayout {
+        PrefixLayout {
+            layout: self.layout,
+            slots: self.slots,
+        }
+    }
+
+    pub(super) fn prefix_planes(&self, pos: usize) -> [PrefixPlane; 2] {
+        let rows = Self::capacities(pos);
+        std::array::from_fn(|i| PrefixPlane {
+            heads: self.count[i] * HEAD_ROWS,
+            pitch: self.cap[i] * HD,
+            width: rows[i] * HD,
+        })
+    }
+
+    pub(super) fn has_prefix_room(&self, pos: usize) -> bool {
+        let rows = Self::capacities(pos);
+        // A wrapped SWA prefix needs its entire physical ring. For a prefix
+        // shorter than the ring, the live rows begin at zero at either pitch.
+        rows[0] <= self.cap[0] && rows[1] <= self.cap[1]
+    }
+
+    #[cfg(feature = "serve")]
+    pub(super) fn full_cap(&self) -> usize {
+        self.cap[1]
     }
 
     pub fn allocation(&self) -> [usize; 2] {
@@ -208,6 +259,43 @@ mod tests {
             cache.workspace_bytes(max_ctx).unwrap(),
             2 * max_ctx * elements_per_token * size_of::<u16>(),
         );
+    }
+
+    #[test]
+    fn compact_prefix_restrides_grown_full_heads_without_rotating_wrapped_swa() {
+        let mut cache = Geometry::for_layers(16_384, Layout::Elastic, |layer| layer % 2 == 0);
+        let pos = EXT + 512;
+        assert!(!cache.has_prefix_room(pos));
+        cache.cap = [EXT, 1_600];
+        assert!(cache.has_prefix_room(pos));
+        let [swa, old_full] = cache.prefix_planes(pos);
+        let layout = cache.prefix_layout();
+        cache.cap[1] = 2_112;
+        let [wrapped, full] = cache.prefix_planes(pos);
+        assert_eq!(cache.prefix_layout(), layout);
+        assert_eq!(
+            swa.ranges().collect::<Vec<_>>(),
+            wrapped.ranges().collect::<Vec<_>>()
+        );
+        assert_eq!(wrapped.width, EXT * HD);
+        assert_eq!(wrapped.pitch, wrapped.width);
+        assert_eq!(old_full.words(), full.words());
+        assert_eq!(full.ranges().nth(1), Some(2_112 * HD..(2_112 + pos) * HD));
+        assert_ne!(old_full.ranges().nth(1), full.ranges().nth(1));
+    }
+
+    #[test]
+    fn unwrapped_swa_packs_only_written_rows_at_either_pitch() {
+        let mut cache = Geometry::for_layers(4_096, Layout::Elastic, |layer| layer % 2 == 0);
+        let pos = 512;
+        cache.cap = [576, 576];
+        assert!(cache.has_prefix_room(pos));
+        let [first, _] = cache.prefix_planes(pos);
+        cache.cap = [EXT, 1_088];
+        let [grown, _] = cache.prefix_planes(pos);
+        assert_eq!(first.words(), grown.words());
+        assert_eq!(grown.width, pos * HD);
+        assert_ne!(first.ranges().nth(1), grown.ranges().nth(1));
     }
 
     #[test]
