@@ -272,20 +272,24 @@ impl Device {
         let act = arena.total as usize * prefill_width;
         let row_bytes = model.tok_embd.row_bytes as usize;
         let tile_bytes = prefill_width * row_bytes;
-        let workspace =
-            model.pb.len() + (act + cs + max_ctx + 8) * 4 + kv_workspace_bytes + tile_bytes;
-        let gpu_available = free_vram(&ctx, &sysfs)?;
-        let budget = gpu_available
-            .checked_sub(RESERVE + DRIVER_HEADROOM + workspace)
-            .ok_or("insufficient VRAM for the cache and a 2 GiB reserve; lower --ctx")?;
-        let embedding = EmbeddingStage::new(&stream, tile_bytes, row_bytes)?;
+        let embed = || EmbeddingStage::new(&stream, tile_bytes, row_bytes);
+        let load_q4 = || -> Result<_> {
+            let workspace =
+                model.pb.len() + (act + cs + max_ctx + 8) * 4 + kv_workspace_bytes + tile_bytes;
+            let budget = free_vram(&ctx, &sysfs)?
+                .checked_sub(RESERVE + DRIVER_HEADROOM + workspace)
+                .ok_or("insufficient VRAM for the cache and a 2 GiB reserve; lower --ctx")?;
+            let embedding = embed()?;
+            let weights = WeightStorage::Q4(WeightCache::load(model, &stream, budget)?);
+            Ok((embedding, weights))
+        };
         #[cfg(feature = "rocm-iq3")]
-        let weights = match iq3_api {
-            Some(api) => load_iq3(model, &stream, prefill_width, api)?,
-            None => WeightStorage::Q4(WeightCache::load(model, &stream, budget)?),
+        let (embedding, weights) = match iq3_api {
+            Some(api) => (embed()?, load_iq3(model, &stream, prefill_width, api)?),
+            None => load_q4()?,
         };
         #[cfg(not(feature = "rocm-iq3"))]
-        let weights = WeightStorage::Q4(WeightCache::load(model, &stream, budget)?);
+        let (embedding, weights) = load_q4()?;
         Ok(Self {
             pb: stream.clone_htod(&model.pb)?,
             act: stream.alloc_zeros(act)?,

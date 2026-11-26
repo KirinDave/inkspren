@@ -53,21 +53,27 @@ fn exact_iq3_binding() {
         (model.tok_embd.ty, model.output.matrix().ty),
         (T_Q4_K, T_Q5_K)
     );
-    let q4_failure = |result: Result<RuntimeModel, Er>| result.err().unwrap().to_string();
+    use crate::rocm::SessionKind::{Command, Messages, PrivateChat};
     let path = iq3_path();
-    let q4_error = Model::load(&path).err().unwrap().to_string();
+    let admission_error = |kind| {
+        RuntimeModel::load_runtime(&path, kind)
+            .err()
+            .unwrap()
+            .to_string()
+    };
     assert_eq!(
-        q4_failure(RuntimeModel::load_runtime(&path, false)),
-        q4_error
+        admission_error(PrivateChat),
+        "IQ3 does not support --reuse-prefix-tokens"
     );
+    assert_eq!(admission_error(Messages), "IQ3 does not support serve");
     #[cfg(not(feature = "rocm-iq3"))]
     assert_eq!(
-        q4_failure(RuntimeModel::load_runtime(&path, true)),
-        q4_error
+        admission_error(Command),
+        "IQ3 requires a build with --features rocm-iq3"
     );
     #[cfg(feature = "rocm-iq3")]
     {
-        let runtime = RuntimeModel::load_runtime(&path, true).unwrap();
+        let runtime = RuntimeModel::load_runtime(&path, Command).unwrap();
         assert!(runtime.is_iq3());
         assert_eq!(runtime.pb, model.pb);
         assert_eq!(runtime.output.off, model.output.matrix().off);

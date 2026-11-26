@@ -268,20 +268,38 @@ uses the existing cache/schedule, not the later Fast B256 or paged paths. IQ3
 `--loopcd off` disables it. IQ3 does not support `serve` or private-prefix
 checkpoints. The ordinary Q4 build does not require these inputs.
 
-Enter `nix develop --offline "path:$PWD#iq3"`, set `INK_GGML_SOURCE` to the
-pinned source tree (`llama.cpp` revision `8a97fa98ab1a454709bbf5ac979661feaeadec40`
-with the qualified local build inputs), `INK_GGML_LIB_DIR` to its pinned GGML
-library directory, and `INK_IQ3_COMPANION_SOURCE` to the qualified local
-`bridge.hip` and `bridge.h` source directory. The recipes check the consumed
-GGML headers and accepted bridge/library hashes. A system GGML is not a
-substitute for the pinned build. All these inputs and the GGUF are supplied
-locally; this checkout does not vendor or install them.
+Enter `nix develop --offline "path:$PWD#iq3"` and set these paths to the
+local inputs (paths can be absolute and need not be under this checkout):
+
+| Variable | Input |
+| --- | --- |
+| `INK_GGML_SOURCE` | `source/` from local experiment `012-stock-rocm-comparison`, run `20261123T024607Z`: unmodified `llama.cpp` at `8a97fa98ab1a454709bbf5ac979661feaeadec40`. Source archive SHA-256: `9fe50dd4e04ce5f8d0776735c6c548a21bf12478b834317ec7e479856031d2b2`. |
+| `INK_GGML_LIB_DIR` | `build/bin/` from the same run, with `libggml-base.so.1` and `libggml-hip.so.1`. That run's `build-stock.sh` and `commands.sh` record the CMake invocation (Release, ROCm 7.2.4, `gfx1201`, HIP VMM disabled). The recipe accepts the recorded library bytes, not an arbitrary rebuild or a system GGML. |
+| `INK_IQ3_COMPANION_SOURCE` | `companion/source/` from local experiment `139-native-b1-expert-epilogue`, run `20261125T0225-guarded-build`, containing `bridge.hip` and `bridge.h`. |
+
+The build checks the consumed GGML headers against
+[`tools/iq3-ggml-headers.sha256`](tools/iq3-ggml-headers.sha256); the
+[companion recipe](tools/build-iq3-companion.sh) also checks both library
+files and both bridge sources. The inputs and GGUF are supplied locally;
+this checkout does not vendor or install them.
 
 ```sh
 cargo build --offline --locked --release --features rocm-iq3
 tools/build-iq3-companion.sh target/iq3-companion
 export INK_IQ3_BRIDGE="$PWD/target/iq3-companion/liberisinky-iq3-bridge.so"
 export LD_LIBRARY_PATH="$INK_GGML_LIB_DIR:$INK_IQ3_RUNTIME_LIBS"
+ldd "$INK_IQ3_BRIDGE"
+```
+
+Check the trusted, locally built companion's `ldd` output:
+both GGML libraries must resolve to `INK_GGML_LIB_DIR`, the HIP library to
+the pinned shell's ROCm directory, and no dependency should be `not found`.
+Use that same `LD_LIBRARY_PATH` for inference. The runtime checks the opened
+companion's ABI version and required symbols; it does not rehash the bridge
+or verify which GGML libraries the dynamic loader picked. Neither native
+executable links directly to GGML or libllama. Q4 does not open the companion.
+
+```sh
 ./target/release/inkling chat -m "$IQ3_MODEL" --greedy
 ```
 

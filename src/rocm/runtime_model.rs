@@ -1,6 +1,6 @@
 use super::*;
-#[cfg(feature = "rocm-iq3")]
 use crate::gguf::T_IQ2_XXS;
+use crate::rocm::SessionKind;
 
 /// Registration is explicit; the discriminator chooses a binder, not a fallback.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -23,14 +23,22 @@ impl RuntimeModel {
         self.layers[0].experts.q4().is_none()
     }
 
-    pub fn load_runtime(path: &str, local: bool) -> Result<Self, Er> {
+    pub(in crate::rocm) fn load_runtime(path: &str, kind: SessionKind) -> Result<Self, Er> {
         let g = Gguf::open(path)?;
-        #[cfg(feature = "rocm-iq3")]
-        if local && matches!(g.opt("blk.0.ffn_gate_up_exps.weight"), Some(t) if t.ty == T_IQ2_XXS) {
-            return bind_format(g, RuntimeFormat::Iq3);
+        if !matches!(g.opt("blk.0.ffn_gate_up_exps.weight"), Some(t) if t.ty == T_IQ2_XXS) {
+            return bind_format(g, RuntimeFormat::Q4);
         }
-        let _ = local;
-        bind_format(g, RuntimeFormat::Q4)
+        match kind {
+            SessionKind::Command => {}
+            SessionKind::PrivateChat => {
+                return Err("IQ3 does not support --reuse-prefix-tokens".into())
+            }
+            SessionKind::Messages => return Err("IQ3 does not support serve".into()),
+        }
+        #[cfg(feature = "rocm-iq3")]
+        return bind_format(g, RuntimeFormat::Iq3);
+        #[cfg(not(feature = "rocm-iq3"))]
+        Err("IQ3 requires a build with --features rocm-iq3".into())
     }
 }
 
