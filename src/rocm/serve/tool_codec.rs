@@ -1,0 +1,458 @@
+use super::{Protocol, VisibleText};
+use crate::serve::tools::{Call, Tool};
+use crate::serve::Failure;
+use serde_json::Value;
+use std::fmt::Write;
+
+pub(super) fn declarations(tools: &[Tool]) -> String {
+    let mut json = String::from("[");
+    for (i, tool) in tools.iter().enumerate() {
+        if i != 0 {
+            json.push(',');
+        }
+        json.push_str("{\"description\":");
+        json_string(&mut json, &tool.description);
+        json.push_str(",\"name\":");
+        json_string(&mut json, &tool.name);
+        json.push_str(",\"parameters\":");
+        json_value(&mut json, &tool.input_schema);
+        json.push_str(",\"type\":\"function\"}");
+    }
+    json.push(']');
+    json
+}
+
+pub(super) fn invocation(call: &Call) -> String {
+    // The template writes the outer name before args, independent of JSON key sorting.
+    let mut json = String::from("{\"name\":");
+    json_string(&mut json, &call.name);
+    json.push_str(",\"args\":");
+    json_value(&mut json, &call.input);
+    json.push('}');
+    json
+}
+
+fn json_string(out: &mut String, text: &str) {
+    for ch in serde_json::to_string(text)
+        .expect("a string always serializes")
+        .chars()
+    {
+        let mut units = [0; 2];
+        match ch {
+            // Jinja's HTML-safe tojson plus Python json.dumps(ensure_ascii=True).
+            '<' | '>' | '&' | '\'' | '\u{7f}'..='\u{10ffff}' => {
+                for unit in ch.encode_utf16(&mut units) {
+                    write!(out, "\\u{unit:04x}").unwrap();
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn json_value(out: &mut String, value: &Value) {
+    match value {
+        Value::String(text) => json_string(out, text),
+        Value::Array(elements) => {
+            out.push('[');
+            for (i, element) in elements.iter().enumerate() {
+                if i != 0 {
+                    out.push(',');
+                }
+                json_value(out, element);
+            }
+            out.push(']');
+        }
+        Value::Object(fields) => {
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            out.push('{');
+            for (i, (key, field)) in fields.into_iter().enumerate() {
+                if i != 0 {
+                    out.push(',');
+                }
+                json_string(out, key);
+                out.push(':');
+                json_value(out, field);
+            }
+            out.push('}');
+        }
+        Value::Number(number) if number.is_f64() => {
+            // Debug uses shortest round-trip digits and Python's fixed/exponent cutoffs,
+            // but its exponent omits the + and leading zeroes required by json.dumps.
+            let float = format!("{:?}", number.as_f64().expect("float number"));
+            if let Some((mantissa, exponent)) = float.split_once('e') {
+                let exponent: i16 = exponent.parse().expect("float exponent");
+                write!(out, "{mantissa}e{exponent:+03}").unwrap();
+            } else {
+                out.push_str(&float);
+            }
+        }
+        _ => write!(out, "{value}").unwrap(),
+    }
+}
+
+#[derive(Default)]
+enum Frame {
+    #[default]
+    Between,
+    Header {
+        explicit: bool,
+        name: Vec<u8>,
+    },
+    Text,
+    Thinking,
+    Call {
+        header: Vec<u8>,
+        json: Vec<u8>,
+    },
+}
+
+pub(super) struct Decoder<'a> {
+    tools: &'a [Tool],
+    frame: Frame,
+    visible: VisibleText,
+    calls: Vec<Call>,
+}
+
+impl<'a> Decoder<'a> {
+    pub(super) fn new(tools: &'a [Tool]) -> Self {
+        Self {
+            tools,
+            frame: Frame::default(),
+            visible: VisibleText::default(),
+            calls: Vec::new(),
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        protocol: &Protocol,
+        token: u32,
+        special: bool,
+        decode: impl FnOnce() -> Vec<u8>,
+        emit: impl FnOnce(&str) -> bool,
+    ) -> Result<bool, Failure> {
+        if !special {
+            match &mut self.frame {
+                Frame::Text => return Ok(self.visible.push(decode, emit)),
+                Frame::Between if !self.tools.is_empty() => {
+                    self.frame = Frame::Header {
+                        explicit: false,
+                        name: decode(),
+                    };
+                }
+                Frame::Header { name, .. } => name.extend(decode()),
+                Frame::Call { json, .. } => json.extend(decode()),
+                _ => {}
+            }
+            return Ok(true);
+        }
+
+        let frame = std::mem::take(&mut self.frame);
+        self.frame = match frame {
+            Frame::Call { header, json } => {
+                if token != protocol.end_message {
+                    return Err(invalid_call("unexpected control token in arguments"));
+                }
+                self.calls.push(self.parse_call(&header, &json)?);
+                Frame::Between
+            }
+            Frame::Between | Frame::Header { .. } if token == protocol.invoke => {
+                if self.tools.is_empty() {
+                    return Err(invalid_call("no tools were declared"));
+                }
+                // A bare name is only allowed between content blocks. It is never text.
+                let header = match frame {
+                    Frame::Header { name, .. } => name,
+                    _ => Vec::new(),
+                };
+                Frame::Call {
+                    header,
+                    json: Vec::new(),
+                }
+            }
+            _ if token == protocol.invoke => {
+                return Err(invalid_call("invocation inside a content block"));
+            }
+            Frame::Header {
+                explicit: true,
+                name,
+            } if !name.is_empty() => {
+                return Err(invalid_call("named assistant header without invocation"));
+            }
+            _ if token == protocol.model => Frame::Header {
+                explicit: true,
+                name: Vec::new(),
+            },
+            _ if token == protocol.text => {
+                if !self.calls.is_empty() {
+                    return Err(invalid_call("text after a tool call"));
+                }
+                Frame::Text
+            }
+            _ if token == protocol.thinking => Frame::Thinking,
+            _ => Frame::Between,
+        };
+        Ok(self
+            .visible
+            .boundary(matches!(self.frame, Frame::Text), emit))
+    }
+
+    fn parse_call(&self, header: &[u8], json: &[u8]) -> Result<Call, Failure> {
+        let Ok(Value::Object(mut object)) = serde_json::from_slice(json) else {
+            return Err(invalid_call("invalid JSON object"));
+        };
+        let (Some(Value::String(name)), Some(input @ Value::Object(_))) =
+            (object.remove("name"), object.remove("args"))
+        else {
+            return Err(invalid_call("expected a name and an args object"));
+        };
+        if !object.is_empty() {
+            return Err(invalid_call("unexpected JSON fields"));
+        }
+        if !header.is_empty() && name.as_bytes() != header {
+            return Err(invalid_call("header and JSON names differ"));
+        }
+        if !self.tools.iter().any(|tool| tool.name == name) {
+            return Err(invalid_call("undeclared tool name"));
+        }
+        Ok(Call { name, input })
+    }
+
+    pub(super) fn finish(
+        mut self,
+        capped: bool,
+        emit: impl FnOnce(&str) -> bool,
+    ) -> Result<(String, Vec<Call>), Failure> {
+        if capped {
+            self.calls.clear();
+        } else if matches!(self.frame, Frame::Call { .. })
+            || matches!(self.frame, Frame::Header { explicit: true, ref name } if !name.is_empty())
+        {
+            return Err(invalid_call("incomplete tool call"));
+        }
+        if !self.visible.boundary(false, emit) {
+            return Err(Failure::Cancelled);
+        }
+        Ok((self.visible.text, self.calls))
+    }
+}
+
+fn invalid_call(reason: &str) -> Failure {
+    Failure::Internal(format!("invalid Inkling tool framing: {reason}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rocm::serve::tests::{END, EOS, INVOKE, MODEL, PROTOCOL, TEXT, THINKING};
+    use serde_json::json;
+
+    enum Event<'a> {
+        Id(u32),
+        Bytes(&'a [u8]),
+    }
+    use Event::{Bytes, Id};
+
+    fn generated(
+        events: &[Event<'_>],
+        streamed: &mut String,
+    ) -> Result<(String, Vec<Call>), Failure> {
+        let tools = ["lookup", "next"].map(|name| Tool {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({}),
+        });
+        let mut decoder = Decoder::new(&tools);
+        let mut emit = |text: &str| {
+            streamed.push_str(text);
+            true
+        };
+        // ROCm counts EOS but does not pass it to the token callback.
+        for event in events {
+            match event {
+                Id(EOS) => return decoder.finish(false, emit),
+                Id(id) => assert!(decoder.push(
+                    &PROTOCOL,
+                    *id,
+                    true,
+                    || panic!("decoded marker"),
+                    &mut emit
+                )?),
+                Bytes(bytes) => {
+                    assert!(decoder.push(&PROTOCOL, 0, false, || bytes.to_vec(), &mut emit)?)
+                }
+            }
+        }
+        decoder.finish(true, emit)
+    }
+
+    #[test]
+    fn model_ids_stream_visible_text_and_buffer_multiple_calls() {
+        let mut streamed = String::new();
+        let Ok((text, calls)) = generated(
+            &[
+                Id(MODEL),
+                Id(THINKING),
+                Bytes(b"hidden deliberation"),
+                Id(END),
+                Id(MODEL),
+                Id(TEXT),
+                Bytes(b"Check \xe2\x98"),
+                Bytes(b"\x83"),
+                Id(END),
+                Id(MODEL),
+                Bytes(b"look"),
+                Bytes(b"up"),
+                Id(INVOKE),
+                Bytes(br#"{"name":"lookup","args":{"search":"\u003c>\u00e9\ud83d\ude3a "#),
+                Bytes(b"\xe2\x98"),
+                Bytes(b"\x83"),
+                Bytes(br#""}}"#),
+                Id(END),
+                Bytes(b"next"),
+                Id(INVOKE),
+                Bytes(br#"{"name":"next","args":{}}"#),
+                Id(END),
+                Id(EOS),
+            ],
+            &mut streamed,
+        ) else {
+            panic!("valid generation failed");
+        };
+        assert_eq!(streamed, "Check ☃");
+        assert_eq!(text, streamed);
+        assert_eq!(
+            calls,
+            [
+                Call {
+                    name: "lookup".into(),
+                    input: json!({"search":"<>é😺 ☃"})
+                },
+                Call {
+                    name: "next".into(),
+                    input: json!({})
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn capped_generation_drops_closed_and_unfinished_calls_but_keeps_text() {
+        let mut streamed = String::new();
+        let events = [
+            Id(TEXT),
+            Bytes(b"visible"),
+            Id(END),
+            Id(MODEL),
+            Bytes(b"lookup"),
+            Id(INVOKE),
+            Bytes(br#"{"name":"lookup","args":{}}"#),
+            Id(END),
+            Id(MODEL),
+            Bytes(b"next"),
+            Id(INVOKE),
+            Bytes(br#"{"name":"next","args":{"q":"secret"#),
+        ];
+        let Ok((text, calls)) = generated(&events, &mut streamed) else {
+            panic!("capped generation failed");
+        };
+        assert_eq!(streamed, "visible");
+        assert_eq!(text, streamed);
+        assert!(calls.is_empty());
+        let Ok((_, calls)) = generated(&events[..8], &mut String::new()) else {
+            panic!("cap immediately after a closed call failed");
+        };
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn natural_stop_does_not_accept_malformed_or_incomplete_calls() {
+        for events in [
+            &[Id(MODEL), Bytes(b"lookup"), Id(EOS)][..],
+            &[
+                Id(INVOKE),
+                Bytes(br#"{"name":"lookup","args":{}}"#),
+                Id(EOS),
+            ],
+            &[
+                Id(INVOKE),
+                Bytes(br#"{"name":"lookup","args":{}"#),
+                Id(END),
+                Id(EOS),
+            ],
+            &[
+                Id(INVOKE),
+                Bytes(br#"{"name":"lookup","args":"{}"}"#),
+                Id(END),
+                Id(EOS),
+            ],
+            &[
+                Id(INVOKE),
+                Bytes(br#"{"name":"unknown","args":{}}"#),
+                Id(END),
+                Id(EOS),
+            ],
+            &[
+                Bytes(b"next"),
+                Id(INVOKE),
+                Bytes(br#"{"name":"lookup","args":{}}"#),
+                Id(END),
+                Id(EOS),
+            ],
+            &[
+                Id(INVOKE),
+                Bytes(br#"{"name":"next","args":{}}"#),
+                Id(MODEL),
+                Id(EOS),
+            ],
+            &[
+                Id(INVOKE),
+                Bytes(br#"{"name":"lookup","args":{}}"#),
+                Id(END),
+                Id(MODEL),
+                Id(TEXT),
+                Bytes(b"too late"),
+                Id(EOS),
+            ],
+        ] {
+            let mut streamed = String::new();
+            assert!(matches!(
+                generated(events, &mut streamed),
+                Err(Failure::Internal(_))
+            ));
+            assert!(streamed.is_empty());
+        }
+    }
+
+    #[test]
+    fn ordinary_text_is_not_reinterpreted_as_a_call() {
+        let plain = br#"{"name":"lookup","args":{}}"#;
+        let mut streamed = String::new();
+        let Ok((text, calls)) =
+            generated(&[Id(TEXT), Bytes(plain), Id(END), Id(EOS)], &mut streamed)
+        else {
+            panic!("ordinary text failed");
+        };
+        assert_eq!(text.as_bytes(), plain);
+        assert_eq!(text, streamed);
+        assert!(calls.is_empty());
+        streamed.clear();
+        assert!(matches!(
+            generated(
+                &[
+                    Id(TEXT),
+                    Bytes(b"lookup"),
+                    Id(INVOKE),
+                    Bytes(plain),
+                    Id(END),
+                    Id(EOS)
+                ],
+                &mut streamed
+            ),
+            Err(Failure::Internal(_))
+        ));
+        assert_eq!(streamed, "lookup");
+    }
+}

@@ -2,14 +2,32 @@
 name = "inkling"
 version = "0.1.0"
 edition = "2021"
-description = "Hand-fused Metal inference engine for Thinking Machines Inkling 2 Mini (inkling2_loop)"
+description = "Native inference engine for Thinking Machines Inkling 2 Mini (inkling2_loop)"
+
+[features]
+default = ["metal", "rocm"]
+metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:block2"]
+rocm = ["dep:rocmrc"]
+serve = ["rocm", "dep:axum", "dep:futures-util", "dep:serde_json", "dep:tokio"]
 
 [dependencies]
-objc2 = "0.6"
-objc2-foundation = "0.3"
-objc2-metal = "0.3"
-block2 = "0.6"
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+objc2-metal = { version = "0.3", optional = true }
+block2 = { version = "0.6", optional = true }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
+rocmrc = { version = "=0.5.1", features = ["rocm-07024"], optional = true }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
+futures-util = { version = "0.3", default-features = false, optional = true }
+serde_json = { version = "1", optional = true }
+tokio = { version = "1", features = ["net", "rt", "sync", "time"], optional = true }
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3

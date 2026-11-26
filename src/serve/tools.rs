@@ -1,0 +1,570 @@
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{Map, Value};
+
+use super::{check_fields, object, text, ApiError};
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Tool {
+    pub name: String,
+    pub description: String,
+    pub input_schema: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Call {
+    pub name: String,
+    pub input: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Turn {
+    User(String),
+    Assistant { text: String, calls: Vec<Call> },
+    Result { name: String, text: String },
+}
+
+pub(super) fn decode(obj: &Map<String, Value>) -> Result<(Vec<Tool>, Vec<Turn>), ApiError> {
+    if let Some(value) = obj.get("tool_choice") {
+        let choice = object(value, "tool_choice")?;
+        if choice.get("type").and_then(Value::as_str) != Some("auto") {
+            return Err(ApiError::invalid(
+                "only automatic tool choice (type: auto) is supported",
+            ));
+        }
+        check_fields(choice, &["type"], "tool_choice")?;
+    }
+    let tools = match obj.get("tools") {
+        Some(value) => value
+            .as_array()
+            .ok_or_else(|| ApiError::invalid("tools must be an array"))?
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| decode_tool(tool, &format!("tools[{index}]")))
+            .collect::<Result<Vec<_>, _>>()?,
+        None => Vec::new(),
+    };
+    let mut declared = HashSet::new();
+    for tool in &tools {
+        if !declared.insert(tool.name.as_str()) {
+            return Err(ApiError::invalid(format!(
+                "duplicate tool name {:?}",
+                tool.name
+            )));
+        }
+    }
+    let messages = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .filter(|list| !list.is_empty())
+        .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
+    let turns = decode_turns(messages, &declared)?;
+    Ok((tools, turns))
+}
+
+fn decode_tool(value: &Value, field: &str) -> Result<Tool, ApiError> {
+    let tool = object(value, field)?;
+    check_fields(
+        tool,
+        &["type", "name", "description", "input_schema"],
+        field,
+    )?;
+    if let Some(kind) = tool.get("type") {
+        if kind.as_str() != Some("custom") {
+            return Err(ApiError::invalid(format!(
+                "{field}.type: only custom tools are supported"
+            )));
+        }
+    }
+    let name = string(tool, "name", field)?;
+    if name.len() > 64 || !identifier(name) {
+        return Err(ApiError::invalid(format!(
+            "{field}.name must contain 1–64 ASCII letters, digits, underscores or hyphens"
+        )));
+    }
+    let description = match tool.get("description") {
+        Some(_) => string(tool, "description", field)?,
+        None => "",
+    };
+    let input_schema = tool
+        .get("input_schema")
+        .filter(|schema| schema.get("type").and_then(Value::as_str) == Some("object"))
+        .ok_or_else(|| {
+            ApiError::invalid(format!("{field}.input_schema must describe an object"))
+        })?;
+    Ok(Tool {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        input_schema: input_schema.clone(),
+    })
+}
+
+fn decode_turns(messages: &[Value], declared: &HashSet<&str>) -> Result<Vec<Turn>, ApiError> {
+    let mut turns = Vec::with_capacity(messages.len());
+    let mut seen_ids = HashSet::new();
+    let mut pending = HashMap::new();
+    for (index, value) in messages.iter().enumerate() {
+        let field = format!("messages[{index}]");
+        let turn = object(value, &field)?;
+        check_fields(turn, &["role", "content"], &field)?;
+        let content = turn.get("content").unwrap_or(&Value::Null);
+        let role = turn.get("role").and_then(Value::as_str);
+        let field = format!("{field}.content");
+        match role {
+            Some("user") if pending.is_empty() => turns.push(Turn::User(text(content, &field)?)),
+            Some("user") => decode_results(content, &field, &mut pending, &mut turns)?,
+            Some("assistant") if pending.is_empty() => turns.push(decode_assistant(
+                content,
+                &field,
+                declared,
+                &mut seen_ids,
+                &mut pending,
+            )?),
+            Some("assistant") => {
+                return Err(ApiError::invalid(format!(
+                    "{field}: assistant tool calls must be followed by user tool results"
+                )));
+            }
+            _ => {
+                return Err(ApiError::invalid(format!(
+                    "messages[{index}].role must be user or assistant"
+                )));
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return Err(ApiError::invalid(
+            "assistant tool calls are missing their tool results",
+        ));
+    }
+    Ok(turns)
+}
+
+fn decode_assistant<'a>(
+    content: &'a Value,
+    field: &str,
+    declared: &HashSet<&str>,
+    seen_ids: &mut HashSet<&'a str>,
+    pending: &mut HashMap<&'a str, (usize, &'a str)>,
+) -> Result<Turn, ApiError> {
+    let Some(blocks) = content.as_array() else {
+        return Ok(Turn::Assistant {
+            text: text(content, field)?,
+            calls: Vec::new(),
+        });
+    };
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    for (index, value) in blocks.iter().enumerate() {
+        let field = format!("{field}[{index}]");
+        let block = object(value, &field)?;
+        match string(block, "type", &field)? {
+            "text" if calls.is_empty() => {
+                check_fields(block, &["type", "text"], &field)?;
+                text.push_str(string(block, "text", &field)?);
+            }
+            "text" => {
+                return Err(ApiError::invalid(format!(
+                    "{field}: assistant text must precede tool calls"
+                )));
+            }
+            "tool_use" => {
+                check_fields(block, &["type", "name", "input", "id"], &field)?;
+                let id = tool_id(block, "id", &field)?;
+                if !seen_ids.insert(id) {
+                    return Err(ApiError::invalid(format!(
+                        "{field}: duplicate tool_use ID {id:?}"
+                    )));
+                }
+                let name = string(block, "name", &field)?;
+                if !declared.contains(name) {
+                    return Err(ApiError::invalid(format!(
+                        "{field}: undeclared tool {name:?}"
+                    )));
+                }
+                let input = block
+                    .get("input")
+                    .filter(|input| input.is_object())
+                    .ok_or_else(|| ApiError::invalid(format!("{field}.input must be an object")))?;
+                pending.insert(id, (calls.len(), name));
+                calls.push(Call {
+                    name: name.to_owned(),
+                    input: input.clone(),
+                });
+            }
+            kind => {
+                return Err(ApiError::invalid(format!(
+                    "{field}: assistant content type {kind:?} is not supported"
+                )));
+            }
+        }
+    }
+    Ok(Turn::Assistant { text, calls })
+}
+
+fn decode_results(
+    content: &Value,
+    field: &str,
+    pending: &mut HashMap<&str, (usize, &str)>,
+    turns: &mut Vec<Turn>,
+) -> Result<(), ApiError> {
+    let blocks = content.as_array().ok_or_else(|| {
+        ApiError::invalid(format!("{field} must be an array of tool_result blocks"))
+    })?;
+    // Once wire IDs are dropped, call order preserves pairing even for same-name calls.
+    let mut results = vec![None; pending.len()];
+    for (index, value) in blocks.iter().enumerate() {
+        let field = format!("{field}[{index}]");
+        let block = object(value, &field)?;
+        if string(block, "type", &field)? != "tool_result" {
+            return Err(ApiError::invalid(format!(
+                "{field}: tool results cannot be mixed with other content"
+            )));
+        }
+        check_fields(
+            block,
+            &["type", "tool_use_id", "content", "is_error"],
+            &field,
+        )?;
+        match block.get("is_error").map(Value::as_bool) {
+            Some(Some(false)) | None => {}
+            Some(Some(true)) => {
+                return Err(ApiError::invalid(format!(
+                    "{field}: tool result errors are not supported"
+                )));
+            }
+            Some(None) => {
+                return Err(ApiError::invalid(format!(
+                    "{field}.is_error must be a boolean"
+                )));
+            }
+        }
+        let id = tool_id(block, "tool_use_id", &field)?;
+        let (call_index, name) = pending.remove(id).ok_or_else(|| {
+            ApiError::invalid(format!(
+                "{field}: unmatched or duplicate tool result ID {id:?}"
+            ))
+        })?;
+        let result = block
+            .get("content")
+            .map(|value| text(value, &format!("{field}.content")))
+            .transpose()?
+            .unwrap_or_default();
+        results[call_index] = Some(Turn::Result {
+            name: name.to_owned(),
+            text: result,
+        });
+    }
+    if !pending.is_empty() {
+        return Err(ApiError::invalid(format!(
+            "{field}: missing results for the preceding assistant tool calls"
+        )));
+    }
+    turns.extend(results.into_iter().flatten());
+    Ok(())
+}
+
+fn string<'a>(obj: &'a Map<String, Value>, key: &str, field: &str) -> Result<&'a str, ApiError> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::invalid(format!("{field}.{key} must be a string")))
+}
+
+fn tool_id<'a>(obj: &'a Map<String, Value>, key: &str, field: &str) -> Result<&'a str, ApiError> {
+    let id = string(obj, key, field)?;
+    if !identifier(id) {
+        return Err(ApiError::invalid(format!(
+            "{field}.{key} must contain only ASCII letters, digits, underscores or hyphens"
+        )));
+    }
+    Ok(id)
+}
+
+fn identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use serde_json::json;
+
+    fn parse(body: Value) -> Result<(Vec<Tool>, Vec<Turn>), ApiError> {
+        decode(body.as_object().unwrap())
+    }
+
+    fn invalid(body: Value) {
+        let error =
+            decode(body.as_object().unwrap()).expect_err(&format!("unexpectedly accepted {body}"));
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+    }
+
+    fn tool(name: &str) -> Value {
+        json!({"name": name, "input_schema": {"type": "object"}})
+    }
+
+    fn call(id: &Value) -> Value {
+        json!({"type": "tool_use", "id": id, "name": "lookup", "input": {}})
+    }
+
+    fn result(id: &Value) -> Value {
+        json!({"type": "tool_result", "tool_use_id": id})
+    }
+
+    fn assistant(content: Value) -> Value {
+        json!({"role": "assistant", "content": content})
+    }
+
+    fn user(content: Value) -> Value {
+        json!({"role": "user", "content": content})
+    }
+
+    fn history(messages: Value) -> Value {
+        json!({"tools": [tool("lookup")], "messages": messages})
+    }
+
+    #[test]
+    fn keeps_text_turns_with_no_tools() {
+        let messages = json!([
+            user(json!([{"type":"text", "text":" a"}, {"type":"text", "text":"b "}])),
+            assistant(json!([{"type":"text", "text":"c\n"}, {"type":"text", "text":"d"}])),
+            user(json!("e")),
+            assistant(json!([])),
+        ]);
+        let expected = [
+            Turn::User(" ab ".into()),
+            Turn::Assistant {
+                text: "c\nd".into(),
+                calls: vec![],
+            },
+            Turn::User("e".into()),
+            Turn::Assistant {
+                text: String::new(),
+                calls: vec![],
+            },
+        ];
+        for body in [
+            json!({"messages": messages}),
+            json!({"messages": messages, "tools": [], "tool_choice": {"type": "auto"}}),
+        ] {
+            let (tools, turns) = parse(body).unwrap();
+            assert!(tools.is_empty());
+            assert_eq!(turns, expected);
+        }
+    }
+
+    #[test]
+    fn pairs_parallel_same_name_calls_by_id_before_dropping_ids() {
+        let schema = json!({
+            "type": "object", "properties": {"number": {"type": "integer"}},
+            "required": ["number"], "additionalProperties": false,
+        });
+        let (tools, turns) = parse(json!({
+            "tools": [{"type":"custom", "name":"lookup", "description":"Look up a number", "input_schema":schema}],
+            "tool_choice": {"type":"auto"},
+            "messages": [
+                user(json!("Look up two numbers")),
+                assistant(json!([
+                    {"type":"text", "text":"Checking."},
+                    {"type":"tool_use", "id":"toolu-first", "name":"lookup", "input":{"number":1}},
+                    {"type":"tool_use", "id":"toolu_second", "name":"lookup", "input":{}},
+                ])),
+                user(json!([
+                    {"type":"tool_result", "tool_use_id":"toolu_second", "content":"second"},
+                    {"type":"tool_result", "tool_use_id":"toolu-first", "content":[
+                        {"type":"text", "text":"fir"}, {"type":"text", "text":"st"}
+                    ], "is_error":false},
+                ])),
+                assistant(json!([call(&json!("z"))])),
+                user(json!([result(&json!("z"))])),
+            ],
+        })).unwrap();
+        assert_eq!(
+            tools,
+            [Tool {
+                name: "lookup".into(),
+                description: "Look up a number".into(),
+                input_schema: schema
+            }]
+        );
+        assert_eq!(
+            turns,
+            [
+                Turn::User("Look up two numbers".into()),
+                Turn::Assistant {
+                    text: "Checking.".into(),
+                    calls: vec![
+                        Call {
+                            name: "lookup".into(),
+                            input: json!({"number":1})
+                        },
+                        Call {
+                            name: "lookup".into(),
+                            input: json!({})
+                        },
+                    ],
+                },
+                Turn::Result {
+                    name: "lookup".into(),
+                    text: "first".into()
+                },
+                Turn::Result {
+                    name: "lookup".into(),
+                    text: "second".into()
+                },
+                Turn::Assistant {
+                    text: String::new(),
+                    calls: vec![Call {
+                        name: "lookup".into(),
+                        input: json!({})
+                    }]
+                },
+                Turn::Result {
+                    name: "lookup".into(),
+                    text: String::new()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn accepts_only_eager_custom_tools_and_unadorned_auto_choice() {
+        let name = format!("{}_-1", "a".repeat(61));
+        let (tools, _) =
+            parse(json!({"tools":[tool(&name)], "messages":[user(json!("hi"))]})).unwrap();
+        assert_eq!(tools[0].name, name);
+        assert!(tools[0].description.is_empty());
+        for tools in [
+            json!(null),
+            json!([false]),
+            json!([tool("lookup"), tool("lookup")]),
+            json!([tool("")]),
+            json!([tool("lookup?")]),
+            json!([tool("あ")]),
+            json!([tool(&"a".repeat(65))]),
+            json!([{"name":1, "input_schema":{"type":"object"}}]),
+            json!([{"name":"lookup", "description":null, "input_schema":{"type":"object"}}]),
+            json!([{"name":"lookup", "input_schema":[]}]),
+            json!([{"name":"lookup", "input_schema":{"type":"array"}}]),
+            json!([{"name":"lookup", "type":"web_search_20250305", "input_schema":{"type":"object"}}]),
+            json!([{"name":"lookup", "defer_loading":true, "input_schema":{"type":"object"}}]),
+            json!([{"name":"lookup", "strict":true, "input_schema":{"type":"object"}}]),
+        ] {
+            invalid(json!({"tools": tools, "messages":[user(json!("hi"))]}));
+        }
+        for choice in [
+            json!("auto"),
+            json!({"type":true}),
+            json!({"type":"tool", "name":"lookup"}),
+            json!({"type":"any"}),
+            json!({"type":"none"}),
+            json!({"type":"auto", "disable_parallel_tool_use":true}),
+        ] {
+            invalid(json!({"tool_choice": choice, "messages":[user(json!("hi"))]}));
+        }
+    }
+
+    #[test]
+    fn rejects_bad_ids_and_unresolved_call_sets() {
+        let a = json!("a");
+        let b = json!("b");
+        for id in [json!(null), json!(12), json!(""), json!("a b"), json!("é")] {
+            invalid(history(json!([
+                assistant(json!([call(&id)])),
+                user(json!([result(&a)]))
+            ])));
+            invalid(history(json!([
+                assistant(json!([call(&a)])),
+                user(json!([result(&id)]))
+            ])));
+        }
+        for messages in [
+            json!([user(json!([result(&a)]))]),
+            json!([assistant(json!([call(&a)]))]),
+            json!([assistant(json!([call(&a)])), user(json!([result(&b)]))]),
+            json!([
+                assistant(json!([call(&a), call(&b)])),
+                user(json!([result(&a)]))
+            ]),
+            json!([
+                assistant(json!([call(&a), call(&a)])),
+                user(json!([result(&a)]))
+            ]),
+            json!([
+                assistant(json!([call(&a)])),
+                user(json!([result(&a), result(&a)]))
+            ]),
+            json!([
+                assistant(json!([call(&a)])),
+                user(json!([result(&a)])),
+                assistant(json!([call(&a)])),
+                user(json!([result(&a)]))
+            ]),
+            json!([
+                assistant(json!([call(&a), call(&b)])),
+                user(json!([result(&a)])),
+                user(json!([result(&b)]))
+            ]),
+            json!([
+                assistant(json!([call(&a)])),
+                user(json!("intervening message")),
+                user(json!([result(&a)]))
+            ]),
+            json!([assistant(json!([call(&a)])), assistant(json!([result(&a)]))]),
+            json!([user(json!([call(&a)])), user(json!([result(&a)]))]),
+        ] {
+            invalid(history(messages));
+        }
+        invalid(json!({"messages":[assistant(json!([call(&a)])), user(json!([result(&a)]))]}));
+    }
+
+    #[test]
+    fn rejects_unsupported_history_content_instead_of_flattening_it() {
+        let a = json!("a");
+        let text_block = json!({"type":"text", "text":"extra"});
+        for messages in [
+            json!([
+                assistant(json!([call(&a), text_block])),
+                user(json!([result(&a)]))
+            ]),
+            json!([
+                assistant(json!([call(&a)])),
+                user(json!([result(&a), text_block]))
+            ]),
+            json!([
+                assistant(json!([call(&a)])),
+                user(json!([text_block, result(&a)]))
+            ]),
+        ] {
+            invalid(history(messages));
+        }
+        for block in [
+            json!({"type":"tool_use", "name":"lookup", "input":{}}),
+            json!({"type":"tool_use", "id":a, "name":"missing", "input":{}}),
+            json!({"type":"tool_use", "id":a, "name":"lookup", "input":"{}"}),
+            json!({"type":"tool_use", "id":a, "name":"lookup", "input":{}, "caller":{}}),
+        ] {
+            invalid(history(json!([
+                assistant(json!([block])),
+                user(json!([result(&a)]))
+            ])));
+        }
+        for block in [
+            json!({"type":"tool_result"}),
+            json!({"type":"tool_result", "tool_use_id":a, "is_error":true}),
+            json!({"type":"tool_result", "tool_use_id":a, "is_error":"false"}),
+            json!({"type":"tool_result", "tool_use_id":a, "content":null}),
+            json!({"type":"tool_result", "tool_use_id":a, "content":[{"type":"image"}]}),
+            json!({"type":"tool_result", "tool_use_id":a, "cache_control":{}}),
+        ] {
+            invalid(history(json!([
+                assistant(json!([call(&a)])),
+                user(json!([block]))
+            ])));
+        }
+    }
+}

@@ -1,0 +1,374 @@
+use super::model::{Model, EMBED_SET, LOOP_END, LOOP_START, NEXP, OUTPUT_SET, TOPK};
+use super::{abi::ArgPack, Result};
+use rocmrc::hiprtc::Hsaco;
+use rocmrc::{HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
+use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+
+const GIB: usize = 1 << 30;
+const RESERVE: usize = 2 * GIB;
+const DRIVER_HEADROOM: usize = GIB / 2;
+const MODULES: &[(&[u8], &[&str])] = &[
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/state.hsaco")),
+        &[
+            "k_embed",
+            "k_mix",
+            "k_ctrl_apply",
+            "k_norm",
+            "k_topk",
+            "k_argmax1",
+            "k_argmax2",
+        ],
+    ),
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/matvec.hsaco")),
+        &[
+            "k_mv",
+            "k_moe_gu",
+            "k_moe_down",
+            "k_moe_gu_batch",
+            "k_moe_down_batch",
+            "k_moe_post_batch",
+        ],
+    ),
+    (
+        include_bytes!(concat!(env!("OUT_DIR"), "/attention.hsaco")),
+        &["k_attn", "k_attn_combine"],
+    ),
+];
+
+struct WeightCache {
+    resident: Vec<Option<HipSlice<u8>>>,
+    staging: HipSlice<u8>,
+    host: Vec<u8>,
+    active_cold: Option<usize>,
+    staged_experts: u128,
+}
+
+impl WeightCache {
+    fn load(model: &Model, stream: &Arc<HipStream>, budget: usize) -> Result<Self> {
+        let largest = model.weights.iter().map(|w| w.size()).max().unwrap();
+        if budget < largest {
+            return Err("insufficient VRAM for one staged weight set".into());
+        }
+        let fit_all = model.weights.iter().map(|w| w.size()).sum::<usize>() <= budget;
+        let mut left = if fit_all { budget } else { budget - largest };
+        let mut resident: Vec<_> = (0..model.weights.len()).map(|_| None).collect();
+        let order = [EMBED_SET, OUTPUT_SET]
+            .into_iter()
+            .chain(LOOP_START..LOOP_END)
+            .chain(0..LOOP_START)
+            .chain(LOOP_END..EMBED_SET);
+        let mut host = vec![0; largest];
+        let mut load_bytes = 0usize;
+        for index in order {
+            let weights = &model.weights[index];
+            let length = weights.size();
+            if length <= left {
+                let bytes = &mut host[..length];
+                weights.pack(&model.g, bytes);
+                resident[index] = Some(stream.clone_htod(bytes)?);
+                left -= length;
+                load_bytes += length;
+            }
+        }
+        let staging_size = model
+            .weights
+            .iter()
+            .zip(&resident)
+            .filter(|(_, slot)| slot.is_none())
+            .map(|(w, _)| w.size())
+            .max()
+            .unwrap_or(1);
+        eprintln!(
+            "[inkling] {:.2} GiB packed weights resident, {} of {} sets staged ({} MiB buffer)",
+            load_bytes as f64 / GIB as f64,
+            resident.iter().filter(|slot| slot.is_none()).count(),
+            resident.len(),
+            staging_size.div_ceil(1 << 20)
+        );
+        Ok(Self {
+            resident,
+            staging: stream.alloc_zeros(staging_size)?,
+            host,
+            active_cold: None,
+            staged_experts: 0,
+        })
+    }
+
+    fn bind(&mut self, index: usize, model: &Model, stream: &Arc<HipStream>) -> Result<()> {
+        if self.resident[index].is_none() && self.active_cold != Some(index) {
+            let weights = &model.weights[index];
+            let dense = model
+                .layers
+                .get(index)
+                .map_or(weights.size(), |layer| layer.gu.off as usize);
+            self.upload(model, index, 0, dense, stream)?;
+            self.active_cold = Some(index);
+            self.staged_experts = 0;
+        }
+        Ok(())
+    }
+
+    fn upload(
+        &mut self,
+        model: &Model,
+        index: usize,
+        offset: usize,
+        length: usize,
+        stream: &Arc<HipStream>,
+    ) -> Result<()> {
+        let data = &mut self.host[..length];
+        model.weights[index].pack_range(&model.g, offset, data);
+        stream.memcpy_htod(data, &mut self.staging.slice_mut(offset..offset + length))?;
+        Ok(())
+    }
+
+    fn get(&self, index: usize) -> &HipSlice<u8> {
+        self.resident[index].as_ref().unwrap_or_else(|| {
+            assert_eq!(self.active_cold, Some(index));
+            &self.staging
+        })
+    }
+}
+
+pub(super) struct Device {
+    pub stream: Arc<HipStream>,
+    ctx: Arc<HipContext>,
+    sysfs: PathBuf,
+    functions: HashMap<&'static str, HipFunction>,
+    weights: WeightCache,
+    pb: HipSlice<u8>,
+    pub act: HipSlice<f32>,
+    pub swa: HipSlice<u16>,
+    pub full: HipSlice<u16>,
+    cs: HipSlice<f32>,
+    pub toks: HipSlice<i32>,
+}
+
+impl Device {
+    pub fn new(
+        model: &Model,
+        ordinal: usize,
+        act: usize,
+        cs: usize,
+        max_ctx: usize,
+        kv: [usize; 2],
+        kv_workspace_bytes: usize,
+    ) -> Result<Self> {
+        let ctx = HipContext::new(ordinal)?;
+        let arch = ctx.gfx_arch()?;
+        let props = ctx.properties()?;
+        if arch.split(':').next() != Some("gfx1201") || props.warpSize != 32 {
+            return Err(format!(
+                "ROCm requires gfx1201 wave32; found {arch}/wave{}",
+                props.warpSize
+            )
+            .into());
+        }
+        let sysfs = PathBuf::from(format!(
+            "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.0",
+            props.pciDomainID, props.pciBusID, props.pciDeviceID
+        ));
+        let stream = ctx.new_stream()?;
+        let mut functions = HashMap::new();
+        for &(bytes, names) in MODULES {
+            let module = ctx.load_module(Hsaco::from_binary(bytes.to_vec(), ctx.gfx_version()?))?;
+            for &name in names {
+                functions.insert(name, module.load_function(name)?);
+            }
+        }
+        let workspace = model.pb.len() + (act + cs + max_ctx + 8) * 4 + kv_workspace_bytes;
+        let gpu_available = free_vram(&ctx, &sysfs)?;
+        let budget = gpu_available
+            .checked_sub(RESERVE + DRIVER_HEADROOM + workspace)
+            .ok_or("insufficient VRAM for the cache and a 2 GiB reserve; lower --ctx")?;
+        let weights = WeightCache::load(model, &stream, budget)?;
+        Ok(Self {
+            pb: stream.clone_htod(&model.pb)?,
+            act: stream.alloc_zeros(act)?,
+            swa: stream.alloc_zeros(kv[0])?,
+            full: stream.alloc_zeros(kv[1])?,
+            cs: stream.alloc_zeros(cs)?,
+            toks: stream.alloc_zeros(max_ctx + 8)?,
+            stream,
+            ctx,
+            sysfs,
+            functions,
+            weights,
+        })
+    }
+
+    pub fn stage_experts(
+        &mut self,
+        model: &Model,
+        index: usize,
+        route: usize,
+        reuse: bool,
+    ) -> Result<()> {
+        if self.weights.resident[index].is_some() {
+            return Ok(());
+        }
+        assert_eq!(self.weights.active_cold, Some(index));
+        let mut ids = [0f32; TOPK];
+        self.stream
+            .memcpy_dtoh(&self.act.slice(route..route + TOPK), &mut ids[..])?;
+        let layer = &model.layers[index];
+        for id in ids {
+            let expert = id as usize;
+            assert!(expert < NEXP && id == expert as f32);
+            let bit = 1u128 << expert;
+            if reuse && self.weights.staged_experts & bit != 0 {
+                continue;
+            }
+            for stack in [layer.gu, layer.dn] {
+                let bytes = stack.expert_bytes as usize;
+                let offset = stack.off as usize + expert * bytes;
+                let data = model.weights[index].packed_span(&model.g, offset, bytes);
+                self.stream.memcpy_htod(
+                    data,
+                    &mut self.weights.staging.slice_mut(offset..offset + bytes),
+                )?;
+            }
+            self.weights.staged_experts |= bit;
+        }
+        Ok(())
+    }
+
+    pub fn require_vram(&self, bytes: usize) -> Result<()> {
+        if free_vram(&self.ctx, &self.sysfs)? < RESERVE + bytes {
+            return Err("insufficient VRAM to grow the K/V cache with a 2 GiB reserve".into());
+        }
+        Ok(())
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        // Every cache reader is bounded by the new sequence position, so old K/V is unreachable.
+        self.stream.memset_zeros(&mut self.cs)?;
+        Ok(())
+    }
+
+    pub fn bind(&mut self, model: &Model, weight: usize) -> Result<()> {
+        self.weights.bind(weight, model, &self.stream)
+    }
+
+    pub fn dispatch(
+        &mut self,
+        name: &str,
+        args: &ArgPack,
+        config: LaunchConfig,
+        weight: usize,
+        sliding: bool,
+        act_range: std::ops::Range<usize>,
+    ) -> Result<()> {
+        let weights = self.weights.get(weight);
+        let kv = if sliding {
+            &mut self.swa
+        } else {
+            &mut self.full
+        };
+        let mut act = self.act.slice_mut(act_range);
+        let mut call = self.stream.launch_builder(&self.functions[name]);
+        call.arg(weights)
+            .arg(&self.pb)
+            .arg(&mut act)
+            .arg(kv)
+            .arg(&mut self.cs)
+            .arg(&mut self.toks)
+            .arg(args);
+        // Only the model's schedule calls this, with validated dimensions and the matching POD ABI.
+        unsafe { call.launch(config)? };
+        Ok(())
+    }
+}
+
+// Allocation shape is checked here; session ownership and token identity belong to PrivateChat.
+pub(super) struct PrefixState {
+    swa: Vec<u16>,
+    full: Vec<u16>,
+    cs: Vec<f32>,
+    toks: Vec<i32>,
+}
+
+impl PrefixState {
+    pub(super) fn bytes(&self) -> usize {
+        state_buffer_bytes(
+            self.swa.len(),
+            self.full.len(),
+            self.cs.len(),
+            self.toks.len(),
+        )
+    }
+}
+
+impl Device {
+    // Bytes a capture would hold for the current buffers, computed without
+    // capturing: the caller's budget check before it commits to a slot.
+    pub(super) fn prefix_state_bytes(&self) -> usize {
+        state_buffer_bytes(
+            self.swa.len(),
+            self.full.len(),
+            self.cs.len(),
+            self.toks.len(),
+        )
+    }
+
+    // Geometry only: a snapshot is restorable iff every buffer length still
+    // matches. Token-ID and config equality are the caller's policy.
+    pub(super) fn prefix_state_fits(&self, state: &PrefixState) -> bool {
+        state.swa.len() == self.swa.len()
+            && state.full.len() == self.full.len()
+            && state.cs.len() == self.cs.len()
+            && state.toks.len() == self.toks.len()
+    }
+
+    // Whole-buffer device-to-host copy with no new GPU allocation and no
+    // format conversion; synchronized before returning so a caller's timer
+    // covers the transfer.
+    pub(super) fn capture_prefix_state(&self) -> Result<PrefixState> {
+        let state = PrefixState {
+            swa: self.stream.clone_dtoh(&self.swa)?,
+            full: self.stream.clone_dtoh(&self.full)?,
+            cs: self.stream.clone_dtoh(&self.cs)?,
+            toks: self.stream.clone_dtoh(&self.toks)?,
+        };
+        self.stream.synchronize()?;
+        Ok(state)
+    }
+
+    // Uploads back into the same preallocated buffers, exact same lengths
+    // only: cache growth between capture and restore is an error, never a
+    // resize, and a snapshot that does not fit leaves the buffers
+    // untouched. Sequence position and the pending token are not device
+    // state; the caller guards them. Synchronized so a caller's timer
+    // covers the upload.
+    pub(super) fn restore_prefix_state(&mut self, state: &PrefixState) -> Result<()> {
+        if !self.prefix_state_fits(state) {
+            return Err("prefix snapshot no longer matches the cache geometry".into());
+        }
+        self.stream.memcpy_htod(&state.swa, &mut self.swa)?;
+        self.stream.memcpy_htod(&state.full, &mut self.full)?;
+        self.stream.memcpy_htod(&state.cs, &mut self.cs)?;
+        self.stream.memcpy_htod(&state.toks, &mut self.toks)?;
+        self.stream.synchronize()?;
+        Ok(())
+    }
+}
+
+// The one size calculation shared by a snapshot and the live device.
+fn state_buffer_bytes(swa: usize, full: usize, cs: usize, toks: usize) -> usize {
+    swa * size_of::<u16>()
+        + full * size_of::<u16>()
+        + cs * size_of::<f32>()
+        + toks * size_of::<i32>()
+}
+
+fn free_vram(ctx: &HipContext, sysfs: &std::path::Path) -> Result<usize> {
+    let (hip_free, _) = ctx.mem_get_info()?;
+    let read =
+        |name| -> Result<usize> { Ok(fs::read_to_string(sysfs.join(name))?.trim().parse()?) };
+    let total = read("mem_info_vram_total")?;
+    let used = read("mem_info_vram_used")?;
+    // HIP can report substantially more free memory than the desktop has left on the card.
+    Ok(hip_free.min(total.saturating_sub(used)))
+}

@@ -1,0 +1,303 @@
+use super::device::PrefixState;
+use super::{InferenceSession, Result, Sampler, Session, Stats, BASE_PREFILL_WIDTH, N_SLOT};
+use std::time::Instant;
+
+const BUDGET: usize = 512 * 1024 * 1024;
+
+// A slot belongs to the same borrowed Engine for its entire life. The model,
+// backend, and cache policy cannot change; the per-slot offsets and row strides can.
+type Layout = [(u32, u32, u32); N_SLOT];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PrefixOutcome {
+    NotAttempted,
+    Hit,
+    Empty,
+    TokenMismatch,
+    ShapeMismatch,
+    TooShort,
+    OverBudget,
+}
+
+struct Checkpoint<S> {
+    tokens: Box<[u32]>,
+    layout: Layout,
+    state: S,
+}
+
+struct Slot<S>(Option<Checkpoint<S>>);
+
+impl<S> Slot<S> {
+    fn lookup(
+        &self,
+        prefix: &[u32],
+        layout: &Layout,
+        fits: impl FnOnce(&S) -> bool,
+    ) -> PrefixOutcome {
+        match &self.0 {
+            None => PrefixOutcome::Empty,
+            Some(entry) if entry.tokens.as_ref() != prefix => PrefixOutcome::TokenMismatch,
+            Some(entry) if &entry.layout != layout || !fits(&entry.state) => {
+                PrefixOutcome::ShapeMismatch
+            }
+            Some(_) => PrefixOutcome::Hit,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    fn replace<T>(
+        &mut self,
+        prefix: &[u32],
+        layout: Layout,
+        build: impl FnOnce() -> Result<(T, S)>,
+    ) -> Result<T> {
+        self.clear();
+        let (result, state) = build()?;
+        self.0 = Some(Checkpoint {
+            tokens: prefix.into(),
+            layout,
+            state,
+        });
+        Ok(result)
+    }
+}
+
+fn split_prompt(tokens: &[u32], prefix_tokens: usize) -> Option<(&[u32], &[u32])> {
+    (tokens.len() > prefix_tokens).then(|| tokens.split_at(prefix_tokens))
+}
+
+fn within_budget(prefix_tokens: usize, state_bytes: usize) -> bool {
+    prefix_tokens
+        .checked_mul(size_of::<u32>())
+        .and_then(|key_bytes| key_bytes.checked_add(state_bytes))
+        .is_some_and(|bytes| bytes <= BUDGET)
+}
+
+pub(super) struct PrivateChat<'a> {
+    pub(super) session: Session<'a>,
+    prefix_tokens: usize,
+    slot: Slot<PrefixState>,
+    outcome: PrefixOutcome,
+}
+
+impl<'a> PrivateChat<'a> {
+    pub(super) fn new(session: Session<'a>, prefix_tokens: usize) -> Result<Self> {
+        if prefix_tokens == 0
+            || !prefix_tokens.is_multiple_of(BASE_PREFILL_WIDTH)
+            || prefix_tokens >= session.max_ctx()
+        {
+            return Err(
+                "prefix reuse requires a positive multiple of 16 below the context limit".into(),
+            );
+        }
+        Ok(Self {
+            session,
+            prefix_tokens,
+            slot: Slot(None),
+            outcome: PrefixOutcome::NotAttempted,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn prefix_outcome(&self) -> PrefixOutcome {
+        self.outcome
+    }
+
+    pub(super) fn checkpoint_bytes(&self) -> Option<usize> {
+        let entry = self.slot.0.as_ref()?;
+        Some(entry.state.bytes() + size_of_val(entry.tokens.as_ref()))
+    }
+
+    fn prefill_first(&mut self, tokens: &[u32]) -> Result<u32> {
+        let started = Instant::now();
+        let Some((prefix, suffix)) = split_prompt(tokens, self.prefix_tokens) else {
+            self.outcome = PrefixOutcome::TooShort;
+            return self.session.prefill(tokens);
+        };
+        let session = &mut self.session;
+        // Reserve for the whole prompt before inspecting the layout. Neither a
+        // lookup nor a restore may resize the working cache to a past layout.
+        session.engine.reserve(tokens.len())?;
+        let layout = std::array::from_fn(|slot| session.engine.cache.slot(slot));
+        self.outcome = self.slot.lookup(prefix, &layout, |state| {
+            session.engine.device.prefix_state_fits(state)
+        });
+        let first = if self.outcome == PrefixOutcome::Hit {
+            let entry = self.slot.0.as_ref().expect("hit requires an entry");
+            session.engine.device.restore_prefix_state(&entry.state)?;
+            Self::prefill_and_read(session, prefix.len(), suffix)?
+        } else if !within_budget(prefix.len(), session.engine.device.prefix_state_bytes()) {
+            self.outcome = PrefixOutcome::OverBudget;
+            self.slot.clear();
+            Self::prefill_and_read(session, 0, tokens)?
+        } else {
+            self.slot.replace(prefix, layout, || {
+                session.prefill_range(0, prefix, false, None::<&fn() -> bool>)?;
+                let state = session.engine.device.capture_prefix_state()?;
+                let first = Self::prefill_and_read(session, prefix.len(), suffix)?;
+                // A failed suffix or final readback drops the staged state.
+                // Ctrl-C terminates the owner; there is no in-process CLI cancellation.
+                Ok((first, state))
+            })?
+        };
+        session.commit_prefill(tokens.len(), tokens.len(), started);
+        Ok(first)
+    }
+
+    fn prefill_and_read(session: &mut Session<'_>, pos: usize, tokens: &[u32]) -> Result<u32> {
+        session.prefill_range(pos, tokens, true, None::<&fn() -> bool>)?;
+        session.engine.next_token(pos + tokens.len())
+    }
+}
+
+impl InferenceSession for PrivateChat<'_> {
+    fn reset(&mut self) -> Result<()> {
+        self.slot.clear();
+        self.rewind_prefix()
+    }
+
+    fn rewind_prefix(&mut self) -> Result<()> {
+        self.outcome = PrefixOutcome::NotAttempted;
+        self.session.reset()
+    }
+
+    fn ctx_left(&self) -> usize {
+        self.session.ctx_left()
+    }
+
+    fn position(&self) -> usize {
+        self.session.position()
+    }
+
+    fn max_ctx(&self) -> usize {
+        self.session.max_ctx()
+    }
+
+    fn softcap(&self) -> f32 {
+        self.session.softcap()
+    }
+
+    fn prepare(&mut self, tokens: usize) -> Result<()> {
+        self.session.prepare(tokens)
+    }
+
+    fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
+        self.outcome = PrefixOutcome::NotAttempted;
+        if self.session.pos == 0 && self.session.pending.is_none() {
+            self.prefill_first(tokens)
+        } else {
+            self.session.prefill(tokens)
+        }
+    }
+
+    fn generate(
+        &mut self,
+        first: u32,
+        max: usize,
+        sampler: &mut Sampler,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<()> {
+        self.session.generate(first, max, sampler, on_token)
+    }
+
+    fn stats(&self) -> Stats {
+        self.session.stats()
+    }
+
+    fn memory_note(&self, bench: bool) -> String {
+        let mut note = self.session.memory_note(bench);
+        if let Some(bytes) = self.checkpoint_bytes() {
+            note.push_str(&format!(
+                " | private checkpoint {:.1} MiB",
+                bytes as f64 / 1048576.0
+            ));
+        }
+        note
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    const LAYOUT: Layout = [(0, 0, 64); N_SLOT];
+
+    #[test]
+    fn checkpoint_budget_counts_key_and_state_and_rejects_overflow() {
+        let key_len = 1024;
+        let key_bytes = key_len * size_of::<u32>();
+        assert!(within_budget(key_len, BUDGET - key_bytes));
+        assert!(!within_budget(key_len, BUDGET - key_bytes + 1));
+        assert!(!within_budget(usize::MAX, 0));
+        assert!(!within_budget(key_len, usize::MAX));
+    }
+
+    #[test]
+    fn exact_prefix_and_layout_are_required_but_suffix_can_change() -> Result<()> {
+        let mut slot = Slot(None);
+        assert_eq!(split_prompt(&[1, 2], 3), None);
+        assert_eq!(split_prompt(&[1, 2, 3], 3), None);
+        let (prefix, _) = split_prompt(&[1, 2, 3, 4], 3).unwrap();
+        slot.replace(prefix, LAYOUT, || Ok(((), 64)))?;
+        let (prefix, suffix) = split_prompt(&[1, 2, 3, 5, 6], 3).unwrap();
+        assert_eq!(suffix, &[5, 6]);
+        assert_eq!(
+            slot.lookup(prefix, &LAYOUT, |n| *n == 64),
+            PrefixOutcome::Hit
+        );
+        assert_eq!(
+            slot.lookup(prefix, &LAYOUT, |n| *n == 128),
+            PrefixOutcome::ShapeMismatch
+        );
+        let mut changed_layout = LAYOUT;
+        changed_layout[0].1 = 1;
+        assert_eq!(
+            slot.lookup(prefix, &changed_layout, |_| true),
+            PrefixOutcome::ShapeMismatch
+        );
+        assert_eq!(
+            slot.lookup(&[1, 3, 2], &LAYOUT, |_| true),
+            PrefixOutcome::TokenMismatch
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_is_evicted_before_replacing_and_not_published_on_error() -> Result<()> {
+        struct State<'a>(&'a Cell<usize>);
+        impl Drop for State<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+        let live = Cell::new(0);
+        let allocate = || {
+            assert_eq!(live.get(), 0);
+            live.set(1);
+            State(&live)
+        };
+        let mut slot = Slot(None);
+        let other = Slot::<State<'_>>(None);
+        slot.replace(&[1], LAYOUT, || Ok(((), allocate())))?;
+        assert_eq!(other.lookup(&[1], &LAYOUT, |_| true), PrefixOutcome::Empty);
+        let failed: Result<()> = slot.replace(&[2], LAYOUT, || {
+            let _pending = allocate();
+            Err("interrupted before suffix completion".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(slot.lookup(&[2], &LAYOUT, |_| true), PrefixOutcome::Empty);
+        assert_eq!(live.get(), 0);
+        slot.replace(&[2], LAYOUT, || Ok(((), allocate())))?;
+        slot.clear();
+        assert_eq!(slot.lookup(&[2], &LAYOUT, |_| true), PrefixOutcome::Empty);
+        assert_eq!(live.get(), 0);
+        slot.replace(&[2], LAYOUT, || Ok(((), allocate())))?;
+        drop(slot);
+        assert_eq!(live.get(), 0);
+        Ok(())
+    }
+}

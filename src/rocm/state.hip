@@ -1,0 +1,268 @@
+// Inkling 2 Mini decode state-path kernels: HIP port of the k_embed / k_mix / k_norm / k_ctrl_apply /
+// k_topk / k_argmax1 / k_argmax2 kernels from src/kernels.metal (source of truth; edit both together).
+// Buffers: W = mmapped GGUF (quantized weights), PB = small f32 params + bf16 matrices, A = f32 activation
+// arena, KV = K/V cache, CS = f32 conv state, toks = token ids. Arguments arrive packed in ArgPack.
+// Arg structs mirror the repr(C) layouts in src/engine.rs exactly (sizes asserted below).
+// "simdgroup" = 32 lanes (wave32): sg = threadIdx.x / 32, lane = threadIdx.x % 32.
+
+#include "decode_common.h"
+
+struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index; float eps; };
+
+// pad_t is ntok in engine.rs; hcopy/hout/hstride/nof32 are prefill-batch fields, unused here.
+struct MixJob { uint nS, nQ; uint s_off[6]; int q_off; uint out_off[4]; int norm_off[4]; float eps; uint tstride;
+                int ncopy[4][3]; uint pad_t; int hcopy[4][3]; int hout[4]; uint hstride, nof32; };
+
+struct NormJob { uint in_off, out_off, w_off, ss_off; };
+struct NormArgs { uint n, nparts; float eps; uint tstride; NormJob job[4]; };
+
+struct CtrlJob { uint u_off, m_off, d_off, out_off, gain_off, forget_off, res_out, ss_off; int norm_w; uint ctr; };
+struct CtrlArgs { uint nC; uint tstride; uint pad1, pad2; CtrlJob job[4]; };
+
+struct ArgmaxArgs { uint logits_off, n, part_off, nparts, out_index; uint pad0, pad1, pad2; };
+
+static_assert(sizeof(EmbedArgs) == 32);
+static_assert(sizeof(MixJob) == 200);
+static_assert(sizeof(NormArgs) == 80);
+static_assert(sizeof(CtrlArgs) == 176);
+static_assert(sizeof(ArgmaxArgs) == 32);
+
+// q4_K sub-block scale / minimum pair for sub-block j (scale_min_k4 in kernels.metal)
+__device__ __forceinline__ void scale_min_k4(int j, const uchar * q, float & sc, float & m) {
+    if (j < 4) { sc = q[j] & 63; m = q[j + 4] & 63; }
+    else { sc = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+}
+
+// ---------------------------------------------------------------------------------------------
+// embedding lookup (Q4_K row) + RMSNorm(token_embd_norm). 256 threads, one TG per token.
+
+INK_KERNEL(k_embed) {
+    const EmbedArgs a = arg<EmbedArgs>(packed_args);
+    const uint tok = blockIdx.x, tid = threadIdx.x, sg = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __shared__ float sh[32];
+    const int t = toks[a.tok_index + tok];
+    const ulong off = ((ulong) a.emb_hi << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
+    const block_q4_K * row = (const block_q4_K *) (W + off);
+    float v[9];
+    float ss = 0.0f;
+    for (int k = 0; k < 9; k++) {
+        const int j = tid, pair = j / 64, l = j % 64;
+        const block_q4_K & b = row[k];
+        const int sub = pair * 2 + (l >= 32 ? 1 : 0);
+        const uchar q = b.qs[pair * 32 + (l & 31)];
+        const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
+        float sc, m;
+        scale_min_k4(sub, b.scales, sc, m);
+        v[k] = __half2float(b.d) * sc * qv - __half2float(b.dmin) * m;
+        ss += v[k] * v[k];
+    }
+    ss = tg_sum(ss, sh, sg, lane, 8);
+    const float r = rsqrtf(ss / E + a.eps);
+    const float * w = (const float *) (PB + a.norm_off);
+    for (int k = 0; k < 9; k++) {
+        const int i = tid + k * 256;
+        const float o = v[k] * r * w[i];
+        A[a.out0 + tok * E + i] = o;
+        A[a.out1 + tok * E + i] = o;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// depth attention ("block attention residuals"): out_q = sum_i softmax_i(q . n_i / sqrt(E)) n_i, n_i = rmsnorm(s_i)
+// optionally followed by RMSNorm with a weight. q_off < 0: identity (out = raw s_0). One TG per job, 768 threads.
+
+INK_KERNEL(k_mix) {
+    // jobs are packed contiguously in the ArgPack: one MixJob per grid.x block
+    const MixJob J = arg<MixJob>(packed_args, blockIdx.x);
+    const uint tid = threadIdx.x, sg = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const uint toff = blockIdx.y * J.tstride;
+    // 768 threads, 3 channels per thread; all register arrays statically indexed (no spills)
+    __shared__ float part[24][32];
+    __shared__ float red[32];
+    __shared__ float sh2[24][4];
+    const uint nS = J.nS, nQ = J.nQ;
+    float s[6][3];
+    #pragma unroll
+    for (uint i = 0; i < 6; i++) {
+        #pragma unroll
+        for (int k = 0; k < 3; k++) s[i][k] = i < nS ? A[J.s_off[i] + toff + tid + k * 768] : 0.0f;
+    }
+    float o[4][3];
+    if (J.q_off < 0) {
+        #pragma unroll
+        for (int k = 0; k < 3; k++) { o[0][k] = s[0][k]; o[1][k] = o[2][k] = o[3][k] = 0; }
+    } else {
+        const float * Q = (const float *) (PB + J.q_off);
+        float qv[4][3];
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            #pragma unroll
+            for (int k = 0; k < 3; k++) qv[q][k] = q < nQ ? Q[q * E + tid + k * 768] : 0.0f;
+        }
+        // v index: i*5 + 0 -> ss_i ; i*5 + 1 + q -> dot_iq
+        #pragma unroll
+        for (uint i = 0; i < 6; i++) {
+            float ss = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            #pragma unroll
+            for (int k = 0; k < 3; k++) { ss += s[i][k] * s[i][k]; d0 += s[i][k] * qv[0][k]; d1 += s[i][k] * qv[1][k]; d2 += s[i][k] * qv[2][k]; d3 += s[i][k] * qv[3][k]; }
+            ss = simd_sum(ss); d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
+            if (lane == 0) { part[sg][i * 5 + 0] = ss; part[sg][i * 5 + 1] = d0; part[sg][i * 5 + 2] = d1; part[sg][i * 5 + 3] = d2; part[sg][i * 5 + 4] = d3; }
+        }
+        __syncthreads();
+        if (tid < 30) { float t = 0; for (int g = 0; g < 24; g++) t += part[g][tid]; red[tid] = t; }
+        __syncthreads();
+        float rr[6];
+        #pragma unroll
+        for (uint i = 0; i < 6; i++) rr[i] = rsqrtf(red[i * 5] / E + 1e-6f);
+        #pragma unroll
+        for (uint q = 0; q < 4; q++) {
+            float sc[6], mx = -INFINITY;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? rr[i] * red[i * 5 + 1 + q] * (1.0f / 48.0f) : -INFINITY; mx = max(mx, sc[i]); }
+            float den = 0;
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? expf(sc[i] - mx) : 0.0f; den += sc[i]; }
+            #pragma unroll
+            for (uint i = 0; i < 6; i++) sc[i] = sc[i] / den * rr[i];
+            #pragma unroll
+            for (int k = 0; k < 3; k++) { float acc = 0; for (uint i = 0; i < 6; i++) acc += sc[i] * s[i][k]; o[q][k] = acc; }
+        }
+    }
+    const uint nOut = J.q_off < 0 ? 1 : nQ;
+    // optional RMSNorm per output: one reduction round for all outputs
+    float ssq[4];
+    #pragma unroll
+    for (uint q = 0; q < 4; q++) { float t = 0; for (int k = 0; k < 3; k++) t += o[q][k] * o[q][k]; ssq[q] = simd_sum(t); }
+    if (lane == 0) for (int q = 0; q < 4; q++) sh2[sg][q] = ssq[q];
+    __syncthreads();
+    #pragma unroll
+    for (uint q = 0; q < 4; q++) {
+        if (q >= nOut) break;
+        float t = 0; for (int g = 0; g < 24; g++) t += sh2[g][q];
+        // plain RMSNorm copies (eps 1e-6, no weight) for the loop controllers' inputs
+        const float rn = rsqrtf(t / E + 1e-6f);
+        for (int c = 0; c < 3; c++) if (J.ncopy[q][c] >= 0) for (int k = 0; k < 3; k++) A[J.ncopy[q][c] + toff + tid + k * 768] = o[q][k] * rn;
+        if (J.norm_off[q] >= 0) {
+            const float r = rsqrtf(t / E + J.eps);
+            const float * w = (const float *) (PB + J.norm_off[q]);
+            for (int k = 0; k < 3; k++) A[J.out_off[q] + toff + tid + k * 768] = o[q][k] * r * w[tid + k * 768];
+        } else {
+            for (int k = 0; k < 3; k++) A[J.out_off[q] + toff + tid + k * 768] = o[q][k];
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// RMSNorm of up to 4 vectors from precomputed partial sums of squares (written by k_ctrl_apply). 256 threads,
+// one TG per vector.
+
+INK_KERNEL(k_norm) {
+    const NormArgs a = arg<NormArgs>(packed_args);
+    const NormJob J = a.job[blockIdx.x];
+    const uint tok = blockIdx.y, toff = tok * a.tstride;
+    const uint tid = threadIdx.x;
+    float ss = 0;
+    for (uint i = 0; i < a.nparts; i++) ss += A[J.ss_off + tok * 128 + i];
+    const float r = rsqrtf(ss / E + a.eps);
+    const float * w = (const float *) (PB + J.w_off);
+    for (uint i = tid; i < E; i += 256) A[J.out_off + toff + i] = A[J.in_off + toff + i] * r * w[i];
+}
+
+// ---------------------------------------------------------------------------------------------
+// loop controller: out = u*(1 - tanh(F.g)) + tanh(G.g)*m ; G,F: E x 64 bf16. 8 lanes per channel;
+// 256-thread TG = 32 channels. Writes the unnormalized out and per-TG partial sums of squares to ss_off
+// (for k_norm in a separate dispatch); unlike the Metal original there is no last-TG normalization here.
+
+INK_KERNEL(k_ctrl_apply) {
+    const CtrlArgs a = arg<CtrlArgs>(packed_args);
+    const uint tg = blockIdx.x, tok = blockIdx.z, toff = tok * a.tstride;
+    const uint tid = threadIdx.x, sg = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __shared__ float sh[32];
+    const CtrlJob J = a.job[blockIdx.y];
+    const uint ch = tg * 32 + sg * 4 + lane / 8;
+    const uint p = lane % 8;
+    float g[8];
+    for (int i = 0; i < 8; i++) g[i] = A[J.out_off + tok * 64 + p * 8 + i];
+    ushort4 ga = *(const ushort4 *) (PB + J.gain_off + ch * 128 + p * 16);
+    ushort4 gb = *(const ushort4 *) (PB + J.gain_off + ch * 128 + p * 16 + 8);
+    ushort4 fa = *(const ushort4 *) (PB + J.forget_off + ch * 128 + p * 16);
+    ushort4 fb = *(const ushort4 *) (PB + J.forget_off + ch * 128 + p * 16 + 8);
+    float dg = bf16f(ga.x) * g[0] + bf16f(ga.y) * g[1] + bf16f(ga.z) * g[2] + bf16f(ga.w) * g[3] +
+               bf16f(gb.x) * g[4] + bf16f(gb.y) * g[5] + bf16f(gb.z) * g[6] + bf16f(gb.w) * g[7];
+    float df = bf16f(fa.x) * g[0] + bf16f(fa.y) * g[1] + bf16f(fa.z) * g[2] + bf16f(fa.w) * g[3] +
+               bf16f(fb.x) * g[4] + bf16f(fb.y) * g[5] + bf16f(fb.z) * g[6] + bf16f(fb.w) * g[7];
+    dg += simd_shuffle_xor(dg, 1); dg += simd_shuffle_xor(dg, 2); dg += simd_shuffle_xor(dg, 4);
+    df += simd_shuffle_xor(df, 1); df += simd_shuffle_xor(df, 2); df += simd_shuffle_xor(df, 4);
+    float o = 0;
+    if (p == 0) {
+        const float u = A[J.u_off + toff + ch], m = A[J.m_off + toff + ch];
+        o = u - tanhf(df) * u + tanhf(dg) * m;
+        A[J.res_out + toff + ch] = o;
+    }
+    const float ss = tg_sum(o * o, sh, sg, lane, 8);
+    if (tid == 0) A[J.ss_off + tok * 128 + tg] = ss;
+}
+
+// ---------------------------------------------------------------------------------------------
+// top-k over NEXP router logits (sigmoid scores + selection bias), normalized weights * wscale. one wave32.
+
+INK_KERNEL(k_topk) {
+    const MoeArgs a = arg<MoeArgs>(packed_args);
+    const uint lane = threadIdx.x;
+    const float * lg = A + a.logits_off;
+    const float * bias = (const float *) (PB + a.bias_off);
+    float pr[4], sel[4];
+    for (int i = 0; i < 4; i++) { const int e = lane * 4 + i; pr[i] = sigm(lg[e]); sel[i] = pr[i] + bias[e]; }
+    float wsum = 0, myw = 0; int myid = 0;
+    for (int k = 0; k < TOPK; k++) {
+        float bv = sel[0]; int bi = 0;
+        for (int i = 1; i < 4; i++) if (sel[i] > bv) { bv = sel[i]; bi = i; }
+        const float mv = simd_max(bv);
+        const int win = simd_min((bv == mv) ? (int) (lane * 4 + bi) : 1 << 20);
+        const float pw = simd_shuffle(pr[win % 4], win / 4);
+        if ((int) (lane * 4 + bi) == win) sel[bi] = -INFINITY;
+        if (lane == (uint) k) { myid = win; myw = pw; }
+        wsum += pw;
+    }
+    if (lane < TOPK) {
+        A[a.sel_off + lane] = (float) myid;
+        A[a.sel_off + TOPK + lane] = myw / (wsum + 1e-20f) * a.wscale;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// argmax over the vocab logits: k_argmax1 (1024-thread TGs) writes per-TG (max, index) pairs to A,
+// k_argmax2 (one wave32) reduces them and writes the winning token to toks[out_index].
+
+INK_KERNEL(k_argmax1) {
+    const ArgmaxArgs a = arg<ArgmaxArgs>(packed_args);
+    const uint tg = blockIdx.x, ntg = gridDim.x;
+    const uint tid = threadIdx.x, sg = threadIdx.x / 32, lane = threadIdx.x % 32;
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    float best = -INFINITY; int idx = 0;
+    for (uint i = tg * 1024 + tid; i < a.n; i += ntg * 1024) { const float v = A[a.logits_off + i]; if (v > best) { best = v; idx = i; } }
+    const float m = simd_max(best);
+    int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
+    if (lane == 0) { bv[sg] = m; bi[sg] = c; }
+    __syncthreads();
+    if (sg == 0) {
+        float v = bv[lane]; int ii = bi[lane];
+        const float m2 = simd_max(v);
+        int c2 = v == m2 ? ii : 0x7fffffff; c2 = simd_min(c2);
+        if (lane == 0) { A[a.part_off + 2 * tg] = m2; A[a.part_off + 2 * tg + 1] = as_type<float>(c2); }
+    }
+}
+
+INK_KERNEL(k_argmax2) {
+    const ArgmaxArgs a = arg<ArgmaxArgs>(packed_args);
+    const uint lane = threadIdx.x;
+    float best = -INFINITY; int idx = 0x7fffffff;
+    for (uint i = lane; i < a.nparts; i += 32) {
+        const float v = A[a.part_off + 2 * i]; const int ii = as_type<int>(A[a.part_off + 2 * i + 1]);
+        if (v > best || (v == best && ii < idx)) { best = v; idx = ii; }
+    }
+    const float m = simd_max(best);
+    int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
+    if (lane == 0) toks[a.out_index] = c;
+}

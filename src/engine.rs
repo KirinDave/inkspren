@@ -16,12 +16,7 @@ pub const NEXP: usize = 128;
 pub const TOPK: usize = 8;
 pub const FF: usize = 1152;
 pub const NCH: usize = 2 * NKV * HD + 2 * E; // conv-state channels per slot
-pub const N_PHYS: usize = 24;
-pub const LOOP_START: usize = 6;
-pub const LOOP_END: usize = 18;
-pub const N_PASS: usize = 3;
-pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
-pub const BLOCK: usize = 6;
+pub(crate) use crate::traversal::{BLOCK, LOOP_END, LOOP_START, N_PASS, N_PHYS, N_SLOT};
 pub const KPS_CHUNK: usize = 32;
 /// keys in front of the prefill K/V scratch that the 64-key attention chunks may read (always masked)
 const KGUARD: usize = 64;
@@ -371,10 +366,6 @@ pub struct Engine {
     eps: f32, log_alpha: f32, log_floor: f32, situ_beta: f32, situ_lbeta: f32, wscale: f32, pub softcap: f32,
 }
 
-fn slot_of(pass: usize, ip: usize) -> usize {
-    if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) { ip } else { N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START) }
-}
-
 impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
@@ -478,7 +469,7 @@ impl Engine {
         let mut slot_kind = Vec::new();
         let (mut n_swa, mut n_full) = (0usize, 0usize);
         for s in 0..N_SLOT {
-            let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
+            let phys = crate::traversal::physical_layer(s);
             if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
         }
         assert!(n_full * 2 * NKV * max_ctx * HD < u32::MAX as usize, "KV cache too large for 32-bit offsets");
@@ -863,10 +854,7 @@ impl Engine {
         let half_recs = t.stg.borrow().length() / 2 / REC;
         let (mut plan, mut execs) = (Vec::new(), Vec::new());
         let (mut round, mut room) = (0usize, half_recs);
-        let mut order: Vec<usize> = (0..LOOP_START).collect();
-        for pass in 0..N_PASS { for ip in LOOP_START..LOOP_END { order.push(slot_of(pass, ip)); } }
-        order.extend(LOOP_END..N_PHYS);
-        for (exec, &slot) in order.iter().enumerate() {
+        for (exec, slot) in crate::traversal::execution_slots().enumerate() {
             let (swa, i) = self.slot_kind[slot];
             let kind = if swa { 0 } else { 1 };
             let w0 = if swa { (pos + 1).saturating_sub(EXT) } else { 0 };
@@ -1641,22 +1629,9 @@ impl Engine {
 
         self.done.set(0);
         let mut va = VecAlloc { next: 1, n: N_VEC };
-        let mut blocks: Vec<usize> = Vec::new();
-        let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
-        let prelude = cur;
-        let prelude_blocks = blocks.clone();
-        let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
-            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
-            let msg = if pass > 0 { Some(bank) } else { None };
-            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END {
-                cur = self.layer(cx, pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
-            }
-            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
-        }
-        for ip in LOOP_END..N_PHYS { cur = self.layer(cx, pos, ip, ip, cur, &mut blocks, None, &mut va, &[]); }
+        let (cur, blocks) = crate::traversal::execute(|visit, cur, blocks, msg, pinned| {
+            Ok::<_, std::convert::Infallible>(self.layer(cx, pos, visit.slot, visit.layer, cur, blocks, msg, &mut va, pinned))
+        }).unwrap();
 
         let e = &cx.e;
         if logits {
@@ -1923,20 +1898,9 @@ impl Engine {
         let mut trim = [0usize; N_PHYS];
         if self.hgemm && self.tail.get() && t > 16 { trim[N_PHYS - 1] = t - 8; }
         let mut va = VecAlloc { next: 1, n: B_NVEC };
-        let mut blocks: Vec<usize> = Vec::new();
-        let mut cur = 0usize;
-        for ip in 0..LOOP_START { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
-        let prelude = cur;
-        let prelude_blocks = blocks.clone();
-        let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
-            if pass > 0 { cur = prelude; blocks = prelude_blocks.clone(); }
-            let msg = if pass > 0 { Some(bank) } else { None };
-            let pinned: Vec<usize> = { let mut p = vec![prelude]; if pass > 0 { p.push(bank.0); p.push(bank.1); } p };
-            for ip in LOOP_START..LOOP_END { cur = self.layer_b(&e, p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, 0); }
-            bank = (blocks[prelude_blocks.len() + 1], cur);
-        }
-        for ip in LOOP_END..N_PHYS { cur = self.layer_b(&e, p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], trim[ip]); }
+        let (cur, blocks) = crate::traversal::execute(|visit, cur, blocks, msg, pinned| {
+            Ok::<_, std::convert::Infallible>(self.layer_b(&e, p0, t, visit.slot, visit.layer, cur, blocks, msg, &mut va, pinned, trim[visit.layer]))
+        }).unwrap();
         if logits {
             let ar = self.ar;
             let last = ((t - 1) * E) as u32;

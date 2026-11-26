@@ -1,0 +1,1183 @@
+//! Loopback-only Messages API for `inkling-2-mini`, with JSON or SSE responses.
+//! Supports text and automatic client tools. No tool execution, images, or beta options.
+//! Limits: 256 KiB JSON body, 1–4096 requested tokens, one request in flight, no queue.
+//! Native clients on this machine are trusted; browser requests are not supported.
+
+use axum::extract::{DefaultBodyLimit, FromRequest, Request as HttpRequest, State};
+use axum::http::{header::HOST, uri::Authority, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
+use serde_json::{json, Map, Value};
+use std::io;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+
+mod stream;
+pub(crate) mod tools;
+
+use tools::{Call, Tool, Turn};
+
+const MODEL: &str = "inkling-2-mini";
+const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_TOKENS: u64 = 4096;
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug)]
+pub(crate) struct Request {
+    pub system: Option<String>,
+    pub messages: Vec<Turn>,
+    pub tools: Vec<Tool>,
+    pub max_tokens: usize,
+}
+
+pub(crate) struct Reply {
+    pub text: String,
+    /// Calls are supplied only after the worker has validated the complete output.
+    pub calls: Vec<Call>,
+    pub input_tokens: usize,
+    pub output_tokens: usize,
+    pub capped: bool,
+}
+
+impl Reply {
+    fn tool_calls(&self) -> &[Call] {
+        // A capped turn is never actionable, even if an earlier call closed.
+        if self.capped {
+            &[]
+        } else {
+            &self.calls
+        }
+    }
+
+    fn stop_reason(&self) -> &'static str {
+        if self.capped {
+            "max_tokens"
+        } else if !self.calls.is_empty() {
+            "tool_use"
+        } else {
+            "end_turn"
+        }
+    }
+}
+
+pub(crate) enum Failure {
+    Invalid(String),
+    Internal(String),
+    Cancelled,
+}
+
+type Outcome = Result<Reply, Failure>;
+
+pub(crate) struct Output {
+    reply: oneshot::Sender<Outcome>,
+    stream: Option<stream::Producer>,
+}
+
+impl Output {
+    /// Commit the stream after validation and before prefill. False means stop.
+    pub(crate) fn start(&mut self, input_tokens: usize) -> bool {
+        !self.cancelled()
+            && self
+                .stream
+                .as_mut()
+                .is_none_or(|stream| stream.start(input_tokens))
+    }
+
+    /// Emit visible UTF-8 text. False means stop, including in JSON mode.
+    pub(crate) fn delta(&mut self, text: &str) -> bool {
+        !self.cancelled()
+            && (text.is_empty() || self.stream.as_mut().is_none_or(|stream| stream.delta(text)))
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.reply.is_closed()
+            || self
+                .stream
+                .as_ref()
+                .is_some_and(stream::Producer::cancelled)
+    }
+
+    fn finish(self, outcome: Outcome) {
+        if let Some(stream) = self.stream {
+            stream.finish(self.reply, outcome);
+        } else {
+            let _ = self.reply.send(outcome);
+        }
+    }
+}
+
+struct Job {
+    request: Request,
+    output: Output,
+    permit: OwnedSemaphorePermit,
+}
+
+impl Job {
+    fn execute(self, infer: &mut impl FnMut(Request, &mut Output) -> Outcome) {
+        let Self {
+            request,
+            mut output,
+            permit,
+        } = self;
+        let outcome = if output.cancelled() {
+            Err(Failure::Cancelled)
+        } else {
+            infer(request, &mut output)
+        };
+        // Keep the slot through inference cleanup even if the response has gone away.
+        drop(permit);
+        output.finish(outcome);
+    }
+}
+
+#[derive(Clone)]
+struct App {
+    jobs: mpsc::Sender<Job>,
+    admission: Arc<Semaphore>,
+}
+
+pub(crate) fn run(
+    port: u16,
+    mut infer: impl FnMut(Request, &mut Output) -> Outcome,
+) -> crate::Result<()> {
+    let (sender, mut receiver) = mpsc::channel(1);
+    let http =
+        thread::Builder::new()
+            .name("inkling-http".into())
+            .spawn(move || -> io::Result<()> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                runtime.block_on(async move {
+                    let listener =
+                        tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+                    let addr = listener.local_addr()?;
+                    let app = router(sender);
+                    eprintln!("[inkling] Messages ready at http://{addr}/v1/messages");
+                    axum::serve(listener, app).await
+                })
+            })?;
+
+    while let Some(job) = receiver.blocking_recv() {
+        job.execute(&mut infer);
+    }
+    http.join().map_err(|_| "Messages HTTP thread panicked")??;
+    Ok(())
+}
+
+fn router(jobs: mpsc::Sender<Job>) -> Router {
+    Router::new()
+        .route("/v1/messages", post(messages))
+        .method_not_allowed_fallback(|| async {
+            ApiError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "invalid_request_error",
+                "use POST /v1/messages",
+            )
+        })
+        .fallback(|| async {
+            ApiError::new(StatusCode::NOT_FOUND, "not_found_error", "unknown route")
+        })
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(native_loopback_only))
+        .with_state(App {
+            jobs,
+            admission: Arc::new(Semaphore::new(1)),
+        })
+}
+
+fn is_loopback_host(authority: &Authority) -> bool {
+    let host = authority.host();
+    (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+        && !authority.as_str().contains('@')
+        && (authority.as_str().len() == host.len() || authority.port_u16().is_some())
+}
+
+async fn native_loopback_only(req: HttpRequest, next: Next) -> Result<Response, ApiError> {
+    let headers = req.headers();
+    let mut hosts = headers.get_all(HOST).iter();
+    if !hosts
+        .next()
+        .and_then(|h| Authority::try_from(h.as_bytes()).ok())
+        .as_ref()
+        .is_some_and(is_loopback_host)
+        || hosts.next().is_some()
+        || !req.uri().authority().is_none_or(is_loopback_host)
+    {
+        return Err(ApiError::forbidden("a loopback Host is required"));
+    }
+    if headers.contains_key("origin") || headers.contains_key("sec-fetch-site") {
+        return Err(ApiError::forbidden("browser requests are not supported"));
+    }
+    Ok(next.run(req).await)
+}
+
+async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, ApiError> {
+    if req.headers().contains_key("anthropic-beta") {
+        return Err(ApiError::invalid(
+            "anthropic-beta options are not supported",
+        ));
+    }
+    // Admit before consuming the body so concurrent requests cannot queue or buffer large inputs.
+    let permit = app.admission.try_acquire_owned().map_err(|_| {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "inference slot is busy",
+        )
+    })?;
+    let Json(body) = tokio::time::timeout(BODY_TIMEOUT, Json::<Value>::from_request(req, &()))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "invalid_request_error",
+                "request body timed out",
+            )
+        })?
+        .map_err(|err| {
+            let kind = if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                "request_too_large"
+            } else {
+                "invalid_request_error"
+            };
+            ApiError::new(err.status(), kind, err.body_text())
+        })?;
+    let (request, streaming) = decode_request(&body)?;
+    let tools_enabled = !request.tools.is_empty();
+    let (reply, completion) = oneshot::channel();
+    let (stream, response) = if streaming {
+        let (producer, consumer) = stream::channel();
+        (Some(producer), Some(consumer))
+    } else {
+        (None, None)
+    };
+    app.jobs
+        .try_send(Job {
+            request,
+            output: Output { reply, stream },
+            permit,
+        })
+        .map_err(|_| ApiError::unavailable())?;
+
+    if let Some(response) = response {
+        return response.into_response(completion, tools_enabled).await;
+    }
+    let reply = completion.await.map_err(|_| ApiError::unavailable())??;
+    Ok(message_response(reply))
+}
+
+fn decode_request(body: &Value) -> Result<(Request, bool), ApiError> {
+    let obj = object(body, "request body")?;
+    check_fields(
+        obj,
+        &[
+            "model",
+            "messages",
+            "max_tokens",
+            "system",
+            "stream",
+            "tools",
+            "tool_choice",
+        ],
+        "request",
+    )?;
+    let streaming = match obj.get("stream") {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| ApiError::invalid("stream must be a boolean"))?,
+        None => false,
+    };
+    match obj.get("model").and_then(Value::as_str) {
+        Some(MODEL) => {}
+        Some(_) => {
+            return Err(ApiError::invalid(format!(
+                "only model {MODEL:?} is supported"
+            )))
+        }
+        None => return Err(ApiError::invalid("model must be a string")),
+    }
+    let max_tokens = obj
+        .get("max_tokens")
+        .and_then(Value::as_u64)
+        .filter(|n| (1..=MAX_TOKENS).contains(n))
+        .ok_or_else(|| {
+            ApiError::invalid(format!(
+                "max_tokens must be an integer from 1 to {MAX_TOKENS}"
+            ))
+        })?;
+    let system = obj.get("system").map(|v| text(v, "system")).transpose()?;
+    let (tools, messages) = tools::decode(obj)?;
+    Ok((
+        Request {
+            system,
+            messages,
+            tools,
+            max_tokens: max_tokens as usize,
+        },
+        streaming,
+    ))
+}
+
+fn text(value: &Value, field: &str) -> Result<String, ApiError> {
+    if let Some(text) = value.as_str() {
+        return Ok(text.to_owned());
+    }
+    let blocks = value.as_array().ok_or_else(|| {
+        ApiError::invalid(format!("{field} must be a string or array of text blocks"))
+    })?;
+    let mut text = String::new();
+    for (index, value) in blocks.iter().enumerate() {
+        let field = format!("{field}[{index}]");
+        let block = object(value, &field)?;
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {}
+            Some(_) => {
+                return Err(ApiError::invalid(format!(
+                    "{field}: non-text blocks are not supported"
+                )))
+            }
+            None => return Err(ApiError::invalid(format!("{field}.type must be a string"))),
+        }
+        check_fields(block, &["type", "text"], &field)?;
+        text.push_str(
+            block
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::invalid(format!("{field}.text must be a string")))?,
+        );
+    }
+    Ok(text)
+}
+
+fn object<'a>(value: &'a Value, field: &str) -> Result<&'a Map<String, Value>, ApiError> {
+    value
+        .as_object()
+        .ok_or_else(|| ApiError::invalid(format!("{field} must be an object")))
+}
+
+fn check_fields(obj: &Map<String, Value>, allowed: &[&str], field: &str) -> Result<(), ApiError> {
+    if let Some(key) = obj.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(ApiError::invalid(format!(
+            "{field}: field {key:?} is not supported"
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct ApiError {
+    status: StatusCode,
+    kind: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, kind: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            kind,
+            message: message.into(),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", message)
+    }
+
+    fn forbidden(message: &'static str) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "permission_error", message)
+    }
+
+    fn unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "api_error",
+            "inference worker unavailable",
+        )
+    }
+}
+
+impl From<Failure> for ApiError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::Invalid(message) => Self::invalid(message),
+            Failure::Internal(_details) => Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "inference failed",
+            ),
+            Failure::Cancelled => Self::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "api_error",
+                "inference cancelled",
+            ),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let request_id = format!("req_{}", id_suffix());
+        json_response(
+            self.status,
+            &request_id,
+            json!({
+                "type": "error",
+                "error": { "type": self.kind, "message": self.message },
+                "request_id": request_id,
+            }),
+        )
+    }
+}
+
+fn id_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{:08x}{nanos:032x}{sequence:016x}", std::process::id())
+}
+
+fn json_response(status: StatusCode, request_id: &str, body: Value) -> Response {
+    with_request_id((status, Json(body)).into_response(), request_id)
+}
+
+fn with_request_id(mut response: Response, request_id: &str) -> Response {
+    response.headers_mut().insert(
+        "request-id",
+        HeaderValue::from_str(request_id).expect("hex request ID"),
+    );
+    response
+}
+
+fn message_response(reply: Reply) -> Response {
+    let suffix = id_suffix();
+    let calls = reply.tool_calls();
+    let mut content = Vec::new();
+    if !reply.text.is_empty() || calls.is_empty() {
+        content.push(json!({ "type": "text", "text": reply.text }));
+    }
+    let first_tool = content.len();
+    content.extend(
+        calls
+            .iter()
+            .enumerate()
+            .map(|(index, call)| tool_block(&suffix, first_tool + index, &call.name, &call.input)),
+    );
+    json_response(
+        StatusCode::OK,
+        &format!("req_{suffix}"),
+        message(
+            &suffix,
+            Value::Array(content),
+            Some(reply.stop_reason()),
+            reply.input_tokens,
+            reply.output_tokens,
+        ),
+    )
+}
+
+fn message(
+    suffix: &str,
+    content: Value,
+    stop_reason: Option<&str>,
+    input_tokens: usize,
+    output_tokens: usize,
+) -> Value {
+    json!({
+        "id": format!("msg_{suffix}"),
+        "type": "message",
+        "role": "assistant",
+        "model": MODEL,
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": null,
+        "usage": { "input_tokens": input_tokens, "output_tokens": output_tokens },
+    })
+}
+
+fn tool_block(suffix: &str, index: usize, name: &str, input: &Value) -> Value {
+    json!({
+        "type": "tool_use",
+        "id": format!("toolu_{suffix}_{index}"),
+        "name": name,
+        "input": input,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body, Bytes};
+    use axum::http::header::CONTENT_TYPE;
+    use futures_util::{FutureExt, Stream, StreamExt};
+    use std::collections::HashSet;
+    use std::future::Future;
+    use std::sync::mpsc as sync_mpsc;
+    use tower::ServiceExt;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    async fn within<F: Future>(future: F) -> F::Output {
+        tokio::time::timeout(TEST_TIMEOUT, future)
+            .await
+            .expect("fake worker stalled")
+    }
+
+    fn valid_body() -> Value {
+        json!({
+            "model": MODEL,
+            "max_tokens": 12,
+            "system": [{"type": "text", "text": "a"}, {"type": "text", "text": " b"}],
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "assistant", "content": [{"type": "text", "text": "second"}]},
+                {"role": "user", "content": "third"}
+            ],
+            "stream": false
+        })
+    }
+
+    fn tools_body(streaming: bool) -> Value {
+        let mut body = valid_body();
+        body["stream"] = json!(streaming);
+        body["tools"] = json!([{
+            "name": "lookup",
+            "description": "Look up a place by name",
+            "input_schema": {"type": "object", "properties": {"place": {"type": "string"}}},
+        }]);
+        body["tool_choice"] = json!({"type": "auto"});
+        body
+    }
+
+    fn tool_reply(text: &str, capped: bool) -> Reply {
+        Reply {
+            text: text.into(),
+            calls: ["雪", "café\n\""]
+                .into_iter()
+                .map(|place| Call {
+                    name: "lookup".into(),
+                    input: json!({"place": place}),
+                })
+                .collect(),
+            input_tokens: 91,
+            output_tokens: 12,
+            capped,
+        }
+    }
+
+    fn assert_tool_block(block: &Value, name: &str, input: &Value, ids: &mut HashSet<String>) {
+        assert_eq!(block["type"], "tool_use");
+        assert_eq!(block["name"], name);
+        assert_eq!(&block["input"], input);
+        let id = block["id"].as_str().unwrap();
+        assert!(id.starts_with("toolu_"));
+        assert!(ids.insert(id.to_owned()), "reused tool ID {id}");
+    }
+
+    fn post_request(body: Value) -> HttpRequest {
+        axum::http::Request::post("/v1/messages")
+            .header(HOST, "localhost:43127")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    async fn json_body(response: Response) -> Value {
+        let bytes = to_bytes(response.into_body(), MAX_BODY_BYTES)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn assert_error(response: Response, status: StatusCode, kind: &str) -> Value {
+        assert_eq!(response.status(), status);
+        let request_id = response.headers()["request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let response = json_body(response).await;
+        assert!(request_id.starts_with("req_"));
+        assert_eq!(response["request_id"], request_id);
+        assert_eq!(response["type"], "error");
+        assert_eq!(response["error"]["type"], kind);
+        assert!(!response["error"]["message"].as_str().unwrap().is_empty());
+        response
+    }
+
+    #[tokio::test]
+    async fn text_messages_round_trip() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let mut last_request_id = None;
+        let mut last_message_id = Value::Null;
+        for (capped, reason) in [(false, "end_turn"), (true, "max_tokens")] {
+            let answer = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
+            let job = worker.recv().await.unwrap();
+            assert_eq!(job.request.system.as_deref(), Some("a b"));
+            assert_eq!(
+                job.request.messages,
+                [
+                    Turn::User("first".into()),
+                    Turn::Assistant {
+                        text: "second".into(),
+                        calls: Vec::new()
+                    },
+                    Turn::User("third".into()),
+                ]
+            );
+            assert_eq!(job.request.max_tokens, 12);
+            assert!(job.request.tools.is_empty());
+            job.execute(&mut |_, output| {
+                assert!(output.start(56));
+                assert!(output.delta("not the JSON reply"));
+                Ok(Reply {
+                    text: "answer".into(),
+                    calls: Vec::new(),
+                    input_tokens: 56,
+                    output_tokens: 12,
+                    capped,
+                })
+            });
+            let response = answer.await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let request_id = Some(response.headers()["request-id"].clone());
+            assert_ne!(request_id, last_request_id);
+            last_request_id = request_id;
+            let answer = json_body(response).await;
+            assert!(answer["id"].as_str().unwrap().starts_with("msg_"));
+            assert_ne!(answer["id"], last_message_id);
+            last_message_id = answer["id"].clone();
+            assert_eq!(answer["model"], MODEL);
+            assert_eq!(answer["type"], "message");
+            assert_eq!(answer["role"], "assistant");
+            assert_eq!(answer["content"], json!([{"type":"text", "text":"answer"}]));
+            assert_eq!(answer["stop_reason"], reason);
+            assert_eq!(answer["stop_sequence"], Value::Null);
+            assert_eq!(
+                answer["usage"],
+                json!({"input_tokens":56, "output_tokens":12})
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn json_tool_replies_include_only_actionable_calls() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let mut ids = HashSet::new();
+        for (text, capped) in [("", false), ("Checking", false), ("Checking", true)] {
+            let request = tools_body(false);
+            let schema = request["tools"][0]["input_schema"].clone();
+            let answer = tokio::spawn(app.clone().oneshot(post_request(request)));
+            let job = within(worker.recv()).await.unwrap();
+            assert_eq!(
+                job.request.tools,
+                [Tool {
+                    name: "lookup".into(),
+                    description: "Look up a place by name".into(),
+                    input_schema: schema,
+                }]
+            );
+            let expected = tool_reply(text, capped).calls;
+            job.execute(&mut |_, _| Ok(tool_reply(text, capped)));
+            let response = within(answer).await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let answer = json_body(response).await;
+            assert_eq!(
+                answer["usage"],
+                json!({"input_tokens":91, "output_tokens":12})
+            );
+            assert_eq!(
+                answer["stop_reason"],
+                if capped { "max_tokens" } else { "tool_use" }
+            );
+            let content = answer["content"].as_array().unwrap();
+            let text_blocks = usize::from(!text.is_empty());
+            assert_eq!(
+                content.len(),
+                text_blocks + if capped { 0 } else { expected.len() }
+            );
+            if text_blocks > 0 {
+                assert_eq!(content[0], json!({"type":"text", "text":text}));
+            }
+            for (block, call) in content[text_blocks..].iter().zip(expected) {
+                assert_tool_block(block, &call.name, &call.input, &mut ids);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_bad_and_unsupported_requests() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        for (key, value, diagnostic) in [
+            ("model", json!("different-model"), "only model"),
+            ("max_tokens", json!(0), "max_tokens"),
+            ("max_tokens", json!(MAX_TOKENS + 1), "max_tokens"),
+            ("max_tokens", json!("3"), "max_tokens"),
+            ("system", json!(null), "system"),
+            ("messages", json!([]), "messages"),
+            (
+                "messages",
+                json!([{"role":"system","content":"hi"}]),
+                "role",
+            ),
+            (
+                "messages",
+                json!([{"role":"user","content":[{"type":"image"}]}]),
+                "non-text",
+            ),
+            (
+                "messages",
+                json!([{"role":"user","content":[{"type":"text","text":42}]}]),
+                ".text",
+            ),
+            (
+                "tools",
+                json!([{"type":"web_search_20250305", "name":"web_search"}]),
+                "only custom tools",
+            ),
+            (
+                "tool_choice",
+                json!({"type":"tool", "name":"lookup"}),
+                "only automatic tool choice",
+            ),
+            ("temperature", json!(0.5), "not supported"),
+            ("stream", json!("false"), "boolean"),
+        ] {
+            let mut body = valid_body();
+            body[key] = value;
+            let response = within(app.clone().oneshot(post_request(body)))
+                .await
+                .unwrap();
+            let err =
+                assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
+            assert!(
+                err["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(diagnostic),
+                "{err}"
+            );
+        }
+        let mut request = post_request(valid_body());
+        *request.body_mut() = Body::from(vec![b' '; MAX_BODY_BYTES + 1]);
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_error(response, StatusCode::PAYLOAD_TOO_LARGE, "request_too_large").await;
+
+        let mut request = post_request(valid_body());
+        *request.body_mut() = Body::from("{");
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
+
+        let mut request = post_request(valid_body());
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        let response = app.oneshot(request).await.unwrap();
+        assert_error(
+            response,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "invalid_request_error",
+        )
+        .await;
+        assert!(worker.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn rejects_non_loopback_authorities_and_browser_requests() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        for (name, value) in [
+            ("host", "example.test:43127"),
+            ("origin", "null"),
+            ("origin", "http://localhost:43127"),
+            ("sec-fetch-site", "cross-site"),
+        ] {
+            let mut request = post_request(valid_body());
+            request
+                .headers_mut()
+                .insert(name, HeaderValue::from_static(value));
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(!response
+                .headers()
+                .contains_key("access-control-allow-origin"));
+            assert_error(response, StatusCode::FORBIDDEN, "permission_error").await;
+        }
+        let mut request = post_request(valid_body());
+        *request.uri_mut() = "http://example.test/v1/messages".parse().unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_error(response, StatusCode::FORBIDDEN, "permission_error").await;
+        assert!(worker.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cancelled_client_does_not_release_worker_slot() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let client = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
+        let job = worker.recv().await.unwrap();
+        client.abort();
+        assert!(client.await.unwrap_err().is_cancelled());
+        assert!(job.output.cancelled());
+
+        let busy = app
+            .clone()
+            .oneshot(post_request(valid_body()))
+            .await
+            .unwrap();
+        assert_error(busy, StatusCode::TOO_MANY_REQUESTS, "rate_limit_error").await;
+        assert!(worker.try_recv().is_err());
+        drop(job);
+
+        let client = tokio::spawn(app.oneshot(post_request(valid_body())));
+        let job = worker.recv().await.unwrap();
+        job.execute(&mut |_, _| Err(Failure::Invalid("context cannot fit request".into())));
+        let response = client.await.unwrap().unwrap();
+        let err = assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
+        assert_eq!(err["error"]["message"], "context cannot fit request");
+    }
+
+    fn stream_request() -> HttpRequest {
+        let mut body = valid_body();
+        body["stream"] = json!(true);
+        post_request(body)
+    }
+
+    fn sse_body(response: Response) -> impl Stream<Item = Result<Bytes, axum::Error>> + Unpin {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[CONTENT_TYPE], "text/event-stream");
+        assert_eq!(response.headers()["cache-control"], "no-cache");
+        assert!(response.headers()["request-id"]
+            .to_str()
+            .unwrap()
+            .starts_with("req_"));
+        response.into_body().into_data_stream()
+    }
+
+    async fn next_event(
+        body: &mut (impl Stream<Item = Result<Bytes, axum::Error>> + Unpin),
+        expected: &str,
+    ) -> Value {
+        let frame = within(body.next()).await.unwrap().unwrap();
+        let frame = std::str::from_utf8(&frame).unwrap();
+        assert!(frame.ends_with("\n\n"));
+        let mut lines = frame.lines();
+        assert_eq!(
+            lines.next().unwrap().strip_prefix("event: "),
+            Some(expected)
+        );
+        let data: Value =
+            serde_json::from_str(lines.next().unwrap().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(data["type"], expected);
+        data
+    }
+
+    #[tokio::test]
+    async fn stream_starts_and_delivers_deltas_before_inference_finishes() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let answer = tokio::spawn(app.oneshot(stream_request()));
+        let job = within(worker.recv()).await.unwrap();
+        let (prefill, prefill_gate) = sync_mpsc::channel();
+        let (finish, finish_gate) = sync_mpsc::channel();
+        let fake = tokio::task::spawn_blocking(move || {
+            job.execute(&mut |_, output| {
+                assert!(output.start(56));
+                prefill_gate.recv_timeout(TEST_TIMEOUT).unwrap();
+                assert!(output.delta("café\n"));
+                finish_gate.recv_timeout(TEST_TIMEOUT).unwrap();
+                assert!(output.delta("雪"));
+                Ok(Reply {
+                    text: "café\n雪".into(),
+                    calls: Vec::new(),
+                    input_tokens: 56,
+                    output_tokens: 12,
+                    capped: true,
+                })
+            })
+        });
+
+        let response = within(answer).await.unwrap().unwrap();
+        let mut body = sse_body(response);
+        let start = next_event(&mut body, "message_start").await;
+        let message = &start["message"];
+        assert!(message["id"].as_str().unwrap().starts_with("msg_"));
+        assert_eq!(message["type"], "message");
+        assert_eq!(message["model"], MODEL);
+        assert_eq!(message["role"], "assistant");
+        assert_eq!(message["content"], json!([]));
+        assert_eq!(message["stop_reason"], Value::Null);
+        assert_eq!(message["stop_sequence"], Value::Null);
+        assert_eq!(
+            message["usage"],
+            json!({"input_tokens": 56, "output_tokens": 0})
+        );
+        let block = next_event(&mut body, "content_block_start").await;
+        assert_eq!(block["index"], 0);
+        assert_eq!(block["content_block"], json!({"type": "text", "text": ""}));
+
+        prefill.send(()).unwrap();
+        let first = next_event(&mut body, "content_block_delta").await;
+        assert_eq!(first["index"], 0);
+        assert_eq!(
+            first["delta"],
+            json!({"type":"text_delta", "text":"café\n"})
+        );
+        finish.send(()).unwrap();
+        let second = next_event(&mut body, "content_block_delta").await;
+        assert_eq!(second["delta"]["text"], "雪");
+        assert_eq!(
+            next_event(&mut body, "content_block_stop").await["index"],
+            0
+        );
+        let final_delta = next_event(&mut body, "message_delta").await;
+        assert_eq!(
+            final_delta["delta"],
+            json!({"stop_reason": "max_tokens", "stop_sequence": null})
+        );
+        assert_eq!(final_delta["usage"], json!({"output_tokens": 12}));
+        next_event(&mut body, "message_stop").await;
+        assert!(within(body.next()).await.is_none());
+        within(fake).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_tool_blocks_follow_visible_text_and_finish_before_message_stop() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let mut ids = HashSet::new();
+        for text in ["", "Checking"] {
+            let answer = tokio::spawn(app.clone().oneshot(post_request(tools_body(true))));
+            let mut job = within(worker.recv()).await.unwrap();
+            assert!(job.output.start(91));
+            let mut body = sse_body(within(answer).await.unwrap().unwrap());
+            let start = next_event(&mut body, "message_start").await;
+            assert_eq!(
+                start["message"]["usage"],
+                json!({"input_tokens":91, "output_tokens":0})
+            );
+            assert!(body.next().now_or_never().is_none());
+            let first_tool = usize::from(!text.is_empty());
+            if first_tool > 0 {
+                assert!(job.output.delta(text));
+                let start = next_event(&mut body, "content_block_start").await;
+                assert_eq!(start["index"], 0);
+                assert_eq!(start["content_block"], json!({"type":"text", "text":""}));
+                let delta = next_event(&mut body, "content_block_delta").await;
+                assert_eq!(delta["index"], 0);
+                assert_eq!(delta["delta"], json!({"type":"text_delta", "text":text}));
+                assert!(body.next().now_or_never().is_none());
+            }
+            job.execute(&mut |_, _| Ok(tool_reply(text, false)));
+            if first_tool > 0 {
+                assert_eq!(
+                    next_event(&mut body, "content_block_stop").await["index"],
+                    0
+                );
+            }
+            for (n, call) in tool_reply(text, false).calls.into_iter().enumerate() {
+                let index = first_tool + n;
+                let start = next_event(&mut body, "content_block_start").await;
+                assert_eq!(start["index"], index);
+                assert_tool_block(&start["content_block"], &call.name, &json!({}), &mut ids);
+                let delta = next_event(&mut body, "content_block_delta").await;
+                assert_eq!(delta["index"], index);
+                assert_eq!(delta["delta"]["type"], "input_json_delta");
+                let input: Value =
+                    serde_json::from_str(delta["delta"]["partial_json"].as_str().unwrap()).unwrap();
+                assert_eq!(input, call.input);
+                assert_eq!(
+                    next_event(&mut body, "content_block_stop").await["index"],
+                    index
+                );
+            }
+            let delta = next_event(&mut body, "message_delta").await;
+            assert_eq!(
+                delta["delta"],
+                json!({"stop_reason":"tool_use", "stop_sequence":null})
+            );
+            assert_eq!(delta["usage"], json!({"output_tokens":12}));
+            next_event(&mut body, "message_stop").await;
+            assert!(within(body.next()).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_cap_or_malformed_call_never_publishes_tool_blocks() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        for capped in [true, false] {
+            let answer = tokio::spawn(app.clone().oneshot(post_request(tools_body(true))));
+            let job = within(worker.recv()).await.unwrap();
+            job.execute(&mut |_, output| {
+                assert!(output.start(91));
+                if capped {
+                    // Even a previously closed call in a capped reply must be discarded.
+                    let mut reply = tool_reply("", true);
+                    reply.calls.truncate(1);
+                    Ok(reply)
+                } else {
+                    // Malformed call at natural EOS is reported as a worker failure.
+                    Err(Failure::Internal("malformed tool payload".into()))
+                }
+            });
+            let mut body = sse_body(within(answer).await.unwrap().unwrap());
+            next_event(&mut body, "message_start").await;
+            if capped {
+                let start = next_event(&mut body, "content_block_start").await;
+                assert_eq!(start["index"], 0);
+                assert_eq!(start["content_block"], json!({"type":"text", "text":""}));
+                assert_eq!(
+                    next_event(&mut body, "content_block_stop").await["index"],
+                    0
+                );
+                let delta = next_event(&mut body, "message_delta").await;
+                assert_eq!(delta["delta"]["stop_reason"], "max_tokens");
+                next_event(&mut body, "message_stop").await;
+            } else {
+                let error = next_event(&mut body, "error").await;
+                assert_eq!(
+                    error["error"],
+                    json!({"type": "api_error", "message": "inference failed"})
+                );
+            }
+            assert!(within(body.next()).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_stream_still_has_one_text_block_and_final_usage() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        for (capped, output_tokens, reason) in [(false, 2, "end_turn"), (true, 1, "max_tokens")] {
+            let mut request = valid_body();
+            request["stream"] = json!(true);
+            request["max_tokens"] = json!(output_tokens);
+            let answer = tokio::spawn(app.clone().oneshot(post_request(request)));
+            let job = within(worker.recv()).await.unwrap();
+            job.execute(&mut |_, output| {
+                assert!(output.start(56));
+                assert!(output.delta(""));
+                Ok(Reply {
+                    text: String::new(),
+                    calls: Vec::new(),
+                    input_tokens: 56,
+                    output_tokens,
+                    capped,
+                })
+            });
+            let mut body = sse_body(within(answer).await.unwrap().unwrap());
+            next_event(&mut body, "message_start").await;
+            let block = next_event(&mut body, "content_block_start").await;
+            assert_eq!(block["index"], 0);
+            assert_eq!(block["content_block"], json!({"type":"text", "text":""}));
+            assert_eq!(
+                next_event(&mut body, "content_block_stop").await["index"],
+                0
+            );
+            let final_delta = next_event(&mut body, "message_delta").await;
+            assert_eq!(final_delta["delta"]["stop_reason"], reason);
+            assert_eq!(final_delta["usage"]["output_tokens"], output_tokens);
+            next_event(&mut body, "message_stop").await;
+            assert!(within(body.next()).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_failure_is_json_before_start_and_sse_after_start() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let answer = tokio::spawn(app.clone().oneshot(stream_request()));
+        let job = within(worker.recv()).await.unwrap();
+        job.execute(&mut |_, _| Err(Failure::Invalid("context cannot fit request".into())));
+        let response = within(answer).await.unwrap().unwrap();
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        let error = assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
+        assert_eq!(error["error"]["message"], "context cannot fit request");
+
+        let answer = tokio::spawn(app.oneshot(stream_request()));
+        let job = within(worker.recv()).await.unwrap();
+        job.execute(&mut |_, output| {
+            assert!(output.start(56));
+            assert!(output.delta("partial"));
+            Err(Failure::Internal("private inference diagnostics".into()))
+        });
+        let mut body = sse_body(within(answer).await.unwrap().unwrap());
+        next_event(&mut body, "message_start").await;
+        next_event(&mut body, "content_block_start").await;
+        assert_eq!(
+            next_event(&mut body, "content_block_delta").await["delta"]["text"],
+            "partial"
+        );
+        let error = next_event(&mut body, "error").await;
+        assert_eq!(
+            error["error"],
+            json!({"type": "api_error", "message": "inference failed"})
+        );
+        assert!(within(body.next()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn vanished_stream_reader_cancels_without_releasing_slot_during_cleanup() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let answer = tokio::spawn(app.clone().oneshot(stream_request()));
+        let job = within(worker.recv()).await.unwrap();
+        let (disconnect, disconnect_gate) = sync_mpsc::channel();
+        let (cleanup, cleanup_gate) = sync_mpsc::channel();
+        let (cancelled, confirmed) = oneshot::channel();
+        let mut cancelled = Some(cancelled);
+        let fake = tokio::task::spawn_blocking(move || {
+            job.execute(&mut |_, output| {
+                assert!(output.start(56));
+                disconnect_gate.recv_timeout(TEST_TIMEOUT).unwrap();
+                // No visible tokens are required to observe the dropped body.
+                assert!(output.cancelled());
+                assert!(!output.delta(""));
+                cancelled.take().unwrap().send(()).unwrap();
+                cleanup_gate.recv_timeout(TEST_TIMEOUT).unwrap();
+                Err(Failure::Cancelled)
+            })
+        });
+        let mut body = sse_body(within(answer).await.unwrap().unwrap());
+        next_event(&mut body, "message_start").await;
+        drop(body);
+        disconnect.send(()).unwrap();
+        within(confirmed).await.unwrap();
+        let busy = within(app.clone().oneshot(stream_request())).await.unwrap();
+        assert_error(busy, StatusCode::TOO_MANY_REQUESTS, "rate_limit_error").await;
+        assert!(worker.try_recv().is_err());
+        cleanup.send(()).unwrap();
+        within(fake).await.unwrap();
+
+        let next = tokio::spawn(app.oneshot(post_request(valid_body())));
+        let job = within(worker.recv()).await.unwrap();
+        job.execute(&mut |_, output| {
+            assert!(output.start(56));
+            Ok(Reply {
+                text: "next".into(),
+                calls: Vec::new(),
+                input_tokens: 56,
+                output_tokens: 1,
+                capped: false,
+            })
+        });
+        let response = within(next).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(response).await["content"],
+            json!([{"type": "text", "text": "next"}])
+        );
+    }
+}

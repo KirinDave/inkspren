@@ -214,3 +214,41 @@ threadgroup size and fill, `inkling kpeak` / `kmode` the tensor units' ceiling a
 concentrated full attention is over its keys, `INK_KVQ=kbits,vbits inkling check` simulates a coarser cache; `INK_TIER_MIN=n` / `INK_TIER_HOT=n` make `--kv-disk` start at a smaller context / with tiny rings for tests. `INK_CHUNK=N` caps the prefill batch (default 4096 tokens). If the tensor ops' accumulator layout is not the one the register epilogues expect, the engine
 falls back to a slower tensor path (`INK_NO_HGEMM=1` forces it); `INK_NO_TENSOR=1` uses simdgroup matrices instead of the
 neural accelerators.
+
+## Linux (ROCm)
+
+On x86-64 Linux with `gfx1201`, build in the pinned ROCm shell and point the
+shared CLI at an `inkling2_loop` Q4_K_M GGUF:
+
+```sh
+nix develop "path:$PWD" --command cargo build --release --locked
+./target/release/inkling chat -m "$MODEL" -c 128 --greedy
+```
+
+At `-c 65536`, ROCm allocates the FP16 K/V cache upfront (2,208 MiB) to keep
+more weights resident. Other context sizes and `--reuse-prefix-tokens` grow
+the cache on demand. Ordinary CLI prefill at `-c 65536` groups 32 tokens to reuse staged experts;
+other contexts, private-prefix chat and the Messages server keep groups of 16.
+`INK_ROCM_DEVICE` selects the HIP device ordinal (default 0).
+`--kv8`, `--kv-disk` and the Metal profiling commands are Metal-only.
+
+For repeated prompts in one ROCm `chat` process, pass `--reuse-prefix-tokens 1024`
+(or another positive multiple of 16 below the context limit). Enter `/reuse`
+to start a new conversation while keeping its prefix checkpoint, or `/reset`
+to discard it. A hit needs the same first N token IDs, a nonempty suffix, and
+matching cache layout. The single checkpoint is capped at 512 MiB of host RAM.
+It is not shared with the Messages server.
+
+Build with `cargo build --release --locked --features serve` to enable local Messages requests:
+
+```sh
+./target/release/inkling serve -m "$MODEL" --port 8899 -c 8192 -n 256
+```
+
+POST JSON to `http://127.0.0.1:8899/v1/messages` with model `inkling-2-mini`,
+`messages`, and `max_tokens`. Each request starts with fresh conversation state.
+One request runs at a time. Set `"stream": true` for server-sent text events;
+omit it for a single JSON response. For client-side tools, declare `tools` with
+object input schemas and leave tool choice automatic. When `stop_reason` is
+`tool_use`, replay the assistant content followed by a user `tool_result`
+with the matching `tool_use_id`. The server never executes tools.
