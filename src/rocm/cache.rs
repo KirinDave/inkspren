@@ -1,5 +1,5 @@
 use super::device::Device;
-mod backing;
+pub(super) mod backing;
 mod device_page;
 pub(super) mod pager;
 mod placement;

@@ -23,6 +23,10 @@ pub(crate) struct PrefixScope {
 }
 
 impl PrefixScope {
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.session.capacity() + self.conversation.capacity()) as u64
+    }
+
     /// The scope named by the request headers, or `None` when the request is cold.
     pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
         Some(Self {

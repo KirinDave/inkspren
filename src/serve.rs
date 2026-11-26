@@ -16,9 +16,10 @@ use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
+pub(crate) mod parking;
 pub(crate) mod prefix;
 mod stream;
 pub(crate) mod tools;
@@ -149,11 +150,16 @@ struct App {
     admission: Arc<Semaphore>,
 }
 
-pub(crate) fn run(
+pub(crate) fn run<T>(
     port: u16,
-    mut infer: impl FnMut(Request, &mut Output) -> Outcome,
+    mut state: T,
+    mut infer: impl FnMut(&mut T, Request, &mut Output) -> Outcome,
+    mut idle: impl FnMut(&mut T) -> Option<Instant>,
 ) -> crate::Result<()> {
     let (sender, mut receiver) = mpsc::channel(1);
+    let wait = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
     let http =
         thread::Builder::new()
             .name("inkling-http".into())
@@ -171,8 +177,28 @@ pub(crate) fn run(
                 })
             })?;
 
-    while let Some(job) = receiver.blocking_recv() {
-        job.execute(&mut infer);
+    loop {
+        use mpsc::error::TryRecvError;
+        let job = match receiver.try_recv() {
+            Ok(job) => Some(job),
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => match idle(&mut state) {
+                Some(deadline) => {
+                    let result = wait.block_on(async {
+                        tokio::time::timeout_at(deadline.into(), receiver.recv()).await
+                    });
+                    match result {
+                        Ok(job) => job,
+                        Err(_) => continue,
+                    }
+                }
+                None => receiver.blocking_recv(),
+            },
+        };
+        let Some(job) = job else {
+            break;
+        };
+        job.execute(&mut |request, output| infer(&mut state, request, output));
     }
     http.join().map_err(|_| "Messages HTTP thread panicked")??;
     Ok(())

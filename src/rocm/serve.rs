@@ -5,6 +5,7 @@ use crate::serve::tools::Turn;
 use crate::serve::{Failure, Reply, Request};
 use crate::{effort_str, Opts, Result, Tokenizer};
 
+mod parking;
 mod prefix;
 mod tool_codec;
 
@@ -198,70 +199,92 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     let protocol = Protocol::load(tk)?;
     let effort = effort_str(&options.effort);
     let internal = |err: Box<dyn std::error::Error>| Failure::Internal(err.to_string());
-    let mut prefix_cache = prefix::Cache::default();
-    crate::serve::run(options.port, |mut request, output| {
-        let tokens = protocol.prompt(&request, &effort, |text| {
-            // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
-            let tokens = tk.encode(text, true);
-            if tokens.iter().any(|&id| tk.is_special(id)) {
-                return Err(Failure::Invalid(
-                    "text contains a reserved model token".into(),
-                ));
+    let origin = std::time::Instant::now();
+    let cache = prefix::cache(options.parking.limits()?);
+    crate::serve::run(
+        options.port,
+        (&mut *session, cache),
+        |state, mut request, output| {
+            let (session, cache) = state;
+            let tokens = protocol.prompt(&request, &effort, |text| {
+                // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
+                let tokens = tk.encode(text, true);
+                if tokens.iter().any(|&id| tk.is_special(id)) {
+                    return Err(Failure::Invalid(
+                        "text contains a reserved model token".into(),
+                    ));
+                }
+                Ok(tokens)
+            })?;
+            check_budget(
+                tokens.len(),
+                request.max_tokens,
+                options.n,
+                session.max_ctx(),
+            )?;
+            if !output.start(tokens.len()) {
+                return Err(Failure::Cancelled);
             }
-            Ok(tokens)
-        })?;
-        check_budget(
-            tokens.len(),
-            request.max_tokens,
-            options.n,
-            session.max_ctx(),
-        )?;
-        if !output.start(tokens.len()) {
-            return Err(Failure::Cancelled);
-        }
-        // Always reset before reuse, including after an interrupted prefill or decode.
-        session.reset().map_err(internal)?;
-        let first = prefix_cache
-            .prefill(session, request.prefix_scope.take(), &tokens, || {
-                output.cancelled()
-            })
-            .map_err(internal)?
-            .ok_or(Failure::Cancelled)?;
-        let mut sampler = Sampler::new(
-            options.temp,
-            options.top_k,
-            options.top_p,
-            session.softcap(),
-            options.seed,
-        );
-        let mut decoder = tool_codec::Decoder::new(&request.tools);
-        let mut status = Ok(());
-        session
-            .generate(first, request.max_tokens, &mut sampler, |token| {
-                status = if output.cancelled() {
-                    Err(Failure::Cancelled)
-                } else {
-                    decoder
-                        .push(
-                            &protocol,
-                            token,
-                            tk.is_special(token),
-                            || tk.decode_bytes(token),
-                            |delta| output.delta(delta),
-                        )
-                        .and_then(|keep_going| keep_going.then_some(()).ok_or(Failure::Cancelled))
-                };
-                status.is_ok()
-            })
-            .map_err(internal)?;
-        status?;
-        if output.cancelled() {
-            return Err(Failure::Cancelled);
-        }
-        protocol.reply(decoder, session.stats(), session.pending, |delta| {
-            output.delta(delta)
-        })
-    })
+            // Always reset before reuse, including after an interrupted prefill or decode.
+            session.reset().map_err(internal)?;
+            let mut parked = request.prefix_scope.take().map(|scope| {
+                let bytes = scope.bytes();
+                cache.turn(scope, bytes)
+            });
+            let first = prefix::prefill(session, parked.as_mut(), &tokens, || output.cancelled())
+                .map_err(internal)?
+                .ok_or(Failure::Cancelled)?;
+            let mut sampler = Sampler::new(
+                options.temp,
+                options.top_k,
+                options.top_p,
+                session.softcap(),
+                options.seed,
+            );
+            let mut decoder = tool_codec::Decoder::new(&request.tools);
+            let mut status = Ok(());
+            session
+                .generate(first, request.max_tokens, &mut sampler, |token| {
+                    status = if output.cancelled() {
+                        Err(Failure::Cancelled)
+                    } else {
+                        decoder
+                            .push(
+                                &protocol,
+                                token,
+                                tk.is_special(token),
+                                || tk.decode_bytes(token),
+                                |delta| output.delta(delta),
+                            )
+                            .and_then(|keep_going| {
+                                keep_going.then_some(()).ok_or(Failure::Cancelled)
+                            })
+                    };
+                    status.is_ok()
+                })
+                .map_err(internal)?;
+            status?;
+            if output.cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            let reply = protocol.reply(decoder, session.stats(), session.pending, |delta| {
+                output.delta(delta)
+            })?;
+            if output.cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            if let Some(parked) = parked {
+                parked.complete(origin.elapsed());
+            }
+            Ok(reply)
+        },
+        |(_, cache)| {
+            cache.maintain(origin.elapsed());
+            cache
+                .next_deadline()
+                .and_then(|deadline| origin.checked_add(deadline))
+        },
+    )
 }
 
 #[cfg(test)]

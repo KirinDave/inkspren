@@ -602,9 +602,14 @@ pub(super) fn within_prefix_budget(prefix_tokens: usize, state_bytes: usize) -> 
         .is_some_and(|bytes| bytes <= PREFIX_BUDGET)
 }
 
-pub(super) struct PrefixState {
+pub(super) struct PrefixShape {
     layout: PrefixLayout,
     pos: usize,
+    cs: usize,
+}
+
+pub(super) struct PrefixState {
+    shape: PrefixShape,
     swa: Vec<u16>,
     full: Vec<u16>,
     cs: Vec<f32>,
@@ -629,18 +634,25 @@ impl Device {
     }
 
     pub(super) fn prefix_state_fits(&self, cache: &Geometry, state: &PrefixState) -> bool {
-        state.layout == cache.prefix_layout()
-            && cache.has_prefix_room(state.pos)
-            && self.cs.len() == state.cs.len()
-            && self.toks.len() >= state.pos
+        self.prefix_shape_fits(cache, &state.shape)
+    }
+
+    pub(super) fn prefix_shape(&self, cache: &Geometry, pos: usize) -> PrefixShape {
+        PrefixShape { layout: cache.prefix_layout(), pos, cs: self.cs.len() }
+    }
+
+    pub(super) fn prefix_shape_fits(&self, cache: &Geometry, shape: &PrefixShape) -> bool {
+        shape.layout == cache.prefix_layout()
+            && cache.has_prefix_room(shape.pos)
+            && self.cs.len() == shape.cs
+            && self.toks.len() >= shape.pos
     }
 
     pub(super) fn capture_prefix_state(&self, cache: &Geometry, pos: usize) -> Result<PrefixState> {
         assert!(cache.has_prefix_room(pos));
         let [swa, full] = cache.prefix_planes(pos);
         let state = PrefixState {
-            layout: cache.prefix_layout(),
-            pos,
+            shape: self.prefix_shape(cache, pos),
             swa: capture_kv(&self.stream, &self.swa, swa)?,
             full: capture_kv(&self.stream, &self.full, full)?,
             cs: self.stream.clone_dtoh(&self.cs)?,
@@ -658,16 +670,19 @@ impl Device {
         if !self.prefix_state_fits(cache, state) {
             return Err("prefix snapshot no longer matches the cache geometry".into());
         }
-        let [swa, full] = cache.prefix_planes(state.pos);
+        let [swa, full] = cache.prefix_planes(state.shape.pos);
         restore_kv(&self.stream, &mut self.swa, swa, &state.swa)?;
         restore_kv(&self.stream, &mut self.full, full, &state.full)?;
         self.stream.memcpy_htod(&state.cs, &mut self.cs)?;
         self.stream
-            .memcpy_htod(&state.toks, &mut self.toks.slice_mut(..state.pos))?;
+            .memcpy_htod(&state.toks, &mut self.toks.slice_mut(..state.shape.pos))?;
         self.stream.synchronize()?;
         Ok(())
     }
 }
+
+#[cfg(feature = "serve")]
+mod parked_prefix;
 
 // The K and V heads are strided by allocated capacity. Copy only live rows,
 // in physical order, so a snapshot can survive an elastic allocation growth.

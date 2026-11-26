@@ -54,9 +54,16 @@ the requested tool and returns a `tool_result` with its `tool_use_id`.
 Send the full conversation history with every request. The server can reuse
 an exact prompt prefix when both `X-Polytoken-Session` and
 `X-Polytoken-Conversation` match the saved conversation. Missing headers or
-an incompatible prefix trigger a fresh prefill. The server keeps one
-checkpoint in RAM until replaced or restarted. Input token usage still
+an incompatible prefix trigger a fresh prefill. Input token usage still
 counts the full prompt.
+
+The server retains up to eight checkpoints in a shared 512 MiB host budget.
+Use `--parking-sessions` or `--parking-ram-mib` to change those limits (zero
+turns reuse off). `--parking-disk DIR` allows anonymous temporary checkpoints
+on a filesystem that supports `O_TMPFILE`, under RAM pressure or after
+`--parking-disk-after` seconds without a completed turn (default 900).
+`--parking-disk-mib` caps that tier (default 2048 MiB). Closing the server
+loses all checkpoints. Disk parking does not free the shared GPU workspace.
 
 ## Metal
 

@@ -1,0 +1,175 @@
+use super::*;
+use crate::serve::parking::Disk;
+use std::{fs, os::unix::fs::MetadataExt};
+
+const COPY_WORDS: usize = 32 * 1024;
+
+struct Words(Vec<u16>);
+
+impl Payload for Words {
+    fn bytes(&self) -> u64 {
+        size_of_val(self.0.as_slice()) as u64
+    }
+    fn write_disk(&self, target: &mut PageBacking) -> io::Result<()> {
+        for words in self.0.chunks(COPY_WORDS) {
+            target.append(words)?;
+        }
+        Ok(())
+    }
+}
+
+fn disk(backing: &Residence<Words>) -> &PageBacking {
+    let Residence::Disk(data) = backing else {
+        panic!("expected disk parity check");
+    };
+    data
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+fn cache(
+    ram_bytes: u64,
+    sessions: usize,
+    disk_bytes: Option<u64>,
+) -> Parking<&'static str, u32, Words> {
+    Parking::new(Limits {
+        ram_bytes,
+        sessions,
+        disk: disk_bytes.map(|bytes| Disk {
+            dir: std::env::temp_dir(),
+            bytes,
+            after: secs(10),
+        }),
+    })
+}
+
+fn save(cache: &mut Parking<&'static str, u32, Words>, key: &'static str, words: &[u16], at: u64) {
+    let mut turn = cache.turn(key, 0);
+    assert!(turn
+        .capture(4, size_of_val(words) as u64, || Ok::<_, io::Error>((
+            123,
+            Words(words.to_vec())
+        )))
+        .unwrap());
+    turn.complete(secs(at));
+}
+
+#[test]
+fn virtual_a_b_a_uses_only_own_exact_payload_and_a_completed_turn_refreshes_age() {
+    let mut p = cache(64, 2, Some(128));
+    save(&mut p, "A", &[0x8000, 0x7d01, 0xffff], 1);
+    save(&mut p, "B", &[0, 12], 6);
+    assert_eq!(p.next_deadline(), Some(secs(11)));
+    p.maintain(secs(10));
+    assert_eq!(p.disk_bytes(), 0);
+    p.maintain(secs(11));
+    assert_eq!((p.ram_bytes(), p.disk_bytes()), (12, 6));
+    assert_eq!(p.next_deadline(), Some(secs(16)));
+    let a = p.turn("A", 0);
+    let (meta, backing) = a.checkpoint().unwrap();
+    assert_eq!(*meta, 123);
+    let mut bits = [0; 3];
+    disk(backing).read(0, &mut bits).unwrap();
+    assert_eq!(bits, [0x8000, 0x7d01, 0xffff]);
+    drop(a); // cancelled: A is still oldest when a session must be evicted
+    save(&mut p, "C", &[1], 11);
+    assert!(p.turn("A", 0).checkpoint().is_none());
+    p.turn("B", 0).complete(secs(12));
+    assert_eq!(p.next_deadline(), Some(secs(21)));
+    p.maintain(secs(21));
+    assert_eq!(p.next_deadline(), Some(secs(22)));
+    assert_eq!(p.disk_bytes(), 2);
+}
+
+#[test]
+fn ram_pressure_demotes_oldest_and_disk_never_sacrifices_newer_for_older() {
+    let mut p = cache(16, 4, Some(8));
+    save(&mut p, "A", &[11; 4], 0);
+    save(&mut p, "B", &[22; 4], 0);
+    assert_eq!(
+        p.entries.iter().map(|v| v.key).collect::<Vec<_>>(),
+        ["A", "B"]
+    );
+    assert_eq!((p.ram_bytes(), p.disk_bytes()), (16, 8));
+    save(&mut p, "C", &[33; 4], 0);
+    assert!(p.turn("A", 0).checkpoint().is_none());
+    assert_eq!(
+        p.entries.iter().map(|v| v.key).collect::<Vec<_>>(),
+        ["B", "C"]
+    );
+    p.turn("B", 0).complete(secs(1)); // revisit disk B without allocating another host copy
+    p.maintain(secs(10)); // C is older than B and cannot evict it from disk
+    assert!(p.turn("C", 0).checkpoint().is_none());
+    let b = p.turn("B", 0);
+    let mut words = [0; 4];
+    disk(b.checkpoint().unwrap().1).read(0, &mut words).unwrap();
+    assert_eq!(words, [22; 4]);
+}
+
+#[test]
+fn partial_capture_cancellation_and_unusable_paths_do_not_publish_state() {
+    let mut p = cache(8, 1, None);
+    let mut a = p.turn("A", 0);
+    assert!(!a
+        .capture(4, 6, || -> io::Result<(u32, Words)> {
+            panic!("must reject before allocation")
+        })
+        .unwrap());
+    assert!(a
+        .capture(4, 4, || Err::<(u32, Words), _>(io::Error::other(
+            "test copy fault"
+        )))
+        .is_err());
+    assert!(a.checkpoint().is_none());
+    assert!(a
+        .capture(4, 4, || Ok::<_, io::Error>((123, Words(vec![1, 2]))))
+        .unwrap());
+    drop(a);
+    assert!(p.turn("A", 0).checkpoint().is_none());
+    assert_eq!(p.ram_bytes(), 0);
+    assert_eq!(p.next_deadline(), None);
+    p.limits.disk = Some(Disk {
+        dir: "/dev/null".into(),
+        bytes: 128,
+        after: secs(10),
+    });
+    save(&mut p, "A", &[3], 0);
+    p.maintain(secs(10));
+    assert!(p.turn("A", 0).checkpoint().is_none());
+    assert_eq!(p.next_deadline(), None);
+}
+
+#[test]
+fn demotion_writes_exact_chunks_to_an_unlinked_private_inode() {
+    let mut p = cache(1 << 20, 1, Some(1 << 20));
+    let words: Vec<u16> = (0..COPY_WORDS + 7)
+        .map(|i| (i as u16).wrapping_mul(257))
+        .collect();
+    save(&mut p, "A", &words, 0);
+    let open_inodes = || {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| fs::metadata(e.path()).ok())
+            .filter(|m| m.nlink() == 0 && m.len() == size_of_val(words.as_slice()) as u64)
+            .map(|m| (m.dev(), m.ino(), m.mode() & 0o777))
+            .collect::<Vec<_>>()
+    };
+    let before = open_inodes();
+    p.maintain(secs(10));
+    let list = open_inodes();
+    let own: Vec<_> = list.iter().filter(|m| !before.contains(m)).collect();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0].2, 0o600);
+    let a = p.turn("A", 0);
+    let mut result = vec![0; words.len()];
+    disk(a.checkpoint().unwrap().1)
+        .read(0, &mut result)
+        .unwrap();
+    assert_eq!(result, words);
+    drop(a);
+    drop(p);
+    assert!(!open_inodes().contains(own[0]));
+}
