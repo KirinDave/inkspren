@@ -40,6 +40,7 @@ fn max_tiles(assignments: usize) -> usize {
 const MATRIX_MIN: usize = 8;
 const Q8_GROUPS: usize = E / 32;
 const Q8_ROW_WORDS: usize = Q8_GROUPS * 9;
+const DOWN_Q8_ROW_WORDS: usize = TOPK * (FF / 32) * 9;
 const SPARSE_GRID_Y: u32 = 32;
 const MATRIX_GRID_Y: u32 = 128;
 
@@ -145,6 +146,66 @@ impl Projection {
             (true, false) => &self.grouped,
             (true, true) => &self.grouped_indirect,
         }
+    }
+}
+
+pub(super) struct WideExpertScratch {
+    capacity: usize,
+    assignments: super::cache::DedicatedBuffer<u32>,
+    tiles: super::cache::DedicatedBuffer<u32>,
+    tile_count: super::cache::DedicatedBuffer<u32>,
+    act: super::cache::DedicatedBuffer<f32>,
+    projected: super::cache::DedicatedBuffer<f32>,
+    q8: super::cache::DedicatedBuffer<u32>,
+}
+
+impl WideExpertScratch {
+    pub(super) fn bytes(capacity: usize) -> usize {
+        let slots = capacity * TOPK;
+        let q8_words = capacity * DOWN_Q8_ROW_WORDS;
+        (slots + (max_tiles(slots) + slots / MATRIX_MIN) * 3 + 2 + slots * (FF + E) + q8_words)
+            * size_of::<u32>()
+    }
+
+    pub(super) fn allocate(stream: &Arc<HipStream>, capacity: usize) -> Result<Option<Self>> {
+        use super::cache::DedicatedBuffer;
+        macro_rules! alloc {
+            ($words:expr) => {
+                match DedicatedBuffer::allocate_words(
+                    stream,
+                    $words,
+                    #[cfg(test)]
+                    false,
+                )? {
+                    Some(buffer) => buffer,
+                    None => return Ok(None),
+                }
+            };
+        }
+        let slots = capacity * TOPK;
+        // The planner writes the live descriptors/counts and both projections fill every
+        // live assignment before reduction; the stream never consumes an unwritten tail.
+        Ok(Some(Self {
+            capacity,
+            assignments: alloc!(slots),
+            tiles: alloc!((max_tiles(slots) + slots / MATRIX_MIN) * 3),
+            tile_count: alloc!(2),
+            act: alloc!(slots * FF),
+            projected: alloc!(slots * E),
+            q8: alloc!(capacity * DOWN_Q8_ROW_WORDS),
+        }))
+    }
+
+    pub(super) fn retire(self) -> std::result::Result<(), rocmrc::HipError> {
+        let results = [
+            self.q8.retire(),
+            self.assignments.retire(),
+            self.tiles.retire(),
+            self.tile_count.retire(),
+            self.act.retire(),
+            self.projected.retire(),
+        ];
+        results.into_iter().collect()
     }
 }
 
@@ -286,6 +347,12 @@ impl NativeExperts {
         })
     }
 
+    pub(super) fn supports_wide_prefill(&self) -> bool {
+        self.matrix.as_ref().is_some_and(|matrix| {
+            matrix.q8_gu.as_ref().is_some_and(|gu| gu.all_formats) && matrix.q8_down.is_some()
+        })
+    }
+
     pub fn check(&self) -> Result<()> {
         let mut failed = [0u32];
         self.stream.memcpy_dtoh(&self.failed, &mut failed[..])?;
@@ -321,10 +388,42 @@ impl NativeExperts {
         post: Option<(&mut HipSlice<f32>, PostOffsets)>,
         post_rows: usize,
         generation: bool,
+        wide: Option<&mut WideExpertScratch>,
     ) -> Result<()> {
         use super::model::GateUpProjection::*;
         let stream = &self.stream;
-        rows.validate(arena.len(), self.capacity)?;
+        let (capacity, assignments_buf, tiles_buf, count_buf, act_buf, projected_buf) = (
+            self.capacity,
+            &mut self.assignments,
+            &mut self.tiles,
+            &mut self.tile_count,
+            &mut self.act,
+            &mut self.projected,
+        );
+        let leased = wide.is_some();
+        let (capacity, assignments_buf, tiles_buf, count_buf, act_buf, projected_buf, wide_q8) =
+            match wide {
+                Some(w) => (
+                    w.capacity,
+                    w.assignments.buffer_mut(),
+                    w.tiles.buffer_mut(),
+                    w.tile_count.buffer_mut(),
+                    w.act.buffer_mut(),
+                    w.projected.buffer_mut(),
+                    Some(w.q8.buffer_mut()),
+                ),
+                None => (
+                    capacity,
+                    assignments_buf,
+                    tiles_buf,
+                    count_buf,
+                    act_buf,
+                    projected_buf,
+                    None,
+                ),
+            };
+        rows.validate(arena.len(), capacity)?;
+        let mut wide_q8 = wide_q8;
         debug_assert!((1..=rows.tokens).contains(&post_rows));
         let (gu, down, gi, di, gscale, dscale) = match *experts {
             Iq3Experts::Scaled {
@@ -399,10 +498,10 @@ impl NativeExperts {
             .and_then(|m| m.q8_gu.as_ref())
             .filter(|q| q.all_formats || gi == 3);
         let q8_down = matrix.and_then(|m| m.q8_down.as_ref());
-        if (q8.is_some() || q8_down.is_some()) && self.q8_scratch.is_none() {
+        if (q8.is_some() || q8_down.is_some()) && wide_q8.is_none() && self.q8_scratch.is_none() {
             // GU and down issue in order on this stream; down reuses the same backing.
             let words = if q8_down.is_some() {
-                TOPK * (FF / 32) * 9
+                DOWN_Q8_ROW_WORDS
             } else {
                 Q8_ROW_WORDS
             };
@@ -426,6 +525,12 @@ impl NativeExperts {
         } else {
             matrix_max
         };
+        let gu_matrix_y = if leased && rows.tokens > FAST_PREFILL_WIDTH {
+            assert!(sparse.is_some() && rows.tokens > FAST_PREFILL_WIDTH);
+            matrix_max.min(1024)
+        } else {
+            matrix_y
+        };
         let proj_y = if sparse.is_some() {
             sparse_capacity.min(SPARSE_GRID_Y)
         } else if matrix.is_some() {
@@ -447,9 +552,9 @@ impl NativeExperts {
                 call.arg(&*arena)
                     .arg(&row)
                     .arg(&assignments)
-                    .arg(&mut self.assignments)
-                    .arg(&mut self.tiles)
-                    .arg(&mut self.tile_count);
+                    .arg(&mut *assignments_buf)
+                    .arg(&mut *tiles_buf)
+                    .arg(&mut *count_buf);
                 if matrix.is_some() {
                     call.arg(&sparse_capacity);
                     if first != 0 {
@@ -473,7 +578,7 @@ impl NativeExperts {
                     &*arena,
                     row.x,
                     row.routes,
-                    &mut self.act,
+                    &mut *act_buf,
                     beta,
                     linear_beta,
                 )?;
@@ -487,16 +592,16 @@ impl NativeExperts {
                     .arg(&table)
                     .arg(&gscale)
                     .arg(&*arena)
-                    .arg(&mut self.act)
+                    .arg(&mut *act_buf)
                     .arg(&row)
                     .arg(&beta)
                     .arg(&linear_beta)
                     .arg(&inv_beta)
                     .arg(&inv_linear_beta);
                 if grouped {
-                    call.arg(&self.assignments)
-                        .arg(&self.tiles)
-                        .arg(&self.tile_count);
+                    call.arg(&*assignments_buf)
+                        .arg(&*tiles_buf)
+                        .arg(&*count_buf);
                 }
                 call.launch(grid((FF / 4) as u32, proj_y, 1))?;
             }
@@ -504,13 +609,13 @@ impl NativeExperts {
             if let Some(m) = matrix {
                 let first_live = first as u32;
                 let mut call = if let Some(q8) = q8 {
-                    let scratch = self.q8_scratch.as_mut().unwrap();
+                    let scratch = wide_q8.as_deref_mut().or(self.q8_scratch.as_mut()).unwrap();
                     stream
                         .launch_builder(&q8.quantize)
                         .arg(&*arena)
                         .arg(&row)
                         .arg(&first_live)
-                        .arg(&self.tile_count)
+                        .arg(&*count_buf)
                         .arg(&mut *scratch)
                         .launch(grid(Q8_GROUPS.div_ceil(16) as u32, post_rows as u32, 1))?;
                     let mut call = stream.launch_builder(q8.projection[gi].kernel(indirect));
@@ -518,7 +623,7 @@ impl NativeExperts {
                         .arg(&table)
                         .arg(&gscale)
                         .arg(&*scratch)
-                        .arg(&mut self.act)
+                        .arg(&mut *act_buf)
                         .arg(&first_live);
                     call
                 } else {
@@ -527,7 +632,7 @@ impl NativeExperts {
                         .arg(&table)
                         .arg(&gscale)
                         .arg(&*arena)
-                        .arg(&mut self.act)
+                        .arg(&mut *act_buf)
                         .arg(&row);
                     call
                 };
@@ -535,11 +640,11 @@ impl NativeExperts {
                     .arg(&linear_beta)
                     .arg(&inv_beta)
                     .arg(&inv_linear_beta)
-                    .arg(&self.assignments)
-                    .arg(&self.tiles)
-                    .arg(&self.tile_count)
+                    .arg(&*assignments_buf)
+                    .arg(&*tiles_buf)
+                    .arg(&*count_buf)
                     .arg(&sparse_capacity)
-                    .launch(grid((FF / 64) as u32, matrix_y, 1))?;
+                    .launch(grid((FF / 64) as u32, gu_matrix_y, 1))?;
             }
 
             if let Some((mmvq, _)) = self
@@ -556,8 +661,8 @@ impl NativeExperts {
                     },
                     &*arena,
                     row.routes,
-                    &self.act,
-                    &mut self.projected,
+                    &*act_buf,
+                    &mut *projected_buf,
                 )?;
             } else {
                 let down = sparse.map_or_else(
@@ -569,11 +674,11 @@ impl NativeExperts {
                 if !grouped {
                     call.arg(&*arena);
                 }
-                call.arg(&self.act).arg(&mut self.projected);
+                call.arg(&*act_buf).arg(&mut *projected_buf);
                 if grouped {
-                    call.arg(&self.assignments)
-                        .arg(&self.tiles)
-                        .arg(&self.tile_count);
+                    call.arg(&*assignments_buf)
+                        .arg(&*tiles_buf)
+                        .arg(&*count_buf);
                 } else {
                     call.arg(&row);
                 }
@@ -582,14 +687,14 @@ impl NativeExperts {
 
             if let Some(m) = matrix {
                 if let Some(q8) = q8_down {
-                    let scratch = self.q8_scratch.as_mut().unwrap();
+                    let scratch = wide_q8.as_deref_mut().or(self.q8_scratch.as_mut()).unwrap();
                     stream
                         .launch_builder(&q8.quantize)
-                        .arg(&self.act)
+                        .arg(&*act_buf)
                         .arg(&mut *scratch)
-                        .arg(&self.assignments)
-                        .arg(&self.tiles)
-                        .arg(&self.tile_count)
+                        .arg(&*assignments_buf)
+                        .arg(&*tiles_buf)
+                        .arg(&*count_buf)
                         .arg(&sparse_capacity)
                         .launch(grid((FF / 128) as u32, matrix_y, 1))?;
                     stream
@@ -597,22 +702,23 @@ impl NativeExperts {
                         .arg(&down_ptr)
                         .arg(&table)
                         .arg(&*scratch)
-                        .arg(&mut self.projected)
-                        .arg(&self.assignments)
-                        .arg(&self.tiles)
-                        .arg(&self.tile_count)
+                        .arg(&mut *projected_buf)
+                        .arg(&*assignments_buf)
+                        .arg(&*tiles_buf)
+                        .arg(&*count_buf)
                         .arg(&sparse_capacity)
                         .launch(grid((E / 64) as u32, matrix_y, 1))?;
+                    {}
                 } else {
                     stream
                         .launch_builder(m.down[di].kernel(indirect))
                         .arg(&down_ptr)
                         .arg(&table)
-                        .arg(&self.act)
-                        .arg(&mut self.projected)
-                        .arg(&self.assignments)
-                        .arg(&self.tiles)
-                        .arg(&self.tile_count)
+                        .arg(&*act_buf)
+                        .arg(&mut *projected_buf)
+                        .arg(&*assignments_buf)
+                        .arg(&*tiles_buf)
+                        .arg(&*count_buf)
                         .arg(&sparse_capacity)
                         .launch(grid((E / 64) as u32, matrix_y, 1))?;
                 }
@@ -625,7 +731,7 @@ impl NativeExperts {
             let mut call = stream.launch_builder(kernel);
             call.arg(&dscale);
             if first == 0 {
-                call.arg(&self.projected)
+                call.arg(&*projected_buf)
                     .arg(arena)
                     .arg(&mut self.failed)
                     .arg(&row);
@@ -644,9 +750,7 @@ impl NativeExperts {
                     y: (i64::from(row.y) + delta) as u32,
                     stride: row.stride,
                 };
-                let projected = self
-                    .projected
-                    .slice(first * TOPK * E..rows.tokens * TOPK * E);
+                let projected = projected_buf.slice(first * TOPK * E..rows.tokens * TOPK * E);
                 call.arg(&projected)
                     .arg(arena)
                     .arg(&mut self.failed)
@@ -914,6 +1018,7 @@ mod tests {
                         None,
                         live,
                         false,
+                        None,
                     )?;
                 }
                 native.check()?;

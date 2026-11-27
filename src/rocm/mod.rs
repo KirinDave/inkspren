@@ -14,12 +14,12 @@ mod model;
 mod native_experts;
 mod paged_attention;
 mod prefill;
+mod private_chat;
+mod reload;
 #[cfg(feature = "rocm-iq3")]
 mod routed_mmvq;
 #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
 mod routed_mmvq_compare;
-mod private_chat;
-mod reload;
 mod schedule;
 #[cfg(feature = "serve")]
 mod serve;
@@ -320,8 +320,10 @@ impl Engine {
     }
 
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize, cancelled: bool) -> Result<bool> {
-        if !prefill::wide_prefill_eligible(self.prefill, cancelled, self.model.is_iq3(), new_ids)
+        let iq3 = self.model.is_iq3();
+        if !prefill::wide_prefill_eligible(self.prefill, cancelled, new_ids)
             || !self.dense_covers(end)
+            || (iq3 && !self.device.supports_wide_iq3())
         {
             return Ok(false);
         }
@@ -334,8 +336,13 @@ impl Engine {
             .hip_free
             .min(live.pci_free)
             .saturating_sub(live.reserve_bytes);
+        let new_ids = if iq3 {
+            new_ids.min(prefill::MAX_IQ3_WIDE)
+        } else {
+            new_ids
+        };
         for width in prefill::transient_widths(new_ids, spare, |width| {
-            arena(width).allocation_words() * size_of::<f32>() + width * row_bytes
+            Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3)
         }) {
             if self
                 .device

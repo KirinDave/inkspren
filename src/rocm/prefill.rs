@@ -54,6 +54,7 @@ pub(super) const ATTENTION_PREFILL_WIDTH: usize = 128;
 pub(super) const FAST_PREFILL_WIDTH: usize = 256;
 const MIN_WIDE: usize = 512;
 const MAX_WIDE: usize = 4096;
+pub(super) const MAX_IQ3_WIDE: usize = 3072;
 
 pub(super) fn transient_widths(
     new_ids: usize,
@@ -87,23 +88,21 @@ fn transient_width_respects_new_ids_and_live_spare() {
 pub(super) fn wide_prefill_eligible(
     policy: PrefillPolicy,
     cancelled: bool,
-    iq3: bool,
     new_ids: usize,
 ) -> bool {
-    policy.is_fast() && !cancelled && !iq3 && new_ids > MIN_WIDE - ATTENTION_PREFILL_WIDTH
+    policy.is_fast() && !cancelled && new_ids > MIN_WIDE - ATTENTION_PREFILL_WIDTH
 }
 
 #[test]
-fn transient_prefill_only_changes_uncancelled_long_fast_q4() {
+fn transient_prefill_only_changes_uncancelled_long_fast() {
     use PrefillPolicy::{Fast, Reference};
-    for (policy, cancelled, iq3, ids, eligible) in [
-        (Fast, false, false, 2611, true),
-        (Fast, false, false, 384, false),
-        (Fast, true, false, 7702, false),
-        (Fast, false, true, 7702, false),
-        (Reference, false, false, 7702, false),
+    for (policy, cancelled, ids, eligible) in [
+        (Fast, false, 2611, true),
+        (Fast, false, 384, false),
+        (Fast, true, 7702, false),
+        (Reference, false, 7702, false),
     ] {
-        assert_eq!(wide_prefill_eligible(policy, cancelled, iq3, ids), eligible);
+        assert_eq!(wide_prefill_eligible(policy, cancelled, ids), eligible);
     }
 }
 

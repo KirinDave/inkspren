@@ -408,6 +408,8 @@ struct WideScratch {
     act: DedicatedBuffer<f32>,
     embedding: EmbeddingStage,
     routes: Box<[f32]>,
+    #[cfg(feature = "rocm-iq3")]
+    experts: Option<super::native_experts::WideExpertScratch>,
 }
 
 pub(super) struct Device {
@@ -615,6 +617,30 @@ impl Device {
         ))
     }
 
+    pub(super) fn supports_wide_iq3(&self) -> bool {
+        #[cfg(feature = "rocm-iq3")]
+        if let WeightStorage::Iq3 { backend, .. } = &self.weights {
+            if let Iq3Backend::Native(native) = backend.as_ref() {
+                return self.packed_dense() && native.supports_wide_prefill();
+            }
+        }
+        false
+    }
+
+    pub(super) fn wide_prefill_bytes(
+        arena: Arena,
+        width: usize,
+        row_bytes: usize,
+        _iq3: bool,
+    ) -> usize {
+        let bytes = arena.allocation_words() * size_of::<f32>() + width * row_bytes;
+        #[cfg(feature = "rocm-iq3")]
+        if _iq3 {
+            return bytes + super::native_experts::WideExpertScratch::bytes(width);
+        }
+        bytes
+    }
+
     pub(super) fn try_wide_prefill(
         &mut self,
         arena: Arena,
@@ -641,6 +667,17 @@ impl Device {
         else {
             return Ok(false);
         };
+        #[cfg(feature = "rocm-iq3")]
+        let experts = if matches!(self.weights, WeightStorage::Iq3 { .. }) {
+            let Some(experts) =
+                super::native_experts::WideExpertScratch::allocate(&self.stream, width)?
+            else {
+                return Ok(false);
+            };
+            Some(experts)
+        } else {
+            None
+        };
         let init = self
             .stream
             .memset_zeros(tile.buffer_mut())
@@ -657,6 +694,8 @@ impl Device {
             act,
             embedding,
             routes: vec![0.; width * TOPK].into_boxed_slice(),
+            #[cfg(feature = "rocm-iq3")]
+            experts,
         });
         Ok(true)
     }
@@ -685,9 +724,16 @@ impl Device {
         }
         let act = wide.act.retire();
         let embed = wide.embedding.retire();
+        #[cfg(feature = "rocm-iq3")]
+        let experts = wide
+            .experts
+            .map(super::native_experts::WideExpertScratch::retire)
+            .transpose();
         copy?;
         fence?;
         act?;
+        #[cfg(feature = "rocm-iq3")]
+        experts?;
         embed
     }
 
@@ -927,13 +973,20 @@ impl Device {
         let weights = sets[layer].as_ref().unwrap();
         if backend.mode().uses_native(generation, rows.tokens) {
             let native = backend.native().unwrap();
+            let (act, scratch) = match self.wide.as_mut() {
+                Some(wide) => {
+                    debug_assert!(!generation && post.is_none());
+                    (wide.act.buffer_mut(), Some(wide.experts.as_mut().unwrap()))
+                }
+                None => (&mut self.act, None),
+            };
             // Weights and scratch share the native stream. No bridge pointer is used in this arm.
             return unsafe {
                 native.submit(
                     weights,
                     &self.pb,
                     experts,
-                    &mut self.act,
+                    act,
                     rows,
                     model.situ_beta,
                     model.situ_lbeta,
@@ -941,6 +994,7 @@ impl Device {
                     post.map(|offsets| (&mut self.cs, offsets)),
                     post_rows,
                     generation,
+                    scratch,
                 )
             };
         }
