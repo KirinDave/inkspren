@@ -5,31 +5,37 @@ Use `rocm-iq3,serve` to enable the loopback Messages API. The Q4 build does
 not need the IQ3 companion. Dense projections use native GGUF decoding for
 Q5_K and Q8_0; see the [GGML notice](ggml-license.txt).
 
-These sources and libraries are supplied locally, not included in a fresh clone. From the repository root:
+## Native expert path
+
+```sh
+nix develop "path:$PWD"
+cargo build --locked --release --features rocm-iq3
+INK_IQ3_EXPERTS=native ./target/release/inkling chat -m "$IQ3_MODEL" --greedy
+```
+
+The native path loads no GGML library. It covers all four gate/up formats,
+both down formats, physical expert scales, and grouped prefill. It uses
+FP32 activations, so it is not a bitwise match for GGML's Q8 activations.
+The embedded quantization codebook data is from the pinned GGML revision;
+see the [MIT notice](ggml-license.txt).
+
+## Pinned GGML comparison
+
+The GGML companion remains the default during qualification. It requires
+trusted local GGML and bridge inputs; they are not distributed here.
 
 ```sh
 nix develop "path:$PWD#iq3"
-```
-
-Build and run with the local GGML and bridge sources:
-
-```sh
-ggml="$PWD/experiments/012-stock-rocm-comparison/runs/20261123T024607Z"
-export INK_GGML_SOURCE="$ggml/source"
-export INK_GGML_LIB_DIR="$ggml/build/bin"
-export INK_IQ3_COMPANION_SOURCE="$PWD/experiments/139-native-b1-expert-epilogue/runs/20261125T0225-guarded-build/companion/source"
+export INK_GGML_SOURCE=/path/to/pinned/ggml-source
+export INK_GGML_LIB_DIR=/path/to/pinned/ggml-libraries
+export INK_IQ3_COMPANION_SOURCE=/path/to/pinned/companion-source
 cargo build --locked --release --features rocm-iq3
 tools/build-iq3-companion.sh target/iq3-companion
 export INK_IQ3_BRIDGE="$PWD/target/iq3-companion/liberisinky-iq3-bridge.so"
 export LD_LIBRARY_PATH="$INK_GGML_LIB_DIR:$INK_IQ3_RUNTIME_LIBS"
-./target/release/inkling chat -m "$IQ3_MODEL" --greedy --reuse-prefix-tokens 1024
+INK_IQ3_EXPERTS=ggml ./target/release/inkling chat -m "$IQ3_MODEL" --greedy
 ```
 
-With `rocm-iq3,serve`, start the [Messages API](../README.md#messages-api):
-
-```sh
-./target/release/inkling serve -m "$IQ3_MODEL" --port 8899
-```
 ### Experimental native gate/up for IQ3_XXS
 
 The default uses the pinned GGML companion for all expert projections. To
@@ -42,8 +48,7 @@ INK_IQ3_NATIVE_GU=iq3-xxs ./target/release/inkling chat -m "$IQ3_MODEL" --profil
 ```
 
 This only replaces IQ3_XXS gate/up during single-token generation. It uses
-the IQ3_XXS magnitude codebook from the SHA-256-pinned MIT-licensed GGML
-header. The kernel and wave reduction are native; they keep activations in
+the same native IQ3_XXS magnitude codebook. The kernel and wave reduction are native; they keep activations in
 FP32 instead of quantizing to Q8, so outputs need not match GGML bitwise.
 Other gate/up types, all down projections, scales, and prefill still use
 the same companion code. Unset `INK_IQ3_NATIVE_GU` to restore GGML.

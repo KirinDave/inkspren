@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <math.h>
 
 #ifdef __HIPCC__
 #define INK_LAYOUT __host__ __device__ __forceinline__
@@ -9,15 +10,25 @@
 
 namespace ink_routed_gu {
 constexpr uint32_t block_cols = 256;
-constexpr uint32_t iq3_xxs_bytes = 98;
 constexpr uint32_t width = 2304;
 constexpr uint32_t experts = 128;
 constexpr uint32_t slots = 8;
-constexpr uint32_t row_bytes = width / block_cols * iq3_xxs_bytes;
-constexpr uint32_t expert_bytes = width * row_bytes;
 
+enum class Format { iq2_xxs, iq2_xs, iq2_s, iq3_xxs };
+
+template <Format F>
+constexpr uint32_t block_bytes = F == Format::iq2_xxs ? 66 :
+    F == Format::iq2_xs ? 74 : F == Format::iq2_s ? 82 : 98;
+
+template <Format F>
+constexpr uint32_t row_bytes = width / block_cols * block_bytes<F>;
+
+template <Format F>
+constexpr uint32_t expert_bytes = width * row_bytes<F>;
+
+template <Format F>
 INK_LAYOUT uint32_t row_offset(uint32_t expert, uint32_t row) {
-    return expert * expert_bytes + row * row_bytes;
+    return expert * expert_bytes<F> + row * row_bytes<F>;
 }
 
 INK_LAYOUT uint32_t le16(const uint8_t *p) {
@@ -35,26 +46,82 @@ INK_LAYOUT uint32_t signed_octet_mask(uint32_t bits) {
 }
 
 struct Octet {
-    uint32_t low_grid;
-    uint32_t high_grid;
+    uint32_t grid;
     uint32_t signs;
     uint32_t twice_scale;
 };
 
-INK_LAYOUT Octet iq3_xxs_octet(const uint8_t *block, uint32_t octet) {
+template <Format F>
+INK_LAYOUT Octet unpack(const uint8_t *block, uint32_t octet) {
     const auto group = octet / 4;
-    const auto meta = le32(block + 66 + 4 * group);
-    return {block[2 + 2 * octet], block[3 + 2 * octet],
-            signed_octet_mask((meta >> (7 * (octet % 4))) & 127), 1 + 2 * (meta >> 28)};
+    const auto within = octet % 4;
+    if constexpr (F == Format::iq2_xxs || F == Format::iq3_xxs) {
+        const auto *meta_ptr = F == Format::iq2_xxs ? block + 6 + group * 8 : block + 66 + group * 4;
+        const uint32_t meta = le32(meta_ptr);
+        const auto index = F == Format::iq2_xxs ? block[2 + group * 8 + within] : le16(block + 2 + 2 * octet);
+        return {index, signed_octet_mask((meta >> (7 * within)) & 127), 1 + 2 * (meta >> 28)};
+    } else {
+        const uint32_t scale = (block[block_bytes<F> - 8 + group] >> (within / 2 * 4)) & 15;
+        if constexpr (F == Format::iq2_xs) {
+            const uint32_t code = le16(block + 2 + 2 * octet);
+            return {code & 511, signed_octet_mask(code >> 9), 1 + 2 * scale};
+        } else {
+            const uint32_t high = (block[66 + group] >> (2 * within)) & 3;
+            return {block[2 + octet] | (high << 8), block[34 + octet], 1 + 2 * scale};
+        }
+    }
 }
 
-INK_LAYOUT float iq3_xxs_scale(float signed_block_scale, uint32_t twice_scale) {
-    return signed_block_scale * (float(twice_scale) * 0.25f);
+template <Format F>
+INK_LAYOUT float scale(float signed_block_scale, uint32_t twice_scale) {
+    return signed_block_scale * (float(twice_scale) * (F == Format::iq3_xxs ? 0.25f : 0.125f));
 }
 
-INK_LAYOUT int level(uint32_t grid, uint32_t signs, uint32_t lane) {
-    const int magnitude = int((grid >> (8 * (lane % 4))) & 255);
+INK_LAYOUT int level(uint32_t grid_half, uint32_t signs, uint32_t lane) {
+    const int magnitude = int((grid_half >> (8 * (lane % 4))) & 255);
     return (signs >> lane) & 1 ? -magnitude : magnitude;
 }
+constexpr uint32_t hidden = width / 2;
+
+enum class Down { nvfp4, iq4_nl };
+
+template <Down F>
+constexpr uint32_t down_block_cols = F == Down::nvfp4 ? 64 : 32;
+
+template <Down F>
+constexpr uint32_t down_block_bytes = F == Down::nvfp4 ? 36 : 18;
+
+template <Down F>
+constexpr uint32_t down_row_bytes = hidden / down_block_cols<F> * down_block_bytes<F>;
+
+INK_LAYOUT uint32_t nvfp4_code(const uint8_t *b, uint32_t col) {
+    const uint8_t packed = b[4 + (col / 16) * 8 + col % 8];
+    return (packed >> ((col % 16) / 8 * 4)) & 15;
+}
+
+INK_LAYOUT float nvfp4_scale(uint8_t bits) {
+    if (bits == 0x7f) return 0.0f;
+    const int exp = (bits >> 3) & 15;
+    const int mantissa = bits & 7;
+    return exp ? ldexpf(float(8 + mantissa), exp - 11) : float(mantissa) / 1024.0f;
+}
+
+INK_LAYOUT int nvfp4_level(uint32_t code) {
+    // Twice the E2M1 magnitude; nvfp4_scale includes the reciprocal factor.
+    const int mag = code & 7;
+    const int value = mag < 4 ? mag : (2 + (mag & 1)) << (mag / 2 - 1);
+    return (code & 8) ? -value : value;
+}
+
+INK_LAYOUT uint32_t iq4_nl_code(const uint8_t *b, uint32_t col) {
+    return (b[2 + col % 16] >> (col / 16 * 4)) & 15;
+}
+
+struct ExpertAddress {
+    uint64_t gu;
+    uint64_t down;
+};
+static_assert(sizeof(ExpertAddress) == 16 && alignof(ExpertAddress) == 8);
+
 }  // namespace ink_routed_gu
 #undef INK_LAYOUT

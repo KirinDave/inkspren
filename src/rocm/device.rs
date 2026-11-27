@@ -8,6 +8,7 @@ use super::{abi::ArgPack, reload, Result};
 use super::{
     iq3_bridge::{Bridge, BridgeApi, ExpertRows, PostOffsets},
     model::Iq3Experts,
+    native_experts::NativeExperts,
 };
 use rocmrc::hiprtc::Hsaco;
 use rocmrc::{
@@ -261,9 +262,15 @@ enum WeightStorage {
     Q4(WeightCache),
     #[cfg(feature = "rocm-iq3")]
     Iq3 {
-        bridge: Bridge,
+        backend: Box<Iq3Backend>,
         sets: Vec<Option<HipSlice<u8>>>,
     },
+}
+
+#[cfg(feature = "rocm-iq3")]
+enum Iq3Backend {
+    Native(NativeExperts),
+    Reference(Bridge),
 }
 
 impl WeightStorage {
@@ -283,9 +290,12 @@ fn load_iq3(
     model: &RuntimeModel,
     stream: &Arc<HipStream>,
     width: usize,
-    api: BridgeApi,
+    api: Option<BridgeApi>,
 ) -> Result<WeightStorage> {
-    let bridge = Bridge::new(stream, width, api)?;
+    let backend = Box::new(match api {
+        Some(api) => Iq3Backend::Reference(Bridge::new(stream, width, api)?),
+        None => Iq3Backend::Native(NativeExperts::new(stream, width)?),
+    });
     let mut host = Vec::new();
     let mut total = 0;
     let mut sets = Vec::with_capacity(model.weights.len());
@@ -307,7 +317,7 @@ fn load_iq3(
     eprintln!(
         "[inkling] {total} packed IQ3 weight bytes resident, no staging; input embedding in RAM"
     );
-    Ok(WeightStorage::Iq3 { bridge, sets })
+    Ok(WeightStorage::Iq3 { backend, sets })
 }
 
 pub(super) struct DecodeBindings {
@@ -348,8 +358,14 @@ impl Device {
         placement: reload::Placement<'_>,
     ) -> Result<Self> {
         #[cfg(feature = "rocm-iq3")]
-        let iq3_api = model
-            .is_iq3()
+        let native_iq3 = model.is_iq3()
+            && match std::env::var("INK_IQ3_EXPERTS").as_deref() {
+                Ok("native") => true,
+                Ok("ggml") | Err(std::env::VarError::NotPresent) => false,
+                _ => return Err("INK_IQ3_EXPERTS must be ggml or native".into()),
+            };
+        #[cfg(feature = "rocm-iq3")]
+        let iq3_api = (model.is_iq3() && !native_iq3)
             .then(|| {
                 let path = std::env::var_os("INK_IQ3_BRIDGE").ok_or(
                 "IQ3 requires INK_IQ3_BRIDGE pointing to a locally built, pinned expert companion",
@@ -424,9 +440,10 @@ impl Device {
                 Ok((embedding, weights))
             };
             #[cfg(feature = "rocm-iq3")]
-            let (embedding, weights) = match iq3_api {
-                Some(api) => (embed()?, load_iq3(model, &stream, prefill_width, api)?),
-                None => load_q4()?,
+            let (embedding, weights) = if model.is_iq3() {
+                (embed()?, load_iq3(model, &stream, prefill_width, iq3_api)?)
+            } else {
+                load_q4()?
             };
             #[cfg(not(feature = "rocm-iq3"))]
             let (embedding, weights) = load_q4()?;
@@ -495,6 +512,7 @@ impl Device {
     }
 
     pub(super) fn copy_logits(&self, arena: Arena, logits: &mut [f32]) -> Result<()> {
+        self.check_experts()?;
         let start = arena.logits as usize;
         self.stream
             .memcpy_dtoh(&self.act.slice(start..start + logits.len()), logits)?;
@@ -641,6 +659,12 @@ impl Device {
     }
 
     pub fn reset(&mut self) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        if let WeightStorage::Iq3 { backend, .. } = &mut self.weights {
+            if let Iq3Backend::Native(native) = backend.as_mut() {
+                native.reset()?;
+            }
+        }
         // Every cache reader is bounded by the new sequence position, so old K/V is unreachable.
         self.stream.memset_zeros(&mut self.cs)?;
         Ok(())
@@ -658,6 +682,22 @@ impl Device {
         }
     }
 
+    pub(super) fn check_experts(&self) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        if let WeightStorage::Iq3 { backend, .. } = &self.weights {
+            if let Iq3Backend::Native(native) = backend.as_ref() {
+                native.check()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn has_fused_reference_post(&self) -> bool {
+        matches!(&self.weights, WeightStorage::Iq3 { backend, .. }
+            if matches!(backend.as_ref(), Iq3Backend::Reference(_)))
+    }
+
     #[cfg(feature = "rocm-iq3")]
     pub(super) fn iq3_experts(
         &mut self,
@@ -668,22 +708,37 @@ impl Device {
         post: Option<PostOffsets>,
         generation: bool,
     ) -> Result<()> {
-        let WeightStorage::Iq3 { bridge, sets } = &mut self.weights else {
+        let WeightStorage::Iq3 { backend, sets } = &mut self.weights else {
             unreachable!("IQ3 operands require resident IQ3 weights")
         };
-        // Only the native router supplies the ordered top-k operands.
-        unsafe {
-            bridge.submit(
-                sets[layer].as_ref().unwrap(),
-                &self.pb,
-                experts,
-                &mut self.act,
-                rows,
-                model.situ_beta,
-                model.situ_lbeta,
-                post.map(|offsets| (&mut self.cs, offsets)),
-                generation,
-            )
+        let weights = sets[layer].as_ref().unwrap();
+        match backend.as_mut() {
+            Iq3Backend::Native(native) => unsafe {
+                native.submit(
+                    weights,
+                    &self.pb,
+                    experts,
+                    &mut self.act,
+                    rows,
+                    model.situ_beta,
+                    model.situ_lbeta,
+                    None,
+                )
+            },
+            // The exclusive native router produces the bridge's ordered top-k operands.
+            Iq3Backend::Reference(bridge) => unsafe {
+                bridge.submit(
+                    weights,
+                    &self.pb,
+                    experts,
+                    &mut self.act,
+                    rows,
+                    model.situ_beta,
+                    model.situ_lbeta,
+                    post.map(|offsets| (&mut self.cs, offsets)),
+                    generation,
+                )
+            },
         }
     }
 

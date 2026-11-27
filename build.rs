@@ -16,44 +16,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     let compiler = env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into());
-    println!("cargo:rerun-if-env-changed=INK_GGML_SOURCE");
     let iq3 = env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some();
-    let ggml = iq3.then(|| {
-        let source = PathBuf::from(
-            env::var_os("INK_GGML_SOURCE")
-                .expect("rocm-iq3 requires a local pinned GGML source tree (INK_GGML_SOURCE)"),
-        );
-        const PINS: &str = "tools/iq3-ggml-headers.sha256";
-        println!("cargo:rerun-if-changed={PINS}");
-        let manifest =
-            PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest dir"));
-        let status = Command::new("sha256sum")
-            .args(["--strict", "--quiet", "-c"])
-            .arg(manifest.join(PINS))
-            .current_dir(&source)
-            .status()
-            .expect("run sha256sum for the IQ3 source headers");
-        assert!(
-            status.success(),
-            "INK_GGML_SOURCE does not match the IQ3 header pins"
-        );
-        for line in include_str!("tools/iq3-ggml-headers.sha256").lines() {
-            let (_, header) = line.split_once("  ").unwrap();
-            println!("cargo:rerun-if-changed={}", source.join(header).display());
-        }
-        source
-    });
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    if let Some(root) = &ggml {
-        let table = std::fs::read_to_string(root.join("ggml/src/ggml-common.h"))
-            .expect("read pinned GGML format tables");
-        let (_, tail) = table
-            .split_once("GGML_TABLE_BEGIN(uint32_t, iq3xxs_grid, 256)")
-            .expect("pinned IQ3_XXS codebook");
-        let (data, _) = tail.split_once("GGML_TABLE_END()").expect("codebook end");
-        std::fs::write(out.join("iq3-xxs-grid.inc"), data).expect("write IQ3_XXS codebook");
-        println!("cargo:rerun-if-changed=src/rocm/routed_gu_layout.h");
-    }
+    println!("cargo:rerun-if-changed=src/rocm/routed_gu_layout.h");
+    println!("cargo:rerun-if-changed=src/rocm/routed_codebooks.h");
     for (module, stem, defines) in [
         ("state", "state", &[][..]),
         ("matvec", "matvec", &[][..]),
@@ -88,11 +54,8 @@ fn main() {
         let source = format!("src/rocm/{stem}.hip");
         println!("cargo:rerun-if-changed={source}");
         let mut command = Command::new(&compiler);
-        if module == "routed_gu" {
-            if ggml.is_none() {
-                continue;
-            }
-            command.arg("-I").arg(&out);
+        if module == "routed_gu" && !iq3 {
+            continue;
         }
         if module == "matvec" && iq3 {
             command.arg("-DINK_ROCM_IQ3");

@@ -192,7 +192,7 @@ pub(super) struct ExpertRows {
 }
 
 impl ExpertRows {
-    fn validate(self, len: usize, capacity: usize) -> Result<()> {
+    pub(super) fn validate(self, len: usize, capacity: usize) -> Result<()> {
         let invalid = "invalid IQ3 activation arena rows";
         if !(1..=capacity).contains(&self.tokens) {
             return Err(format!(
@@ -224,7 +224,7 @@ impl ExpertRows {
     }
 }
 
-fn stack_span(w: QW, k: usize, len: usize) -> Result<Range<usize>> {
+pub(super) fn stack_span(w: QW, k: usize, len: usize) -> Result<Range<usize>> {
     let invalid = "invalid guarded IQ3 expert stack";
     let start = usize::try_from(w.off)?;
     let (bytes, block) = type_block(w.ty);

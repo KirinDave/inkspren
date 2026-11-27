@@ -12,7 +12,7 @@ mod iq3;
 #[cfg(feature = "rocm-iq3")]
 use iq3::{Bf16Projection, DenseProjection, Iq3, Q5KOutput};
 #[cfg(feature = "rocm-iq3")]
-pub(super) use iq3::{ExpertScale, Iq3Experts};
+pub(super) use iq3::{ExpertScale, GateUpProjection, Iq3Experts};
 #[path = "runtime_model.rs"]
 mod runtime_model;
 #[cfg(feature = "rocm-iq3")]

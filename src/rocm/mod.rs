@@ -10,6 +10,8 @@ mod embedding;
 mod iq3_bridge;
 mod local_slots;
 mod model;
+#[cfg(feature = "rocm-iq3")]
+mod native_experts;
 mod paged_attention;
 mod prefill;
 mod private_chat;
@@ -301,6 +303,7 @@ impl Engine {
         self.device
             .stream
             .memcpy_dtoh(&self.device.toks.slice(pos..pos + 1), &mut token[..])?;
+        self.device.check_experts()?;
         Ok(token[0] as u32)
     }
 
