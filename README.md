@@ -100,3 +100,9 @@ weights stay loaded.
 cache precision. `--kv8` halves KV storage by quantizing it and can change
 output. See [Metal implementation and benchmarks](docs/metal.md) for the
 kernel design, measurements, and profiling commands.
+
+## License
+
+Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — Copyright (C) 2026 Eris. See [LICENSE](LICENSE) for the full text.
+
+This license covers the engine source code only; Inkling 2 Mini model weights are not included in this repository and remain under their own terms.
