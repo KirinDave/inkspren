@@ -1,19 +1,16 @@
-//! CPU-only ROCm weight binding. The common graph binds the physical layers once; each format
+//! CPU-side GPU weight binding. The common graph binds the physical layers once; each format
 //! owns its projection types, expert operands, and device allocation layout.
 
 use crate::gguf::{type_name, Gguf, Tensor, Value, T_F32, T_Q4_K, T_Q5_0, T_Q6_K, T_Q8_0};
 
 #[cfg(test)]
-#[path = "binding_tests.rs"]
 mod binding_tests;
 #[cfg(any(test, feature = "rocm-iq3"))]
-#[path = "iq3.rs"]
 mod iq3;
 #[cfg(feature = "rocm-iq3")]
 use iq3::{Bf16Projection, DenseProjection, Iq3, Q5KOutput};
 #[cfg(feature = "rocm-iq3")]
 pub(super) use iq3::{ExpertScale, GateUpProjection, Iq3Experts};
-#[path = "runtime_model.rs"]
 mod runtime_model;
 #[cfg(feature = "rocm-iq3")]
 pub(super) use runtime_model::RuntimeExperts;

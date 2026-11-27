@@ -178,5 +178,4 @@ fn grid(rows: usize, slots: usize) -> LaunchConfig {
 }
 
 #[cfg(test)]
-#[path = "routed_mmvq_tests.rs"]
 mod tests;
