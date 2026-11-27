@@ -1,11 +1,7 @@
 use super::model::{ExpertScale, Iq3Experts, E, FF, NEXP, QW, TOPK};
 use super::Result;
 use crate::gguf::{type_block, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_XXS, T_IQ4_NL, T_NVFP4};
-use rocmrc::hiprtc::Hsaco;
-use rocmrc::{
-    DevicePtr, DevicePtrMut, HipEvent, HipFunction, HipSlice, HipStream, LaunchConfig,
-    PushKernelArg,
-};
+use rocmrc::{DevicePtr, DevicePtrMut, HipEvent, HipSlice, HipStream};
 use std::ffi::{c_char, c_void, CStr};
 use std::ops::Range;
 use std::ptr::{self, NonNull};
@@ -68,23 +64,6 @@ type SubmitFn = unsafe extern "C" fn(
     y_stride: i32,
     tokens: i32,
 ) -> i32;
-type SubmitGuFn = unsafe extern "C" fn(
-    handle: *mut c_void,
-    weights: *const WeightDesc,
-    native_stream: *mut c_void,
-    ready: *mut c_void,
-    done: *mut c_void,
-    retired: *mut c_void,
-    x: *const f32,
-    x_stride: i32,
-    routes: *const f32,
-    route_stride: i32,
-    y: *mut f32,
-    y_stride: i32,
-    tokens: i32,
-    gu: *const f32,
-) -> i32;
-
 struct Library(NonNull<c_void>);
 
 impl Drop for Library {
@@ -100,7 +79,6 @@ pub(super) struct BridgeApi {
     close: CloseFn,
     error: ErrorFn,
     submit: SubmitFn,
-    submit_gu: Option<SubmitGuFn>,
 }
 
 impl BridgeApi {
@@ -147,15 +125,7 @@ impl BridgeApi {
         if unsafe { abi() } != 1 {
             return Err(format!("IQ3 expert bridge {}: unsupported ABI", path.display()).into());
         }
-        let submit_gu = match std::env::var_os("INK_IQ3_NATIVE_GU").as_deref() {
-            None => None,
-            Some(mode) if mode == "iq3-xxs" => {
-                Some(symbol!(SubmitGuFn, c"erisinky_iq3_submit_gu_v1"))
-            }
-            Some(_) => return Err("INK_IQ3_NATIVE_GU expects iq3-xxs".into()),
-        };
         Ok(Self {
-            submit_gu,
             open: symbol!(OpenFn, c"erisinky_iq3_open"),
             close: symbol!(CloseFn, c"erisinky_iq3_close"),
             error: symbol!(ErrorFn, c"erisinky_iq3_error"),
@@ -263,58 +233,6 @@ struct Events {
     used: bool,
 }
 
-struct NativeGu {
-    submit: SubmitGuFn,
-    visits: usize,
-    iq3_xxs: HipFunction,
-    output: HipSlice<f32>,
-}
-
-impl NativeGu {
-    fn new(stream: &Arc<HipStream>, submit: SubmitGuFn) -> Result<Self> {
-        let ctx = stream.context();
-        let module = ctx.load_module(Hsaco::from_binary(
-            include_bytes!(concat!(env!("OUT_DIR"), "/routed_gu.hsaco")).to_vec(),
-            ctx.gfx_version()?,
-        ))?;
-        Ok(Self {
-            submit,
-            visits: 0,
-            iq3_xxs: module.load_function("k_routed_gu_iq3_xxs")?,
-            output: stream.alloc_zeros(TOPK * E)?,
-        })
-    }
-
-    fn project(
-        &mut self,
-        stream: &Arc<HipStream>,
-        weights: &HipSlice<u8>,
-        stack: Range<usize>,
-        arena: &HipSlice<f32>,
-        rows: ExpertRows,
-    ) -> Result<()> {
-        let stack = weights.slice(stack);
-        let x = u32::try_from(rows.x)?;
-        let routes = u32::try_from(rows.routes)?;
-        // Same checked stack and arena spans as the bridge; this writes all eight GU rows.
-        unsafe {
-            stream
-                .launch_builder(&self.iq3_xxs)
-                .arg(&stack)
-                .arg(arena)
-                .arg(&mut self.output)
-                .arg(&x)
-                .arg(&routes)
-                .launch(LaunchConfig {
-                    grid_dim: (E.div_ceil(4) as u32, TOPK as u32, 1),
-                    block_dim: (128, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
-        }
-        Ok(())
-    }
-}
-
 pub(super) struct Bridge {
     api: BridgeApi,
     raw: NonNull<c_void>,
@@ -322,17 +240,12 @@ pub(super) struct Bridge {
     capacity: usize,
     events: Vec<Events>,
     next: usize,
-    native: Option<NativeGu>,
 }
 
 impl Bridge {
     pub fn new(stream: &Arc<HipStream>, capacity: usize, api: BridgeApi) -> Result<Self> {
         let ctx = stream.context();
         let ordinal = i32::try_from(ctx.ordinal())?;
-        let native = api
-            .submit_gu
-            .map(|submit| NativeGu::new(stream, submit))
-            .transpose()?;
         let events = (0..EVENT_SLOTS)
             .map(|_| -> Result<_> {
                 Ok(Events {
@@ -357,7 +270,6 @@ impl Bridge {
             capacity,
             events,
             next: 0,
-            native,
         })
     }
 
@@ -381,7 +293,6 @@ impl Bridge {
         beta: f32,
         linear_beta: f32,
         post: Option<(&mut HipSlice<f32>, PostOffsets)>,
-        generation: bool,
     ) -> Result<()> {
         let stream = &self.stream;
         if ![weights.stream(), pb.stream(), arena.stream()]
@@ -438,17 +349,6 @@ impl Bridge {
         }
         // The router (graph or ordinary launch) and this projection share the native stream.
         // The companion's ready wait consumes the scratch; the done wait orders its next reuse.
-        let native = self
-            .native
-            .as_mut()
-            .filter(|_| generation && rows.tokens == 1 && gu.ty == T_IQ3_XXS);
-        let scratch = if let Some(native) = native {
-            native.project(stream, weights, gu_span, arena, rows)?;
-            native.visits += 1;
-            Some((native.submit, native.output.device_ptr(stream)))
-        } else {
-            None
-        };
         let arena_len = arena.len();
         let (a, _arena_access) = arena.device_ptr_mut(stream);
         let a = a.cast::<f32>();
@@ -460,8 +360,12 @@ impl Bridge {
                 residual,
                 out,
             } = post;
-            let (history, convw, residual, out) =
-                (history as usize, convw as usize, residual as usize, out as usize);
+            let (history, convw, residual, out) = (
+                history as usize,
+                convw as usize,
+                residual as usize,
+                out as usize,
+            );
             let fits =
                 |offset: usize, width, len| offset.checked_add(width).is_some_and(|end| end <= len);
             if rows.tokens != 1
@@ -498,23 +402,22 @@ impl Bridge {
         };
         // All pointer guards live until the native wait has been enqueued.
         // Retiring on the native stream proves both records and waits completed.
-        macro_rules! invoke {
-            ($submit:expr $(, $arg:expr)*) => {
-                $submit(
-                    self.raw.as_ptr(), &desc, stream.hip_stream().cast(),
-                    events.ready.hip_event().cast(), events.done.hip_event().cast(),
-                    events.retired.hip_event().cast(), a.wrapping_add(rows.x), rows.stride,
-                    a.wrapping_add(rows.routes), rows.stride, a.wrapping_add(rows.y), rows.stride,
-                    rows.tokens as i32 $(, $arg)*,
-                )
-            };
-        }
         let status = unsafe {
-            if let Some((submit, (gu_ptr, _access))) = &scratch {
-                invoke!((*submit), gu_ptr.cast())
-            } else {
-                invoke!((self.api.submit))
-            }
+            (self.api.submit)(
+                self.raw.as_ptr(),
+                &desc,
+                stream.hip_stream().cast(),
+                events.ready.hip_event().cast(),
+                events.done.hip_event().cast(),
+                events.retired.hip_event().cast(),
+                a.wrapping_add(rows.x),
+                rows.stride,
+                a.wrapping_add(rows.routes),
+                rows.stride,
+                a.wrapping_add(rows.y),
+                rows.stride,
+                rows.tokens as i32,
+            )
         };
         check(&self.api, status, "submit")?;
         events.used = true;
@@ -530,9 +433,6 @@ impl Drop for Bridge {
         }
         // Drain the private stream and free its scratch before dropping events.
         unsafe { (self.api.close)(self.raw.as_ptr()) };
-        if let Some(native) = &self.native {
-            eprintln!("[inkling] native IQ3_XXS GU visits: {}", native.visits);
-        }
     }
 }
 

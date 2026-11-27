@@ -56,26 +56,6 @@ __device__ __forceinline__ bool valid_route(float id) {
     return id >= 0 && id < experts && truncf(id) == id;
 }
 
-template <Format F>
-__device__ __forceinline__ void reference_gu(const uint8_t *stack, const float *arena,
-    float *gu, uint32_t x_off, uint32_t route_off) {
-    const uint32_t lane = threadIdx.x & 31;
-    const uint32_t row = blockIdx.x * waves + threadIdx.x / 32;
-    const uint32_t slot = blockIdx.y;
-    const float id = arena[route_off + slot];
-    const float sum = valid_route(id)
-        ? gu_dot<F>(stack + row_offset<F>(uint32_t(id), row), arena + x_off, lane)
-        : __int_as_float(0x7fc00000);
-    if (lane == 0) gu[slot * width + row] = sum;
-}
-}
-
-extern "C" __global__ __launch_bounds__(128) void k_routed_gu_iq3_xxs(
-    const uint8_t *stack, const float *arena, float *gu, uint32_t x_off, uint32_t route_off) {
-    reference_gu<Format::iq3_xxs>(stack, arena, gu, x_off, route_off);
-}
-
-namespace {
 struct Rows {
     uint32_t x;
     uint32_t routes;

@@ -58,21 +58,3 @@ while disabling individual kernels, set any of these overrides:
 | `INK_IQ3_Q8_DOWN=0` | Use FP16 WMMA for busy down tiles. |
 | `INK_IQ3_MMVQ=off` | Use FP32 experts for native generation. Use `gu` for Q8_1 gate/up only. |
 | `INK_IQ3_PACKED_DENSE=0` | Use unpacked Q5_K/Q6_K attention projections. |
-
-### Experimental native gate/up for IQ3_XXS
-
-With `INK_IQ3_EXPERTS=ggml`, you can compare just the native IQ3_XXS
-gate/up kernel. Build the companion with its optional GU-input entry point:
-
-```sh
-tools/build-iq3-companion.sh target/iq3-companion --native-gu
-INK_IQ3_EXPERTS=ggml INK_IQ3_NATIVE_GU=iq3-xxs \
-  ./target/release/inkling chat -m "$IQ3_MODEL" --profile fast
-```
-
-This only replaces IQ3_XXS gate/up during single-token generation. It uses
-the same native IQ3_XXS magnitude codebook. It keeps activations in FP32 instead of quantizing to Q8, so outputs need
-not match GGML bitwise.
-Other gate/up types, all down projections, scales, and prefill still use
-the same companion code. Unset `INK_IQ3_NATIVE_GU` to compare against
-GGML for all expert projections.

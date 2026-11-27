@@ -1016,7 +1016,6 @@ impl Device {
                 model.situ_beta,
                 model.situ_lbeta,
                 post.map(|offsets| (&mut self.cs, offsets)),
-                generation,
             )
         }
     }
