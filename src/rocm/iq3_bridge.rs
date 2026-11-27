@@ -23,13 +23,17 @@ struct PostDesc {
     out: *mut f32,
 }
 
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct PostOffsets {
-    pub history: usize,
-    pub convw: usize,
-    pub residual: usize,
-    pub out: usize,
+    pub history: u32,
+    pub convw: u32,
+    pub residual: u32,
+    pub out: u32,
 }
+
+// Matches the 16-byte kernel parameter in routed_gu.hip.
+unsafe impl rocmrc::DeviceRepr for PostOffsets {}
 
 #[repr(C)]
 struct WeightDesc {
@@ -450,16 +454,24 @@ impl Bridge {
         let a = a.cast::<f32>();
         // CS is a native-stream operand as well, held through the retirement wait.
         let _history_access = if let Some((cs, post)) = post {
+            let PostOffsets {
+                history,
+                convw,
+                residual,
+                out,
+            } = post;
+            let (history, convw, residual, out) =
+                (history as usize, convw as usize, residual as usize, out as usize);
             let fits =
                 |offset: usize, width, len| offset.checked_add(width).is_some_and(|end| end <= len);
             if rows.tokens != 1
                 || !Arc::ptr_eq(cs.stream(), stream)
-                || !fits(post.history, 3 * E, cs.len())
-                || !post.convw.is_multiple_of(size_of::<f32>())
-                || !fits(post.convw, 4 * E * size_of::<f32>(), pb.len())
-                || !fits(post.residual, E, arena_len)
-                || !fits(post.out, E, arena_len)
-                || [post.residual..post.residual + E, post.out..post.out + E]
+                || !fits(history, 3 * E, cs.len())
+                || !convw.is_multiple_of(size_of::<f32>())
+                || !fits(convw, 4 * E * size_of::<f32>(), pb.len())
+                || !fits(residual, E, arena_len)
+                || !fits(out, E, arena_len)
+                || [residual..residual + E, out..out + E]
                     .iter()
                     .enumerate()
                     .any(|(i, span)| {
@@ -468,17 +480,17 @@ impl Bridge {
                         overlaps(rows.x, E)
                             || overlaps(rows.routes, 2 * TOPK)
                             || overlaps(rows.y, E)
-                            || (i == 0 && overlaps(post.out, E))
+                            || (i == 0 && overlaps(out, E))
                     })
             {
                 return Err("invalid IQ3 fused post operands".into());
             }
             let (h, access) = cs.device_ptr_mut(stream);
             desc.post = PostDesc {
-                history: h.cast::<f32>().wrapping_add(post.history),
-                convw: pb_ptr.cast::<u8>().wrapping_add(post.convw).cast(),
-                residual: a.wrapping_add(post.residual),
-                out: a.wrapping_add(post.out),
+                history: h.cast::<f32>().wrapping_add(history),
+                convw: pb_ptr.cast::<u8>().wrapping_add(convw).cast(),
+                residual: a.wrapping_add(residual),
+                out: a.wrapping_add(out),
             };
             Some(access)
         } else {

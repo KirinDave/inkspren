@@ -1626,14 +1626,13 @@ impl<'a> Step<'a> {
         };
         let oldest = first_arena * stride;
         let first = routed[0];
-        let post = (self.device.has_fused_reference_post(self.generation, count)
-            && controller::iq3_bundle(self.prefill, self.generation, count, true))
-        .then_some(PostOffsets {
-            history: first.cs_off as usize,
-            convw: first.convw_off as usize,
-            residual: first.res_off as usize,
-            out: first.out_off as usize,
-        });
+        let post = controller::iq3_bundle(self.prefill, self.generation, count, true)
+            .then_some(PostOffsets {
+                history: first.cs_off,
+                convw: first.convw_off,
+                residual: oldest as u32 + first.res_off as u32,
+                out: oldest as u32 + first.out_off,
+            });
         // A group ends in arena zero; a singleton stays on its active row.
         debug_assert!(routed
             .iter()

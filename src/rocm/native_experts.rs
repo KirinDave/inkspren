@@ -1,4 +1,4 @@
-use super::iq3_bridge::{stack_span, ExpertRows};
+use super::iq3_bridge::{stack_span, ExpertRows, PostOffsets};
 use super::model::{Iq3Experts, E, FF, TOPK};
 use super::Result;
 use rocmrc::hiprtc::Hsaco;
@@ -81,6 +81,7 @@ pub(super) struct NativeExperts {
     gu: [Projection; 4],
     down: [Projection; 2],
     reduce: HipFunction,
+    reduce_post: HipFunction,
     route_group: HipFunction,
     matrix: Option<Matrix>,
     assignments: HipSlice<u32>,
@@ -138,6 +139,7 @@ impl NativeExperts {
             ],
             down: [projection("down_nvfp4")?, projection("down_iq4_nl")?],
             reduce: module.load_function("k_routed_reduce")?,
+            reduce_post: module.load_function("k_routed_reduce_post")?,
             route_group: module.load_function("k_routed_group")?,
             assignments: stream.alloc_zeros(slots)?,
             tiles: stream.alloc_zeros(
@@ -171,7 +173,8 @@ impl NativeExperts {
     /// All producers, consumers and buffer retirement are on `stream`.
     /// Indirect addresses are indexed by physical ID and must point to allocations owned
     /// through the last queued use. The allocator may not retire them before a stream fence.
-    /// In addressed mode `weights` is not accessed.
+    /// In addressed mode `weights` is not accessed. A fused post is single-token only;
+    /// its aligned PB weights, history and disjoint arena spans must be valid on this stream.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn submit(
         &mut self,
@@ -183,6 +186,7 @@ impl NativeExperts {
         beta: f32,
         linear_beta: f32,
         addresses: Option<&HipSlice<ExpertAddress>>,
+        post: Option<(&mut HipSlice<f32>, PostOffsets)>,
     ) -> Result<()> {
         use super::model::GateUpProjection::*;
         let stream = &self.stream;
@@ -352,14 +356,24 @@ impl NativeExperts {
                     .arg(&sparse_capacity)
                     .launch(grid((E / 64) as u32, matrix_max, 1))?;
             }
-            stream
-                .launch_builder(&self.reduce)
-                .arg(&dscale)
+            let kernel = if post.is_some() {
+                &self.reduce_post
+            } else {
+                &self.reduce
+            };
+            let mut call = stream.launch_builder(kernel);
+            call.arg(&dscale)
                 .arg(&self.projected)
                 .arg(arena)
                 .arg(&mut self.failed)
-                .arg(&row)
-                .launch(grid((E / 128) as u32, tokens, 1))?;
+                .arg(&row);
+            if let Some((cs, ref offsets)) = post {
+                debug_assert_eq!(tokens, 1);
+                call.arg(pb).arg(cs).arg(offsets);
+                call.launch(grid((E / 128) as u32, 1, 1))?;
+            } else {
+                call.launch(grid((E / 128) as u32, tokens, 1))?;
+            }
         }
         Ok(())
     }
@@ -615,6 +629,7 @@ mod tests {
                         },
                         model.situ_beta,
                         model.situ_lbeta,
+                        None,
                         None,
                     )?;
                 }

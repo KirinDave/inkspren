@@ -476,19 +476,11 @@ __device__ __forceinline__ void moe_gu(const MoeArgs &a, const uchar *W, float *
     }
 }
 
-__device__ __forceinline__ float moe_post_conv(const float *w, float h0, float h1, float h2,
-                                              float y) {
-    return w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
-}
-
 __device__ __forceinline__ void moe_post(const MoeArgs &a, const uchar *PB, float *A,
                                          float *CS, uint row, float y) {
     float *h = CS + a.cs_off + row * 3;
     const float *w = (const float *) (PB + a.convw_off) + row * 4;
-    const float h0 = h[0], h1 = h[1], h2 = h[2];
-    const float conv = moe_post_conv(w, h0, h1, h2, y);
-    h[0] = h1; h[1] = h2; h[2] = y;
-    A[a.out_off + row] = A[a.res_off + row] + (y + conv) * 0.4472135954999579f;
+    moe_post_channel(h, w, A[a.res_off + row], A + a.out_off + row, y);
 }
 
 // Down projection for all TOPK experts at once + weighted sum. Q8_0 or Q5_0 rows (K = FF);
@@ -563,7 +555,7 @@ INK_KERNEL(k_moe_post_chunk) {
         const float y = arena[batch.sum_off + row];
         const float conv = moe_post_conv(w, h0, h1, h2, y);
         h0 = h1; h1 = h2; h2 = y;
-        arena[a.out_off + row] = arena[a.res_off + row] + (y + conv) * 0.4472135954999579f;
+        arena[a.out_off + row] = moe_post_output(arena[a.res_off + row], y, conv);
     }
     h[0] = h0; h[1] = h1; h[2] = h2;
 }

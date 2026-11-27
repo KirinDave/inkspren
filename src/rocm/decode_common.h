@@ -24,6 +24,23 @@ __device__ __forceinline__ float rms_weighted(float x, float gain, float w) {
     return x * gain * w;
 }
 
+__device__ __forceinline__ float moe_post_conv(const float *w, float h0, float h1, float h2,
+                                              float y) {
+    return w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
+}
+
+__device__ __forceinline__ float moe_post_output(float residual, float y, float conv) {
+    return residual + (y + conv) * 0.4472135954999579f;
+}
+
+__device__ __forceinline__ void moe_post_channel(float *h, const float *w, float residual,
+                                                float *out, float y) {
+    const float h0 = h[0], h1 = h[1], h2 = h[2];
+    const float conv = moe_post_conv(w, h0, h1, h2, y);
+    h[0] = h1; h[1] = h2; h[2] = y;
+    *out = moe_post_output(residual, y, conv);
+}
+
 constexpr float QK_CLIP = 22.627416610717773f, REL_CLIP = 8.0f;
 
 namespace ink_quant {

@@ -856,12 +856,6 @@ impl Device {
     }
 
     #[cfg(feature = "rocm-iq3")]
-    pub(super) fn has_fused_reference_post(&self, generation: bool, rows: usize) -> bool {
-        matches!(&self.weights, WeightStorage::Iq3 { backend, .. }
-            if !backend.mode().uses_native(generation, rows))
-    }
-
-    #[cfg(feature = "rocm-iq3")]
     pub(super) fn iq3_experts(
         &mut self,
         model: &RuntimeModel,
@@ -876,7 +870,6 @@ impl Device {
         };
         let weights = sets[layer].as_ref().unwrap();
         if backend.mode().uses_native(generation, rows.tokens) {
-            debug_assert!(post.is_none());
             let native = backend.native().unwrap();
             // Weights and scratch share the native stream. No bridge pointer is used in this arm.
             return unsafe {
@@ -889,6 +882,7 @@ impl Device {
                     model.situ_beta,
                     model.situ_lbeta,
                     None,
+                    post.map(|offsets| (&mut self.cs, offsets)),
                 )
             };
         }

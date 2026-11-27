@@ -481,13 +481,15 @@ MATRIX_DOWN(iq4_nl, direct, false)
 MATRIX_DOWN(iq4_nl, indirect, true)
 #undef MATRIX_DOWN
 
-extern "C" __global__ __launch_bounds__(128) void k_routed_reduce(
-    const float *scales, const float *down, float *arena, uint32_t *failed, Rows rows) {
-    const uint32_t token = blockIdx.y;
-    const uint32_t col = blockIdx.x * 128 + threadIdx.x;
-    const int64_t delta = int64_t(token) * rows.stride;
-    const float *routes = arena + rows.routes + delta;
-    const float *values = down + token * slots * width + col;
+namespace {
+
+struct PostOffsets {
+    uint32_t history, convw, residual, out;
+};
+static_assert(sizeof(PostOffsets) == 16);
+
+__device__ __forceinline__ float routed_sum(const float *scales, const float *values,
+                                          const float *routes, uint32_t *failed) {
     float sum = 0.0f;
     bool valid = true;
     #pragma unroll
@@ -502,5 +504,27 @@ extern "C" __global__ __launch_bounds__(128) void k_routed_reduce(
     }
     valid &= isfinite(sum);
     if (__ballot(!valid) && (threadIdx.x & 31) == 0) atomicOr(failed, 1u);
-    arena[rows.y + delta + col] = valid ? sum : invalid_number();
+    return valid ? sum : invalid_number();
+}
+
+} // namespace
+
+extern "C" __global__ __launch_bounds__(128) void k_routed_reduce(
+    const float *scales, const float *down, float *arena, uint32_t *failed, Rows rows) {
+    const uint32_t token = blockIdx.y;
+    const uint32_t col = blockIdx.x * 128 + threadIdx.x;
+    const int64_t delta = int64_t(token) * rows.stride;
+    arena[rows.y + delta + col] = routed_sum(scales, down + token * slots * width + col,
+                                           arena + rows.routes + delta, failed);
+}
+
+extern "C" __global__ __launch_bounds__(128) void k_routed_reduce_post(
+    const float *scales, const float *down, float *arena, uint32_t *failed, Rows rows,
+    const uint8_t *pb, float *cs, PostOffsets post) {
+    const uint32_t col = blockIdx.x * 128 + threadIdx.x;
+    const float sum = routed_sum(scales, down + col, arena + rows.routes, failed);
+    arena[rows.y + col] = sum;
+    moe_post_channel(cs + post.history + 3 * col,
+                     reinterpret_cast<const float *>(pb + post.convw) + 4 * col,
+                     arena[post.residual + col], arena + post.out + col, sum);
 }
