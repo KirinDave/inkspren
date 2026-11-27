@@ -295,6 +295,66 @@ impl Engine {
     fn logits(&self) -> Result<Vec<f32>> {
         self.device.read_logits(self.arena, self.model.n_vocab)
     }
+
+    fn prefill_range(
+        &mut self,
+        pos: usize,
+        tokens: &[u32],
+        emit_last: bool,
+        cancelled: Option<&impl Fn() -> bool>,
+        mut readout: Option<LogitReadout<'_>>,
+    ) -> Result<bool> {
+        let end = pos + tokens.len();
+        self.set_tokens(pos, tokens)?;
+        let width = self.prefill_width;
+        for start in (pos..end).step_by(width) {
+            if cancelled.is_some_and(|check| check()) {
+                return Ok(false);
+            }
+            let stop = (start + width).min(end);
+            let emit = emit_last && stop == end;
+            let ids = &tokens[start - pos..stop - pos];
+            if let [id] = ids {
+                let readout = readout.as_mut().filter(|r| start >= r.first);
+                self.step(start, *id, emit || readout.is_some(), emit)?;
+                if let Some(readout) = readout {
+                    readout.read(&self.device, self.arena, start)?;
+                }
+            } else {
+                self.prepare_range(start, stop)?;
+                let mut step = Step::new(
+                    &self.model,
+                    &mut self.device,
+                    &self.cache,
+                    self.arena,
+                    self.prefill,
+                );
+                step.use_pager(self.pager.as_mut());
+                step.prefill_chunk(start, ids, emit, readout.as_mut())?;
+            }
+            // A cancellable caller must not queue more than one chunk ahead of the GPU.
+            // The final chunk is drained by the existing host readback.
+            if cancelled.is_some() && !emit {
+                self.device.stream.synchronize()?;
+            }
+        }
+        Ok(true)
+    }
+}
+
+type ConsumeLogits<'a> = dyn FnMut(usize, &mut [f32]) -> Result<()> + 'a;
+
+struct LogitReadout<'a> {
+    first: usize,
+    logits: Vec<f32>,
+    consume: &'a mut ConsumeLogits<'a>,
+}
+
+impl LogitReadout<'_> {
+    fn read(&mut self, device: &Device, arena: Arena, pos: usize) -> Result<()> {
+        device.copy_logits(arena, &mut self.logits)?;
+        (self.consume)(pos, &mut self.logits)
+    }
 }
 
 struct Session<'a> {
@@ -344,38 +404,8 @@ impl Session<'_> {
         emit_last: bool,
         cancelled: Option<&impl Fn() -> bool>,
     ) -> Result<bool> {
-        let end = pos + tokens.len();
-        self.engine.set_tokens(pos, tokens)?;
-        let width = self.engine.prefill_width;
-        for start in (pos..end).step_by(width) {
-            if cancelled.is_some_and(|check| check()) {
-                return Ok(false);
-            }
-            let stop = (start + width).min(end);
-            let emit = emit_last && stop == end;
-            let ids = &tokens[start - pos..stop - pos];
-            if let [id] = ids {
-                self.engine.step(start, *id, emit, emit)?;
-            } else {
-                let engine = &mut self.engine;
-                engine.prepare_range(start, stop)?;
-                let mut step = Step::new(
-                    &engine.model,
-                    &mut engine.device,
-                    &engine.cache,
-                    engine.arena,
-                    engine.prefill,
-                );
-                step.use_pager(engine.pager.as_mut());
-                step.prefill_chunk(start, ids, emit)?;
-            }
-            // A cancellable caller must not queue more than one chunk ahead of the GPU.
-            // The final chunk is drained by the existing host readback.
-            if cancelled.is_some() && !emit {
-                self.engine.device.stream.synchronize()?;
-            }
-        }
-        Ok(true)
+        self.engine
+            .prefill_range(pos, tokens, emit_last, cancelled, None)
     }
 
     fn commit_prefill(&mut self, end: usize, prompt_tokens: usize, started: Instant) {
@@ -505,24 +535,19 @@ fn check(engine: &mut Engine, prefix: &str) -> Result<()> {
     }
     let from = tokens.len() - rows;
     engine.reserve(tokens.len())?;
-    engine.set_tokens(0, &tokens)?;
     let mut passed = true;
-    for (pos, token) in tokens.into_iter().enumerate() {
-        engine.step(pos, token, pos >= from, false)?;
-        if pos < from {
-            continue;
-        }
+    let softcap_value = engine.model.softcap;
+    let mut consume = |pos: usize, logits: &mut [f32]| -> Result<()> {
+        let token = tokens[pos];
         reference.read_exact(&mut raw)?;
         let expected: Vec<f32> = raw
             .chunks_exact(4)
             .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
             .collect();
-        let actual: Vec<f32> = engine
-            .logits()?
-            .into_iter()
-            .map(|x| softcap(x, engine.model.softcap))
-            .collect();
-        let scores = compare(&expected, &actual)?;
+        for value in logits.iter_mut() {
+            *value = softcap(*value, softcap_value);
+        }
+        let scores = compare(&expected, logits)?;
         let ok = (scores.expected == scores.actual || scores.margin <= 0.02)
             && scores.max_error <= 0.15
             && scores.kl <= 0.01;
@@ -536,7 +561,19 @@ fn check(engine: &mut Engine, prefix: &str) -> Result<()> {
             if ok { "OK" } else { "FAIL" }
         );
         passed &= ok;
-    }
+        Ok(())
+    };
+    engine.prefill_range(
+        0,
+        &tokens,
+        false,
+        None::<&fn() -> bool>,
+        Some(LogitReadout {
+            first: from,
+            logits: vec![0.; engine.model.n_vocab],
+            consume: &mut consume,
+        }),
+    )?;
     if !passed {
         return Err("reference logit gate failed".into());
     }

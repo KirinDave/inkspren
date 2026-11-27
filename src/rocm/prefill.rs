@@ -21,7 +21,7 @@ impl FromStr for Profile {
 impl Profile {
     pub(crate) fn selectable(command: &str) -> bool {
         match command {
-            "run" | "chat" | "bench" => true,
+            "run" | "chat" | "bench" | "check" => true,
             #[cfg(feature = "serve")]
             "serve" => true,
             _ => false,
@@ -85,7 +85,7 @@ mod tests {
 
     #[test]
     fn ordinary_commands_default_to_fast_and_accept_explicit_reference() {
-        for command in ["run", "chat", "bench"] {
+        for command in ["run", "chat", "bench", "check"] {
             assert_eq!(Profile::select(command, None), Profile::Fast);
             assert_eq!(
                 Profile::select(command, Some(Profile::Reference)),

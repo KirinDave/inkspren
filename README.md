@@ -32,7 +32,8 @@ ordinal (default `0`). For IQ3 weights, see [IQ3 setup](docs/iq3.md).
 ROCm `run`, `chat` (including `/reuse`), `serve`, and `bench` default to the
 Fast profile. Pass `--profile reference` to compare against the reference
 schedule. Fast can use smaller kernels for short chunks or when a cache or
-weight layout rules out an optimized kernel. `bench` remains greedy and
+weight layout rules out an optimized kernel. `check --ref` compares the selected
+profile’s prompt logits against a supplied dump; `bench` remains greedy and
 unguided.
 
 To reuse a fixed prefix in ROCm chat, add `--reuse-prefix-tokens 1024`. Enter

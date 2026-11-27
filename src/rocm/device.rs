@@ -413,8 +413,16 @@ impl Device {
     }
 
     pub(super) fn read_logits(&self, arena: Arena, n_vocab: usize) -> Result<Vec<f32>> {
+        let mut logits = vec![0.; n_vocab];
+        self.copy_logits(arena, &mut logits)?;
+        Ok(logits)
+    }
+
+    pub(super) fn copy_logits(&self, arena: Arena, logits: &mut [f32]) -> Result<()> {
         let start = arena.logits as usize;
-        Ok(self.stream.clone_dtoh(&self.act.slice(start..start + n_vocab))?)
+        self.stream
+            .memcpy_dtoh(&self.act.slice(start..start + logits.len()), logits)?;
+        Ok(())
     }
 
     pub fn stage_experts(
@@ -905,7 +913,11 @@ impl Device {
     }
 
     pub(super) fn prefix_shape(&self, cache: &Geometry, pos: usize) -> PrefixShape {
-        PrefixShape { layout: cache.prefix_layout(), pos, cs: self.cs.len() }
+        PrefixShape {
+            layout: cache.prefix_layout(),
+            pos,
+            cs: self.cs.len(),
+        }
     }
 
     pub(super) fn prefix_shape_fits(&self, cache: &Geometry, shape: &PrefixShape) -> bool {

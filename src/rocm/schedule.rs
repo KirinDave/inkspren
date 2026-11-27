@@ -7,6 +7,7 @@ use super::device::{DecodeBindings, Device};
 use super::iq3_bridge::{ExpertRows, PostOffsets};
 use super::model::*;
 use super::prefill::PrefillPolicy;
+use super::LogitReadout;
 use super::Result;
 use crate::gguf::{T_BF16, T_Q5_K, T_Q6_K, T_Q8_0};
 use crate::traversal::Visit;
@@ -241,7 +242,13 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
-    pub(super) fn prefill_chunk(&mut self, start: usize, ids: &[u32], emit: bool) -> Result<()> {
+    pub(super) fn prefill_chunk(
+        &mut self,
+        start: usize,
+        ids: &[u32],
+        emit: bool,
+        readout: Option<&mut LogitReadout<'_>>,
+    ) -> Result<()> {
         let positions = start..start + ids.len();
         self.device.stage_embedding(self.model, ids)?;
         let group_ffn_prep = self.prefill.is_fast();
@@ -315,6 +322,14 @@ impl<'a> Step<'a> {
                 self.loopcd_after(visit, positions.len(), blocks, out)?;
                 Ok(out)
             })?;
+        if let Some(readout) = readout.filter(|readout| readout.first <= last) {
+            blocks.push(cur);
+            for pos in start.max(readout.first)..=last {
+                self.project_head(last - pos, &blocks)?;
+                readout.read(self.device, self.ar, pos)?;
+            }
+            blocks.pop();
+        }
         if emit {
             self.output(last, cur, &mut blocks, true)?;
         }
@@ -1545,7 +1560,11 @@ impl<'a> Step<'a> {
         };
         let count = routed.len();
         let stride = self.ar.stride as usize;
-        let first_arena = if count == 1 { self.arena_index } else { count - 1 };
+        let first_arena = if count == 1 {
+            self.arena_index
+        } else {
+            count - 1
+        };
         let oldest = first_arena * stride;
         let first = routed[0];
         let post = controller::iq3_bundle(self.prefill, self.generation, count, true).then_some(
