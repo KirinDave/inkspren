@@ -37,6 +37,8 @@ fn max_tiles(assignments: usize) -> usize {
 }
 
 const MATRIX_MIN: usize = 8;
+const Q8_GROUPS: usize = E / 32;
+const Q8_ROW_WORDS: usize = Q8_GROUPS * 9;
 const SPARSE_GRID_Y: u32 = 32;
 const MATRIX_GRID_Y: u32 = 128;
 
@@ -61,12 +63,18 @@ impl MatrixProjection {
     }
 }
 
+struct Q8Gu {
+    quantize: HipFunction,
+    projection: MatrixProjection,
+}
+
 struct Matrix {
     group: HipFunction,
     group_tail: HipFunction,
     gu: [MatrixProjection; 4],
     down: [MatrixProjection; 2],
     sparse: Option<SparseProjection>,
+    q8_gu: Option<Q8Gu>,
 }
 
 struct SparseProjection {
@@ -105,6 +113,7 @@ pub(super) struct NativeExperts {
     tile_count: HipSlice<u32>,
     act: HipSlice<f32>,
     projected: HipSlice<f32>,
+    q8_scratch: Option<HipSlice<u32>>,
     failed: HipSlice<u32>,
     capacity: usize,
 }
@@ -153,6 +162,15 @@ impl NativeExperts {
                 group_tail: module.load_function("k_wmma_group_tail")?,
                 gu: gu("wmma")?,
                 down: down("wmma")?,
+                q8_gu: (std::env::var_os("INK_IQ3_Q8_GU").as_deref()
+                    == Some(std::ffi::OsStr::new("1")))
+                .then(|| -> Result<_> {
+                    Ok(Q8Gu {
+                        quantize: module.load_function("k_route_quantize_q8")?,
+                        projection: projection("wmma", "gu_iq3_q8")?,
+                    })
+                })
+                .transpose()?,
                 sparse: bounded
                     .then(|| -> Result<_> {
                         Ok(SparseProjection {
@@ -186,6 +204,7 @@ impl NativeExperts {
             matrix,
             act: stream.alloc_zeros(slots * FF)?,
             projected: stream.alloc_zeros(slots * E)?,
+            q8_scratch: None,
             failed: stream.alloc_zeros(1)?,
             capacity,
         })
@@ -298,10 +317,12 @@ impl NativeExperts {
         let proj_y = if grouped { tiles } else { TOPK as u32 };
         let inv_beta = beta.recip();
         let inv_linear_beta = linear_beta.recip();
-        let matrix = self
-            .matrix
-            .as_ref()
-            .filter(|_| grouped && rows.tokens >= MATRIX_MIN);
+        let matrix = self.matrix.as_ref().filter(|_| rows.tokens >= MATRIX_MIN);
+        let q8 = matrix.and_then(|m| m.q8_gu.as_ref()).filter(|_| gi == 3);
+        if q8.is_some() && self.q8_scratch.is_none() {
+            // B1 and model load never allocate the integer workspace.
+            self.q8_scratch = Some(unsafe { stream.alloc(self.capacity * Q8_ROW_WORDS)? });
+        }
         // The vector-only path and singleton stay unchanged. Busy-expert
         // eligibility uses the full group even for just one live assignment.
         let first = if matrix.is_some() {
@@ -314,7 +335,7 @@ impl NativeExperts {
             max_tiles((assignments - first_assignment) as usize).min(super::model::NEXP * 2),
         )?;
         let matrix_max = matrix_tile_bound(assignments, assignments - first_assignment);
-        let sparse = matrix.and_then(|m| m.sparse.as_ref());
+        let sparse = matrix.as_ref().and_then(|m| m.sparse.as_ref());
         let matrix_y = if sparse.is_some() {
             matrix_max.min(MATRIX_GRID_Y)
         } else {
@@ -330,7 +351,7 @@ impl NativeExperts {
         // All scratch belongs to this stream. Each valid reduction operand is published in its original slot.
         unsafe {
             if grouped {
-                let plan = matrix.map_or(&self.route_group, |m| {
+                let plan = matrix.as_ref().map_or(&self.route_group, |m| {
                     if first == 0 {
                         &m.group
                     } else {
@@ -379,15 +400,36 @@ impl NativeExperts {
             call.launch(grid((FF / 4) as u32, proj_y, 1))?;
 
             if let Some(m) = matrix {
-                stream
-                    .launch_builder(m.gu[gi].kernel(indirect))
-                    .arg(&gu_ptr)
-                    .arg(&table)
-                    .arg(&gscale)
-                    .arg(&*arena)
-                    .arg(&mut self.act)
-                    .arg(&row)
-                    .arg(&beta)
+                let first_live = first as u32;
+                let mut call = if let Some(q8) = q8 {
+                    let scratch = self.q8_scratch.as_mut().unwrap();
+                    stream
+                        .launch_builder(&q8.quantize)
+                        .arg(&*arena)
+                        .arg(&row)
+                        .arg(&first_live)
+                        .arg(&self.tile_count)
+                        .arg(&mut *scratch)
+                        .launch(grid(Q8_GROUPS.div_ceil(16) as u32, post_rows as u32, 1))?;
+                    let mut call = stream.launch_builder(q8.projection.kernel(indirect));
+                    call.arg(&gu_ptr)
+                        .arg(&table)
+                        .arg(&gscale)
+                        .arg(&*scratch)
+                        .arg(&mut self.act)
+                        .arg(&first_live);
+                    call
+                } else {
+                    let mut call = stream.launch_builder(m.gu[gi].kernel(indirect));
+                    call.arg(&gu_ptr)
+                        .arg(&table)
+                        .arg(&gscale)
+                        .arg(&*arena)
+                        .arg(&mut self.act)
+                        .arg(&row);
+                    call
+                };
+                call.arg(&beta)
                     .arg(&linear_beta)
                     .arg(&inv_beta)
                     .arg(&inv_linear_beta)

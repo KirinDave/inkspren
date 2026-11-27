@@ -1,6 +1,7 @@
 #include "decode_common.h"
 #include "routed_gu_layout.h"
 #include "routed_codebooks.h"
+#include "routed_q8.h"
 
 namespace {
 using namespace ink_routed_gu;
@@ -508,6 +509,147 @@ MATRIX_GU_FORMAT(iq2_s)
 MATRIX_GU_FORMAT(iq3_xxs)
 #undef MATRIX_GU_FORMAT
 #undef MATRIX_GU
+
+namespace {
+constexpr uint32_t q8_groups = width / q8_group_width;
+constexpr uint32_t groups_per_block = block_cols / q8_group_width;
+
+__device__ __forceinline__ I32x2 iq3_words(const uint8_t *block, uint32_t group, uint32_t octet,
+                                         uint32_t meta) {
+    const uint32_t signs = signed_octet_mask((meta >> (octet * 7)) & 127);
+    const auto *codes = block + 2 + group * 8 + octet * 2;
+    return {int32_t(signed_codebook_word(grid_iq3_xxs[codes[0]], signs)),
+            int32_t(signed_codebook_word(grid_iq3_xxs[codes[1]], signs >> 4))};
+}
+
+__device__ __forceinline__ I32x8 iq3_dot(const uint8_t *block, uint32_t group, uint32_t half,
+                                        uint32_t meta, const Q8Group &x) {
+    I32x8 dots{};
+    #pragma unroll
+    for (uint32_t step = 0; step < 2; ++step) {
+        const uint32_t octet = half + 2 * step;
+        dots = integer_wmma(iq3_words(block, group, octet, meta), q8_words(x, octet), dots);
+    }
+    return dots;
+}
+
+template <bool Indirect>
+__device__ __forceinline__ void tensor_gu_iq3_q8(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
+    Tile tile, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta,
+    Q8Group (&staged)[groups_per_block][tensor_width]) {
+    constexpr auto format = Format::iq3_xxs;
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t token = lane % tensor_width;
+    const uint32_t half = lane / tensor_width;
+    const uint32_t frag = half * 8;
+    const uint32_t output = (blockIdx.x * waves + threadIdx.x / 32) * tensor_width;
+    const auto *base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<format>);
+    const bool live = token < tile.count;
+    const uint32_t assignment = live ? perm[tile.first + token] : 0;
+    F32x8 gate{}, up{};
+    if (base) {
+        const auto *w = base + (output + token) * row_bytes<format>;
+        const uint32_t load_token = threadIdx.x % tensor_width;
+        const uint32_t load_group = threadIdx.x / tensor_width;
+        const bool load_live = load_token < tile.count;
+        static_assert(groups_per_block * tensor_width == 128);
+        const uint32_t load_row = load_live ? perm[tile.first + load_token] / slots - first : 0;
+        for (uint32_t b = 0; b < width / block_cols; ++b) {
+            const Q8Group *src = quant + load_row * q8_groups + b * groups_per_block;
+            staged[load_group][load_token] = load_live ? src[load_group] : Q8Group{};
+            __syncthreads();
+            const auto *wg = w + b * block_bytes<format>;
+            const auto *wu = wg + hidden * row_bytes<format>;
+            const float dg = __half2float(__ushort_as_half(uint16_t(le16(wg))));
+            const float du = __half2float(__ushort_as_half(uint16_t(le16(wu))));
+            for (uint32_t g = 0; g < groups_per_block; ++g) {
+                const uint32_t mg = le32(wg + 66 + 4 * g);
+                const uint32_t mu = le32(wu + 66 + 4 * g);
+                const Q8Group &x = staged[g][token];
+                const I32x8 ng = iq3_dot(wg, g, half, mg, x);
+                const I32x8 nu = iq3_dot(wu, g, half, mu, x);
+                const float sg = scale<format>(dg, 1 + 2 * (mg >> 28));
+                const float su = scale<format>(du, 1 + 2 * (mu >> 28));
+                #pragma unroll
+                for (uint32_t i = 0; i < 8; ++i) {
+                    // The A-side scales are per output row, unlike B's token scale.
+                    gate[i] = fmaf(__shfl(sg, frag + i, 32) * x.d, float(ng[i]), gate[i]);
+                    up[i] = fmaf(__shfl(su, frag + i, 32) * x.d, float(nu[i]), up[i]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+    if (!live) return;
+    const float scale = scales ? scales[tile.expert] : 1.0f;
+    #pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+        act[assignment * hidden + output + frag + i] = base
+            ? situ(gate[i], up[i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+    }
+}
+} // namespace
+
+extern "C" __global__ __launch_bounds__(128) void k_route_quantize_q8(
+    const float *arena, Rows rows, uint32_t first, const uint32_t *counts, Q8Group *quant) {
+    if (counts[1] == 0) return;
+    constexpr uint32_t threads_per_group = 8;
+    const uint32_t group = blockIdx.x * (128 / threads_per_group) + threadIdx.x / threads_per_group;
+    if (group >= q8_groups) return;
+    const uint32_t part = threadIdx.x % threads_per_group;
+    const uint32_t token = blockIdx.y;
+    const float *p = arena + rows.x + int64_t(first + token) * rows.stride + group * q8_group_width;
+    float values[4];
+    __builtin_memcpy(values, p + part * 4, sizeof(values));
+    float max_abs = 0.0f;
+    uint32_t invalid = 0;
+    #pragma unroll
+    for (float x : values) {
+        max_abs = fmaxf(max_abs, fabsf(x));
+        invalid |= !isfinite(x);
+    }
+    #pragma unroll
+    for (uint32_t offset = threads_per_group / 2; offset != 0; offset /= 2) {
+        max_abs = fmaxf(max_abs, __shfl_xor(max_abs, offset, threads_per_group));
+        invalid |= __shfl_xor(invalid, offset, threads_per_group);
+    }
+    const float inv = max_abs > 0.0f ? 127.0f / max_abs : 0.0f;
+    uint32_t packed = 0;
+    float d = 0.0f;
+    if (invalid) {
+        d = invalid_number();
+    } else if (max_abs > 0.0f) {
+        const bool normal_inv = isfinite(inv);
+        d = normal_inv ? 1.0f / inv : max_abs / 127.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            const float scaled = normal_inv ? values[i] * inv : (values[i] / max_abs) * 127.0f;
+            const int q = min(127, max(-127, int(roundf(scaled))));
+            packed |= uint32_t(uint8_t(q)) << (8 * i);
+        }
+    }
+    auto &out = quant[token * q8_groups + group];
+    out.q[part] = packed;
+    if (part == 0) out.d = d;
+}
+
+#define MATRIX_IQ3_Q8(mode, indirect, suffix, bounded) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_gu_iq3_q8_##mode##suffix( \
+        const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
+        const Q8Group *quant, float *act, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity) { \
+        __shared__ Q8Group staged[groups_per_block][tensor_width]; \
+        launch_tiles<bounded>(counts[1], [&](uint32_t y) { \
+            tensor_gu_iq3_q8<indirect>(stack, addresses, scales, quant, act, perm, tiles[sparse_capacity + y], \
+                first, beta, lbeta, inv_beta, inv_lbeta, staged); \
+        }); \
+    }
+MATRIX_IQ3_Q8(direct, false, , false)
+MATRIX_IQ3_Q8(indirect, true, , false)
+MATRIX_IQ3_Q8(direct, false, _bounded, true)
+MATRIX_IQ3_Q8(indirect, true, _bounded, true)
+#undef MATRIX_IQ3_Q8
 
 #define MATRIX_DOWN(format, mode, indirect, suffix, bounded) \
     extern "C" __global__ __launch_bounds__(128) void k_wmma_down_##format##_##mode##suffix( \
