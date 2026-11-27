@@ -1,6 +1,9 @@
 use super::device::Device;
 pub(super) mod backing;
 mod device_page;
+pub(super) use device_page::DenseKv;
+#[cfg(all(test, feature = "serve"))]
+mod growth_test;
 pub(super) mod pager;
 mod placement;
 use super::model::{RuntimeModel, EXT, HD, NKV, N_SLOT};
@@ -8,7 +11,7 @@ use super::Result;
 use crate::traversal::physical_layer;
 pub(super) use placement::Headroom;
 use placement::{DensePlan, KvShape};
-use rocmrc::{HipSlice, HipStream};
+use rocmrc::HipStream;
 use std::sync::Arc;
 
 const HEAD_ROWS: usize = 2 * NKV;
@@ -229,11 +232,11 @@ impl Geometry {
         if self.cap == [0, 0] {
             return Ok(0);
         }
-        let before = device.swa.num_bytes() + device.full.num_bytes();
+        let before = device.swa.buffer().num_bytes() + device.full.buffer().num_bytes();
         if !self.resize(device, [0, 0])? {
             return Err("could not allocate idle KV ABI sentinels".into());
         }
-        Ok(before - device.swa.num_bytes() - device.full.num_bytes())
+        Ok(before - device.swa.buffer().num_bytes() - device.full.buffer().num_bytes())
     }
 
     fn resize(&mut self, device: &mut Device, new: [usize; 2]) -> Result<bool> {
@@ -269,27 +272,29 @@ impl Geometry {
 
 fn resize_plane(
     stream: &Arc<HipStream>,
-    old: &HipSlice<u16>,
+    old: &DenseKv,
     from: usize,
     to: usize,
     slots: usize,
-) -> Result<(bool, Option<HipSlice<u16>>)> {
+) -> Result<(bool, Option<DenseKv>)> {
     if from == to {
         return Ok((true, None));
     }
     let heads = slots * HEAD_ROWS;
     // Keep a non-null kernel operand even when no dense rows are addressable.
     let words = (heads * to * HD).max(1);
-    let Some(mut new) = device_page::optional_dense(stream, words)? else {
+    let Some(mut new) = DenseKv::allocate(stream, words)? else {
         return Ok((false, None));
     };
     if from == 0 || to == 0 {
         return Ok((true, Some(new)));
     }
+    let old = old.buffer();
+    let dst = new.buffer_mut();
     for row in 0..heads {
         let begin = row * to * HD;
         let slice = old.slice(row * from * HD..(row + 1) * from * HD);
-        stream.memcpy_dtod(&slice, &mut new.slice_mut(begin..begin + slice.len()))?;
+        stream.memcpy_dtod(&slice, &mut dst.slice_mut(begin..begin + slice.len()))?;
     }
     Ok((true, Some(new)))
 }

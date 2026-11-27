@@ -33,23 +33,31 @@ impl Device {
         let [swa, full] = cache.prefix_planes(shape.pos);
         let mut input = Reader { backing, offset: 0 };
         let mut scratch = vec![0u32; CHUNK_WORDS / 2];
-        if !restore_plane(&mut input, &self.stream, &mut self.swa, swa, &mut scratch)?
-            || !restore_plane(&mut input, &self.stream, &mut self.full, full, &mut scratch)?
-            || !copy_range::<f32>(
-                &mut input,
-                &self.stream,
-                &mut self.cs,
-                0..shape.cs,
-                &mut scratch,
-            )?
-            || !copy_range::<i32>(
-                &mut input,
-                &self.stream,
-                &mut self.toks,
-                0..shape.pos,
-                &mut scratch,
-            )?
-        {
+        if !restore_plane(
+            &mut input,
+            &self.stream,
+            self.swa.buffer_mut(),
+            swa,
+            &mut scratch,
+        )? || !restore_plane(
+            &mut input,
+            &self.stream,
+            self.full.buffer_mut(),
+            full,
+            &mut scratch,
+        )? || !copy_range::<f32>(
+            &mut input,
+            &self.stream,
+            &mut self.cs,
+            0..shape.cs,
+            &mut scratch,
+        )? || !copy_range::<i32>(
+            &mut input,
+            &self.stream,
+            &mut self.toks,
+            0..shape.pos,
+            &mut scratch,
+        )? {
             return Ok(false);
         }
         assert_eq!(input.offset, backing.len_bytes());

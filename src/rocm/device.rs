@@ -1,5 +1,5 @@
 use super::arena::Arena;
-use super::cache::{Geometry, PrefixLayout, PrefixPlane};
+use super::cache::{DenseKv, Geometry, PrefixLayout, PrefixPlane};
 use super::decode_graph::{DecodeGraph, GraphBuilder};
 use super::embedding::EmbeddingStage;
 use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_SLOT, OUTPUT_SET, TOPK};
@@ -302,8 +302,8 @@ pub(super) struct Device {
     embedding: EmbeddingStage,
     pb: HipSlice<u8>,
     pub act: HipSlice<f32>,
-    pub swa: HipSlice<u16>,
-    pub full: HipSlice<u16>,
+    pub(super) swa: DenseKv,
+    pub(super) full: DenseKv,
     cs: HipSlice<f32>,
     pub toks: HipSlice<i32>,
 }
@@ -397,8 +397,8 @@ impl Device {
             decode_graphs: (prefill_width == 256).then(|| Box::new(std::array::from_fn(|_| None))),
             pb: stream.clone_htod(&model.pb)?,
             act: stream.alloc_zeros(act)?,
-            swa: stream.alloc_zeros(kv[0])?,
-            full: stream.alloc_zeros(kv[1])?,
+            swa: DenseKv::allocate(&stream, kv[0])?.ok_or("initial SWA KV allocation failed")?,
+            full: DenseKv::allocate(&stream, kv[1])?.ok_or("initial full KV allocation failed")?,
             cs: stream.alloc_zeros(cs)?,
             toks: stream.alloc_zeros(token_capacity)?,
             stream,
@@ -688,7 +688,7 @@ impl Device {
             .launch_builder(&self.functions["k_paged_attn_pages"]);
         read.arg(&self.pb)
             .arg(&mut act)
-            .arg(&self.full)
+            .arg(self.full.buffer())
             .arg(&self.cs)
             .arg(table)
             .arg(&mut *scratch)
@@ -747,7 +747,11 @@ impl Device {
     pub(super) fn decode_bindings(&self, weight: usize, sliding: bool) -> DecodeBindings {
         assert!(self.can_record_decode(weight));
         let stream = &self.stream;
-        let kv = if sliding { &self.swa } else { &self.full };
+        let kv = if sliding {
+            self.swa.buffer()
+        } else {
+            self.full.buffer()
+        };
         DecodeBindings {
             weight,
             sliding,
@@ -811,9 +815,9 @@ impl Device {
         let kv = if let Some(kv) = override_kv {
             kv
         } else if sliding {
-            &mut self.swa
+            self.swa.buffer_mut()
         } else {
-            &mut self.full
+            self.full.buffer_mut()
         };
         let mut act = self.act.slice_mut(act_range);
         let mut call = self.stream.launch_builder(&self.functions[name]);
@@ -909,8 +913,8 @@ impl Device {
         let [swa, full] = cache.prefix_planes(pos);
         let state = PrefixState {
             shape: self.prefix_shape(cache, pos),
-            swa: capture_kv(&self.stream, &self.swa, swa)?,
-            full: capture_kv(&self.stream, &self.full, full)?,
+            swa: capture_kv(&self.stream, self.swa.buffer(), swa)?,
+            full: capture_kv(&self.stream, self.full.buffer(), full)?,
             cs: self.stream.clone_dtoh(&self.cs)?,
             toks: self.stream.clone_dtoh(&self.toks.slice(..pos))?,
         };
@@ -927,8 +931,9 @@ impl Device {
             return Err("prefix snapshot no longer matches the cache geometry".into());
         }
         let [swa, full] = cache.prefix_planes(state.shape.pos);
-        restore_kv(&self.stream, &mut self.swa, swa, &state.swa)?;
-        restore_kv(&self.stream, &mut self.full, full, &state.full)?;
+        let stream = &self.stream;
+        restore_kv(stream, self.swa.buffer_mut(), swa, &state.swa)?;
+        restore_kv(stream, self.full.buffer_mut(), full, &state.full)?;
         self.stream.memcpy_htod(&state.cs, &mut self.cs)?;
         self.stream
             .memcpy_htod(&state.toks, &mut self.toks.slice_mut(..state.shape.pos))?;

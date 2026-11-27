@@ -1,4 +1,4 @@
-use super::pager::{TILE_BYTES, TILE_WORDS};
+use super::pager::TILE_WORDS;
 use rocmrc::hip::{
     result::{self, HipError},
     sys,
@@ -60,9 +60,22 @@ impl DevicePage {
         stream: &Arc<HipStream>,
         #[cfg(test)] inject: bool,
     ) -> Result<Option<Self>, HipError> {
+        Self::allocate_words(
+            stream,
+            TILE_WORDS,
+            #[cfg(test)]
+            inject,
+        )
+    }
+
+    pub(super) fn allocate_words(
+        stream: &Arc<HipStream>,
+        words: usize,
+        #[cfg(test)] inject: bool,
+    ) -> Result<Option<Self>, HipError> {
         stream.context().bind_to_thread()?;
         let check_prior = || unsafe { sys::hipPeekAtLastError() }.result();
-        let request = || result::malloc_sync(TILE_BYTES);
+        let request = || result::malloc_sync(words * size_of::<u16>());
         let acknowledge = || {
             acknowledge_page_oom(
                 || unsafe { sys::hipPeekAtLastError() },
@@ -86,8 +99,8 @@ impl DevicePage {
         };
         let buffer = adopt(
             raw,
-            // A successful hipMalloc on the stream device allocated TILE_BYTES.
-            |raw| unsafe { stream.upgrade_device_ptr(raw as sys::hipDeviceptr_t, TILE_WORDS) },
+            // Successful hipMalloc allocated the requested words on the stream device.
+            |raw| unsafe { stream.upgrade_device_ptr(raw as sys::hipDeviceptr_t, words) },
             free,
         )?;
         // Commit copies every newly exposed row before publishing its extent.
@@ -103,27 +116,41 @@ impl DevicePage {
     }
 }
 
-pub(super) fn optional_dense(
-    stream: &Arc<HipStream>,
-    words: usize,
-) -> Result<Option<HipSlice<u16>>, HipError> {
-    stream.context().bind_to_thread()?;
-    let slice = optional_allocation(
-        || unsafe { sys::hipPeekAtLastError() }.result(),
-        || unsafe { stream.alloc::<u16>(words) },
-        || {
-            acknowledge_page_oom(
-                || unsafe { sys::hipPeekAtLastError() },
-                || unsafe { sys::hipGetLastError() },
-            )
-        },
-        || stream.synchronize(),
-    )?;
-    let Some(mut slice) = slice else {
-        return Ok(None);
-    };
-    stream.memset_zeros(&mut slice)?;
-    Ok(Some(slice))
+pub(in crate::rocm) struct DenseKv(DevicePage);
+
+impl DenseKv {
+    pub(in crate::rocm) fn allocate(
+        stream: &Arc<HipStream>,
+        words: usize,
+    ) -> Result<Option<Self>, HipError> {
+        let Some(page) = DevicePage::allocate_words(
+            stream,
+            words,
+            #[cfg(test)]
+            false,
+        )?
+        else {
+            return Ok(None);
+        };
+        let mut dense = Self(page);
+        stream.memset_zeros(dense.buffer_mut())?;
+        Ok(Some(dense))
+    }
+
+    pub(in crate::rocm) fn buffer(&self) -> &HipSlice<u16> {
+        self.0.buffer()
+    }
+
+    pub(in crate::rocm) fn buffer_mut(&mut self) -> &mut HipSlice<u16> {
+        self.0.buffer_mut()
+    }
+}
+
+impl Drop for DenseKv {
+    fn drop(&mut self) {
+        // Error paths also retire a partly copied candidate before freeing it.
+        fence_for_drop(self.buffer().stream());
+    }
 }
 
 pub(super) fn fence_for_drop(stream: &HipStream) {
