@@ -80,7 +80,7 @@ nix develop --command cargo build --release --locked --features serve
 ./target/release/inkling serve -m /path/to/model.gguf
 ```
 
-The server listens at `127.0.0.1:8899` and accepts one request at a time by default:
+The server listens at `127.0.0.1:8899`:
 
 ```sh
 curl http://127.0.0.1:8899/v1/messages -H 'content-type: application/json' \
@@ -125,15 +125,19 @@ on a filesystem that supports `O_TMPFILE`, under RAM pressure or after
 `--parking-disk-after` seconds without a completed turn (default 900).
 `--parking-disk-mib` caps that tier (default 2048 MiB). Closing the server
 loses all checkpoints. Checkpoints preserve packed V8 pages when present; if
-restore cannot place them, the server prefills again. `--parking-device-after`
-sets the shared GPU KV idle timeout (default 60 seconds; zero keeps the allocations). Model
-weights stay loaded.
+restore cannot place them, the server prefills again. In serial mode,
+`--parking-device-after` releases idle GPU KV after 60 seconds by default
+(zero keeps the allocations). The cooperative worker releases per-request GPU
+state when the request ends. Model weights stay loaded.
 
-For experimental interleaving, start `serve` with `--active-requests 3`. This
-shares one model across live requests; it does not batch their decode. Long
-prompts use smaller prefill chunks in this mode, which can slow a lone request.
+The server interleaves up to three live requests on one model by default.
+It keeps wide prefill and eligible decode graphs when uncontended; peers
+join at chunk/token boundaries. With peers active it uses smaller prefill
+chunks and scalar decode, not batched decode. Pass `--active-requests 1`
+to use the serial path.
 
-- `--active-kv-mib` limits the combined live-state budget (default 2048 MiB).
+- `--active-kv-mib` limits the combined reservation for overlapping requests
+  (default 2048 MiB). A larger request may use the device alone.
   `--active-device-kv-mib` can additionally cap live device state; without it,
   device placement uses available VRAM. Active histories can spill separately
   from the completed checkpoint store.

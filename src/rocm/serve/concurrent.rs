@@ -41,7 +41,12 @@ impl Waiting {
         }
         let prepare = || {
             let (tokens, bounds) = encode_request(protocol, tk, &request, effort)?;
-            check_budget(tokens.len(), request.max_tokens, opts.n, engine.position_limit())?;
+            check_budget(
+                tokens.len(),
+                request.max_tokens,
+                opts.n,
+                engine.position_limit(),
+            )?;
             Ok((tokens, bounds))
         };
         let (tokens, bounds) = match prepare() {
@@ -95,6 +100,9 @@ impl Waiting {
             phase: Phase::Setup,
             blocked: false,
             token_digest: 0xcbf29ce484222325,
+            solo_prefill_planned: false,
+            solo_decode_started: false,
+            width: 0,
         })
     }
 }
@@ -126,6 +134,9 @@ struct Active {
     phase: Phase,
     blocked: bool,
     token_digest: u64,
+    solo_prefill_planned: bool,
+    solo_decode_started: bool,
+    width: usize,
 }
 
 impl Active {
@@ -140,6 +151,7 @@ impl Active {
         tk: &Tokenizer,
         protocol: &Protocol,
         active: usize,
+        solo: bool,
     ) -> std::result::Result<bool, Failure> {
         let Waiting {
             tokens,
@@ -176,13 +188,23 @@ impl Active {
             }
             Phase::Prefill { capture } => {
                 let capture_at = capture.map(|plan| plan.at);
-                engine.with_live(&mut self.live, tk.eos, |session| {
-                    quantum::prefill(session, tokens, capture_at, &mut self.sampler, &cancel)
+                let plan_wide = solo && !self.solo_prefill_planned;
+                self.solo_prefill_planned = solo;
+                self.width = engine.with_live(&mut self.live, tk.eos, |session| {
+                    quantum::prefill(
+                        session,
+                        tokens,
+                        capture_at,
+                        plan_wide,
+                        &mut self.sampler,
+                        &cancel,
+                    )
                 })?;
                 if self.live.pos == tokens.len() {
                     self.phase = Phase::Decode;
                 } else if let Some(plan) = capture.filter(|plan| plan.at == self.live.pos) {
                     self.phase = Phase::Capture(plan);
+                    self.solo_prefill_planned = false;
                 }
             }
             Phase::Capture(capture) => {
@@ -204,27 +226,36 @@ impl Active {
                 self.phase = Phase::Prefill { capture: None };
             }
             Phase::Decode => {
+                let begin_solo = solo && !self.solo_decode_started;
+                self.solo_decode_started = solo;
+                self.width = 1;
                 return engine.with_live(&mut self.live, tk.eos, |session| {
-                    quantum::decode(session, *max_tokens, &mut self.sampler, |token| {
-                        self.token_digest =
-                            (self.token_digest ^ u64::from(token)).wrapping_mul(0x100000001b3);
-                        if output.cancelled() {
-                            return Err(Failure::Cancelled);
-                        }
-                        if token == tk.eos {
-                            return Ok(());
-                        }
-                        decoder
-                            .push(
-                                protocol,
-                                token,
-                                tk.is_special(token),
-                                || tk.decode_bytes(token),
-                                |text| output.delta(text),
-                            )?
-                            .then_some(())
-                            .ok_or(Failure::Cancelled)
-                    })
+                    quantum::decode(
+                        session,
+                        *max_tokens,
+                        begin_solo,
+                        &mut self.sampler,
+                        |token| {
+                            self.token_digest =
+                                (self.token_digest ^ u64::from(token)).wrapping_mul(0x100000001b3);
+                            if output.cancelled() {
+                                return Err(Failure::Cancelled);
+                            }
+                            if token == tk.eos {
+                                return Ok(());
+                            }
+                            decoder
+                                .push(
+                                    protocol,
+                                    token,
+                                    tk.is_special(token),
+                                    || tk.decode_bytes(token),
+                                    |text| output.delta(text),
+                                )?
+                                .then_some(())
+                                .ok_or(Failure::Cancelled)
+                        },
+                    )
                 });
             }
         }
@@ -300,7 +331,7 @@ struct Scheduler<'a> {
 }
 
 impl Scheduler<'_> {
-    fn admit(&mut self, worker: &mut Worker) -> (bool, bool) {
+    fn admit(&mut self, worker: &mut Worker) -> Result<(bool, bool)> {
         if self.waiting.is_none() {
             match worker.try_recv() {
                 Ok(job) => {
@@ -313,18 +344,18 @@ impl Scheduler<'_> {
                         self.effort,
                     )
                 }
-                Err(TryRecvError::Empty) => return (false, false),
-                Err(TryRecvError::Disconnected) => return (false, true),
+                Err(TryRecvError::Empty) => return Ok((false, false)),
+                Err(TryRecvError::Disconnected) => return Ok((false, true)),
             }
         }
         let Some(waiting) = self.waiting.take() else {
-            return (true, false);
+            return Ok((true, false));
         };
         if waiting.output.cancelled() {
             waiting
                 .completion
                 .finish(waiting.output, Err(Failure::Cancelled));
-            return (true, false);
+            return Ok((true, false));
         }
         let device_minimum = self
             .engine
@@ -344,6 +375,22 @@ impl Scheduler<'_> {
         };
         match capacity {
             Capacity::Available => {
+                if let Some(incumbent) = self
+                    .requests
+                    .front_mut()
+                    .filter(|_| self.budget.active == 1)
+                {
+                    if self.engine.device.has_wide_prefill() {
+                        self.engine
+                            .device
+                            .finish_wide_prefill(self.engine.arena, false)?;
+                    }
+                    incumbent.solo_prefill_planned = false;
+                    if std::mem::take(&mut incumbent.solo_decode_started) {
+                        self.engine.device.finish_hot_turn(false);
+                        self.engine.device.release_hot_pairs()?;
+                    }
+                }
                 if let Some(request) = waiting.admit(self.engine, self.opts, &mut self.cache) {
                     let charge = request.waiting.charge;
                     self.budget.acquire(charge);
@@ -351,7 +398,7 @@ impl Scheduler<'_> {
                         request.request(), self.budget.active, self.budget.bytes, request.waiting.queued_at.elapsed().as_micros());
                     self.requests.push_back(request);
                 }
-                (true, false)
+                Ok((true, false))
             }
             Capacity::TooLarge => {
                 waiting.completion.finish(
@@ -360,11 +407,11 @@ impl Scheduler<'_> {
                         "request exceeds the configured live KV budget".into(),
                     )),
                 );
-                (true, false)
+                Ok((true, false))
             }
             Capacity::Wait => {
                 self.waiting = Some(waiting);
-                (false, false)
+                Ok((false, false))
             }
         }
     }
@@ -393,6 +440,9 @@ impl Scheduler<'_> {
                 OutputReady::Ready => {
                     request.blocked = false;
                     let phase = request.phase.label();
+                    request.width = 0;
+                    let solo = self.budget.active == 1 && self.device_cap.is_none();
+                    self.engine.device.serve_graphs_enabled(solo);
                     let before = request.live.pos;
                     let other_device: usize =
                         self.requests.iter().map(|other| other.live.bytes().0).sum();
@@ -405,6 +455,7 @@ impl Scheduler<'_> {
                         self.tk,
                         self.protocol,
                         self.budget.active,
+                        solo,
                     );
                     self.engine.device.set_live_device_capacity(None, 0);
                     let (device, host) = request.live.bytes();
@@ -454,8 +505,10 @@ impl Scheduler<'_> {
                     );
                     let (parked_ram, parked_disk) =
                         (self.cache.ram_bytes(), self.cache.disk_bytes());
-                    eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk}",
-                        request.request(), self.budget.active, request.live.pos, started.elapsed().as_micros(), self.origin.elapsed().as_micros(), usize::from(phase == "decode" && request.live.pos > before));
+                    let width = request.width;
+                    let graphs = request.live.graph_count();
+                    eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk} width={width} solo={} graphs={graphs}",
+                        request.request(), self.budget.active, request.live.pos, started.elapsed().as_micros(), self.origin.elapsed().as_micros(), usize::from(phase == "decode" && request.live.pos > before), usize::from(solo));
                     match step {
                         Ok(false) => {
                             self.requests.push_back(request);
@@ -467,7 +520,17 @@ impl Scheduler<'_> {
                 }
             }
             // No live owner can retire while queued kernels still name its allocations.
+            if self.engine.device.has_wide_prefill() {
+                self.engine
+                    .device
+                    .finish_wide_prefill(self.engine.arena, false)?;
+            }
             self.engine.device.stream.synchronize()?;
+            if request.solo_decode_started {
+                self.engine
+                    .device
+                    .finish_hot_turn(terminal.is_ok() && request.live.pending == Some(self.tk.eos));
+            }
             if matches!(&terminal, Err(Failure::Internal(_))) {
                 // Native expert failure status belongs to the one shared scratch owner.
                 self.engine.device.reset()?;
@@ -489,7 +552,7 @@ impl Scheduler<'_> {
     fn drive(&mut self, mut worker: Worker) -> Result<()> {
         loop {
             prefix::maintain(&mut self.cache, self.origin.elapsed());
-            let (admitted, closed) = self.admit(&mut worker);
+            let (admitted, closed) = self.admit(&mut worker)?;
             let (advanced, blocked_until) = self.advance()?;
             if closed && self.requests.is_empty() {
                 return Ok(());

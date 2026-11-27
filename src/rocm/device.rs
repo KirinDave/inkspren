@@ -470,10 +470,13 @@ pub(super) struct Device {
     pub toks: HipSlice<i32>,
     #[cfg(feature = "serve")]
     live_device_capacity: Option<(usize, usize)>,
+    #[cfg(feature = "serve")]
+    serve_graphs_enabled: bool,
 }
 
 #[cfg(feature = "serve")]
 pub(super) struct SequenceBuffers {
+    decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
     swa: DenseKv,
     full: DenseKv,
     cs: HipSlice<f32>,
@@ -482,6 +485,12 @@ pub(super) struct SequenceBuffers {
 
 #[cfg(feature = "serve")]
 impl SequenceBuffers {
+    pub(super) fn graph_count(&self) -> usize {
+        self.decode_graphs
+            .as_ref()
+            .map_or(0, |graphs| graphs.iter().flatten().count())
+    }
+
     pub(super) fn bytes(&self) -> usize {
         (self.swa.buffer().len() + self.full.buffer().len()) * size_of::<u16>()
             + self.cs.len() * size_of::<f32>()
@@ -493,6 +502,10 @@ impl SequenceBuffers {
 impl Device {
     pub(super) fn new_sequence(&self, kv: [usize; 2], tokens: usize) -> Result<SequenceBuffers> {
         Ok(SequenceBuffers {
+            decode_graphs: self
+                .decode_graphs
+                .as_ref()
+                .map(|_| Box::new(std::array::from_fn(|_| None))),
             swa: DenseKv::allocate(&self.stream, kv[0])?.ok_or("allocate sequence SWA KV")?,
             full: DenseKv::allocate(&self.stream, kv[1])?.ok_or("allocate sequence full KV")?,
             cs: self.stream.alloc_zeros(self.cs.len())?,
@@ -502,9 +515,16 @@ impl Device {
 
     pub(super) fn enter_sequence_mode(&mut self) -> Result<()> {
         self.stream.synchronize()?;
-        self.decode_graphs = None;
         self.release_hot_pairs()?;
         Ok(())
+    }
+
+    pub(super) fn serve_graphs_enabled(&mut self, enabled: bool) {
+        self.serve_graphs_enabled = enabled;
+    }
+
+    pub(super) fn has_wide_prefill(&self) -> bool {
+        self.wide.is_some()
     }
 
     pub(super) fn set_live_device_capacity(&mut self, cap: Option<usize>, others: usize) {
@@ -516,7 +536,7 @@ impl Device {
     }
 
     pub(super) fn swap_sequence(&mut self, buffers: &mut SequenceBuffers) {
-        assert!(self.decode_graphs.is_none() && self.wide.is_none());
+        std::mem::swap(&mut self.decode_graphs, &mut buffers.decode_graphs);
         std::mem::swap(&mut self.swa, &mut buffers.swa);
         std::mem::swap(&mut self.full, &mut buffers.full);
         std::mem::swap(&mut self.cs, &mut buffers.cs);
@@ -693,6 +713,8 @@ impl Device {
                 toks: stream.alloc_zeros(token_capacity)?,
                 #[cfg(feature = "serve")]
                 live_device_capacity: None,
+                #[cfg(feature = "serve")]
+                serve_graphs_enabled: true,
                 stream: Arc::clone(&stream),
                 ctx,
                 sysfs,
@@ -1470,6 +1492,10 @@ impl Device {
     }
 
     pub(super) fn can_record_decode(&self, weight: usize) -> bool {
+        #[cfg(feature = "serve")]
+        if !self.serve_graphs_enabled {
+            return false;
+        }
         self.wide.is_none() && self.decode_graphs.is_some() && self.stable_weight_set(weight)
     }
 

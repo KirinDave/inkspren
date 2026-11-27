@@ -15,6 +15,10 @@ pub(super) struct Live {
 }
 
 impl Live {
+    pub(super) fn graph_count(&self) -> usize {
+        self.buffers.graph_count()
+    }
+
     pub(super) fn bytes(&self) -> (usize, usize) {
         let (device, host) = self.pager.as_ref().map_or((0, 0), |pager| {
             (
@@ -112,9 +116,11 @@ impl ActiveBudget {
     }
 
     pub(super) fn check(&self, charge: usize) -> Capacity {
-        if charge > self.max_bytes {
-            Capacity::TooLarge
-        } else if self.active == self.max_requests || charge > self.max_bytes - self.bytes {
+        if self.active == 0 {
+            Capacity::Available
+        } else if self.active == self.max_requests
+            || charge > self.max_bytes.saturating_sub(self.bytes)
+        {
             Capacity::Wait
         } else {
             Capacity::Available
@@ -140,7 +146,9 @@ mod tests {
     #[test]
     fn count_and_bytes_are_independent_and_failures_do_not_charge() {
         let mut budget = ActiveBudget::new(4, 100);
-        assert_eq!(budget.check(101), Capacity::TooLarge);
+        budget.acquire(101);
+        assert_eq!(budget.check(1), Capacity::Wait);
+        budget.release(101);
         for bytes in [10, 20, 30] {
             budget.acquire(bytes);
         }

@@ -106,8 +106,8 @@ fn print_usage(command: &str) {
   --parking-disk DIR     opt in to anonymous temporary checkpoints in DIR
   --parking-disk-mib N   total temporary checkpoint budget (default 2048)
   --parking-disk-after S demote after S seconds idle, or under RAM pressure (default 900)
-  --active-requests N    experimental concurrent live requests (default 1: legacy path)
-  --active-kv-mib N      aggregate charged KV/state budget (default 2048)
+  --active-requests N    maximum live requests (default 3; 1 selects serial)
+  --active-kv-mib N      charged KV/state budget for overlapping requests (default 2048)
   --active-device-kv-mib N cap aggregate live device KV/state (default: device headroom)
   --admitted-requests N total active and waiting HTTP requests in concurrent mode (default 8)
   --output-buffer-kib N per-response queued text bytes in concurrent mode (default 64)");
@@ -129,7 +129,7 @@ fn parse() -> (String, Opts) {
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         parking: Default::default(),
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-        concurrency: ConcurrencyOptions { active_requests: 1, active_kv_mib: 2048, active_device_kv_mib: None, admitted_requests: 8, output_buffer_kib: 64 },
+        concurrency: ConcurrencyOptions { active_requests: 3, active_kv_mib: 2048, active_device_kv_mib: None, admitted_requests: 8, output_buffer_kib: 64 },
         reuse_prefix_tokens: None,
         local_slots: false,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
