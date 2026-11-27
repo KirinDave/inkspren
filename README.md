@@ -30,20 +30,14 @@ shorter reasoning pass. `inkling --help` lists the other options.
 ordinal (default `0`). For IQ3 weights, build with `--features rocm-iq3`;
 the default native backend needs no GGML installation. See [IQ3 setup](docs/iq3.md).
 
-ROCm `run`, `chat` (including `/reuse`), `serve`, and `bench` default to the
-Fast profile. Pass `--profile reference` to compare against the reference
-schedule. Fast can use smaller kernels for short chunks or when a cache or
-weight layout rules out an optimized kernel. Ordinary dense Q4 prefill can use
-spare VRAM for wider chunks without changing weight placement. The scratch is
-released before generation; cancellable requests keep their existing chunk size.
-`check --ref` compares the selected
-profile’s prompt logits against a supplied dump; `bench` remains greedy and
-unguided.
+ROCm inference uses the Fast profile for both sampled and greedy generation.
+Use `--greedy` when you want the highest-scoring token at every step, or
+`--profile reference` to compare execution schedules. `bench` uses greedy
+decode; `check --ref` compares prompt logits against a reference dump.
 
-Fast Q4 uses integer gate/up projections for busy experts during grouped
-prefill. Set `INK_Q4_INTEGER_GU=0` to compare the original floating-point
-projection without changing the profile. Sparse experts and single-token
-decode keep their existing kernels.
+Fast uses spare VRAM for wider prompt batches. On Q4, set `INK_Q4_INTEGER_GU=0`
+to compare against floating-point gate/up projections without changing the
+rest of the profile.
 
 `run`, `chat`, and `serve` accept `--kv-v8-on-spill`. The default is exact FP16.
 With the flag, the pager can compress older sealed GPU values to lossy int8
@@ -55,20 +49,20 @@ spill as usual. Private `/reuse` chat stays dense.
 inkling run -m /path/to/model.gguf --kv-v8-on-spill -f prompt.txt
 ```
 
-In ordinary local Q4 `chat`, enter `/reload` to reopen the model and clear
-the conversation.
+### Local chat
 
-To reuse a fixed prefix in ROCm chat, add `--reuse-prefix-tokens 1024`. Enter
-`/reuse` before sending a new prompt with the same first 1,024 tokens. The
-prefix length must be a multiple of 16 and leave room for a suffix. `/reset`
-discards the checkpoint.
+For follow-up questions, just keep typing in `chat`: it retains the preceding
+turns without any reuse flag or `--greedy`. `/reset` starts a fresh conversation.
+In ordinary Q4 chat, `/reload` also reopens the model.
 
-For up to four private conversations in one local chat, add `--local-slots
---greedy`. Use `/slot NAME` to create or switch, `/slots` to list, and
-`/drop NAME` to delete a parked conversation. `/reset` clears only the active
-conversation. Slots live in RAM until exit and cannot be combined with
-`--reuse-prefix-tokens`. A switch leaves everything in place if the active
-context is paged or saving it would exceed 2 GiB.
+To start *different* prompts from the same fixed prefix, use
+`--reuse-prefix-tokens N`, then enter `/reuse` before the next prompt. Choose a
+multiple of 16 and leave room for a suffix. `/reset` discards the checkpoint.
+
+Named chats currently require `--local-slots --greedy`. Use `/slot NAME` to
+create or switch, `/slots` to list, and `/drop NAME` to delete a parked chat.
+Up to four slots share a 2 GiB RAM budget. A switch that cannot save the
+current chat leaves it active. Slots and fixed-prefix mode are mutually exclusive.
 
 ### Messages API
 
@@ -95,8 +89,8 @@ full prompt. Abbreviated or unrelated histories prefill from scratch.
 
 Reuse is shared across trusted local clients. No session header is required;
 `X-Conversation-ID`, `X-OpenCode-Session-Id`, `X-Claude-Code-Session-Id`, or the
-`X-Polytoken-Session` / `X-Polytoken-Conversation` pair only breaks ties between
-matching checkpoints, not isolates clients. Use one scheme with 1–128 ASCII
+`X-Polytoken-Session` / `X-Polytoken-Conversation` pair can break ties between
+matching checkpoints. These headers do not isolate clients. Use one scheme with 1–128 ASCII
 bytes per ID (no spaces, controls, or commas). Malformed or ambiguous recognised
 IDs bypass reuse. Do not expose this worker as a cache shared by untrusted users.
 
@@ -113,7 +107,7 @@ completed turn, on a whole prefill chunk at or before a marked boundary.
 A token spanning the boundary is excluded. TTL starts on successful save or
 reuse, and a checkpoint can be evicted sooner to meet the shared budget.
 Small or incompatible prefixes may run cold. Unmarked requests retain automatic
-exact-prefix reuse. There is no cloud billing or block-lookback simulation.
+exact-prefix reuse.
 
 The server retains up to eight checkpoints in a shared 512 MiB host budget.
 Use `--parking-sessions` or `--parking-ram-mib` to change those limits (zero
@@ -122,8 +116,8 @@ on a filesystem that supports `O_TMPFILE`, under RAM pressure or after
 `--parking-disk-after` seconds without a completed turn (default 900).
 `--parking-disk-mib` caps that tier (default 2048 MiB). Closing the server
 loses all checkpoints. Checkpoints preserve packed V8 pages when present; if
-restore cannot place them, the server prefills again. `--parking-device-after` sets the separate shared GPU
-KV idle timeout (default 60 seconds; zero keeps the allocations). Model
+restore cannot place them, the server prefills again. `--parking-device-after`
+sets the shared GPU KV idle timeout (default 60 seconds; zero keeps the allocations). Model
 weights stay loaded.
 
 ## Metal
