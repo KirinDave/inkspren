@@ -563,7 +563,7 @@ impl NativeExperts {
         } else {
             matrix_max
         };
-        let gu_matrix_y = if leased && rows.tokens > FAST_PREFILL_WIDTH {
+        let wide_matrix_y = if leased && rows.tokens > FAST_PREFILL_WIDTH {
             assert!(sparse.is_some() && rows.tokens > FAST_PREFILL_WIDTH);
             matrix_max.min(1024)
         } else {
@@ -690,7 +690,7 @@ impl NativeExperts {
                 if pair.is_some() {
                     call.arg(&matrix_max);
                 }
-                call.launch(grid((FF / 64) as u32, gu_matrix_y, 1))?;
+                call.launch(grid((FF / 64) as u32, wide_matrix_y, 1))?;
             }
 
             if let Some((mmvq, _)) = self
@@ -753,7 +753,7 @@ impl NativeExperts {
                         .arg(&*tiles_buf)
                         .arg(&*count_buf)
                         .arg(&sparse_capacity)
-                        .launch(grid((E / 64) as u32, matrix_y, 1))?;
+                        .launch(grid((E / 64) as u32, wide_matrix_y, 1))?;
                     {}
                 } else {
                     stream
