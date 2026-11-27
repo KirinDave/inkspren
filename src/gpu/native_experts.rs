@@ -1,10 +1,9 @@
-use super::iq3_bridge::{stack_span, ExpertRows, PostOffsets};
+use super::iq3_dispatch::{stack_span, ExpertRows, PostOffsets};
 use super::model::{Iq3Experts, E, FF, TOPK};
 use super::prefill::{iq3_switch, FAST_PREFILL_WIDTH};
 use super::routed_mmvq::{MmvqWeights, RoutedMmvq};
 use super::Result;
-use rocmrc::hiprtc::Hsaco;
-use rocmrc::{DevicePtr, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
+use crate::gpu::driver::{Buffer, DevicePtr, Function, LaunchConfig, PushKernelArg, Stream};
 use std::{ffi::OsStr, sync::Arc};
 
 #[repr(C)]
@@ -16,7 +15,7 @@ struct Rows {
 }
 
 // Matches the 16-byte kernel parameter in routed_gu.hip.
-unsafe impl rocmrc::DeviceRepr for Rows {}
+unsafe impl crate::gpu::driver::DeviceRepr for Rows {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -25,7 +24,7 @@ pub(super) struct ExpertAddress {
     pub down: u64,
 }
 
-unsafe impl rocmrc::DeviceRepr for ExpertAddress {}
+unsafe impl crate::gpu::driver::DeviceRepr for ExpertAddress {}
 
 const _: () = assert!(size_of::<ExpertAddress>() == 16 && align_of::<ExpertAddress>() == 8);
 
@@ -51,12 +50,12 @@ fn matrix_tile_bound(original: u32, live: u32) -> u32 {
 }
 
 struct MatrixProjection {
-    direct: HipFunction,
-    indirect: HipFunction,
+    direct: Function,
+    indirect: Function,
 }
 
 impl MatrixProjection {
-    fn kernel(&self, indirect: bool) -> &HipFunction {
+    fn kernel(&self, indirect: bool) -> &Function {
         if indirect {
             &self.indirect
         } else {
@@ -107,24 +106,24 @@ fn mmvq_full(value: Option<&OsStr>, fast_defaults: bool) -> Result<Option<bool>>
 
 struct Q8Gu {
     all_formats: bool,
-    quantize: HipFunction,
+    quantize: Function,
     projection: [MatrixProjection; 4],
 }
 
 struct PairGu {
-    group: HipFunction,
+    group: Function,
     projection: [MatrixProjection; 4],
 }
 
 struct Q8Down {
-    quantize: HipFunction,
+    quantize: Function,
     projection: [MatrixProjection; 2],
     pair: [MatrixProjection; 2],
 }
 
 struct Matrix {
-    group: HipFunction,
-    group_tail: HipFunction,
+    group: Function,
+    group_tail: Function,
     gu: [MatrixProjection; 4],
     down: [MatrixProjection; 2],
     sparse: Option<SparseProjection>,
@@ -139,14 +138,14 @@ struct SparseProjection {
 }
 
 struct Projection {
-    direct: HipFunction,
-    indirect: HipFunction,
-    grouped: HipFunction,
-    grouped_indirect: HipFunction,
+    direct: Function,
+    indirect: Function,
+    grouped: Function,
+    grouped_indirect: Function,
 }
 
 impl Projection {
-    fn kernel(&self, grouped: bool, indirect: bool) -> &HipFunction {
+    fn kernel(&self, grouped: bool, indirect: bool) -> &Function {
         match (grouped, indirect) {
             (false, false) => &self.direct,
             (false, true) => &self.indirect,
@@ -179,7 +178,7 @@ impl WideExpertScratch {
         (max_tiles(slots) + matrix) * 3 + matrix
     }
 
-    pub(super) fn allocate(stream: &Arc<HipStream>, capacity: usize) -> Result<Option<Self>> {
+    pub(super) fn allocate(stream: &Arc<Stream>, capacity: usize) -> Result<Option<Self>> {
         use super::cache::DedicatedBuffer;
         macro_rules! alloc {
             ($words:expr) => {
@@ -208,7 +207,7 @@ impl WideExpertScratch {
         }))
     }
 
-    pub(super) fn retire(self) -> std::result::Result<(), rocmrc::HipError> {
+    pub(super) fn retire(self) -> std::result::Result<(), crate::gpu::driver::Error> {
         let results = [
             self.q8.retire(),
             self.assignments.retire(),
@@ -222,32 +221,32 @@ impl WideExpertScratch {
 }
 
 pub(super) struct NativeExperts {
-    stream: Arc<HipStream>,
+    stream: Arc<Stream>,
     gu: [Projection; 4],
     down: [Projection; 2],
-    reduce: HipFunction,
-    reduce_post: HipFunction,
-    route_group: HipFunction,
-    pub(super) spill_mask: HipFunction,
+    reduce: Function,
+    reduce_post: Function,
+    route_group: Function,
+    pub(super) spill_mask: Function,
     matrix: Option<Matrix>,
-    assignments: HipSlice<u32>,
-    tiles: HipSlice<u32>,
-    tile_count: HipSlice<u32>,
-    act: HipSlice<f32>,
-    projected: HipSlice<f32>,
-    q8_scratch: Option<HipSlice<u32>>,
-    failed: HipSlice<u32>,
+    assignments: Buffer<u32>,
+    tiles: Buffer<u32>,
+    tile_count: Buffer<u32>,
+    act: Buffer<f32>,
+    projected: Buffer<f32>,
+    q8_scratch: Option<Buffer<u32>>,
+    failed: Buffer<u32>,
     mmvq: Option<(RoutedMmvq, bool)>,
     capacity: usize,
 }
 
 impl NativeExperts {
-    pub fn new(stream: &Arc<HipStream>, capacity: usize, fast_defaults: bool) -> Result<Self> {
+    pub fn new(stream: &Arc<Stream>, capacity: usize, fast_defaults: bool) -> Result<Self> {
         let ctx = stream.context();
-        let module = ctx.load_module(Hsaco::from_binary(
-            include_bytes!(concat!(env!("OUT_DIR"), "/routed_gu.hsaco")).to_vec(),
-            ctx.gfx_version()?,
-        ))?;
+        let module = crate::gpu::driver::load_module(
+            &ctx,
+            include_bytes!(concat!(env!("OUT_DIR"), "/routed_gu.module")),
+        )?;
         let projection = |name: &str| -> Result<Projection> {
             Ok(Projection {
                 direct: module.load_function(&format!("k_routed_{name}_direct"))?,
@@ -323,10 +322,10 @@ impl NativeExperts {
                     fast_defaults,
                 )
                 .then(|| -> Result<_> {
-                    let module = ctx.load_module(Hsaco::from_binary(
-                        include_bytes!(concat!(env!("OUT_DIR"), "/routed_down_q8.hsaco")).to_vec(),
-                        ctx.gfx_version()?,
-                    ))?;
+                    let module = crate::gpu::driver::load_module(
+                        &ctx,
+                        include_bytes!(concat!(env!("OUT_DIR"), "/routed_down_q8.module")),
+                    )?;
                     let load = |t, suffix| -> Result<_> {
                         Ok(MatrixProjection {
                             direct: module
@@ -448,15 +447,15 @@ impl NativeExperts {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn submit(
         &mut self,
-        weights: &HipSlice<u8>,
-        pb: &HipSlice<u8>,
+        weights: &Buffer<u8>,
+        pb: &Buffer<u8>,
         experts: &Iq3Experts,
-        arena: &mut HipSlice<f32>,
+        arena: &mut Buffer<f32>,
         rows: ExpertRows,
         beta: f32,
         linear_beta: f32,
-        addresses: Option<&HipSlice<ExpertAddress>>,
-        post: Option<(&mut HipSlice<f32>, PostOffsets)>,
+        addresses: Option<&Buffer<ExpertAddress>>,
+        post: Option<(&mut Buffer<f32>, PostOffsets)>,
         post_rows: usize,
         generation: bool,
         wide: Option<&mut WideExpertScratch>,
@@ -1048,14 +1047,12 @@ mod tests {
     #[ignore = "requires the guarded gfx1201 slot and canonical IQ3 GGUF"]
     fn grouped_arithmetic_is_independent_of_bin_insertion_order() -> Result<()> {
         use crate::gpu::model::{RuntimeExperts, RuntimeModel};
-        use rocmrc::HipContext;
         const BATCH: usize = 23;
         const Y: usize = E + 2 * TOPK;
         const STRIDE: usize = Y + E;
         let model = RuntimeModel::load_runtime(&std::env::var("INK_TEST_IQ3_MODEL")?)?;
-        let ctx = HipContext::new(0)?;
-        assert_eq!(ctx.gfx_arch()?.split(':').next(), Some("gfx1201"));
-        assert_eq!(ctx.properties()?.warpSize, 32);
+        let ctx = crate::gpu::driver::new_context(crate::gpu::driver::device_ordinal()?)?;
+        crate::gpu::driver::validate_device(&ctx)?;
         let stream = ctx.new_stream()?;
         let pb = stream.clone_htod(&model.pb)?;
         let mut native = NativeExperts::new(&stream, BATCH, false)?;

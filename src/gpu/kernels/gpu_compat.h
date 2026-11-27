@@ -47,7 +47,7 @@ __device__ __forceinline__ uint64_t ink_ballot32(int pred) {
 
 __device__ __forceinline__ uint32_t ink_atomic_fetch_add_acq_rel(uint32_t *ptr, uint32_t val) {
     uint32_t prior;
-    asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], %2;" : "=r"(prior) : "l"(ptr), "r"(val) : "memory");
+    asm volatile("atom.acq_rel.gpu.add.u32 %0, [%1], %2;" : "=r"(prior) : "l"(ptr), "r"(val) : "memory");
     return prior;
 }
 

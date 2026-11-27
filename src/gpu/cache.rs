@@ -8,10 +8,10 @@ pub(super) mod pager;
 mod placement;
 use super::model::{RuntimeModel, EXT, HD, NKV, N_SLOT};
 use super::Result;
+use crate::gpu::driver::Stream;
 use crate::traversal::physical_layer;
 pub(super) use placement::Headroom;
 use placement::{DensePlan, KvShape};
-use rocmrc::HipStream;
 use std::sync::Arc;
 
 const HEAD_ROWS: usize = 2 * NKV;
@@ -307,7 +307,7 @@ impl Geometry {
                     return Ok(());
                 }
             }
-            return Err("HIP allocation failed for the live SWA ring".into());
+            return Err("GPU allocation failed for the live SWA ring".into());
         }
         Ok(())
     }
@@ -371,7 +371,7 @@ impl Geometry {
 }
 
 fn resize_plane(
-    stream: &Arc<HipStream>,
+    stream: &Arc<Stream>,
     old: &DenseKv,
     from: usize,
     to: usize,

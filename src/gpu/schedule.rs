@@ -3,15 +3,15 @@ use super::arena::{Arena, VecAlloc, ARGMAX_PARTS, N_VEC};
 use super::cache::Geometry;
 use super::decode_graph::GraphBuilder;
 use super::device::{DecodeBindings, Device};
-#[cfg(feature = "rocm-iq3")]
-use super::iq3_bridge::{ExpertRows, PostOffsets};
+#[cfg(feature = "iq3")]
+use super::iq3_dispatch::{ExpertRows, PostOffsets};
 use super::model::*;
 use super::prefill::PrefillPolicy;
 use super::LogitReadout;
 use super::Result;
 use crate::gguf::{T_BF16, T_Q5_K, T_Q6_K, T_Q8_0};
+use crate::gpu::driver::LaunchConfig;
 use crate::traversal::Visit;
-use rocmrc::LaunchConfig;
 use std::ops::Range;
 
 mod controller;
@@ -96,7 +96,7 @@ impl<'a> Step<'a> {
                      name: &str,
                      args: &PagedArgs,
                      (x, y, z): (usize, usize, usize),
-                     kv: Option<&mut rocmrc::HipSlice<u16>>| {
+                     kv: Option<&mut crate::gpu::driver::Buffer<u16>>| {
             let config = LaunchConfig {
                 grid_dim: (x as u32, y as u32, z as u32),
                 block_dim: (128, 1, 1),
@@ -841,9 +841,9 @@ impl<'a> Step<'a> {
         let l = &model.layers[ip];
         let ar = self.ar;
         let tstride = self.act_rows(tokens).1;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         let iq3 = model.is_iq3();
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(feature = "iq3"))]
         let iq3 = false;
         let mix = if controller::iq3_bundle(self.prefill, self.generation, tokens, iq3) {
             "k_mix_b1_attn"
@@ -1612,7 +1612,7 @@ impl<'a> Step<'a> {
     }
 
     fn experts(&mut self, moe: &MoeArgs) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         if self.model.is_iq3() {
             return self.iq3_experts(std::slice::from_ref(moe), 1);
         }
@@ -1633,7 +1633,7 @@ impl<'a> Step<'a> {
     }
 
     fn grouped_experts(&mut self, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         if self.model.is_iq3() {
             return self.iq3_experts(routed, post_rows);
         }
@@ -1717,7 +1717,7 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     fn iq3_experts(&mut self, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
         let RuntimeExperts::Iq3(experts) = &self.model.layers[self.weight].experts else {
             unreachable!("IQ3 dispatch requires IQ3 operands")

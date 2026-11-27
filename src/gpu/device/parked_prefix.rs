@@ -1,6 +1,6 @@
 use super::{Device, Geometry, PrefixPlane, PrefixShape, PrefixState, Result};
 use crate::gpu::cache::backing::PageBacking;
-use rocmrc::{HipSlice, HipStream};
+use crate::gpu::driver::{Buffer, Stream};
 use std::{io, ops::Range, sync::Arc};
 
 const CHUNK_WORDS: usize = 512 * 1024;
@@ -18,7 +18,7 @@ impl PrefixState {
 impl Device {
     /// `false` is a bad or unreadable checkpoint. The caller resets before cold
     /// prefill, even if some of these disposable buffers have been overwritten.
-    /// HIP submission/synchronization errors are not downgraded to cache misses.
+    /// GPU submission/synchronization errors are not downgraded to cache misses.
     pub(in crate::gpu) fn restore_parked_prefix(
         &mut self,
         cache: &Geometry,
@@ -91,8 +91,8 @@ impl Reader<'_> {
 
 fn restore_plane(
     input: &mut Reader<'_>,
-    stream: &Arc<HipStream>,
-    dst: &mut HipSlice<u16>,
+    stream: &Arc<Stream>,
+    dst: &mut Buffer<u16>,
     plane: PrefixPlane,
     scratch: &mut [u32],
 ) -> Result<bool> {
@@ -107,10 +107,10 @@ fn restore_plane(
     Ok(true)
 }
 
-fn copy_range<T: DiskBits + rocmrc::DeviceRepr>(
+fn copy_range<T: DiskBits + crate::gpu::driver::DeviceRepr>(
     input: &mut Reader<'_>,
-    stream: &Arc<HipStream>,
-    dst: &mut HipSlice<T>,
+    stream: &Arc<Stream>,
+    dst: &mut Buffer<T>,
     range: Range<usize>,
     scratch: &mut [u32],
 ) -> Result<bool> {
@@ -123,7 +123,7 @@ fn copy_range<T: DiskBits + rocmrc::DeviceRepr>(
         }
         stream.memcpy_htod(vals, &mut dst.slice_mut(start..end))?;
         // The ordinary slice does not track the transfer; don't overwrite/free
-        // the scratch until HIP is done with it.
+        // the scratch until the device is done with it.
         stream.synchronize()?;
     }
     Ok(true)

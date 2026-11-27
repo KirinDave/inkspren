@@ -1,14 +1,14 @@
 use super::backing::PageBacking;
 use super::device_page::{fence_for_drop, DevicePage};
 use crate::gpu::device::Device;
+use crate::gpu::driver::{Buffer, HostBuffer};
 use crate::gpu::model::{HD, NKV, N_SLOT};
 use crate::gpu::Result;
-use rocmrc::{HipSlice, PinnedHostSlice};
 use std::{io, ops::Range, path::PathBuf};
 
 #[cfg(feature = "serve")]
 mod checkpoint;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 mod promotion;
 mod v8;
 #[cfg(feature = "serve")]
@@ -51,14 +51,14 @@ struct Visit {
     rows: usize,
     device_pages: usize,
     packed_pages: usize,
-    table: Option<HipSlice<u64>>,
+    table: Option<Buffer<u64>>,
     ram: PageBacking,
     disk: Option<PageBacking>,
 }
 
 struct Staging {
-    host: [PinnedHostSlice<u16>; 2],
-    device: [HipSlice<u16>; 2],
+    host: [HostBuffer<u16>; 2],
+    device: [Buffer<u16>; 2],
     commit: Vec<u16>,
 }
 
@@ -66,7 +66,8 @@ impl Staging {
     fn new(device: &Device, tile_words: usize) -> Result<Self> {
         let stream = &device.stream;
         let host = || -> Result<_> {
-            let mut buf = unsafe { stream.context().alloc_pinned::<u16>(tile_words)? };
+            let mut buf =
+                unsafe { crate::gpu::driver::alloc_pinned::<u16>(stream.context(), tile_words)? };
             unsafe { buf.as_mut_ptr()?.write_bytes(0, tile_words) };
             Ok(buf)
         };
@@ -84,9 +85,9 @@ impl Staging {
 pub(in crate::gpu) struct Pager {
     pub resident_rows: usize,
     encoding: super::Encoding,
-    pub current: HipSlice<u16>,
-    fold: HipSlice<f32>,
-    empty_table: HipSlice<u64>,
+    pub current: Buffer<u16>,
+    fold: Buffer<f32>,
+    empty_table: Buffer<u64>,
     pub traffic: Traffic,
     visits: [Option<Visit>; N_SLOT],
     max_bytes: u64,
@@ -159,7 +160,7 @@ impl Pager {
             + size_of::<u64>()
     }
 
-    pub fn window(&mut self, slot: usize) -> (&HipSlice<u64>, &mut HipSlice<f32>) {
+    pub fn window(&mut self, slot: usize) -> (&Buffer<u64>, &mut Buffer<f32>) {
         let table = self.visits[slot]
             .as_ref()
             .unwrap()
@@ -256,7 +257,7 @@ impl Pager {
         slot: usize,
         index: usize,
         stage: usize,
-    ) -> Result<(&mut HipSlice<u16>, usize, bool)> {
+    ) -> Result<(&mut Buffer<u16>, usize, bool)> {
         let tile_bytes = self.tile_bytes();
         let row_words = self.encoding.row_words();
         let visit = self.visits[slot]

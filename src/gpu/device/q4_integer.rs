@@ -6,9 +6,7 @@ use super::super::{
     prefill::PrefillPolicy,
     Result,
 };
-use rocmrc::{
-    hiprtc::Hsaco, HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg,
-};
+use crate::gpu::driver::{Buffer, Context, Function, LaunchConfig, PushKernelArg, Stream};
 
 pub(super) fn q4_integer_enabled(
     iq3: bool,
@@ -25,24 +23,20 @@ pub(super) const fn q4_integer_words(width: usize) -> usize {
 }
 
 pub(super) struct Q4Integer {
-    plan: HipFunction,
-    pack: HipFunction,
-    sparse: HipFunction,
-    matrix: HipFunction,
-    narrow: Option<HipSlice<u32>>,
+    plan: Function,
+    pack: Function,
+    sparse: Function,
+    matrix: Function,
+    narrow: Option<Buffer<u32>>,
     narrow_width: usize,
 }
 
 impl Q4Integer {
-    pub(super) fn new(
-        ctx: &Arc<HipContext>,
-        sparse: &HipFunction,
-        narrow_width: usize,
-    ) -> Result<Self> {
-        let module = ctx.load_module(Hsaco::from_binary(
-            include_bytes!(concat!(env!("OUT_DIR"), "/routed_q4.hsaco")).to_vec(),
-            ctx.gfx_version()?,
-        ))?;
+    pub(super) fn new(ctx: &Arc<Context>, sparse: &Function, narrow_width: usize) -> Result<Self> {
+        let module = crate::gpu::driver::load_module(
+            &ctx,
+            include_bytes!(concat!(env!("OUT_DIR"), "/routed_q4.module")),
+        )?;
         Ok(Self {
             plan: module.load_function("k_q4_route_plan")?,
             pack: module.load_function("k_q4_route_quantize")?,
@@ -55,11 +49,11 @@ impl Q4Integer {
 
     pub(super) fn submit(
         &mut self,
-        stream: &Arc<HipStream>,
-        weights: &HipSlice<u8>,
-        act: &mut HipSlice<f32>,
+        stream: &Arc<Stream>,
+        weights: &Buffer<u8>,
+        act: &mut Buffer<f32>,
         args: HotArgs<MoeBatchArgs>,
-        wide: Option<&mut HipSlice<u32>>,
+        wide: Option<&mut Buffer<u32>>,
     ) -> Result<()> {
         let batch = args.moe;
         let count = batch.token_count as usize;

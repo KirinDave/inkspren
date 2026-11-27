@@ -81,7 +81,7 @@ impl Cache {
         self.layers[layer].as_ref().map_or(0, |hot| hot.ids)
     }
 
-    pub(super) fn args(&self, layer: usize, stream: &Arc<HipStream>) -> [u32; 8] {
+    pub(super) fn args(&self, layer: usize, stream: &Arc<Stream>) -> [u32; 8] {
         let Layer { ids, stacks } = self.layers[layer].as_ref().unwrap();
         let gu = stacks[0].buffer().device_ptr(stream).0 as u64;
         let dn = stacks[1].buffer().device_ptr(stream).0 as u64;
@@ -97,12 +97,7 @@ impl Cache {
         ]
     }
 
-    fn install(
-        &mut self,
-        model: &RuntimeModel,
-        stream: &Arc<HipStream>,
-        spare: usize,
-    ) -> Result<()> {
+    fn install(&mut self, model: &RuntimeModel, stream: &Arc<Stream>, spare: usize) -> Result<()> {
         let Learning::Ready(counts) = &self.learning else {
             return Ok(());
         };
@@ -178,7 +173,7 @@ impl Device {
     fn hot(&mut self) -> Option<&mut Cache> {
         match &mut self.weights {
             WeightStorage::Q4(cache) => cache.hot.as_mut(),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             _ => None,
         }
     }
@@ -218,7 +213,7 @@ impl Device {
     pub(in crate::gpu) fn hot_pair_bytes(&self) -> usize {
         match &self.weights {
             WeightStorage::Q4(cache) => cache.hot.as_ref().map_or(0, |hot| hot.bytes),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             _ => 0,
         }
     }

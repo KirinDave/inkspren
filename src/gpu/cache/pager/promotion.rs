@@ -1,5 +1,5 @@
 use super::*;
-use rocmrc::hip::result;
+use crate::gpu::driver;
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,7 +100,7 @@ impl Pager {
         })();
         // Drain even if publication failed after an upload. The old RAM record
         // remains readable until both the data and the table are committed.
-        let retired = result::stream::synchronize(stream.hip_stream());
+        let retired = driver::sync_raw_stream(stream);
         transfer?;
         retired?;
         visit.pages[index].storage = Storage::Device(dst);

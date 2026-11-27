@@ -1,14 +1,13 @@
-use super::model::{ExpertScale, Iq3Experts, E, FF, NEXP, QW, TOPK};
+use super::iq3_dispatch::{stack_span, ExpertRows, PostOffsets};
+use super::model::{ExpertScale, Iq3Experts, E, FF, NEXP, TOPK};
 use super::Result;
-use crate::gguf::{type_block, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_XXS, T_IQ4_NL, T_NVFP4};
-use rocmrc::{DevicePtr, DevicePtrMut, HipEvent, HipSlice, HipStream};
+use crate::gguf::{T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_XXS, T_IQ4_NL, T_NVFP4};
+use crate::gpu::driver::{Buffer, DevicePtr, DevicePtrMut, Event, Stream};
 use std::ffi::{c_char, c_void, CStr};
-use std::ops::Range;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
 const EVENT_SLOTS: usize = 256;
-const GUARD_WIDTH: usize = 512;
 
 #[repr(C)]
 #[derive(Default)]
@@ -18,18 +17,6 @@ struct PostDesc {
     residual: *const f32,
     out: *mut f32,
 }
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub(super) struct PostOffsets {
-    pub history: u32,
-    pub convw: u32,
-    pub residual: u32,
-    pub out: u32,
-}
-
-// Matches the 16-byte kernel parameter in routed_gu.hip.
-unsafe impl rocmrc::DeviceRepr for PostOffsets {}
 
 #[repr(C)]
 struct WeightDesc {
@@ -155,69 +142,6 @@ fn check(api: &BridgeApi, status: i32, op: &str) -> Result<()> {
     Err(format!("IQ3 expert bridge {op}: {message} ({status})").into())
 }
 
-/// F32 element offsets for the oldest token in the native arena.
-#[derive(Clone, Copy)]
-pub(super) struct ExpertRows {
-    pub x: usize,
-    pub routes: usize,
-    pub y: usize,
-    pub stride: i32,
-    pub tokens: usize,
-}
-
-impl ExpertRows {
-    pub(super) fn validate(self, len: usize, capacity: usize) -> Result<()> {
-        let invalid = "invalid IQ3 activation arena rows";
-        if !(1..=capacity).contains(&self.tokens) {
-            return Err(format!(
-                "{invalid}: {} tokens exceed bridge capacity {capacity}",
-                self.tokens
-            )
-            .into());
-        }
-        let mut spans = [
-            self.x..self.x.checked_add(E).ok_or(invalid)?,
-            self.routes..self.routes.checked_add(2 * TOPK).ok_or(invalid)?,
-            self.y..self.y.checked_add(E).ok_or(invalid)?,
-        ];
-        spans.sort_unstable_by_key(|r| r.start);
-        let first = spans[0].start;
-        let end = spans[2].end;
-        let stride = self.stride as isize;
-        let last = stride * (self.tokens as isize - 1);
-        if spans.windows(2).any(|pair| pair[0].end > pair[1].start)
-            || (self.tokens > 1 && end - first > stride.unsigned_abs())
-            || first.checked_add_signed(last.min(0)).is_none()
-            || !end
-                .checked_add_signed(last.max(0))
-                .is_some_and(|e| e <= len)
-        {
-            return Err(invalid.into());
-        }
-        Ok(())
-    }
-}
-
-pub(super) fn stack_span(w: QW, k: usize, len: usize) -> Result<Range<usize>> {
-    let invalid = "invalid guarded IQ3 expert stack";
-    let start = usize::try_from(w.off)?;
-    let (bytes, block) = type_block(w.ty);
-    let row = k / block * bytes;
-    let expert = row * E;
-    let guard = (GUARD_WIDTH - k % GUARD_WIDTH) / block * bytes;
-    let end = start.checked_add(expert * NEXP + guard).ok_or(invalid)?;
-    if w.k as usize != k
-        || w.rows as usize != E
-        || w.row_bytes as usize != row
-        || w.expert_bytes != expert as u64
-        || start % 128 != 0
-        || end > len
-    {
-        return Err(invalid.into());
-    }
-    Ok(start..end)
-}
-
 fn scale_pointer(scale: ExpertScale, base: *const u8, len: usize) -> Result<*const f32> {
     let off = scale.pb_offset() as usize;
     if off % size_of::<f32>() != 0 || off + NEXP * size_of::<f32>() > len {
@@ -227,23 +151,23 @@ fn scale_pointer(scale: ExpertScale, base: *const u8, len: usize) -> Result<*con
 }
 
 struct Events {
-    ready: HipEvent,
-    done: HipEvent,
-    retired: HipEvent,
+    ready: Event,
+    done: Event,
+    retired: Event,
     used: bool,
 }
 
 pub(super) struct Bridge {
     api: BridgeApi,
     raw: NonNull<c_void>,
-    stream: Arc<HipStream>,
+    stream: Arc<Stream>,
     capacity: usize,
     events: Vec<Events>,
     next: usize,
 }
 
 impl Bridge {
-    pub fn new(stream: &Arc<HipStream>, capacity: usize, api: BridgeApi) -> Result<Self> {
+    pub fn new(stream: &Arc<Stream>, capacity: usize, api: BridgeApi) -> Result<Self> {
         let ctx = stream.context();
         let ordinal = i32::try_from(ctx.ordinal())?;
         let events = (0..EVENT_SLOTS)
@@ -285,14 +209,14 @@ impl Bridge {
     /// and from the routed input, weights and sum spans in the activation arena.
     pub unsafe fn submit(
         &mut self,
-        weights: &HipSlice<u8>,
-        pb: &HipSlice<u8>,
+        weights: &Buffer<u8>,
+        pb: &Buffer<u8>,
         experts: &Iq3Experts,
-        arena: &mut HipSlice<f32>,
+        arena: &mut Buffer<f32>,
         rows: ExpertRows,
         beta: f32,
         linear_beta: f32,
-        post: Option<(&mut HipSlice<f32>, PostOffsets)>,
+        post: Option<(&mut Buffer<f32>, PostOffsets)>,
     ) -> Result<()> {
         let stream = &self.stream;
         if ![weights.stream(), pb.stream(), arena.stream()]
@@ -344,7 +268,7 @@ impl Bridge {
             post: PostDesc::default(),
         };
         let events = &mut self.events[self.next];
-        if events.used && !events.retired.is_complete()? {
+        if events.used && !crate::gpu::driver::event_is_complete(&events.retired)? {
             events.retired.synchronize()?;
         }
         // The router (graph or ordinary launch) and this projection share the native stream.
@@ -406,10 +330,10 @@ impl Bridge {
             (self.api.submit)(
                 self.raw.as_ptr(),
                 &desc,
-                stream.hip_stream().cast(),
-                events.ready.hip_event().cast(),
-                events.done.hip_event().cast(),
-                events.retired.hip_event().cast(),
+                crate::gpu::driver::raw_stream_ptr(stream),
+                crate::gpu::driver::raw_event_ptr(&events.ready),
+                crate::gpu::driver::raw_event_ptr(&events.done),
+                crate::gpu::driver::raw_event_ptr(&events.retired),
                 a.wrapping_add(rows.x),
                 rows.stride,
                 a.wrapping_add(rows.routes),
@@ -433,47 +357,5 @@ impl Drop for Bridge {
         }
         // Drain the private stream and free its scratch before dropping events.
         unsafe { (self.api.close)(self.raw.as_ptr()) };
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::gpu::arena::Arena;
-    use crate::gpu::prefill::PrefillPolicy;
-
-    #[test]
-    fn reversed_fast_rows_fit_the_opened_bridge_and_native_arena() {
-        let count = PrefillPolicy::Fast.width();
-        for guidance in [
-            crate::guidance::Guidance::Off,
-            crate::guidance::Guidance::Hidden,
-        ] {
-            let arena = Arena::new(8, 200_064, count, guidance);
-            let stride = arena.stride as usize;
-            let oldest = (count - 1) * stride;
-            let rows = ExpertRows {
-                x: oldest + arena.finc as usize,
-                routes: oldest + arena.sel_log as usize + 47 * 2 * TOPK,
-                y: oldest + arena.part as usize,
-                stride: -(stride as i32),
-                tokens: count,
-            };
-            assert!(rows.validate(count * stride, count).is_ok());
-            assert!(rows.validate(count * stride, 32).is_err());
-            assert!(rows.validate((count - 1) * stride, count).is_err());
-            assert!(ExpertRows {
-                stride: 2 * rows.stride,
-                ..rows
-            }
-            .validate(count * stride, count)
-            .is_err());
-            assert!(ExpertRows {
-                y: rows.x + E - 1,
-                ..rows
-            }
-            .validate(count * stride, count)
-            .is_err());
-        }
     }
 }

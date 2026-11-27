@@ -1,18 +1,18 @@
-//! CPU-side GPU weight binding. The common graph binds the physical layers once; each format
+//! CPU-only native GPU weight binding. The common graph binds the physical layers once; each format
 //! owns its projection types, expert operands, and device allocation layout.
 
 use crate::gguf::{type_name, Gguf, Tensor, Value, T_F32, T_Q4_K, T_Q5_0, T_Q6_K, T_Q8_0};
 
 #[cfg(test)]
 mod binding_tests;
-#[cfg(any(test, feature = "rocm-iq3"))]
+#[cfg(any(test, feature = "iq3"))]
 mod iq3;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 use iq3::{Bf16Projection, DenseProjection, Iq3, Q5KOutput};
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 pub(super) use iq3::{ExpertScale, GateUpProjection, Iq3Experts};
 mod runtime_model;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 pub(super) use runtime_model::RuntimeExperts;
 pub(super) use runtime_model::RuntimeModel;
 
@@ -97,7 +97,7 @@ pub struct LoopW {
 /// One range in the set: raw tensor payload followed by synthetic zero MMQ guard bytes.
 #[derive(Debug)]
 pub struct ResidentPart {
-    #[cfg(any(test, feature = "rocm-iq3"))]
+    #[cfg(any(test, feature = "iq3"))]
     pub name: String,
     pub at: usize,
     pub file_off: usize,
@@ -183,7 +183,7 @@ impl SetPlanner {
         let at = self.off.next_multiple_of(self.align);
         let len = t.nbytes as usize;
         self.parts.push(ResidentPart {
-            #[cfg(any(test, feature = "rocm-iq3"))]
+            #[cfg(any(test, feature = "iq3"))]
             name: t.name.clone(),
             at,
             file_off: t.file_off as usize,
@@ -214,7 +214,7 @@ impl SetPlanner {
 
 struct Pb {
     data: Vec<u8>,
-    #[cfg(any(test, feature = "rocm-iq3"))]
+    #[cfg(any(test, feature = "iq3"))]
     roles: Vec<String>,
 }
 impl Pb {
@@ -230,7 +230,7 @@ impl Pb {
         let t = tensor(g, name)?;
         check(t, name, &[T_F32], ne)?;
         self.data.extend_from_slice(g.bytes(t));
-        #[cfg(any(test, feature = "rocm-iq3"))]
+        #[cfg(any(test, feature = "iq3"))]
         self.roles.push(t.name.clone());
         Ok(off)
     }
@@ -245,7 +245,7 @@ impl Pb {
             let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
             self.data.extend_from_slice(&(r as u16).to_le_bytes());
         }
-        #[cfg(any(test, feature = "rocm-iq3"))]
+        #[cfg(any(test, feature = "iq3"))]
         self.roles.push(t.name.clone());
         Ok(off)
     }
@@ -379,7 +379,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
 
     let mut pb = Pb {
         data: Vec::new(),
-        #[cfg(any(test, feature = "rocm-iq3"))]
+        #[cfg(any(test, feature = "iq3"))]
         roles: Vec::new(),
     };
     let mut layers = Vec::new();
@@ -516,7 +516,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
     let situ_lbeta = kf(&g, &a("activation.situ_linear_beta"))? as f32;
     let wscale = kf(&g, &a("expert_weights_scale"))? as f32;
     let softcap = kf(&g, &a("final_logit_softcapping"))? as f32;
-    #[cfg(any(test, feature = "rocm-iq3"))]
+    #[cfg(any(test, feature = "iq3"))]
     format.check_roles(&g, &pb.roles, &weights)?;
     let pb = pb.data;
     Ok(BoundModel {
@@ -557,7 +557,7 @@ trait BindFormat: WeightFormat {
     fn layer_geometry(&self, _layer: usize, _swa: bool, _rows: u32) -> Result<(), Er> {
         Ok(())
     }
-    #[cfg(any(test, feature = "rocm-iq3"))]
+    #[cfg(any(test, feature = "iq3"))]
     fn check_roles(&self, _g: &Gguf, _pb: &[String], _sets: &[WeightSet]) -> Result<(), Er> {
         Ok(())
     }

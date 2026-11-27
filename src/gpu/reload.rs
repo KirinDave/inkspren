@@ -1,8 +1,6 @@
+use super::driver::{self, Buffer, Error, Stream, OOM_STATUS as OOM};
 use super::model::RuntimeModel;
 use super::{Engine, Result};
-use rocmrc::hip::result::{self, HipError};
-use rocmrc::hip::sys::{self, hipError_t::hipErrorOutOfMemory as OOM};
-use rocmrc::{HipSlice, HipStream};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,7 +70,7 @@ pub(super) fn retire(engine: Engine) -> Result<()> {
     drain(&stream)
 }
 
-pub(super) fn drain(stream: &HipStream) -> Result<()> {
+pub(super) fn drain(stream: &Stream) -> Result<()> {
     stream.synchronize()?;
     stream.context().check_err()?;
     Ok(())
@@ -80,7 +78,7 @@ pub(super) fn drain(stream: &HipStream) -> Result<()> {
 
 pub(super) fn after_failure(
     error: Box<dyn std::error::Error>,
-    stream: &HipStream,
+    stream: &Stream,
 ) -> Box<dyn std::error::Error> {
     match drain(stream) {
         Ok(()) => error,
@@ -90,9 +88,7 @@ pub(super) fn after_failure(
     }
 }
 
-fn allocation<T>(
-    result: std::result::Result<T, HipError>,
-) -> std::result::Result<Option<T>, HipError> {
+fn allocation<T>(result: std::result::Result<T, Error>) -> std::result::Result<Option<T>, Error> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(error) if error.0 == OOM => Ok(None),
@@ -100,41 +96,30 @@ fn allocation<T>(
     }
 }
 
-pub(super) fn optional_weight(
-    stream: &Arc<HipStream>,
-    size: usize,
-) -> Result<Option<HipSlice<u8>>> {
+pub(super) fn optional_weight(stream: &Arc<Stream>, size: usize) -> Result<Option<Buffer<u8>>> {
     let ctx = stream.context();
     ctx.bind_to_thread()?;
     // Only the direct malloc result may be downgraded to a staged set.
-    unsafe { sys::hipPeekAtLastError() }.result()?;
+    driver::check_before_alloc(ctx)?;
     let raw = if ctx.has_async_alloc() {
-        result::malloc_async(size, stream.hip_stream())
+        driver::malloc_async(stream, size)
     } else {
-        result::malloc_sync(size)
+        driver::malloc_sync(size)
     };
     let Some(raw) = allocation(raw)? else {
-        let status = unsafe { sys::hipPeekAtLastError() };
-        if status == OOM {
-            let taken = unsafe { sys::hipGetLastError() };
-            if taken != OOM {
-                taken.result()?;
-            }
-        } else {
-            status.result()?;
-        }
+        driver::acknowledge_oom(ctx)?;
         drain(stream)?;
         return Ok(None);
     };
-    // The raw allocation belongs to this stream and matches HipSlice's free API.
+    // The raw allocation belongs to this stream and matches Buffer's free API.
     // The caller fills it before making it available to kernels.
-    match unsafe { stream.upgrade_device_ptr(raw as sys::hipDeviceptr_t, size) } {
+    match unsafe { driver::upgrade_ptr(stream, raw, size) } {
         Ok(buffer) => Ok(Some(buffer)),
         Err(error) => {
             if ctx.has_async_alloc() {
-                result::free_async(raw, stream.hip_stream())?;
+                driver::free_async(stream, raw)?;
             } else {
-                result::free_sync(raw)?;
+                driver::free_sync(raw)?;
             }
             Err(error.into())
         }
@@ -192,9 +177,9 @@ mod tests {
 
     #[test]
     fn only_direct_allocation_oom_is_optional() {
-        let fatal = sys::hipError_t::hipErrorInvalidValue;
+        let fatal = driver::INVALID_VALUE_STATUS;
         assert_eq!(allocation(Ok(7)).unwrap(), Some(7));
-        assert_eq!(allocation::<u8>(Err(HipError(OOM))).unwrap(), None);
-        assert_eq!(allocation::<u8>(Err(HipError(fatal))).unwrap_err().0, fatal);
+        assert_eq!(allocation::<u8>(Err(Error(OOM))).unwrap(), None);
+        assert_eq!(allocation::<u8>(Err(Error(fatal))).unwrap_err().0, fatal);
     }
 }

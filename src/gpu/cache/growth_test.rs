@@ -1,6 +1,5 @@
 use super::{resize_plane, DenseKv, Result, HD, HEAD_ROWS, MIN_CAP};
-use rocmrc::hiprtc::compile_hsaco;
-use rocmrc::{HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
+use crate::gpu::driver::{Buffer, Function, LaunchConfig, PushKernelArg, Stream};
 use std::sync::Arc;
 
 const WIDTH: usize = 16;
@@ -10,9 +9,9 @@ const VISITS: [usize; 2] = [40, 8];
 const HEADS: [usize; 2] = [VISITS[0] * HEAD_ROWS, VISITS[1] * HEAD_ROWS];
 
 fn produce(
-    stream: &HipStream,
-    fill: &HipFunction,
-    buffer: &mut HipSlice<u16>,
+    stream: &Stream,
+    fill: &Function,
+    buffer: &mut Buffer<u16>,
     plane: usize,
     cap: usize,
     start: usize,
@@ -37,8 +36,8 @@ fn produce(
 }
 
 fn replay(
-    stream: &Arc<HipStream>,
-    fill: &HipFunction,
+    stream: &Arc<Stream>,
+    fill: &Function,
     elastic: bool,
 ) -> Result<([Vec<u16>; 2], Vec<usize>)> {
     let initial = if elastic { MIN_CAP } else { CAP };
@@ -93,18 +92,8 @@ fn compare(plane: usize, grown: &[u16], direct: &[u16]) {
 #[test]
 #[ignore = "requires named exclusive gfx1201 handoff; no model is loaded"]
 fn synthetic_live_growth() -> Result<()> {
-    let ctx = HipContext::new(0)?;
-    let props = ctx.properties()?;
-    assert_eq!(ctx.gfx_arch()?.split(':').next(), Some("gfx1201"));
-    assert_eq!(
-        (
-            props.warpSize,
-            props.pciDomainID,
-            props.pciBusID,
-            props.pciDeviceID
-        ),
-        (32, 0, 3, 0)
-    );
+    let ctx = crate::gpu::driver::new_context(crate::gpu::driver::device_ordinal()?)?;
+    crate::gpu::driver::validate_device(&ctx)?;
     let stream = ctx.new_stream()?;
     let source = r#"extern "C" __global__ void k_growth_pattern(unsigned short *dst, unsigned plane, unsigned cap,
                                               unsigned start, unsigned rows) {
@@ -116,7 +105,7 @@ fn synthetic_live_growth() -> Result<()> {
     const unsigned pattern = 1 + (plane * 4099 + head * 769 + row * 131 + channel * 193) % 65535;
     dst[(head * cap + row) * 128 + channel] = static_cast<unsigned short>(pattern);
 }"#;
-    let module = ctx.load_module(compile_hsaco(source, ctx.gfx_version()?)?)?;
+    let module = crate::gpu::driver::compile_module(&ctx, source)?;
     let fill = module.load_function("k_growth_pattern")?;
     let (grown, growth) = replay(&stream, &fill, true)?;
     let (direct, fixed) = replay(&stream, &fill, false)?;

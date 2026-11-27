@@ -256,8 +256,8 @@ pub(super) struct MoeBatchArgs {
 }
 
 // Matches the by-value 128-byte MoeBatchArgs in decode_common.h.
-unsafe impl rocmrc::DeviceRepr for MoeBatchArgs {}
-unsafe impl rocmrc::DeviceRepr for HotArgs<MoeBatchArgs> {}
+unsafe impl crate::gpu::driver::DeviceRepr for MoeBatchArgs {}
+unsafe impl crate::gpu::driver::DeviceRepr for HotArgs<MoeBatchArgs> {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -290,7 +290,7 @@ pub(super) struct ArgmaxArgs {
 #[repr(C, align(16))]
 pub(super) struct ArgPack([u8; 1024]);
 // The ABI is an array of initialized bytes, aligned like the C++ ArgPack.
-unsafe impl rocmrc::DeviceRepr for ArgPack {}
+unsafe impl crate::gpu::driver::DeviceRepr for ArgPack {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]

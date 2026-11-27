@@ -8,16 +8,33 @@ mod guidance;
 mod metal;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal_cli;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    any(feature = "rocm", feature = "cuda")
+))]
 mod gpu;
 mod renderer;
 mod sampler;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod session;
-#[cfg(all(feature = "serve", feature = "rocm", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "serve",
+    any(feature = "rocm", feature = "cuda"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
 mod serve;
 mod tokenizer;
-#[cfg(any(test, all(target_os = "macos", feature = "metal"), all(target_os = "linux", target_arch = "x86_64", feature = "rocm")))]
+#[cfg(any(
+    test,
+    all(target_os = "macos", feature = "metal"),
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    )
+))]
 mod traversal;
 mod unicode_tables;
 
@@ -35,7 +52,7 @@ usage: inkling <command> [options]
 commands:
   chat              interactive multi-turn chat (KV cache reused across turns)
   run -p TEXT       one prompt, streamed
-  serve             loopback Messages endpoint (Linux ROCm, --features serve)
+  serve             loopback Messages endpoint (Linux ROCm/CUDA, --features serve)
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
 
@@ -72,32 +89,52 @@ struct Opts {
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     concurrency: ConcurrencyOptions,
     kv8: bool, kv_disk: bool,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    ))]
     kv_v8_on_spill: bool,
     reuse_prefix_tokens: Option<usize>,
     local_slots: bool,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    ))]
     guidance: guidance::Guidance,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    ))]
     gpu_profile: Option<gpu::Profile>,
     model: String, prompt: String, n: usize, ctx: Option<usize>, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
 }
 
 fn supports_private_chat(command: &str) -> bool {
-    cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")) && command == "chat"
+    cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    )) && command == "chat"
 }
 
 fn print_usage(command: &str) {
     println!("{USAGE}");
     #[cfg(all(target_os = "macos", feature = "metal"))]
     println!("  --kv8             (Metal) 8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)");
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    ))]
     {
-        println!("  --loopcd hidden|off  ROCm run/chat/serve guidance (default: hidden, alpha=0.30)\n  --kv-v8-on-spill     ROCm run/chat/serve: allow lossy V8 on old GPU pages before spill");
-        println!("  --kv8                ROCm run/chat/serve: store both K and V as lossy 8-bit vectors from the first token");
+        println!("  --loopcd hidden|off  ROCm/CUDA run/chat/serve guidance (default: hidden, alpha=0.30)\n  --kv-v8-on-spill     ROCm/CUDA run/chat/serve: allow lossy V8 on old GPU pages before spill");
+        println!("  --kv8                ROCm/CUDA run/chat/serve: store both K and V as lossy 8-bit vectors from the first token");
         if gpu::Profile::selectable(command) || matches!(command, "help" | "--help" | "-h") {
-            println!("  --profile fast|reference  ROCm inference profile (default: fast)");
+            println!("  --profile fast|reference  ROCm/CUDA inference profile (default: fast)");
         }
     }
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
@@ -134,11 +171,23 @@ fn parse() -> (String, Opts) {
         concurrency: ConcurrencyOptions { active_requests: 3, active_kv_mib: 2048, active_device_kv_mib: None, admitted_requests: 8, output_buffer_kib: 64 },
         reuse_prefix_tokens: None,
         local_slots: false,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            any(feature = "rocm", feature = "cuda")
+        ))]
         guidance: guidance::Guidance::Off,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            any(feature = "rocm", feature = "cuda")
+        ))]
         gpu_profile: None,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            any(feature = "rocm", feature = "cuda")
+        ))]
         kv_v8_on_spill: false,
         kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
@@ -160,10 +209,14 @@ fn parse() -> (String, Opts) {
                     std::process::exit(2);
                 }));
             }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                any(feature = "rocm", feature = "cuda")
+            ))]
             "--profile" => {
                 if !gpu::Profile::selectable(&cmd) {
-                    eprintln!("--profile requires a ROCm inference command");
+                    eprintln!("--profile requires a native GPU inference command");
                     std::process::exit(2);
                 }
                 if o.gpu_profile.is_some() {
@@ -228,14 +281,14 @@ fn parse() -> (String, Opts) {
             }
             "--local-slots" => {
                 if !supports_private_chat(&cmd) {
-                    eprintln!("--local-slots is only supported by ROCm chat");
+                    eprintln!("--local-slots is only supported by native GPU chat");
                     std::process::exit(2);
                 }
                 o.local_slots = true;
             }
             "--reuse-prefix-tokens" => {
                 if !supports_private_chat(&cmd) {
-                    eprintln!("--reuse-prefix-tokens is only supported by ROCm chat");
+                    eprintln!("--reuse-prefix-tokens is only supported by native GPU chat");
                     std::process::exit(2);
                 }
                 let tokens = v()
@@ -247,7 +300,11 @@ fn parse() -> (String, Opts) {
                     std::process::exit(2);
                 }));
             }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                any(feature = "rocm", feature = "cuda")
+            ))]
             "--kv-v8-on-spill" if matches!(cmd.as_str(), "run" | "chat" | "serve") => {
                 o.kv_v8_on_spill = true;
             }
@@ -288,13 +345,21 @@ fn parse() -> (String, Opts) {
     }
     let _selected = guidance::select(
         guidance,
-        cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")),
+        cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            any(feature = "rocm", feature = "cuda")
+        )),
         &cmd,
     ).unwrap_or_else(|error| {
         eprintln!("{error}");
         std::process::exit(2);
     });
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    ))]
     { o.guidance = _selected; }
     if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
     (cmd, o)
@@ -330,13 +395,23 @@ fn main() -> Result<()> {
     }
     #[cfg(all(target_os = "macos", feature = "metal"))]
     metal_cli::command(&command, &options)?;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    ))]
     gpu::command(&command, &options)?;
     Ok(())
 }
 
 #[cfg(not(any(
     all(target_os = "macos", feature = "metal"),
-    all(target_os = "linux", target_arch = "x86_64", feature = "rocm")
+    all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    )
 )))]
-compile_error!("inkling requires the metal feature on macOS or the rocm feature on x86_64 Linux");
+compile_error!(
+    "inkling requires the metal feature on macOS or the rocm/cuda feature on x86_64 Linux"
+);

@@ -26,6 +26,8 @@ The GGUF context length describes the model, not a guarantee of recall beyond
 that range. Available storage and backend indexing still limit what fits.
 Use `--effort low` for a shorter reasoning pass.
 
+For CUDA smoke testing on T4 or L4, see [Colab qualification](docs/cuda-colab.md).
+
 ## Linux (ROCm)
 
 `run`, `chat`, and `serve` use LoopCD-Hidden guidance by default. Pass

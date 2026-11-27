@@ -97,7 +97,7 @@ pub(super) fn decode(
             .map_err(internal)?;
     }
     if session.stats.gen_tokens == 1 && session.engine.model.is_iq3() {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         if let Some(pager) = &mut session.engine.pager {
             pager
                 .promote_for_decode(&session.engine.device)

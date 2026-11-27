@@ -133,7 +133,11 @@ impl<'a> Rd<'a> {
 }
 
 impl Gguf {
-    #[cfg(all(feature = "rocm", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        any(feature = "rocm", feature = "cuda"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
     pub(crate) fn opened_metadata(&self) -> std::io::Result<std::fs::Metadata> {
         self._file.metadata()
     }

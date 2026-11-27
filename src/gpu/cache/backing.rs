@@ -197,7 +197,7 @@ impl PageBacking {
         Ok(())
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     pub(super) fn discard_ram_prefix(&mut self, end: u64) {
         let words = usize::try_from(end / WORD_BYTES).unwrap();
         assert!(
@@ -303,7 +303,7 @@ mod tests {
         assert_eq!(one, [0x3c00]);
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     #[test]
     fn ram_discards_sealed_prefix_without_rebasing_or_retaining_blocks() {
         let bytes = (RAM_BLOCK_WORDS * 2) as u64;

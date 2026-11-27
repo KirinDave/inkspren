@@ -6,10 +6,15 @@
 #if defined(__HIPCC__) || defined(__CUDACC__)
 #define INK_IQ2_Q8 __device__ __forceinline__
 #else
+#include <array>
 #define INK_IQ2_Q8 inline
 #endif
 
 namespace ink_routed_gu {
+
+#ifndef INK_GPU_CC
+using I32x2 = std::array<int32_t, 2>;
+#endif
 
 template <Format F>
 constexpr uint32_t iq2_q8_scale_cols = F == Format::iq2_xxs ? 32 : 16;

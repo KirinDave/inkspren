@@ -7,15 +7,18 @@ mod cache;
 mod concurrent_state;
 mod decode_graph;
 mod device;
+mod driver;
 mod embedding;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 mod expert_spill;
 #[cfg(feature = "rocm-iq3")]
 mod iq3_bridge;
+#[cfg(feature = "iq3")]
+mod iq3_dispatch;
 mod local_chat;
 mod local_slots;
 mod model;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 mod native_experts;
 mod paged_attention;
 #[cfg(feature = "serve")]
@@ -24,9 +27,9 @@ mod prefill;
 mod private_chat;
 mod prompt_prefix;
 mod reload;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 mod routed_mmvq;
-#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(test, feature = "serve", feature = "iq3"))]
 mod routed_mmvq_compare;
 mod schedule;
 #[cfg(feature = "serve")]
@@ -55,7 +58,11 @@ const MAX_POSITION_ROWS: usize = i32::MAX as usize - 4096;
 
 fn validate_context_cap(cap: Option<usize>) -> Result<Option<usize>> {
     if cap.is_some_and(|n| !(64..=MAX_POSITION_ROWS).contains(&n)) {
-        return Err(format!("ROCm --ctx must be between 64 and {MAX_POSITION_ROWS} tokens").into());
+        return Err(format!(
+            "{} --ctx must be between 64 and {MAX_POSITION_ROWS} tokens",
+            driver::BACKEND_NAME
+        )
+        .into());
     }
     Ok(cap)
 }
@@ -193,7 +200,8 @@ impl Engine {
         )?;
         device.stream.synchronize()?;
         eprintln!(
-            "[inkling] ROCm load: {:.3} s",
+            "[inkling] {} load: {:.3} s",
+            driver::BACKEND_NAME,
             started.elapsed().as_secs_f64()
         );
         Ok(Self {
@@ -230,7 +238,10 @@ impl Engine {
         if n > self.position_limit() {
             return Err(match self.context_cap {
                 Some(cap) => format!("context full ({cap} tokens)"),
-                None => format!("ROCm position encoding limit ({MAX_POSITION_ROWS} tokens)"),
+                None => format!(
+                    "{} position encoding limit ({MAX_POSITION_ROWS} tokens)",
+                    driver::BACKEND_NAME
+                ),
             }
             .into());
         }
@@ -580,7 +591,7 @@ impl Session<'_> {
                     .device
                     .install_hot_pairs(&self.engine.model, reserve)?;
             }
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             if i == 0 && self.engine.model.is_iq3() {
                 if let Some(pager) = &mut self.engine.pager {
                     pager.promote_for_decode(&self.engine.device)?;
@@ -873,17 +884,19 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         "run" | "chat" | "bench" | "check" => {}
         #[cfg(feature = "serve")]
         "serve" => {}
-        _ => return Err(format!("command {cmd:?} is not available on the ROCm backend").into()),
+        _ => {
+            return Err(format!(
+                "command {cmd:?} is not available on the {} backend",
+                driver::BACKEND_NAME
+            )
+            .into())
+        }
     }
     if options.kv_disk {
         return Err("--kv-disk is a Metal-only option".into());
     }
     let encoding = cache_encoding(cmd, options.kv8, options.kv_v8_on_spill)?;
-    let device = std::env::var("INK_ROCM_DEVICE")
-        .ok()
-        .map(|s| s.parse())
-        .transpose()?
-        .unwrap_or(0);
+    let device = driver::device_ordinal()?;
     let kind = match cmd {
         "serve" => SessionKind::Messages,
         "chat" if options.reuse_prefix_tokens.is_some() => SessionKind::PrivateChat,
@@ -932,7 +945,7 @@ fn cache_encoding(cmd: &str, kv8: bool, v8_on_spill: bool) -> Result<cache::Enco
         return Err("--kv8 and --kv-v8-on-spill are mutually exclusive".into());
     }
     if kv8 && !matches!(cmd, "run" | "chat" | "serve") {
-        return Err("ROCm --kv8 is available for run, chat, and serve".into());
+        return Err("--kv8 is available for native GPU run, chat, and serve".into());
     }
     Ok(if kv8 {
         cache::Encoding::Kv8
@@ -1011,7 +1024,7 @@ fn report_policy(engine: &Engine) {
     }
 }
 
-#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(test, feature = "serve", feature = "iq3"))]
 mod kv8_witness;
 
 #[cfg(test)]

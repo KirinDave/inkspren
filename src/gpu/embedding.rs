@@ -3,33 +3,29 @@ use super::{
     model::{RuntimeModel, EMBED_SET},
     Result,
 };
-use rocmrc::{HipSlice, HipStream, PinnedHostSlice};
+use crate::gpu::driver::{Buffer, HostBuffer, Stream};
 use std::sync::Arc;
 
 enum Tile {
-    Ordinary(HipSlice<u8>),
+    Ordinary(Buffer<u8>),
     Dedicated(DedicatedBuffer<u8>),
 }
 
 pub(super) struct EmbeddingStage {
-    scalar: PinnedHostSlice<u8>,
-    batch: PinnedHostSlice<u8>,
+    scalar: HostBuffer<u8>,
+    batch: HostBuffer<u8>,
     tile: Tile,
 }
 
 impl EmbeddingStage {
-    pub(super) fn new(
-        stream: &Arc<HipStream>,
-        batch_bytes: usize,
-        row_bytes: usize,
-    ) -> Result<Self> {
+    pub(super) fn new(stream: &Arc<Stream>, batch_bytes: usize, row_bytes: usize) -> Result<Self> {
         Self::with_tile(stream, batch_bytes, row_bytes, || {
             Ok(Tile::Ordinary(stream.alloc_zeros(batch_bytes)?))
         })
     }
 
     pub(super) fn dedicated(
-        stream: &Arc<HipStream>,
+        stream: &Arc<Stream>,
         batch_bytes: usize,
         row_bytes: usize,
         tile: DedicatedBuffer<u8>,
@@ -38,13 +34,14 @@ impl EmbeddingStage {
     }
 
     fn with_tile(
-        stream: &Arc<HipStream>,
+        stream: &Arc<Stream>,
         batch_bytes: usize,
         row_bytes: usize,
         tile: impl FnOnce() -> Result<Tile>,
     ) -> Result<Self> {
         let pinned = |bytes| -> Result<_> {
-            let mut buffer = unsafe { stream.context().alloc_pinned::<u8>(bytes)? };
+            let mut buffer =
+                unsafe { crate::gpu::driver::alloc_pinned::<u8>(stream.context(), bytes)? };
             // A short chunk fills only the prefix of its pinned allocation.
             unsafe { buffer.as_mut_ptr()?.write_bytes(0, bytes) };
             Ok(buffer)
@@ -56,7 +53,7 @@ impl EmbeddingStage {
         })
     }
 
-    pub(super) fn tile(&self) -> &HipSlice<u8> {
+    pub(super) fn tile(&self) -> &Buffer<u8> {
         match &self.tile {
             Tile::Ordinary(tile) => tile,
             Tile::Dedicated(tile) => tile.buffer(),
@@ -72,7 +69,7 @@ impl EmbeddingStage {
 
     pub(super) fn upload(
         &mut self,
-        stream: &Arc<HipStream>,
+        stream: &Arc<Stream>,
         model: &RuntimeModel,
         ids: &[u32],
     ) -> Result<()> {

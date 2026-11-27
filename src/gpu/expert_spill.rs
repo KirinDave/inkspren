@@ -1,10 +1,10 @@
-use super::iq3_bridge::{stack_span, ExpertRows};
+use super::iq3_dispatch::{stack_span, ExpertRows};
 use super::model::{
     Iq3Experts, RuntimeExperts, RuntimeModel, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
 };
 use super::native_experts::ExpertAddress;
 use super::Result;
-use rocmrc::{DevicePtr, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
+use crate::gpu::driver::{Buffer, DevicePtr, Function, LaunchConfig, PushKernelArg, Stream};
 use std::{ops::Range, sync::Arc};
 
 const MASK_WORDS: usize = NEXP / u32::BITS as usize;
@@ -141,9 +141,9 @@ pub(super) struct Traffic {
 
 pub(super) struct Spill {
     banks: [Option<Bank>; N_PHYS],
-    mask: HipSlice<u32>,
-    stage: HipSlice<u8>,
-    table: HipSlice<ExpertAddress>,
+    mask: Buffer<u32>,
+    stage: Buffer<u8>,
+    table: Buffer<ExpertAddress>,
     layer: Option<usize>,
     loaded: u128,
     pub(super) traffic: Traffic,
@@ -154,7 +154,7 @@ impl Spill {
         (MASK_WORDS + 1) * size_of::<u32>() + NEXP * size_of::<ExpertAddress>()
     }
 
-    pub(super) fn new(stream: &Arc<HipStream>, layout: Placement) -> Result<Self> {
+    pub(super) fn new(stream: &Arc<Stream>, layout: Placement) -> Result<Self> {
         Ok(Self {
             banks: layout.banks,
             mask: stream.alloc_zeros(MASK_WORDS + 1)?,
@@ -176,14 +176,14 @@ impl Spill {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn stage<'a>(
         &'a mut self,
-        stream: &Arc<HipStream>,
-        gather: &HipFunction,
+        stream: &Arc<Stream>,
+        gather: &Function,
         model: &RuntimeModel,
         layer: usize,
-        arena: &HipSlice<f32>,
+        arena: &Buffer<f32>,
         rows: ExpertRows,
         first: usize,
-    ) -> Result<&'a HipSlice<ExpertAddress>> {
+    ) -> Result<&'a Buffer<ExpertAddress>> {
         let bank = self.banks[layer].as_ref().unwrap();
         let stride = rows.stride;
         let first = u32::try_from(first)?;

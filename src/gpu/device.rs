@@ -4,23 +4,24 @@ use super::cache::{
 };
 use super::decode_graph::{DecodeGraph, GraphBuilder};
 use super::embedding::EmbeddingStage;
+#[cfg(feature = "rocm-iq3")]
+use super::iq3_bridge::{Bridge, BridgeApi};
 use super::model::{
     RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_PHYS, N_SLOT, OUTPUT_SET, TOPK,
 };
 use super::prefill::PrefillPolicy;
 use super::{abi::ArgPack, reload, Result};
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 use super::{
-    iq3_bridge::{Bridge, BridgeApi, ExpertRows, PostOffsets},
+    iq3_dispatch::{ExpertRows, PostOffsets},
     model::Iq3Experts,
     native_experts::NativeExperts,
     prefill::iq3_switch,
 };
-use rocmrc::hiprtc::Hsaco;
-use rocmrc::{
-    DevicePtr, HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg,
+use crate::gpu::driver::{
+    Buffer, Context, DevicePtr, Function, LaunchConfig, PushKernelArg, Stream,
 };
-use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
 mod q4_integer;
 use q4_integer::{q4_integer_enabled, q4_integer_words, Q4Integer};
@@ -30,7 +31,7 @@ const RESERVE: usize = 2 * GIB;
 const DRIVER_HEADROOM: usize = GIB / 2;
 const MODULES: &[(&[u8], &[&str])] = &[
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/state.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/state.module")),
         &[
             "k_embed",
             "k_mix",
@@ -44,7 +45,7 @@ const MODULES: &[(&[u8], &[&str])] = &[
         ],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/matvec.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/matvec.module")),
         &[
             "k_mv",
             "k_ffn_norm_router",
@@ -61,45 +62,45 @@ const MODULES: &[(&[u8], &[&str])] = &[
         ],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/attention.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/attention.module")),
         &["k_attn", "k_attn_combine"],
     ),
 ];
 const FAST_MODULES: &[(&[u8], &[&str])] = &[
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/ctrl_b1.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/ctrl_b1.module")),
         &["k_ctrl_norm_b1"],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/ctrl_row.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/ctrl_row.module")),
         &["k_ctrl_norm_row"],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.module")),
         &["k_attn_post_chunk"],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine.module")),
         &["k_attn_combine_chunk"],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")),
         &["k_full_kv_prepare", "k_full_attn_chunk"],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")),
         &["k_swa_kv_prepare", "k_swa_attn_chunk", "k_swa_kv_commit"],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/tensor_attention.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/tensor_attention.module")),
         &["k_full_attn_tensor"],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/swa_tensor_attention.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/swa_tensor_attention.module")),
         &["k_swa_attn_tensor"],
     ),
     (
-        include_bytes!(concat!(env!("OUT_DIR"), "/q8_wmma.hsaco")),
+        include_bytes!(concat!(env!("OUT_DIR"), "/q8_wmma.module")),
         &["k_mv_q8_wmma"],
     ),
 ];
@@ -135,15 +136,15 @@ mod hot_pairs;
 
 struct WeightCache {
     hot: Option<hot_pairs::Cache>,
-    resident: Vec<Option<HipSlice<u8>>>,
-    staging: HipSlice<u8>,
+    resident: Vec<Option<Buffer<u8>>>,
+    staging: Buffer<u8>,
     host: Vec<u8>,
     active_cold: Option<usize>,
     staged_experts: u128,
 }
 
 impl WeightCache {
-    fn load(model: &RuntimeModel, stream: &Arc<HipStream>, budget: usize) -> Result<Self> {
+    fn load(model: &RuntimeModel, stream: &Arc<Stream>, budget: usize) -> Result<Self> {
         let cacheable = model
             .weights
             .iter()
@@ -199,7 +200,7 @@ impl WeightCache {
     fn recover(
         &mut self,
         model: &RuntimeModel,
-        stream: &Arc<HipStream>,
+        stream: &Arc<Stream>,
         previous: &[bool],
     ) -> Result<()> {
         for index in Self::priority().filter(|&index| previous[index]) {
@@ -226,7 +227,7 @@ impl WeightCache {
             .resident
             .iter()
             .flatten()
-            .map(HipSlice::num_bytes)
+            .map(Buffer::num_bytes)
             .sum::<usize>();
         eprintln!(
             "[inkling] {:.2} GiB packed weights resident, {} of {} sets staged ({} MiB buffer), resident sets {resident_ids:?}",
@@ -237,7 +238,7 @@ impl WeightCache {
         );
     }
 
-    fn bind(&mut self, index: usize, model: &RuntimeModel, stream: &Arc<HipStream>) -> Result<()> {
+    fn bind(&mut self, index: usize, model: &RuntimeModel, stream: &Arc<Stream>) -> Result<()> {
         if self.resident[index].is_none() && self.active_cold != Some(index) {
             let weights = &model.weights[index];
             let dense = model.layers.get(index).map_or(weights.size(), |layer| {
@@ -256,7 +257,7 @@ impl WeightCache {
         index: usize,
         offset: usize,
         length: usize,
-        stream: &Arc<HipStream>,
+        stream: &Arc<Stream>,
     ) -> Result<()> {
         let data = &mut self.host[..length];
         model.weights[index].pack_range(&model.g, offset, data);
@@ -264,7 +265,7 @@ impl WeightCache {
         Ok(())
     }
 
-    fn get(&self, index: usize) -> &HipSlice<u8> {
+    fn get(&self, index: usize) -> &Buffer<u8> {
         self.resident[index].as_ref().unwrap_or_else(|| {
             assert_eq!(self.active_cold, Some(index));
             &self.staging
@@ -274,33 +275,37 @@ impl WeightCache {
 
 enum WeightStorage {
     Q4(WeightCache),
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     Iq3 {
         backend: Box<Iq3Backend>,
-        sets: Vec<Option<HipSlice<u8>>>,
+        sets: Vec<Option<Buffer<u8>>>,
         spill: Option<Box<super::expert_spill::Spill>>,
     },
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 enum Iq3Backend {
     Native(NativeExperts),
+    #[cfg(feature = "rocm-iq3")]
     Reference(Bridge),
+    #[cfg(feature = "rocm-iq3")]
     Hybrid {
         reference: Bridge,
         native: NativeExperts,
     },
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Iq3Mode {
+    #[cfg(feature = "rocm-iq3")]
     Ggml,
     Native,
+    #[cfg(feature = "rocm-iq3")]
     Hybrid,
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 impl Iq3Mode {
     fn fast_defaults(self, prefill: PrefillPolicy) -> bool {
         self == Self::Native && prefill.is_fast()
@@ -310,8 +315,28 @@ impl Iq3Mode {
         self.fast_defaults(prefill) && iq3_switch(value, true)
     }
 
-    fn uses_native(self, generation: bool, rows: usize) -> bool {
-        self == Self::Native || (self == Self::Hybrid && generation && rows == 1)
+    fn uses_native(self, _generation: bool, _rows: usize) -> bool {
+        match self {
+            Self::Native => true,
+            #[cfg(feature = "rocm-iq3")]
+            Self::Hybrid => _generation && _rows == 1,
+            #[cfg(feature = "rocm-iq3")]
+            Self::Ggml => false,
+        }
+    }
+
+    fn parse(value: Option<&std::ffi::OsStr>) -> Result<Self> {
+        match value.and_then(std::ffi::OsStr::to_str) {
+            None if value.is_none() => Ok(Self::Native),
+            Some("native") => Ok(Self::Native),
+            #[cfg(feature = "rocm-iq3")]
+            Some("hybrid") => Ok(Self::Hybrid),
+            #[cfg(feature = "rocm-iq3")]
+            Some("ggml") => Ok(Self::Ggml),
+            #[cfg(feature = "cuda")]
+            Some("hybrid" | "ggml") => Err("INK_IQ3_EXPERTS=ggml or hybrid requires the ROCm-only GGML expert bridge; CUDA supports native IQ3".into()),
+            _ => Err("INK_IQ3_EXPERTS must be ggml, native, or hybrid".into()),
+        }
     }
 }
 
@@ -334,29 +359,34 @@ fn iq3_fast_defaults_only_apply_to_native_fast() {
     }
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 impl Iq3Backend {
     fn mode(&self) -> Iq3Mode {
         match self {
             Self::Native(_) => Iq3Mode::Native,
+            #[cfg(feature = "rocm-iq3")]
             Self::Reference(_) => Iq3Mode::Ggml,
+            #[cfg(feature = "rocm-iq3")]
             Self::Hybrid { .. } => Iq3Mode::Hybrid,
         }
     }
 
     fn native(&mut self) -> Option<&mut NativeExperts> {
         match self {
-            Self::Native(native) | Self::Hybrid { native, .. } => Some(native),
+            Self::Native(native) => Some(native),
+            #[cfg(feature = "rocm-iq3")]
+            Self::Hybrid { native, .. } => Some(native),
+            #[cfg(feature = "rocm-iq3")]
             Self::Reference(_) => None,
         }
     }
 }
 
 impl WeightStorage {
-    fn get(&self, index: usize) -> &HipSlice<u8> {
+    fn get(&self, index: usize) -> &Buffer<u8> {
         match self {
             Self::Q4(cache) => cache.get(index),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3 { sets, .. } => sets[index]
                 .as_ref()
                 .expect("input embedding uses its own tile"),
@@ -364,13 +394,13 @@ impl WeightStorage {
     }
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 fn load_iq3(
     model: &RuntimeModel,
-    stream: &Arc<HipStream>,
+    stream: &Arc<Stream>,
     prefill: PrefillPolicy,
     mode: Iq3Mode,
-    api: Option<BridgeApi>,
+    #[cfg(feature = "rocm-iq3")] api: Option<BridgeApi>,
     headroom: impl FnOnce() -> Result<usize>,
 ) -> Result<WeightStorage> {
     let width = prefill.width();
@@ -380,7 +410,9 @@ fn load_iq3(
             width,
             mode.fast_defaults(prefill),
         )?),
+        #[cfg(feature = "rocm-iq3")]
         Iq3Mode::Ggml => Iq3Backend::Reference(Bridge::new(stream, width, api.unwrap())?),
+        #[cfg(feature = "rocm-iq3")]
         Iq3Mode::Hybrid => Iq3Backend::Hybrid {
             reference: Bridge::new(stream, width, api.unwrap())?,
             native: NativeExperts::new(stream, 1, false)?,
@@ -391,6 +423,7 @@ fn load_iq3(
             model,
             headroom()?.saturating_sub(native.future_workspace_bytes()),
         )?,
+        #[cfg(feature = "rocm-iq3")]
         _ => None,
     };
     let mut host = Vec::new();
@@ -446,30 +479,30 @@ struct WideScratch {
     embedding: EmbeddingStage,
     routes: Box<[f32]>,
     q4_scratch: Option<DedicatedBuffer<u32>>,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     experts: Option<super::native_experts::WideExpertScratch>,
 }
 
 pub(super) struct Device {
     // Drop graph handles before the functions, stream, or captured allocations.
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
-    pub stream: Arc<HipStream>,
-    ctx: Arc<HipContext>,
+    pub stream: Arc<Stream>,
+    ctx: Arc<Context>,
     sysfs: PathBuf,
-    functions: HashMap<&'static str, HipFunction>,
+    functions: HashMap<&'static str, Function>,
     weights: WeightStorage,
     reload_key: Option<reload::PlacementKey>,
     #[cfg(all(test, feature = "serve"))]
     pub paged_calls: std::collections::BTreeMap<String, u64>,
     embedding: EmbeddingStage,
-    pb: HipSlice<u8>,
-    pub act: HipSlice<f32>,
+    pb: Buffer<u8>,
+    pub act: Buffer<f32>,
     wide: Option<WideScratch>,
     q4_integer: Option<Q4Integer>,
     pub(super) swa: DenseKv,
     pub(super) full: DenseKv,
-    cs: HipSlice<f32>,
-    pub toks: HipSlice<i32>,
+    cs: Buffer<f32>,
+    pub toks: Buffer<i32>,
     #[cfg(feature = "serve")]
     live_device_capacity: Option<(usize, usize)>,
     #[cfg(feature = "serve")]
@@ -481,8 +514,8 @@ pub(super) struct SequenceBuffers {
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
     swa: DenseKv,
     full: DenseKv,
-    cs: HipSlice<f32>,
-    toks: HipSlice<i32>,
+    cs: Buffer<f32>,
+    toks: Buffer<i32>,
 }
 
 #[cfg(feature = "serve")]
@@ -558,16 +591,11 @@ impl Device {
         prefill: PrefillPolicy,
         placement: reload::Placement<'_>,
     ) -> Result<Self> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         let iq3_mode = if model.is_iq3() {
-            match std::env::var("INK_IQ3_EXPERTS").as_deref() {
-                Ok("native") | Err(std::env::VarError::NotPresent) => Iq3Mode::Native,
-                Ok("hybrid") => Iq3Mode::Hybrid,
-                Ok("ggml") => Iq3Mode::Ggml,
-                _ => return Err("INK_IQ3_EXPERTS must be ggml, native, or hybrid".into()),
-            }
+            Iq3Mode::parse(std::env::var_os("INK_IQ3_EXPERTS").as_deref())?
         } else {
-            Iq3Mode::Ggml
+            Iq3Mode::Native
         };
         #[cfg(feature = "rocm-iq3")]
         let iq3_api = (model.is_iq3() && iq3_mode != Iq3Mode::Native)
@@ -579,20 +607,8 @@ impl Device {
             })
             .transpose()?;
         let prefill_width = prefill.width();
-        let ctx = HipContext::new(ordinal)?;
-        let arch = ctx.gfx_arch()?;
-        let props = ctx.properties()?;
-        if arch.split(':').next() != Some("gfx1201") || props.warpSize != 32 {
-            return Err(format!(
-                "ROCm requires gfx1201 wave32; found {arch}/wave{}",
-                props.warpSize
-            )
-            .into());
-        }
-        let sysfs = PathBuf::from(format!(
-            "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.0",
-            props.pciDomainID, props.pciBusID, props.pciDeviceID
-        ));
+        let ctx = crate::gpu::driver::new_context(ordinal)?;
+        let sysfs = crate::gpu::driver::validate_device(&ctx)?;
         let reload_key = placement.plan(model, &sysfs)?;
         let previous = placement.previous(reload_key.as_ref());
         let stream = ctx.new_stream()?;
@@ -602,21 +618,21 @@ impl Device {
         } else {
             &[]
         };
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         let mix_b1 = (prefill_width == 256 && model.is_iq3()).then_some((
-            include_bytes!(concat!(env!("OUT_DIR"), "/mix_b1.hsaco")).as_slice(),
+            include_bytes!(concat!(env!("OUT_DIR"), "/mix_b1.module")).as_slice(),
             ["k_mix_b1_attn"].as_slice(),
         ));
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(feature = "iq3"))]
         let mix_b1 = None;
-        #[cfg(feature = "rocm-iq3")]
-        let packed_dense = iq3_mode
-            .packed_dense(prefill, std::env::var_os("INK_IQ3_PACKED_DENSE").as_deref())
-            .then_some((
-                include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.hsaco")).as_slice(),
-                ["k_mv_qk_wmma"].as_slice(),
-            ));
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(feature = "iq3")]
+        let packed_dense = (model.is_iq3()
+            && iq3_mode.packed_dense(prefill, std::env::var_os("INK_IQ3_PACKED_DENSE").as_deref()))
+        .then_some((
+            include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.module")).as_slice(),
+            ["k_mv_qk_wmma"].as_slice(),
+        ));
+        #[cfg(not(feature = "iq3"))]
         let packed_dense = None;
         for &(bytes, names) in MODULES
             .iter()
@@ -626,25 +642,25 @@ impl Device {
         {
             let bytes: &[u8] = if encoding.is_kv8() {
                 match names[0] {
-                    "k_attn" => include_bytes!(concat!(env!("OUT_DIR"), "/kv8_attention.hsaco")),
+                    "k_attn" => include_bytes!(concat!(env!("OUT_DIR"), "/kv8_attention.module")),
                     "k_full_kv_prepare" => {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_full_attention.hsaco"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_full_attention.module"))
                     }
                     "k_swa_kv_prepare" => {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_sliding_attention.hsaco"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_sliding_attention.module"))
                     }
                     "k_full_attn_tensor" => {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_tensor_attention.hsaco"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_tensor_attention.module"))
                     }
                     "k_swa_attn_tensor" => {
-                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_swa_tensor_attention.hsaco"))
+                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_swa_tensor_attention.module"))
                     }
                     _ => bytes,
                 }
             } else {
                 bytes
             };
-            let module = ctx.load_module(Hsaco::from_binary(bytes.to_vec(), ctx.gfx_version()?))?;
+            let module = crate::gpu::driver::load_module(&ctx, bytes)?;
             for &name in names {
                 functions.insert(name, module.load_function(name)?);
             }
@@ -660,10 +676,10 @@ impl Device {
             }
         }
         if arena.loopcd_reference.is_some() {
-            let module = ctx.load_module(Hsaco::from_binary(
-                include_bytes!(concat!(env!("OUT_DIR"), "/loopcd.hsaco")).to_vec(),
-                ctx.gfx_version()?,
-            ))?;
+            let module = crate::gpu::driver::load_module(
+                &ctx,
+                include_bytes!(concat!(env!("OUT_DIR"), "/loopcd.module")),
+            )?;
             for name in ["k_loopcd_reference", "k_loopcd_hidden"] {
                 functions.insert(name, module.load_function(name)?);
             }
@@ -696,7 +712,7 @@ impl Device {
                 let weights = WeightStorage::Q4(WeightCache::load(model, &stream, budget)?);
                 Ok((Some(embedding), weights))
             };
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             let (embedding, weights) = if model.is_iq3() {
                 let headroom = || -> Result<usize> {
                     let workspace = model.pb.len()
@@ -714,12 +730,20 @@ impl Device {
                 };
                 (
                     None,
-                    load_iq3(model, &stream, prefill, iq3_mode, iq3_api, headroom)?,
+                    load_iq3(
+                        model,
+                        &stream,
+                        prefill,
+                        iq3_mode,
+                        #[cfg(feature = "rocm-iq3")]
+                        iq3_api,
+                        headroom,
+                    )?,
                 )
             } else {
                 load_q4()?
             };
-            #[cfg(not(feature = "rocm-iq3"))]
+            #[cfg(not(feature = "iq3"))]
             let (embedding, weights) = load_q4()?;
             Ok(Self {
                 decode_graphs: (prefill_width == 256)
@@ -774,7 +798,7 @@ impl Device {
                 }
                 cache.report();
             }
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             WeightStorage::Iq3 { .. } => {}
         }
         Ok(device)
@@ -784,7 +808,7 @@ impl Device {
         let key = self.reload_key.take()?;
         let cache = match &self.weights {
             WeightStorage::Q4(cache) => cache,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             WeightStorage::Iq3 { .. } => unreachable!("only Q4 chat tracks placement"),
         };
         Some(reload::Hint::new(
@@ -794,11 +818,13 @@ impl Device {
     }
 
     pub(super) fn supports_wide_iq3(&self) -> bool {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
-            if let Iq3Backend::Native(native) = backend.as_ref() {
-                return self.packed_dense() && native.supports_wide_prefill();
-            }
+            return match backend.as_ref() {
+                Iq3Backend::Native(native) => self.packed_dense() && native.supports_wide_prefill(),
+                #[cfg(feature = "rocm-iq3")]
+                _ => false,
+            };
         }
         false
     }
@@ -815,7 +841,7 @@ impl Device {
         q4_integer: bool,
     ) -> usize {
         let bytes = arena.allocation_words() * size_of::<f32>() + width * row_bytes;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         if _iq3 {
             return bytes + super::native_experts::WideExpertScratch::bytes(width);
         }
@@ -853,7 +879,7 @@ impl Device {
         else {
             return Ok(false);
         };
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         let experts = if matches!(self.weights, WeightStorage::Iq3 { .. }) {
             let Some(experts) =
                 super::native_experts::WideExpertScratch::allocate(&self.stream, width)?
@@ -895,7 +921,7 @@ impl Device {
             embedding,
             routes: vec![0.; width * TOPK].into_boxed_slice(),
             q4_scratch,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             experts,
         });
         Ok(true)
@@ -926,7 +952,7 @@ impl Device {
         let act = wide.act.retire();
         let embed = wide.embedding.retire();
         let q4 = wide.q4_scratch.map(DedicatedBuffer::retire).transpose();
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         let experts = wide
             .experts
             .map(super::native_experts::WideExpertScratch::retire)
@@ -934,13 +960,13 @@ impl Device {
         copy?;
         fence?;
         act?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         experts?;
         q4?;
         embed
     }
 
-    fn active_act(&self) -> &HipSlice<f32> {
+    fn active_act(&self) -> &Buffer<f32> {
         self.wide
             .as_ref()
             .map_or(&self.act, |wide| wide.act.buffer())
@@ -976,7 +1002,7 @@ impl Device {
             .map_or(&self.act, |wide| wide.act.buffer());
         let weights = match &mut self.weights {
             WeightStorage::Q4(cache) => cache,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             WeightStorage::Iq3 { .. } => return Ok(None),
         };
         if weights.resident[index].is_some() {
@@ -1029,7 +1055,7 @@ impl Device {
     ) -> Result<Option<[u32; 8]>> {
         let cache = match &self.weights {
             WeightStorage::Q4(cache) => cache,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             _ => unreachable!("Q4 batch staging"),
         };
         if cache.resident[index].is_some() {
@@ -1073,7 +1099,7 @@ impl Device {
         });
         let cache = match &mut self.weights {
             WeightStorage::Q4(cache) => cache,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             _ => unreachable!("Q4 batch staging"),
         };
         let hot_mask = cache.hot.as_ref().map_or(0, |hot| hot.mask(index));
@@ -1124,7 +1150,9 @@ impl Device {
         if cap == self.toks.len() {
             return Ok(());
         }
-        let bytes = cap.checked_mul(size_of::<i32>()).ok_or("token tape byte size overflow")?;
+        let bytes = cap
+            .checked_mul(size_of::<i32>())
+            .ok_or("token tape byte size overflow")?;
         if self.hot_pair_bytes() != 0 {
             let live = self.cache_headroom(0)?;
             if live.hip_free.min(live.pci_free) < bytes {
@@ -1151,7 +1179,7 @@ impl Device {
         _pager_bytes: usize,
         reserve: usize,
     ) -> Result<super::cache::Headroom> {
-        let (hip_free, pci_free) = device_free(&self.ctx, &self.sysfs)?;
+        let (hip_free, pci_free) = crate::gpu::driver::device_free(&self.ctx, &self.sysfs)?;
         let physical = super::cache::Headroom {
             hip_free,
             pci_free,
@@ -1178,7 +1206,7 @@ impl Device {
     }
 
     pub fn reset(&mut self) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &mut self.weights {
             if let Some(native) = backend.native() {
                 native.reset()?;
@@ -1200,17 +1228,20 @@ impl Device {
     pub fn bind(&mut self, model: &RuntimeModel, weight: usize) -> Result<()> {
         match &mut self.weights {
             WeightStorage::Q4(cache) => cache.bind(weight, model, &self.stream),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             WeightStorage::Iq3 { .. } => Ok(()),
         }
     }
 
     pub(super) fn check_experts(&self) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
-            if let Iq3Backend::Native(native) | Iq3Backend::Hybrid { native, .. } = backend.as_ref()
-            {
-                native.check()?;
+            match backend.as_ref() {
+                Iq3Backend::Native(native) => native.check()?,
+                #[cfg(feature = "rocm-iq3")]
+                Iq3Backend::Hybrid { native, .. } => native.check()?,
+                #[cfg(feature = "rocm-iq3")]
+                Iq3Backend::Reference(_) => {}
             }
         }
         Ok(())
@@ -1221,14 +1252,14 @@ impl Device {
     }
 
     pub(super) fn uses_native_iq3_prefill(&self) -> bool {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
             return backend.mode().uses_native(false, 1);
         }
         false
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     pub(super) fn iq3_experts(
         &mut self,
         model: &RuntimeModel,
@@ -1289,33 +1320,38 @@ impl Device {
                 )
             };
         }
-        let bridge = match backend.as_mut() {
-            Iq3Backend::Reference(bridge)
-            | Iq3Backend::Hybrid {
-                reference: bridge, ..
-            } => bridge,
-            Iq3Backend::Native(_) => unreachable!(),
-        };
-        // The exclusive native router produces the bridge's ordered top-k operands.
-        unsafe {
-            bridge.submit(
-                weights,
-                &self.pb,
-                experts,
-                &mut self.act,
-                rows,
-                model.situ_beta,
-                model.situ_lbeta,
-                post.map(|offsets| (&mut self.cs, offsets)),
-            )
+        #[cfg(feature = "rocm-iq3")]
+        {
+            let bridge = match backend.as_mut() {
+                Iq3Backend::Reference(bridge)
+                | Iq3Backend::Hybrid {
+                    reference: bridge, ..
+                } => bridge,
+                Iq3Backend::Native(_) => unreachable!(),
+            };
+            // The exclusive native router produces the bridge's ordered top-k operands.
+            unsafe {
+                bridge.submit(
+                    weights,
+                    &self.pb,
+                    experts,
+                    &mut self.act,
+                    rows,
+                    model.situ_beta,
+                    model.situ_lbeta,
+                    post.map(|offsets| (&mut self.cs, offsets)),
+                )
+            }
         }
+        #[cfg(feature = "cuda")]
+        unreachable!("CUDA IQ3 mode is always native")
     }
 
     #[cfg(feature = "serve")]
     pub(super) fn weight_report(&self) -> (Vec<usize>, usize, usize, usize) {
         let (sets, stage) = match &self.weights {
             WeightStorage::Q4(w) => (&w.resident, w.staging.len()),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             WeightStorage::Iq3 { sets, spill, .. } => {
                 (sets, spill.as_ref().map_or(0, |s| s.bytes()))
             }
@@ -1335,13 +1371,11 @@ impl Device {
         }
         assert!(!(encoding.is_kv8() && v8));
         let bytes: &[u8] = if encoding.is_kv8() {
-            include_bytes!(concat!(env!("OUT_DIR"), "/kv8_paged_attention.hsaco"))
+            include_bytes!(concat!(env!("OUT_DIR"), "/kv8_paged_attention.module"))
         } else {
-            include_bytes!(concat!(env!("OUT_DIR"), "/paged_attention.hsaco"))
+            include_bytes!(concat!(env!("OUT_DIR"), "/paged_attention.module"))
         };
-        let module = self
-            .ctx
-            .load_module(Hsaco::from_binary(bytes.to_vec(), self.ctx.gfx_version()?))?;
+        let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
         for name in [
             "k_paged_kv_prepare",
             "k_paged_attn_history",
@@ -1355,13 +1389,11 @@ impl Device {
             self.functions.insert(name, module.load_function(name)?);
         }
         let bytes: &[u8] = if encoding.is_kv8() {
-            include_bytes!(concat!(env!("OUT_DIR"), "/kv8_paged_tensor.hsaco"))
+            include_bytes!(concat!(env!("OUT_DIR"), "/kv8_paged_tensor.module"))
         } else {
-            include_bytes!(concat!(env!("OUT_DIR"), "/paged_tensor.hsaco"))
+            include_bytes!(concat!(env!("OUT_DIR"), "/paged_tensor.module"))
         };
-        let tensor = self
-            .ctx
-            .load_module(Hsaco::from_binary(bytes.to_vec(), self.ctx.gfx_version()?))?;
+        let tensor = crate::gpu::driver::load_module(&self.ctx, bytes)?;
         for name in ["k_paged_tensor_history", "k_paged_tensor_current"] {
             self.functions.insert(name, tensor.load_function(name)?);
         }
@@ -1386,9 +1418,9 @@ impl Device {
 
     pub(super) fn pack_v8_page(
         &self,
-        src: &HipSlice<u16>,
-        dst: &mut HipSlice<u16>,
-        table: &mut HipSlice<u64>,
+        src: &Buffer<u16>,
+        dst: &mut Buffer<u16>,
+        table: &mut Buffer<u64>,
         index: usize,
     ) -> Result<()> {
         use super::cache::pager::TILE_ROWS;
@@ -1409,11 +1441,11 @@ impl Device {
         self.publish_page_encoding(dst, table, index as usize, true)
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     pub(super) fn publish_page(
         &self,
-        page: &HipSlice<u16>,
-        table: &mut HipSlice<u64>,
+        page: &Buffer<u16>,
+        table: &mut Buffer<u64>,
         index: usize,
     ) -> Result<()> {
         self.publish_page_encoding(page, table, index, false)
@@ -1421,8 +1453,8 @@ impl Device {
 
     pub(super) fn publish_page_encoding(
         &self,
-        page: &HipSlice<u16>,
-        table: &mut HipSlice<u64>,
+        page: &Buffer<u16>,
+        table: &mut Buffer<u64>,
         index: usize,
         packed: bool,
     ) -> Result<()> {
@@ -1451,8 +1483,8 @@ impl Device {
         args: &super::paged_attention::MultiArgs,
         count: usize,
         act_range: std::ops::Range<usize>,
-        table: &HipSlice<u64>,
-        scratch: &mut HipSlice<f32>,
+        table: &Buffer<u64>,
+        scratch: &mut Buffer<f32>,
         v8: bool,
     ) -> Result<()> {
         use super::model::NKV;
@@ -1518,7 +1550,7 @@ impl Device {
     fn stable_weight_set(&self, weight: usize) -> bool {
         match &self.weights {
             WeightStorage::Q4(cache) => cache.resident[weight].is_some(),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             WeightStorage::Iq3 { .. } => true,
         }
     }
@@ -1594,7 +1626,7 @@ impl Device {
         weight: usize,
         sliding: bool,
         act_range: std::ops::Range<usize>,
-        override_kv: Option<&mut HipSlice<u16>>,
+        override_kv: Option<&mut Buffer<u16>>,
     ) -> Result<()> {
         let (embedding, act) = match &mut self.wide {
             Some(wide) => (&wide.embedding, wide.act.buffer_mut()),
@@ -1682,7 +1714,7 @@ pub(super) struct PrefixState {
 }
 
 impl PrefixState {
-    #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+    #[cfg(all(test, feature = "serve", feature = "iq3"))]
     pub(super) fn test_kv_words(&self) -> [&[u16]; 2] {
         [&self.swa, &self.full]
     }
@@ -1778,11 +1810,7 @@ mod parked_prefix;
 
 // The K and V heads are strided by allocated capacity. Copy only live rows,
 // in physical order, so a snapshot can survive an elastic allocation growth.
-fn capture_kv(
-    stream: &Arc<HipStream>,
-    src: &HipSlice<u16>,
-    plane: PrefixPlane,
-) -> Result<Vec<u16>> {
+fn capture_kv(stream: &Arc<Stream>, src: &Buffer<u16>, plane: PrefixPlane) -> Result<Vec<u16>> {
     if plane.width == 0 {
         return Ok(Vec::new());
     }
@@ -1797,8 +1825,8 @@ fn capture_kv(
 }
 
 fn restore_kv(
-    stream: &Arc<HipStream>,
-    dst: &mut HipSlice<u16>,
+    stream: &Arc<Stream>,
+    dst: &mut Buffer<u16>,
     plane: PrefixPlane,
     host: &[u16],
 ) -> Result<()> {
@@ -1823,25 +1851,30 @@ fn state_buffer_bytes(swa: usize, full: usize, cs: usize, toks: usize) -> usize 
         + toks * size_of::<i32>()
 }
 
-fn free_vram(ctx: &HipContext, sysfs: &std::path::Path) -> Result<usize> {
-    let (hip, pci) = device_free(ctx, sysfs)?;
+fn free_vram(ctx: &Context, sysfs: &std::path::Path) -> Result<usize> {
+    let (hip, pci) = crate::gpu::driver::device_free(ctx, sysfs)?;
     Ok(hip.min(pci))
 }
 
-fn device_free(ctx: &HipContext, sysfs: &std::path::Path) -> Result<(usize, usize)> {
-    let (hip_free, _) = ctx.mem_get_info()?;
-    let read =
-        |name| -> Result<usize> { Ok(fs::read_to_string(sysfs.join(name))?.trim().parse()?) };
-    let total = read("mem_info_vram_total")?;
-    let used = read("mem_info_vram_used")?;
-    // HIP can report substantially more free memory than the desktop has left on the card.
-    Ok((hip_free, total.saturating_sub(used)))
-}
-
-#[cfg(all(test, feature = "rocm-iq3"))]
+#[cfg(all(test, feature = "iq3"))]
 mod expert_mode_tests {
     use super::Iq3Mode;
 
+    #[test]
+    fn selects_the_available_expert_backends() {
+        use std::ffi::OsStr;
+        assert_eq!(Iq3Mode::parse(None).unwrap(), Iq3Mode::Native);
+        assert!(Iq3Mode::parse(Some(OsStr::new("invalid"))).is_err());
+        for mode in ["ggml", "hybrid"] {
+            let selection = Iq3Mode::parse(Some(OsStr::new(mode)));
+            #[cfg(feature = "cuda")]
+            assert!(selection.unwrap_err().to_string().contains("ROCm-only"));
+            #[cfg(feature = "rocm-iq3")]
+            assert!(selection.is_ok());
+        }
+    }
+
+    #[cfg(feature = "rocm-iq3")]
     #[test]
     fn hybrid_never_uses_native_for_prompt_rows() {
         for rows in [1, 2, 16, 256] {

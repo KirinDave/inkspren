@@ -1,35 +1,33 @@
 use std::ptr;
 use std::sync::Arc;
 
-use rocmrc::hip::{result, sys};
-use rocmrc::{HipFunction, HipStream, LaunchConfig};
+use super::driver::{self, Function, LaunchConfig, RawGraph, RawGraphExec, RawGraphNode, Stream};
 
 use super::abi::{ArgPack, MoeArgs};
 use super::Result;
 
 // Owning native stream; the source graph must outlive the executable.
 pub(super) struct DecodeGraph {
-    graph: sys::hipGraph_t,
-    exec: sys::hipGraphExec_t,
-    stream: Arc<HipStream>,
+    graph: RawGraph,
+    exec: RawGraphExec,
+    stream: Arc<Stream>,
     pub(super) route: (usize, MoeArgs),
     pub(super) next_vec: usize,
 }
 
-// The Device serializes launches and destruction. Each HIP operation binds its device.
+// The Device serializes launches and destruction. Each driver operation binds its device.
 unsafe impl Send for DecodeGraph {}
 
 pub(super) struct GraphBuilder {
     inner: DecodeGraph,
-    tail: Option<sys::hipGraphNode_t>,
+    tail: Option<RawGraphNode>,
     nodes: usize,
 }
 
 impl GraphBuilder {
-    pub(super) fn new(stream: &Arc<HipStream>) -> Result<Self> {
+    pub(super) fn new(stream: &Arc<Stream>) -> Result<Self> {
         stream.context().bind_to_thread()?;
-        let mut graph = ptr::null_mut();
-        unsafe { sys::hipGraphCreate(&mut graph, 0).result()? };
+        let graph = driver::new_graph()?;
         Ok(Self {
             inner: DecodeGraph {
                 graph,
@@ -45,7 +43,7 @@ impl GraphBuilder {
 
     pub(super) fn add(
         &mut self,
-        function: &HipFunction,
+        function: &Function,
         config: LaunchConfig,
         pointers: &[usize; 6],
         args: &ArgPack,
@@ -55,29 +53,27 @@ impl GraphBuilder {
             *arg = ptr::from_ref(device_ptr).cast_mut().cast();
         }
         params[6] = ptr::from_ref(args).cast_mut().cast();
-        let dims = |(x, y, z)| sys::dim3 { x, y, z };
-        let node = sys::hipKernelNodeParams {
-            func: function.hip_function().cast(),
-            gridDim: dims(config.grid_dim),
-            blockDim: dims(config.block_dim),
-            sharedMemBytes: config.shared_mem_bytes,
-            kernelParams: params.as_mut_ptr(),
-            extra: ptr::null_mut(),
-        };
-        let prev = self.tail.as_slice();
-        let mut tail = ptr::null_mut();
-        // HIP copies all argument values during this call, using the module signature.
-        unsafe {
-            sys::hipGraphAddKernelNode(
-                &mut tail,
+        unsafe { self.add_kernel(function, config, &mut params) }
+    }
+
+    /// `params` must match the function signature. Pointer operands and the
+    /// loaded function must remain valid through the last launch.
+    pub(super) unsafe fn add_kernel(
+        &mut self,
+        function: &Function,
+        config: LaunchConfig,
+        params: &mut [*mut std::ffi::c_void],
+    ) -> Result<()> {
+        // Both drivers copy argument values when the node is added.
+        self.tail = Some(unsafe {
+            driver::add_graph_node(
                 self.inner.graph,
-                prev.as_ptr(),
-                prev.len(),
-                &node,
-            )
-            .result()?;
-        }
-        self.tail = Some(tail);
+                self.tail.as_slice(),
+                function,
+                config,
+                params,
+            )?
+        });
         self.nodes += 1;
         Ok(())
     }
@@ -93,11 +89,7 @@ impl GraphBuilder {
     ) -> Result<DecodeGraph> {
         self.inner.route = route;
         self.inner.next_vec = next_vec;
-        // rocmrc's flags enum has no zero discriminant; use the pinned API with flags=0.
-        unsafe {
-            sys::hipGraphInstantiateWithFlags(&mut self.inner.exec, self.inner.graph, 0)
-                .result()?;
-        }
+        self.inner.exec = unsafe { driver::instantiate_graph(self.inner.graph)? };
         Ok(self.inner)
     }
 }
@@ -105,7 +97,7 @@ impl GraphBuilder {
 impl DecodeGraph {
     pub(super) fn launch(&self) -> Result<()> {
         self.stream.context().bind_to_thread()?;
-        unsafe { result::graph::launch(self.exec, self.stream.hip_stream())? };
+        unsafe { driver::launch_graph(self.exec, &self.stream)? };
         Ok(())
     }
 }
@@ -118,10 +110,10 @@ impl Drop for DecodeGraph {
             return;
         }
         if !self.exec.is_null() {
-            ctx.record_err(unsafe { result::graph::exec_destroy(self.exec) });
+            ctx.record_err(unsafe { driver::destroy_graph_exec(self.exec) });
         }
         if !self.graph.is_null() {
-            ctx.record_err(unsafe { result::graph::destroy(self.graph) });
+            ctx.record_err(unsafe { driver::destroy_graph(self.graph) });
         }
     }
 }

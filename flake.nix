@@ -7,11 +7,27 @@
     systems = ["x86_64-linux" "aarch64-darwin"];
     forSystems = f: lib.genAttrs systems (system: f system nixpkgs.legacyPackages.${system});
   in {
-    devShells = forSystems (system: pkgs:
+    devShells = forSystems (system: pkgs: let
+      colab = pkgs.writeShellScriptBin "colab" (
+        ''
+          export UV_PYTHON_PREFERENCE=only-system
+          export UV_PYTHON=${pkgs.python3}/bin/python3
+        ''
+        + lib.optionalString (system == "x86_64-linux") ''
+          export LD_LIBRARY_PATH="${lib.makeLibraryPath [pkgs.stdenv.cc.cc pkgs.zlib]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        ''
+        + ''
+          exec ${pkgs.uv}/bin/uv --no-config tool run --from google-colab-cli==0.8.0 colab "$@"
+        ''
+      );
+    in
       {
+        colab = pkgs.mkShell {
+          packages = [pkgs.python3 pkgs.git pkgs.openssh colab];
+        };
         default = pkgs.mkShell ({
             packages =
-              [pkgs.python3 pkgs.uv pkgs.cargo pkgs.rustc]
+              [pkgs.python3 pkgs.uv pkgs.cargo pkgs.rustc colab]
               ++ lib.optionals (system == "x86_64-linux") [pkgs.rocmPackages.hipcc pkgs.rocmPackages.clr];
           }
           // lib.optionalAttrs (system == "x86_64-linux") {

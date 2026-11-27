@@ -1,22 +1,20 @@
 use super::abi::{ArgPack, AttnArgs, CombineArgs};
 use super::Result;
-use rocmrc::hiprtc::Hsaco;
-use rocmrc::{HipContext, LaunchConfig, PushKernelArg};
+use crate::gpu::driver::{LaunchConfig, PushKernelArg};
 
 mod private_chat;
 
 #[test]
 #[ignore = "requires a gfx1201 wave32 GPU"]
 fn attention_matches_closed_form_after_ring_wrap() -> Result<()> {
-    let ctx = HipContext::new(0)?;
-    assert_eq!(ctx.gfx_arch()?.split(':').next(), Some("gfx1201"));
-    assert_eq!(ctx.properties()?.warpSize, 32);
+    let ctx = crate::gpu::driver::new_context(crate::gpu::driver::device_ordinal()?)?;
+    crate::gpu::driver::validate_device(&ctx)?;
     assert!(ctx.mem_get_info()?.0 >= 2 * (1 << 30));
     let stream = ctx.new_stream()?;
-    let module = ctx.load_module(Hsaco::from_binary(
-        include_bytes!(concat!(env!("OUT_DIR"), "/attention.hsaco")).to_vec(),
-        ctx.gfx_version()?,
-    ))?;
+    let module = crate::gpu::driver::load_module(
+        &ctx,
+        include_bytes!(concat!(env!("OUT_DIR"), "/attention.module")),
+    )?;
     let attn = module.load_function("k_attn")?;
     let combine = module.load_function("k_attn_combine")?;
 
@@ -271,7 +269,10 @@ fn profile_keeps_layout_separate_from_chunk_width() {
             } else {
                 PrefillPolicy::Reference
             };
-            assert_eq!(kind.plan(Some(ctx), Profile::Reference), (layout, reference));
+            assert_eq!(
+                kind.plan(Some(ctx), Profile::Reference),
+                (layout, reference)
+            );
         }
     }
 }

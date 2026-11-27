@@ -1,22 +1,21 @@
-use super::iq3_bridge::PostOffsets;
+use super::iq3_dispatch::PostOffsets;
 use super::model::{E, FF, TOPK};
 use super::Result;
-use rocmrc::hiprtc::Hsaco;
-use rocmrc::{HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
+use crate::gpu::driver::{Buffer, Function, LaunchConfig, PushKernelArg, Stream};
 use std::sync::Arc;
 
 const GROUP_COLS: usize = 32;
 const GROUP_WORDS: usize = 9;
 
 pub(super) struct RoutedMmvq {
-    quantize_x: HipFunction,
-    quantize_situ: HipFunction,
-    gu: [HipFunction; 4],
-    down: [HipFunction; 2],
-    down_post: [HipFunction; 2],
+    quantize_x: Function,
+    quantize_situ: Function,
+    gu: [Function; 4],
+    down: [Function; 2],
+    down_post: [Function; 2],
     // GU finishes reading before down replaces the groups on the same stream.
-    scratch: HipSlice<u32>,
-    stream: Arc<HipStream>,
+    scratch: Buffer<u32>,
+    stream: Arc<Stream>,
 }
 
 #[derive(Clone, Copy)]
@@ -27,12 +26,12 @@ pub(super) struct MmvqWeights {
 }
 
 impl RoutedMmvq {
-    pub fn new(stream: &Arc<HipStream>) -> Result<Self> {
+    pub fn new(stream: &Arc<Stream>) -> Result<Self> {
         let ctx = stream.context();
-        let module = ctx.load_module(Hsaco::from_binary(
-            include_bytes!(concat!(env!("OUT_DIR"), "/routed_mmvq.hsaco")).to_vec(),
-            ctx.gfx_version()?,
-        ))?;
+        let module = crate::gpu::driver::load_module(
+            &ctx,
+            include_bytes!(concat!(env!("OUT_DIR"), "/routed_mmvq.module")),
+        )?;
         let load = |name| module.load_function(name);
         Ok(Self {
             quantize_x: load("k_mmvq_quantize_x")?,
@@ -60,10 +59,10 @@ impl RoutedMmvq {
         &mut self,
         format: usize,
         weights: MmvqWeights,
-        arena: &HipSlice<f32>,
+        arena: &Buffer<f32>,
         x: u32,
         routes: u32,
-        act: &mut HipSlice<f32>,
+        act: &mut Buffer<f32>,
         beta: f32,
         linear_beta: f32,
     ) -> Result<()> {
@@ -99,10 +98,10 @@ impl RoutedMmvq {
         &mut self,
         format: usize,
         weights: MmvqWeights,
-        arena: &HipSlice<f32>,
+        arena: &Buffer<f32>,
         routes: u32,
-        act: &HipSlice<f32>,
-        out: &mut HipSlice<f32>,
+        act: &Buffer<f32>,
+        out: &mut Buffer<f32>,
     ) -> Result<()> {
         self.quantize_down(act)?;
         unsafe {
@@ -124,13 +123,13 @@ impl RoutedMmvq {
         &mut self,
         format: usize,
         weights: MmvqWeights,
-        arena: &mut HipSlice<f32>,
+        arena: &mut Buffer<f32>,
         routes: u32,
         sum: u32,
-        act: &HipSlice<f32>,
-        failed: &mut HipSlice<u32>,
-        pb: &HipSlice<u8>,
-        cs: &mut HipSlice<f32>,
+        act: &Buffer<f32>,
+        failed: &mut Buffer<u32>,
+        pb: &Buffer<u8>,
+        cs: &mut Buffer<f32>,
         post: PostOffsets,
     ) -> Result<()> {
         self.quantize_down(act)?;
@@ -157,7 +156,7 @@ impl RoutedMmvq {
         Ok(())
     }
 
-    fn quantize_down(&mut self, act: &HipSlice<f32>) -> Result<()> {
+    fn quantize_down(&mut self, act: &Buffer<f32>) -> Result<()> {
         unsafe {
             self.stream
                 .launch_builder(&self.quantize_situ)

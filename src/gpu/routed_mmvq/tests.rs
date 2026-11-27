@@ -1,5 +1,5 @@
 use super::*;
-use rocmrc::{DevicePtr, HipContext};
+use crate::gpu::driver::DevicePtr;
 
 const GU_BYTES: [usize; 4] = [66, 74, 82, 98];
 const IQ4: [i32; 16] = [
@@ -256,8 +256,8 @@ fn q8_reference_handles_exact_ties_and_zero() {
 #[test]
 #[ignore = "requires a named exclusive gfx1201 lease"]
 fn integer_oracle_on_device() -> Result<()> {
-    let ctx = HipContext::new(0)?;
-    assert!(ctx.gfx_arch()?.starts_with("gfx1201"));
+    let ctx = crate::gpu::driver::new_context(crate::gpu::driver::device_ordinal()?)?;
+    crate::gpu::driver::validate_device(&ctx)?;
     let stream = ctx.default_stream();
     let mut op = RoutedMmvq::new(&stream)?;
     let scales: [f32; 8] = std::array::from_fn(|id| 1.0 + id as f32 / 32.0);

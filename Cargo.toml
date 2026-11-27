@@ -9,8 +9,11 @@ license = "GPL-3.0-or-later"
 default = ["metal", "rocm"]
 metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:block2"]
 rocm = ["dep:rocmrc"]
-rocm-iq3 = ["rocm"]
-serve = ["rocm", "dep:axum", "dep:futures-util", "dep:serde_json", "dep:tokio"]
+cuda = ["dep:cudarc"]
+iq3 = []
+rocm-iq3 = ["rocm", "iq3"]
+cuda-iq3 = ["cuda", "iq3"]
+serve = ["dep:axum", "dep:futures-util", "dep:serde_json", "dep:tokio"]
 
 [dependencies]
 libc = "0.2"
@@ -23,6 +26,7 @@ block2 = { version = "0.6", optional = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 rocmrc = { version = "=0.5.1", features = ["rocm-07024"], optional = true }
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "f16", "dynamic-loading", "cuda-12000"], optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 serde_json = { version = "1", optional = true }

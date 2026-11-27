@@ -45,7 +45,7 @@ impl Profile {
     }
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(feature = "iq3")]
 pub(super) fn iq3_switch(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
     value.map_or(default, |value| value == "1")
 }
@@ -113,7 +113,7 @@ impl std::fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 pub(super) fn checkpoint(
-    stream: &rocmrc::HipStream,
+    stream: &crate::gpu::driver::Stream,
     cancel: Option<&dyn Fn() -> bool>,
 ) -> crate::Result<()> {
     if let Some(cancel) = cancel {

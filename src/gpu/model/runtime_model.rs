@@ -5,13 +5,13 @@ use crate::gguf::T_IQ2_XXS;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum RuntimeFormat {
     Q4,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     Iq3,
 }
 
 pub enum RuntimeExperts {
     Q4(Q4Experts),
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     Iq3(Iq3Experts),
 }
 
@@ -27,10 +27,10 @@ impl RuntimeModel {
         if !matches!(g.opt("blk.0.ffn_gate_up_exps.weight"), Some(t) if t.ty == T_IQ2_XXS) {
             return bind_format(g, RuntimeFormat::Q4);
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(feature = "iq3")]
         return bind_format(g, RuntimeFormat::Iq3);
-        #[cfg(not(feature = "rocm-iq3"))]
-        Err("IQ3 requires a build with --features rocm-iq3".into())
+        #[cfg(not(feature = "iq3"))]
+        Err(crate::gpu::driver::IQ3_FEATURE_ERROR.into())
     }
 }
 
@@ -38,7 +38,7 @@ impl RuntimeExperts {
     pub fn q4(&self) -> Option<&Q4Experts> {
         match self {
             Self::Q4(e) => Some(e),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3(_) => None,
         }
     }
@@ -55,7 +55,7 @@ impl BindFormat for RuntimeFormat {
     fn alignment(&self) -> usize {
         match self {
             Self::Q4 => Q4.alignment(),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.alignment(),
         }
     }
@@ -63,7 +63,7 @@ impl BindFormat for RuntimeFormat {
     fn metadata(&self, g: &Gguf) -> Result<(), Er> {
         match self {
             Self::Q4 => Q4.metadata(g),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.metadata(g),
         }
     }
@@ -71,16 +71,16 @@ impl BindFormat for RuntimeFormat {
     fn layer_geometry(&self, layer: usize, swa: bool, rows: u32) -> Result<(), Er> {
         match self {
             Self::Q4 => Q4.layer_geometry(layer, swa, rows),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.layer_geometry(layer, swa, rows),
         }
     }
 
-    #[cfg(any(test, feature = "rocm-iq3"))]
+    #[cfg(any(test, feature = "iq3"))]
     fn check_roles(&self, g: &Gguf, pb: &[String], sets: &[WeightSet]) -> Result<(), Er> {
         match self {
             Self::Q4 => Q4.check_roles(g, pb, sets),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.check_roles(g, pb, sets),
         }
     }
@@ -88,7 +88,7 @@ impl BindFormat for RuntimeFormat {
     fn dense(&self, set: &mut SetPlanner, g: &Gguf, name: &str, role: DenseRole) -> Result<QW, Er> {
         match self {
             Self::Q4 => Q4.dense(set, g, name, role),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.dense(set, g, name, role).map(DenseProjection::matrix),
         }
     }
@@ -96,7 +96,7 @@ impl BindFormat for RuntimeFormat {
     fn small(&self, set: &mut SetPlanner, g: &Gguf, name: &str, rows: u64) -> Result<QW, Er> {
         match self {
             Self::Q4 => Q4.small(set, g, name, rows),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.small(set, g, name, rows).map(Bf16Projection::matrix),
         }
     }
@@ -110,7 +110,7 @@ impl BindFormat for RuntimeFormat {
     ) -> Result<RuntimeExperts, Er> {
         match self {
             Self::Q4 => Q4.experts(set, pb, g, layer).map(RuntimeExperts::Q4),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.experts(set, pb, g, layer).map(RuntimeExperts::Iq3),
         }
     }
@@ -118,7 +118,7 @@ impl BindFormat for RuntimeFormat {
     fn head(&self, set: &mut SetPlanner, g: &Gguf, rows: u64) -> Result<QW, Er> {
         match self {
             Self::Q4 => Q4.head(set, g, rows),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.head(set, g, rows).map(Q5KOutput::matrix),
         }
     }

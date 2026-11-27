@@ -54,12 +54,12 @@ fn exact_iq3_binding() {
         (T_Q4_K, T_Q5_K)
     );
     let path = iq3_path();
-    #[cfg(not(feature = "rocm-iq3"))]
+    #[cfg(not(feature = "iq3"))]
     assert_eq!(
         RuntimeModel::load_runtime(&path).err().unwrap().to_string(),
-        "IQ3 requires a build with --features rocm-iq3"
+        crate::gpu::driver::IQ3_FEATURE_ERROR
     );
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(feature = "iq3")]
     {
         let runtime = RuntimeModel::load_runtime(&path).unwrap();
         assert!(runtime.is_iq3());
