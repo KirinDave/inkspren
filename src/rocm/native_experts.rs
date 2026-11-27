@@ -1,6 +1,7 @@
 use super::iq3_bridge::{stack_span, ExpertRows, PostOffsets};
 use super::model::{Iq3Experts, E, FF, TOPK};
 use super::prefill::FAST_PREFILL_WIDTH;
+use super::routed_mmvq::{MmvqWeights, RoutedMmvq};
 use super::Result;
 use rocmrc::hiprtc::Hsaco;
 use rocmrc::{DevicePtr, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
@@ -122,6 +123,7 @@ pub(super) struct NativeExperts {
     projected: HipSlice<f32>,
     q8_scratch: Option<HipSlice<u32>>,
     failed: HipSlice<u32>,
+    mmvq: Option<(RoutedMmvq, bool)>,
     capacity: usize,
 }
 
@@ -210,6 +212,12 @@ impl NativeExperts {
         } else {
             None
         };
+        let mmvq = match std::env::var("INK_IQ3_MMVQ").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("off") => None,
+            Ok("gu") => Some((RoutedMmvq::new(stream)?, false)),
+            Ok("full") => Some((RoutedMmvq::new(stream)?, true)),
+            _ => return Err("INK_IQ3_MMVQ must be off, gu or full".into()),
+        };
         let slots = capacity * TOPK;
         Ok(Self {
             stream: stream.clone(),
@@ -233,6 +241,7 @@ impl NativeExperts {
             projected: stream.alloc_zeros(slots * E)?,
             q8_scratch: None,
             failed: stream.alloc_zeros(1)?,
+            mmvq,
             capacity,
         })
     }
@@ -271,6 +280,7 @@ impl NativeExperts {
         addresses: Option<&HipSlice<ExpertAddress>>,
         post: Option<(&mut HipSlice<f32>, PostOffsets)>,
         post_rows: usize,
+        generation: bool,
     ) -> Result<()> {
         use super::model::GateUpProjection::*;
         let stream = &self.stream;
@@ -412,27 +422,44 @@ impl NativeExperts {
                     shared_mem_bytes: 0,
                 })?;
             }
-            let gu = sparse.map_or_else(
-                || self.gu[gi].kernel(grouped, indirect),
-                |p| p.gu[gi].kernel(indirect),
-            );
-            let mut call = stream.launch_builder(gu);
-            call.arg(&gu_ptr)
-                .arg(&table)
-                .arg(&gscale)
-                .arg(&*arena)
-                .arg(&mut self.act)
-                .arg(&row)
-                .arg(&beta)
-                .arg(&linear_beta)
-                .arg(&inv_beta)
-                .arg(&inv_linear_beta);
-            if grouped {
-                call.arg(&self.assignments)
-                    .arg(&self.tiles)
-                    .arg(&self.tile_count);
+            if let Some((mmvq, _)) = self.mmvq.as_mut().filter(|_| generation && !grouped) {
+                mmvq.gate_up(
+                    gi,
+                    MmvqWeights {
+                        stack: gu_ptr,
+                        table,
+                        scale: gscale,
+                    },
+                    &*arena,
+                    row.x,
+                    row.routes,
+                    &mut self.act,
+                    beta,
+                    linear_beta,
+                )?;
+            } else {
+                let gu = sparse.map_or_else(
+                    || self.gu[gi].kernel(grouped, indirect),
+                    |p| p.gu[gi].kernel(indirect),
+                );
+                let mut call = stream.launch_builder(gu);
+                call.arg(&gu_ptr)
+                    .arg(&table)
+                    .arg(&gscale)
+                    .arg(&*arena)
+                    .arg(&mut self.act)
+                    .arg(&row)
+                    .arg(&beta)
+                    .arg(&linear_beta)
+                    .arg(&inv_beta)
+                    .arg(&inv_linear_beta);
+                if grouped {
+                    call.arg(&self.assignments)
+                        .arg(&self.tiles)
+                        .arg(&self.tile_count);
+                }
+                call.launch(grid((FF / 4) as u32, proj_y, 1))?;
             }
-            call.launch(grid((FF / 4) as u32, proj_y, 1))?;
 
             if let Some(m) = matrix {
                 let first_live = first as u32;
@@ -475,24 +502,44 @@ impl NativeExperts {
                     .launch(grid((FF / 64) as u32, matrix_y, 1))?;
             }
 
-            let down = sparse.map_or_else(
-                || self.down[di].kernel(grouped, indirect),
-                |p| p.down[di].kernel(indirect),
-            );
-            let mut call = stream.launch_builder(down);
-            call.arg(&down_ptr).arg(&table);
-            if !grouped {
-                call.arg(&*arena);
-            }
-            call.arg(&self.act).arg(&mut self.projected);
-            if grouped {
-                call.arg(&self.assignments)
-                    .arg(&self.tiles)
-                    .arg(&self.tile_count);
+            if let Some((mmvq, _)) = self
+                .mmvq
+                .as_mut()
+                .filter(|(_, full)| generation && !grouped && *full)
+            {
+                mmvq.down(
+                    di,
+                    MmvqWeights {
+                        stack: down_ptr,
+                        table,
+                        scale: 0,
+                    },
+                    &*arena,
+                    row.routes,
+                    &self.act,
+                    &mut self.projected,
+                )?;
             } else {
-                call.arg(&row);
+                let down = sparse.map_or_else(
+                    || self.down[di].kernel(grouped, indirect),
+                    |p| p.down[di].kernel(indirect),
+                );
+                let mut call = stream.launch_builder(down);
+                call.arg(&down_ptr).arg(&table);
+                if !grouped {
+                    call.arg(&*arena);
+                }
+                call.arg(&self.act).arg(&mut self.projected);
+                if grouped {
+                    call.arg(&self.assignments)
+                        .arg(&self.tiles)
+                        .arg(&self.tile_count);
+                } else {
+                    call.arg(&row);
+                }
+                call.launch(grid((E / 4) as u32, proj_y, 1))?;
             }
-            call.launch(grid((E / 4) as u32, proj_y, 1))?;
+
             if let Some(m) = matrix {
                 if let Some(q8) = q8_down {
                     let scratch = self.q8_scratch.as_mut().unwrap();
@@ -826,6 +873,7 @@ mod tests {
                         None,
                         None,
                         live,
+                        false,
                     )?;
                 }
                 native.check()?;

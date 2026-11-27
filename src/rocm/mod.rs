@@ -14,6 +14,10 @@ mod model;
 mod native_experts;
 mod paged_attention;
 mod prefill;
+#[cfg(feature = "rocm-iq3")]
+mod routed_mmvq;
+#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+mod routed_mmvq_compare;
 mod private_chat;
 mod reload;
 mod schedule;

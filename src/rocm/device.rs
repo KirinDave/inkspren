@@ -512,7 +512,10 @@ impl Device {
             };
             #[cfg(feature = "rocm-iq3")]
             let (embedding, weights) = if model.is_iq3() {
-                (None, load_iq3(model, &stream, prefill_width, iq3_mode, iq3_api)?)
+                (
+                    None,
+                    load_iq3(model, &stream, prefill_width, iq3_mode, iq3_api)?,
+                )
             } else {
                 load_q4()?
             };
@@ -907,6 +910,7 @@ impl Device {
                     None,
                     post.map(|offsets| (&mut self.cs, offsets)),
                     post_rows,
+                    generation,
                 )
             };
         }

@@ -1,0 +1,227 @@
+#include "decode_common.h"
+#include "routed_mmvq.h"
+#include "routed_codebooks.h"
+#include "routed_q8.h"
+
+namespace {
+using namespace ink_mmvq;
+constexpr uint32_t waves = 4;
+
+struct Q8_1 {
+    uint32_t ds;
+    uint32_t q[8];
+};
+static_assert(sizeof(Q8_1) == 36);
+
+__device__ __forceinline__ float q8_d(const Q8_1 &q) {
+    return __half2float(__ushort_as_half(uint16_t(q.ds)));
+}
+
+__device__ __forceinline__ float invalid() { return __int_as_float(0x7fc00000); }
+
+// Each eight-lane subgroup publishes one K32 group. All subgroups are independent.
+template <uint32_t Width>
+__device__ __forceinline__ void quantize(const float *x, Q8_1 *out) {
+    const uint32_t part = threadIdx.x % 8;
+    const uint32_t group = blockIdx.x * 16 + threadIdx.x / 8;
+    if (group >= Width / 32) return;
+    float values[4];
+    __builtin_memcpy(values, x + group * 32 + 4 * part, sizeof(values));
+    float high = 0.0f;
+    uint32_t bad = 0;
+    for (float v : values) {
+        high = fmaxf(high, fabsf(v));
+        bad |= !isfinite(v);
+    }
+    for (uint32_t step = 4; step != 0; step /= 2) {
+        high = fmaxf(high, __shfl_xor(high, step, 8));
+        bad |= __shfl_xor(bad, step, 8);
+    }
+    const float d = bad ? invalid() : high / 127.0f;
+    uint32_t word = 0;
+    int sum = 0;
+    if (!bad && high != 0.0f) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            const int q = q8_round(d > 0.0f ? values[i] / d : (values[i] / high) * 127.0f);
+            word = insert_byte(word, q, i);
+            sum += q;
+        }
+    }
+    for (uint32_t step = 4; step != 0; step /= 2) sum += __shfl_xor(sum, step, 8);
+    out[group].q[part] = word;
+    if (part == 0) {
+        out[group].ds = uint32_t(__half_as_ushort(__float2half_rn(d)))
+                      | (uint32_t(__half_as_ushort(__float2half_rn(d * float(sum)))) << 16);
+    }
+}
+
+__device__ __forceinline__ int dot4(uint32_t a, uint32_t b, int sum = 0) {
+    return __builtin_amdgcn_sudot4(true, int(a), true, int(b), sum, false);
+}
+
+template <Format F>
+__device__ __forceinline__ uint64_t grid(uint32_t code) {
+    if constexpr (F == Format::iq2_xxs) return grid_iq2_xxs[code];
+    if constexpr (F == Format::iq2_xs) return grid_iq2_xs[code];
+    if constexpr (F == Format::iq2_s) return grid_iq2_s[code];
+    return uint64_t(grid_iq3_xxs[code >> 8]) << 32 | grid_iq3_xxs[code & 255];
+}
+
+template <Format F>
+__device__ __forceinline__ float contribution(const uint8_t *block, const Q8_1 &q, uint32_t lane) {
+    const auto code = unpack<F>(block, lane);
+    const uint64_t packed = grid<F>(code.grid);
+    const auto w0 = signed_codebook_word(uint32_t(packed), code.signs);
+    const auto w1 = signed_codebook_word(uint32_t(packed >> 32), code.signs >> 4);
+    const uint32_t part = lane % 4;
+    int sum = dot4(w1, q.q[2 * part + 1], dot4(w0, q.q[2 * part]));
+    sum += __shfl_xor(sum, 1, 4);
+    const int other = __shfl_xor(sum, 2, 4);
+    if (part != 0) return 0.0f;
+    const int ls = int(code.twice_scale / 2);
+    int adjusted;
+    if constexpr (F == Format::iq2_xxs) {
+        adjusted = (sum + other) * (2 * ls + 1) / 8;
+    } else if constexpr (F == Format::iq3_xxs) {
+        const int combined = sum + other;
+        adjusted = (ls * combined + combined / 2) / 2;
+    } else {
+        const int ls1 = int(unpack<F>(block, lane + 2).twice_scale / 2);
+        adjusted = (sum * ls + other * ls1 + (sum + other) / 2) / 4;
+    }
+    const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
+    return (d * q8_d(q)) * float(adjusted);
+}
+
+__device__ __forceinline__ bool valid(float id) {
+    return id >= 0 && id < experts && truncf(id) == id;
+}
+
+template <Format F>
+__device__ __forceinline__ void gate_up(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *scales, const float *routes, const Q8_1 *q, float *act,
+    float beta, float lbeta, float inv_beta, float inv_lbeta) {
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t row = blockIdx.x * waves + threadIdx.x / 32;
+    const uint32_t slot = blockIdx.y;
+    const float id = routes[slot];
+    float value = invalid();
+    if (valid(id)) {
+        const auto expert = uint32_t(id);
+        const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[expert].gu)
+                                     : stack + expert * expert_bytes<F>;
+        if (base) {
+            const auto *gate = base + row * row_bytes<F>;
+            const auto *up = gate + hidden * row_bytes<F>;
+            float g = 0.0f, u = 0.0f;
+            #pragma unroll
+            for (uint32_t b = 0; b < width / block_cols; ++b) {
+                const auto &x = q[b * 8 + lane / 4];
+                g += contribution<F>(gate + b * block_bytes<F>, x, lane);
+                u += contribution<F>(up + b * block_bytes<F>, x, lane);
+            }
+            g = simd_sum(g);
+            u = simd_sum(u);
+            if (lane == 0) {
+                const float s = scales ? scales[expert] : 1.0f;
+                g *= s;
+                u *= s;
+                if (isfinite(g) && isfinite(u)) {
+                    const float sigmoid = 1.0f / (1.0f + expf(-g));
+                    value = (beta * tanhf(g * inv_beta) * sigmoid) * (lbeta * tanhf(u * inv_lbeta));
+                }
+            }
+        }
+    }
+    if (lane == 0) act[slot * hidden + row] = value;
+}
+} // namespace
+
+extern "C" __global__ __launch_bounds__(128) void k_mmvq_quantize_x(
+    const float *arena, uint32_t x, Q8_1 *q) {
+    quantize<width>(arena + x, q);
+}
+
+#define GU(F) \
+extern "C" __global__ __launch_bounds__(128) void k_mmvq_gu_##F( \
+    const uint8_t *stack, const ExpertAddress *table, const float *scales, \
+    const float *arena, uint32_t routes, const Q8_1 *q, float *act, \
+    float beta, float lbeta, float inv_beta, float inv_lbeta) { \
+    gate_up<Format::F>(stack, table, scales, arena + routes, q, act, beta, lbeta, inv_beta, inv_lbeta); \
+}
+
+GU(iq3_xxs)
+GU(iq2_xxs)
+GU(iq2_xs)
+GU(iq2_s)
+
+
+namespace {
+template <Down F>
+__device__ __forceinline__ float down_group(const uint8_t *w, const Q8_1 &q, uint32_t group) {
+    const uint8_t *block = w + (group * 32 / down_block_cols<F>) * down_block_bytes<F>;
+    const uint32_t first = group * 32 % down_block_cols<F>;
+    int low = 0, high = 0;
+    #pragma unroll
+    for (uint32_t part = 0; part < 8; ++part) {
+        uint32_t packed = 0;
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            const uint32_t col = first + part * 4 + i;
+            const int level = F == Down::nvfp4 ? nvfp4_level(nvfp4_code(block, col))
+                                              : levels_iq4_nl[iq4_nl_code(block, col)];
+            packed = insert_byte(packed, level, i);
+        }
+        if (part < 4) low = dot4(packed, q.q[part], low);
+        else high = dot4(packed, q.q[part], high);
+    }
+    if constexpr (F == Down::nvfp4) {
+        const float d0 = nvfp4_scale(block[first / 16]);
+        const float d1 = nvfp4_scale(block[first / 16 + 1]);
+        const float d = q8_d(q);
+        return (d0 * d) * float(low) + (d1 * d) * float(high);
+    } else {
+        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
+        return (d * q8_d(q)) * float(low + high);
+    }
+}
+
+template <Down F>
+__device__ __forceinline__ void project_down(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *routes, const Q8_1 *q, float *out) {
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t row = blockIdx.x * waves + threadIdx.x / 32;
+    const uint32_t slot = blockIdx.y;
+    const float id = routes[slot];
+    float sum = invalid();
+    if (valid(id)) {
+        const auto expert = uint32_t(id);
+        const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[expert].down)
+                                     : stack + expert * width * down_row_bytes<F>;
+        if (base) {
+            const uint8_t *w = base + row * down_row_bytes<F>;
+            const auto *x = q + slot * (hidden / 32);
+            sum = down_group<F>(w, x[lane], lane);
+            if (lane < hidden / 32 - 32) sum += down_group<F>(w, x[lane + 32], lane + 32);
+            sum = simd_sum(sum);
+        }
+    }
+    if (lane == 0) out[slot * width + row] = sum;
+}
+} // namespace
+
+extern "C" __global__ __launch_bounds__(128) void k_mmvq_quantize_situ(const float *act, Q8_1 *q) {
+    constexpr uint32_t groups = hidden / 32;
+    quantize<hidden>(act + blockIdx.y * hidden, q + blockIdx.y * groups);
+}
+
+#define DOWN(F) \
+extern "C" __global__ __launch_bounds__(128) void k_mmvq_down_##F( \
+    const uint8_t *stack, const ExpertAddress *table, const float *arena, uint32_t routes, \
+    const Q8_1 *q, float *out) { \
+    project_down<Down::F>(stack, table, arena + routes, q, out); \
+}
+
+DOWN(iq4_nl)
+DOWN(nvfp4)

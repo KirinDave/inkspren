@@ -1,0 +1,382 @@
+use super::*;
+use rocmrc::{DevicePtr, HipContext};
+
+const GU_BYTES: [usize; 4] = [66, 74, 82, 98];
+const IQ4: [i32; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+const FP4: [i32; 8] = [0, 1, 2, 3, 4, 6, 8, 12];
+const ROUTES: [usize; TOPK] = [6, 2, 0, 7, 1, 5, 3, 4];
+
+struct Group {
+    q: [i32; 32],
+    ds: u32,
+}
+
+fn fp16(x: f32) -> u16 {
+    let sign = ((x.to_bits() >> 16) & 0x8000) as u16;
+    let magnitude = f64::from(x.abs());
+    if magnitude == 0.0 {
+        return sign;
+    }
+    if magnitude >= 65520.0 {
+        return sign | 0x7c00;
+    }
+    let e = ((x.to_bits() >> 23) & 255) as i32 - 127;
+    let step = 2f64.powi(e.max(-14) - 10);
+    let mantissa = (magnitude / step).round_ties_even() as u16;
+    sign | if e < -14 {
+        mantissa
+    } else {
+        (((e + 14) as u16) << 10) + mantissa
+    }
+}
+
+fn from_half(bits: u16) -> f64 {
+    let e = (bits >> 10) & 31;
+    let m = bits & 1023;
+    let x = if e == 0 {
+        f64::from(m) * 2f64.powi(-24)
+    } else if e == 31 {
+        if m == 0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        }
+    } else {
+        f64::from(1024 + m) * 2f64.powi(i32::from(e) - 25)
+    };
+    if bits & 0x8000 == 0 {
+        x
+    } else {
+        -x
+    }
+}
+
+fn quantize(input: &[f32]) -> Vec<Group> {
+    input
+        .chunks_exact(32)
+        .map(|x| {
+            let max = x.iter().fold(0.0f32, |a, b| a.max(b.abs()));
+            let d = max / 127.0;
+            let q = std::array::from_fn(|i| {
+                if max == 0.0 {
+                    0
+                } else {
+                    let y = if d > 0.0 {
+                        x[i] / d
+                    } else {
+                        x[i] / max * 127.0
+                    };
+                    (y.round() as i32).clamp(-127, 127)
+                }
+            });
+            let ds = u32::from(fp16(d)) | (u32::from(fp16(d * q.iter().sum::<i32>() as f32)) << 16);
+            Group { q, ds }
+        })
+        .collect()
+}
+
+fn groups_words(g: &[Group]) -> Vec<u32> {
+    g.iter()
+        .flat_map(|x| {
+            let mut words = [0; 9];
+            words[0] = x.ds;
+            for (n, y) in x.q.chunks_exact(4).enumerate() {
+                words[n + 1] = u32::from_le_bytes(std::array::from_fn(|i| y[i] as u8));
+            }
+            words
+        })
+        .collect()
+}
+
+fn tables() -> [Vec<u64>; 4] {
+    let src = include_str!("routed_codebooks.h");
+    ["iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs"].map(|name| {
+        let values = src.split_once(&format!("grid_{name}[")).unwrap().1;
+        let values = values.split_once('{').unwrap().1.split_once('}').unwrap().0;
+        values
+            .split(',')
+            .filter_map(|x| {
+                let x = x.trim().split_whitespace().next()?;
+                Some(
+                    u64::from_str_radix(
+                        x.strip_prefix("0x")
+                            .unwrap()
+                            .trim_end_matches(['U', 'L', 'u', 'l']),
+                        16,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect()
+    })
+}
+
+fn half(b: &[u8]) -> f64 {
+    from_half(u16::from_le_bytes(b[..2].try_into().unwrap()))
+}
+
+fn gu_row(bytes: &[u8], q: &[Group], ty: usize, tables: &[Vec<u64>; 4]) -> f64 {
+    let sizes = GU_BYTES[ty];
+    let mut all = 0.0;
+    for (b, x) in bytes.chunks_exact(sizes).zip(q.chunks_exact(8)) {
+        for (g, rhs) in x.iter().enumerate() {
+            let mut dot = [0; 2];
+            let mut scale = [0; 2];
+            let aux = if ty == 0 || ty == 3 {
+                let p = if ty == 0 { 6 + g * 8 } else { 66 + g * 4 };
+                u32::from_le_bytes(b[p..p + 4].try_into().unwrap())
+            } else {
+                0
+            };
+            for j in 0..32 {
+                let a = g * 4 + j / 8;
+                let within = j % 8;
+                let split = j / 16;
+                let u = u16::from_le_bytes(b[2 + 2 * a..4 + 2 * a].try_into().unwrap()) as usize;
+                let (word, mut sign, nibble) = match ty {
+                    0 => (
+                        tables[ty][b[2 + g * 8 + j / 8] as usize],
+                        (aux >> (j / 8 * 7)) as usize & 127,
+                        aux >> 28,
+                    ),
+                    1 => (
+                        tables[ty][u & 511],
+                        u >> 9,
+                        u32::from(b[66 + g] >> (4 * split) & 15),
+                    ),
+                    2 => {
+                        let hi = (b[66 + g] >> (2 * (j / 8))) & 3;
+                        (
+                            tables[ty][usize::from(b[2 + a]) + 256 * usize::from(hi)],
+                            usize::from(b[34 + a]),
+                            u32::from(b[74 + g] >> (4 * split) & 15),
+                        )
+                    }
+                    3 => {
+                        let index = b[2 + 2 * a + within / 4] as usize;
+                        (
+                            tables[ty][index],
+                            (aux >> (j / 8 * 7)) as usize & 127,
+                            aux >> 28,
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                if ty != 2 {
+                    sign |= (sign.count_ones() as usize & 1) << 7;
+                }
+                let position = if ty == 3 { within % 4 } else { within };
+                let magnitude = (word >> (8 * position)) as u8 as i32;
+                let product = magnitude * rhs.q[j];
+                dot[split] += if sign & (1 << within) == 0 {
+                    product
+                } else {
+                    -product
+                };
+                scale[split] = nibble as i32;
+            }
+            let sum = dot[0] + dot[1];
+            let scaled = match ty {
+                0 => sum * (2 * scale[0] + 1) / 8,
+                3 => (scale[0] * sum + sum / 2) / 2,
+                _ => (scale[0] * dot[0] + scale[1] * dot[1] + sum / 2) / 4,
+            };
+            all += f64::from(scaled) * half(b) * from_half(rhs.ds as u16);
+        }
+    }
+    all
+}
+
+fn down_row(bytes: &[u8], q: &[Group], ty: usize) -> f64 {
+    let mut sum = 0.0;
+    for (g, rhs) in q.iter().enumerate() {
+        if ty == 1 {
+            let b = &bytes[g * 18..g * 18 + 18];
+            let dot: i32 = (0..32)
+                .map(|i| {
+                    let code = (b[2 + i % 16] >> (4 * (i / 16))) & 15;
+                    IQ4[code as usize] * rhs.q[i]
+                })
+                .sum();
+            sum += f64::from(dot) * half(b) * from_half(rhs.ds as u16);
+        } else {
+            let b = &bytes[g / 2 * 36..(g / 2 + 1) * 36];
+            for sub in 0..2 {
+                let k = g % 2 * 2 + sub;
+                let sb = b[k];
+                let exponent = (sb >> 3) & 15;
+                let m = sb & 7;
+                let scale = match (sb, exponent) {
+                    (127, _) => 0.0,
+                    (_, 0) => f64::from(m) / 1024.0,
+                    (_, e) => f64::from(8 + m) * 2f64.powi(i32::from(e) - 11),
+                };
+                let dot: i32 = (0..16)
+                    .map(|i| {
+                        let code = (b[4 + k * 8 + i % 8] >> (4 * (i / 8))) & 15;
+                        let value = FP4[(code & 7) as usize];
+                        (if code < 8 { value } else { -value }) * rhs.q[sub * 16 + i]
+                    })
+                    .sum();
+                sum += f64::from(dot) * scale * from_half(rhs.ds as u16);
+            }
+        }
+    }
+    sum
+}
+
+fn pattern(data: &mut [u8], size: usize, row: usize, id: usize, nvfp4: bool) {
+    for (block, b) in data.chunks_exact_mut(size).enumerate() {
+        for (k, v) in b.iter_mut().enumerate() {
+            *v = (id.wrapping_mul(23) + row.wrapping_mul(17) + block * 27 + k * k * 11 + 29 * k)
+                as u8;
+        }
+        if nvfp4 {
+            b[..4].copy_from_slice(&[51, 48, 55, 127]);
+        } else {
+            b[..2].copy_from_slice(&0x1c00u16.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn q8_reference_handles_exact_ties_and_zero() {
+    let mut input = [0.; 64];
+    input[32..39].copy_from_slice(&[127., -127., 0.5, -0.5, 1.5, -1.5, -0.]);
+    let q = quantize(&input);
+    assert_eq!(q[0].q, [0; 32]);
+    assert_eq!(q[0].ds, 0);
+    assert_eq!(q[1].q[..7], [127, -127, 1, -1, 2, -2, 0]);
+    assert_eq!(groups_words(&q)[9], 0x00003c00);
+    assert_eq!(groups_words(&q)[10], 0xff01817f);
+}
+
+#[test]
+#[ignore = "requires a named exclusive gfx1201 lease"]
+fn integer_oracle_on_device() -> Result<()> {
+    let ctx = HipContext::new(0)?;
+    assert!(ctx.gfx_arch()?.starts_with("gfx1201"));
+    let stream = ctx.default_stream();
+    let mut op = RoutedMmvq::new(&stream)?;
+    let scales: [f32; 8] = std::array::from_fn(|id| 1.0 + id as f32 / 32.0);
+    let dev_scales = stream.clone_htod(&scales)?;
+    let scale = dev_scales.device_ptr(&stream).0 as u64;
+    let mut arena = vec![-777.0; E + 64];
+    let x = 16;
+    let routes = E + 32;
+    for (i, v) in arena[x..x + E].iter_mut().enumerate() {
+        *v = ((i * 19 % 187) as f32 - 93.0) / 16384.0;
+    }
+    arena[x + 15..x + 48].fill(0.0);
+    for (i, &id) in ROUTES.iter().enumerate() {
+        arena[routes + i] = id as f32;
+    }
+    let q = quantize(&arena[x..x + E]);
+    let arena = stream.clone_htod(&arena)?;
+    let mut act = stream.alloc_zeros(FF * TOPK)?;
+    let mut out = stream.alloc_zeros(E * TOPK)?;
+    let codebooks = tables();
+    assert_eq!(codebooks.each_ref().map(|x| x.len()), [256, 512, 1024, 256]);
+    let sample = [0, 1, 17, FF / 2, FF - 1];
+    for (ty, block) in GU_BYTES.into_iter().enumerate() {
+        let rb = E / 256 * block;
+        let mut data = vec![0u8; TOPK * E * rb];
+        for id in 0..TOPK {
+            for i in sample.into_iter().flat_map(|j| [j, j + FF]) {
+                let p = (id * E + i) * rb;
+                pattern(&mut data[p..p + rb], block, i, id, false);
+            }
+        }
+        let dev = stream.clone_htod(&data)?;
+        let stack = dev.device_ptr(&stream).0 as u64;
+        unsafe {
+            op.gate_up(
+                ty,
+                MmvqWeights {
+                    stack,
+                    table: 0,
+                    scale,
+                },
+                &arena,
+                x as u32,
+                routes as u32,
+                &mut act,
+                7.0,
+                7.0,
+            )?;
+        }
+        assert_eq!(
+            stream.clone_dtoh(&op.scratch.slice(..q.len() * 9))?,
+            groups_words(&q)
+        );
+        let observed = stream.clone_dtoh(&act)?;
+        for (slot, id) in ROUTES.into_iter().enumerate() {
+            for i in sample {
+                let row = |r| {
+                    let p = (id * E + r) * rb;
+                    gu_row(&data[p..p + rb], &q, ty, &codebooks) * f64::from(scales[id])
+                };
+                let g = row(i);
+                let u = row(i + FF);
+                let expected = 49.0 * (g / 7.0).tanh() * (u / 7.0).tanh() / (1.0 + (-g).exp());
+                let seen = f64::from(observed[slot * FF + i]);
+                assert!(
+                    (seen - expected).abs() <= 3e-6 + expected.abs() * 3e-5,
+                    "GU {ty} slot {slot} row {i}: {seen} != {expected}"
+                );
+            }
+        }
+    }
+    let input: Vec<f32> = (0..TOPK * FF)
+        .map(|i| ((i * 19 % 263) as f32 - 131.0) / 16384.0 * (1 + i / FF) as f32)
+        .collect();
+    stream.memcpy_htod(&input, &mut act)?;
+    let q = quantize(&input);
+    for ty in 0..2 {
+        let block = if ty == 0 { 36 } else { 18 };
+        let rb = 648;
+        let mut data = vec![0u8; TOPK * E * rb];
+        for id in 0..TOPK {
+            for i in [0, 1, 17, E / 2, E - 1] {
+                let p = (id * E + i) * rb;
+                pattern(&mut data[p..p + rb], block, i, id, ty == 0);
+            }
+        }
+        let dev = stream.clone_htod(&data)?;
+        let stack = dev.device_ptr(&stream).0 as u64;
+        unsafe {
+            op.down(
+                ty,
+                MmvqWeights {
+                    stack,
+                    table: 0,
+                    scale: 0,
+                },
+                &arena,
+                routes as u32,
+                &act,
+                &mut out,
+            )?;
+        }
+        assert_eq!(stream.clone_dtoh(&op.scratch)?, groups_words(&q));
+        let observed = stream.clone_dtoh(&out)?;
+        for (slot, id) in ROUTES.into_iter().enumerate() {
+            for i in [0, 1, 17, E / 2, E - 1] {
+                let p = (id * E + i) * rb;
+                let expected = down_row(
+                    &data[p..p + rb],
+                    &q[slot * FF / 32..(slot + 1) * FF / 32],
+                    ty,
+                );
+                let seen = f64::from(observed[slot * E + i]);
+                assert!(
+                    (seen - expected).abs() <= 3e-6 + expected.abs() * 3e-5,
+                    "down {ty} slot {slot} row {i}: {seen} != {expected}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

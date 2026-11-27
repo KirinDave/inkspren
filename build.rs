@@ -20,6 +20,7 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     println!("cargo:rerun-if-changed=src/rocm/routed_gu_layout.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_q8.h");
+    println!("cargo:rerun-if-changed=src/rocm/routed_mmvq.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_iq2_q8.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_down_q8_layout.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_codebooks.h");
@@ -28,6 +29,7 @@ fn main() {
         ("matvec", "matvec", &[][..]),
         ("routed_gu", "routed_gu", &[][..]),
         ("routed_down_q8", "routed_down_q8", &[][..]),
+        ("routed_mmvq", "routed_mmvq", &[][..]),
         ("attention", "attention", &[][..]),
         ("loopcd", "loopcd", &[][..]),
         ("ctrl_b1", "ctrl_b1", &[][..]),
@@ -59,7 +61,11 @@ fn main() {
         let source = format!("src/rocm/{stem}.hip");
         println!("cargo:rerun-if-changed={source}");
         let mut command = Command::new(&compiler);
-        if matches!(module, "routed_gu" | "routed_down_q8" | "qk_wmma") && !iq3 {
+        if matches!(
+            module,
+            "routed_gu" | "routed_down_q8" | "routed_mmvq" | "qk_wmma"
+        ) && !iq3
+        {
             continue;
         }
         if module == "matvec" && iq3 {
