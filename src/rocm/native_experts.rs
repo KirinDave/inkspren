@@ -69,6 +69,11 @@ struct Q8Gu {
     projection: [MatrixProjection; 4],
 }
 
+struct Q8Down {
+    quantize: HipFunction,
+    projection: [MatrixProjection; 2],
+}
+
 struct Matrix {
     group: HipFunction,
     group_tail: HipFunction,
@@ -76,6 +81,7 @@ struct Matrix {
     down: [MatrixProjection; 2],
     sparse: Option<SparseProjection>,
     q8_gu: Option<Q8Gu>,
+    q8_down: Option<Q8Down>,
 }
 
 struct SparseProjection {
@@ -171,6 +177,27 @@ impl NativeExperts {
                     }),
                     _ => None,
                 },
+                q8_down: (std::env::var("INK_IQ3_Q8_DOWN").as_deref() == Ok("1"))
+                    .then(|| -> Result<_> {
+                        let module = ctx.load_module(Hsaco::from_binary(
+                            include_bytes!(concat!(env!("OUT_DIR"), "/routed_down_q8.hsaco"))
+                                .to_vec(),
+                            ctx.gfx_version()?,
+                        ))?;
+                        let load = |t| -> Result<_> {
+                            Ok(MatrixProjection {
+                                direct: module
+                                    .load_function(&format!("k_routed_down_mmq_{t}_direct"))?,
+                                indirect: module
+                                    .load_function(&format!("k_routed_down_mmq_{t}_indirect"))?,
+                            })
+                        };
+                        Ok(Q8Down {
+                            quantize: module.load_function("k_routed_down_quant_q8")?,
+                            projection: [load("nvfp4")?, load("iq4_nl")?],
+                        })
+                    })
+                    .transpose()?,
                 sparse: bounded
                     .then(|| -> Result<_> {
                         Ok(SparseProjection {
@@ -321,9 +348,15 @@ impl NativeExperts {
         let q8 = matrix
             .and_then(|m| m.q8_gu.as_ref())
             .filter(|q| q.all_formats || gi == 3);
-        if q8.is_some() && self.q8_scratch.is_none() {
-            // B1 and model load never allocate the integer workspace.
-            self.q8_scratch = Some(unsafe { stream.alloc(self.capacity * Q8_ROW_WORDS)? });
+        let q8_down = matrix.and_then(|m| m.q8_down.as_ref());
+        if (q8.is_some() || q8_down.is_some()) && self.q8_scratch.is_none() {
+            // GU and down issue in order on this stream; down reuses the same backing.
+            let words = if q8_down.is_some() {
+                TOPK * (FF / 32) * 9
+            } else {
+                Q8_ROW_WORDS
+            };
+            self.q8_scratch = Some(unsafe { stream.alloc(self.capacity * words)? });
         }
         // The vector-only path and singleton stay unchanged. Busy-expert
         // eligibility uses the full group even for just one live assignment.
@@ -461,17 +494,41 @@ impl NativeExperts {
             }
             call.launch(grid((E / 4) as u32, proj_y, 1))?;
             if let Some(m) = matrix {
-                stream
-                    .launch_builder(m.down[di].kernel(indirect))
-                    .arg(&down_ptr)
-                    .arg(&table)
-                    .arg(&self.act)
-                    .arg(&mut self.projected)
-                    .arg(&self.assignments)
-                    .arg(&self.tiles)
-                    .arg(&self.tile_count)
-                    .arg(&sparse_capacity)
-                    .launch(grid((E / 64) as u32, matrix_y, 1))?;
+                if let Some(q8) = q8_down {
+                    let scratch = self.q8_scratch.as_mut().unwrap();
+                    stream
+                        .launch_builder(&q8.quantize)
+                        .arg(&self.act)
+                        .arg(&mut *scratch)
+                        .arg(&self.assignments)
+                        .arg(&self.tiles)
+                        .arg(&self.tile_count)
+                        .arg(&sparse_capacity)
+                        .launch(grid((FF / 128) as u32, matrix_y, 1))?;
+                    stream
+                        .launch_builder(q8.projection[di].kernel(indirect))
+                        .arg(&down_ptr)
+                        .arg(&table)
+                        .arg(&*scratch)
+                        .arg(&mut self.projected)
+                        .arg(&self.assignments)
+                        .arg(&self.tiles)
+                        .arg(&self.tile_count)
+                        .arg(&sparse_capacity)
+                        .launch(grid((E / 64) as u32, matrix_y, 1))?;
+                } else {
+                    stream
+                        .launch_builder(m.down[di].kernel(indirect))
+                        .arg(&down_ptr)
+                        .arg(&table)
+                        .arg(&self.act)
+                        .arg(&mut self.projected)
+                        .arg(&self.assignments)
+                        .arg(&self.tiles)
+                        .arg(&self.tile_count)
+                        .arg(&sparse_capacity)
+                        .launch(grid((E / 64) as u32, matrix_y, 1))?;
+                }
             }
             let kernel = if post.is_some() {
                 &self.reduce_post

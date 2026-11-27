@@ -117,6 +117,11 @@ INK_LAYOUT uint32_t iq4_nl_code(const uint8_t *b, uint32_t col) {
     return (b[2 + col % 16] >> (col / 16 * 4)) & 15;
 }
 
+struct Tile {
+    uint32_t expert, first, count;
+};
+static_assert(sizeof(Tile) == 12 && alignof(Tile) == 4);
+
 struct ExpertAddress {
     uint64_t gu;
     uint64_t down;

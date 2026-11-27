@@ -1,0 +1,31 @@
+#pragma once
+#include "routed_gu_layout.h"
+#include "routed_codebooks.h"
+
+#ifdef __HIPCC__
+#define INK_DOWN_LAYOUT __host__ __device__ __forceinline__
+#else
+#define INK_DOWN_LAYOUT inline
+#endif
+
+namespace ink_routed_gu {
+
+template <Down F>
+INK_DOWN_LAYOUT uint32_t down_q8_word(const uint8_t *block, uint32_t word) {
+    uint32_t packed = 0;
+    #pragma unroll
+    for (uint32_t i = 0; i < 4; ++i) {
+        const uint32_t col = word * 4 + i;
+        int level;
+        if constexpr (F == Down::nvfp4) {
+            level = nvfp4_level(nvfp4_code(block, col));
+        } else {
+            level = levels_iq4_nl[iq4_nl_code(block, col)];
+        }
+        packed |= uint32_t(uint8_t(level)) << (8 * i);
+    }
+    return packed;
+}
+
+} // namespace ink_routed_gu
+#undef INK_DOWN_LAYOUT

@@ -168,8 +168,6 @@ __device__ __forceinline__ void down(const uint8_t *stack, const ExpertAddress *
     if (lane == 0) out[assignment * width + row] = sum;
 }
 constexpr uint32_t tile_width = 4;
-struct Tile { uint32_t expert, first, count; };
-static_assert(sizeof(Tile) == 3 * sizeof(uint32_t));
 
 template <uint32_t Width, Format F, bool Indirect>
 __device__ __forceinline__ void grouped_gu(const uint8_t *stack, const ExpertAddress *addresses,
