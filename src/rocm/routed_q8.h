@@ -37,7 +37,7 @@ __device__ __forceinline__ I32x2 q8_words(const Q8Group &x, uint32_t octet) {
 __device__ __forceinline__ I32x8 integer_wmma(I32x2 a, I32x2 b, I32x8 acc) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acc, false);
 }
-__device__ __forceinline__ void quantize_q8_part(const float *group_start, Q8Group &out, uint32_t part) {
+__device__ __forceinline__ uint32_t quantize_q8_part(const float *group_start, Q8Group &out, uint32_t part) {
     constexpr uint32_t threads_per_group = 8;
     float values[4];
     __builtin_memcpy(values, group_start + part * 4, sizeof(values));
@@ -70,6 +70,7 @@ __device__ __forceinline__ void quantize_q8_part(const float *group_start, Q8Gro
     }
     out.q[part] = packed;
     if (part == 0) out.d = d;
+    return packed;
 }
 #endif
 } // namespace ink_routed_gu

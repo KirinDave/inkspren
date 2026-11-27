@@ -1631,19 +1631,22 @@ impl<'a> Step<'a> {
         };
         let arenas = 0..count * stride as usize;
         if self.prefill.is_fast() {
-            if let Some(hot) =
+            let hot =
                 self.device
-                    .stage_expert_batch(self.model, self.weight, args, self.ar.logits)?
-            {
+                    .stage_expert_batch(self.model, self.weight, args, self.ar.logits)?;
+            let integer = self.device.q4_integer_gu(self.weight, args, hot)?;
+            if let Some(hot) = hot {
                 let hot = super::abi::HotArgs { hot, moe: args };
-                self.go_in(
-                    "k_moe_gu_batch_hot",
-                    &hot,
-                    (FF / 4, TOPK, count),
-                    128,
-                    arenas.clone(),
-                    0,
-                )?;
+                if !integer {
+                    self.go_in(
+                        "k_moe_gu_batch_hot",
+                        &hot,
+                        (FF / 4, TOPK, count),
+                        128,
+                        arenas.clone(),
+                        0,
+                    )?;
+                }
                 self.go_in(
                     "k_moe_down_batch_hot",
                     &hot,
@@ -1654,21 +1657,31 @@ impl<'a> Step<'a> {
                 )?;
                 return self.post_expert_rows(&args);
             }
+            if !integer {
+                self.go_in(
+                    "k_moe_gu_batch",
+                    &args,
+                    (FF / 4, TOPK, count),
+                    128,
+                    arenas.clone(),
+                    0,
+                )?;
+            }
         } else {
             for arena in (0..count).rev() {
                 let route = arena * stride as usize + args.moe.sel_off as usize;
                 self.device
                     .stage_experts(self.model, self.weight, route, true, false)?;
             }
+            self.go_in(
+                "k_moe_gu_batch",
+                &args,
+                (FF / 4, TOPK, count),
+                128,
+                arenas.clone(),
+                0,
+            )?;
         }
-        self.go_in(
-            "k_moe_gu_batch",
-            &args,
-            (FF / 4, TOPK, count),
-            128,
-            arenas.clone(),
-            0,
-        )?;
         self.go_in("k_moe_down_batch", &args, (E / 4, 1, count), 64, arenas, 0)?;
 
         if self.prefill.is_fast() {

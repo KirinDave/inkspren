@@ -31,6 +31,7 @@
 //    even), so the ushort casts of the reference remain. Q8_0 / Q5_0 payload quads sit at 2-mod-4
 //    offsets inside their 34/22-byte blocks and are read as bytes.
 #include "dense_dequant.h"
+#include "routed_q4_scratch.h"
 
 namespace {
 
@@ -458,30 +459,10 @@ namespace {
 
 #define GU_NSG 4
 
-struct HotWeights {
-    uint gu_lo, gu_hi, dn_lo, dn_hi, mask0, mask1, mask2, mask3;
-
-    __device__ __forceinline__ const uchar *expert(const uchar *fallback, uint id, uint stride,
-                                                   uint lo, uint hi) const {
-        const ulong lower = (ulong(mask1) << 32) | mask0;
-        const ulong upper = (ulong(mask3) << 32) | mask2;
-        const ulong mask = id < 64 ? lower : upper;
-        const ulong bit = ulong(1) << (id & 63);
-        if (!(mask & bit)) return fallback;
-        const uint rank = __popcll(mask & (bit - 1)) + (id < 64 ? 0 : __popcll(lower));
-        return reinterpret_cast<const uchar *>((ulong(hi) << 32) | lo) + ulong(rank) * stride;
-    }
-};
-
-template <typename T> struct HotArgs { HotWeights hot; T moe; };
-static_assert(sizeof(HotWeights) == 32);
-static_assert(sizeof(HotArgs<MoeArgs>) == 144 && sizeof(HotArgs<MoeBatchArgs>) == 160);
-
 // One wave computes gate row i and up row i of one expert -> SiTU.
 template <bool Direct = false>
 __device__ __forceinline__ void moe_gu(const MoeArgs &a, const uchar *W, float *A,
-                                       const HotWeights *hot = nullptr) {
-    const uint k = blockIdx.y;
+                                       uint k, const HotWeights *hot = nullptr) {
     const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int e = (int) A[a.sel_off + k];
     const uint i = blockIdx.x * GU_NSG + sg;
@@ -542,7 +523,7 @@ __device__ __forceinline__ void moe_down(const MoeArgs &a, const uchar *W, const
 } // namespace
 
 INK_KERNEL(k_moe_gu) {
-    moe_gu(arg<MoeArgs>(packed_args), W, A);
+    moe_gu(arg<MoeArgs>(packed_args), W, A, blockIdx.y);
 }
 
 INK_KERNEL(k_moe_down) {
@@ -552,7 +533,17 @@ INK_KERNEL(k_moe_down) {
 // Same per-token workgroups as scalar GU/down, with grid.z equal to the chunk's token_count.
 INK_KERNEL(k_moe_gu_batch) {
     const MoeBatchArgs batch = arg<MoeBatchArgs>(packed_args);
-    moe_gu(batch.moe, W, batch.arena(A, blockIdx.z));
+    moe_gu(batch.moe, W, batch.arena(A, blockIdx.z), blockIdx.y);
+}
+
+extern "C" __global__ __launch_bounds__(128) void k_q4_route_sparse(const uchar *W, float *A,
+    HotArgs<MoeBatchArgs> args, uint *scratch) {
+    const auto &batch = args.moe;
+    const ink_routed_q4::Scratch work{scratch, batch.token_count};
+    for (uint j = blockIdx.y; j < work.total()[0]; j += gridDim.y) {
+        const uint a = work.sparse()[j];
+        moe_gu<true>(batch.moe, W, batch.arena(A, a / TOPK), a % TOPK, &args.hot);
+    }
 }
 
 INK_KERNEL(k_moe_down_batch) {
@@ -562,7 +553,7 @@ INK_KERNEL(k_moe_down_batch) {
 
 INK_KERNEL(k_moe_gu_hot) {
     const auto args = arg<HotArgs<MoeArgs>>(packed_args);
-    moe_gu<true>(args.moe, W, A, &args.hot);
+    moe_gu<true>(args.moe, W, A, blockIdx.y, &args.hot);
 }
 
 INK_KERNEL(k_moe_down_hot) {
@@ -572,7 +563,7 @@ INK_KERNEL(k_moe_down_hot) {
 
 INK_KERNEL(k_moe_gu_batch_hot) {
     const auto args = arg<HotArgs<MoeBatchArgs>>(packed_args);
-    moe_gu<true>(args.moe.moe, W, args.moe.arena(A, blockIdx.z), &args.hot);
+    moe_gu<true>(args.moe.moe, W, args.moe.arena(A, blockIdx.z), blockIdx.y, &args.hot);
 }
 
 INK_KERNEL(k_moe_down_batch_hot) {

@@ -20,6 +20,8 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     println!("cargo:rerun-if-changed=src/rocm/routed_gu_layout.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_q8.h");
+    println!("cargo:rerun-if-changed=src/rocm/routed_q4_layout.h");
+    println!("cargo:rerun-if-changed=src/rocm/routed_q4_scratch.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_mmvq.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_iq2_q8.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_down_q8_layout.h");
@@ -27,6 +29,7 @@ fn main() {
     for (module, stem, defines) in [
         ("state", "state", &[][..]),
         ("matvec", "matvec", &[][..]),
+        ("routed_q4", "routed_q4", &[][..]),
         ("routed_gu", "routed_gu", &[][..]),
         ("routed_down_q8", "routed_down_q8", &[][..]),
         ("routed_mmvq", "routed_mmvq", &[][..]),

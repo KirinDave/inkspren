@@ -20,6 +20,9 @@ use rocmrc::{
 };
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
 
+mod q4_integer;
+use q4_integer::{q4_integer_words, Q4Integer};
+
 const GIB: usize = 1 << 30;
 const RESERVE: usize = 2 * GIB;
 const DRIVER_HEADROOM: usize = GIB / 2;
@@ -50,6 +53,7 @@ const MODULES: &[(&[u8], &[&str])] = &[
             "k_moe_gu",
             "k_moe_down",
             "k_moe_gu_batch",
+            "k_q4_route_sparse",
             "k_moe_down_batch",
             "k_moe_post_batch",
         ],
@@ -414,6 +418,7 @@ struct WideScratch {
     act: DedicatedBuffer<f32>,
     embedding: EmbeddingStage,
     routes: Box<[f32]>,
+    q4_scratch: Option<DedicatedBuffer<u32>>,
     #[cfg(feature = "rocm-iq3")]
     experts: Option<super::native_experts::WideExpertScratch>,
 }
@@ -433,6 +438,7 @@ pub(super) struct Device {
     pb: HipSlice<u8>,
     pub act: HipSlice<f32>,
     wide: Option<WideScratch>,
+    q4_integer: Option<Q4Integer>,
     pub(super) swa: DenseKv,
     pub(super) full: DenseKv,
     cs: HipSlice<f32>,
@@ -540,6 +546,11 @@ impl Device {
                 functions.insert(name, module.load_function(name)?);
             }
         }
+        let q4_integer = (!model.is_iq3()
+            && prefill.is_fast()
+            && std::env::var_os("INK_Q4_INTEGER_GU").as_deref() == Some("1".as_ref()))
+        .then(|| Q4Integer::new(&ctx, &functions["k_q4_route_sparse"], prefill_width))
+        .transpose()?;
         let act = arena.allocation_words();
         let row_bytes = model.tok_embd.row_bytes as usize;
         let tile_bytes = prefill_width * row_bytes;
@@ -575,6 +586,7 @@ impl Device {
                 pb: stream.clone_htod(&model.pb)?,
                 act: stream.alloc_zeros(act)?,
                 wide: None,
+                q4_integer,
                 swa: DenseKv::allocate(&stream, kv[0])?
                     .ok_or("initial SWA KV allocation failed")?,
                 full: DenseKv::allocate(&stream, kv[1])?
@@ -646,11 +658,16 @@ impl Device {
         false
     }
 
+    pub(super) fn q4_integer_prefill(&self) -> bool {
+        self.q4_integer.is_some()
+    }
+
     pub(super) fn wide_prefill_bytes(
         arena: Arena,
         width: usize,
         row_bytes: usize,
         _iq3: bool,
+        q4_integer: bool,
     ) -> usize {
         let bytes = arena.allocation_words() * size_of::<f32>() + width * row_bytes;
         #[cfg(feature = "rocm-iq3")]
@@ -658,6 +675,11 @@ impl Device {
             return bytes + super::native_experts::WideExpertScratch::bytes(width);
         }
         bytes
+            + if q4_integer {
+                q4_integer_words(width) * 4
+            } else {
+                0
+            }
     }
 
     pub(super) fn try_wide_prefill(
@@ -697,6 +719,20 @@ impl Device {
         } else {
             None
         };
+        let q4_scratch = if self.q4_integer.is_some() {
+            let Some(scratch) = DedicatedBuffer::allocate_words(
+                &self.stream,
+                q4_integer_words(width),
+                #[cfg(test)]
+                false,
+            )?
+            else {
+                return Ok(false);
+            };
+            Some(scratch)
+        } else {
+            None
+        };
         let init = self
             .stream
             .memset_zeros(tile.buffer_mut())
@@ -713,6 +749,7 @@ impl Device {
             act,
             embedding,
             routes: vec![0.; width * TOPK].into_boxed_slice(),
+            q4_scratch,
             #[cfg(feature = "rocm-iq3")]
             experts,
         });
@@ -743,6 +780,7 @@ impl Device {
         }
         let act = wide.act.retire();
         let embed = wide.embedding.retire();
+        let q4 = wide.q4_scratch.map(DedicatedBuffer::retire).transpose();
         #[cfg(feature = "rocm-iq3")]
         let experts = wide
             .experts
@@ -753,6 +791,7 @@ impl Device {
         act?;
         #[cfg(feature = "rocm-iq3")]
         experts?;
+        q4?;
         embed
     }
 
@@ -908,6 +947,30 @@ impl Device {
         }
         cache.staged_experts |= missing;
         Ok((wanted & hot_mask != 0).then(|| cache.hot.as_ref().unwrap().args(index, &self.stream)))
+    }
+
+    pub(super) fn q4_integer_gu(
+        &mut self,
+        layer: usize,
+        batch: super::abi::MoeBatchArgs,
+        hot: Option<[u32; 8]>,
+    ) -> Result<bool> {
+        let Some(gu) = self.q4_integer.as_mut().filter(|_| batch.token_count >= 8) else {
+            return Ok(false);
+        };
+        let (act, scratch) = match &mut self.wide {
+            Some(wide) => (
+                wide.act.buffer_mut(),
+                wide.q4_scratch.as_mut().map(DedicatedBuffer::buffer_mut),
+            ),
+            None => (&mut self.act, None),
+        };
+        let args = super::abi::HotArgs {
+            hot: hot.unwrap_or_default(),
+            moe: batch,
+        };
+        gu.submit(&self.stream, self.weights.get(layer), act, args, scratch)?;
+        Ok(true)
     }
 
     pub(super) fn reserve_tokens(&mut self, required: usize, limit: usize) -> Result<()> {

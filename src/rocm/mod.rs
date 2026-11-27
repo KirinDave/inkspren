@@ -345,9 +345,10 @@ impl Engine {
         } else {
             new_ids
         };
+        let q4_integer = self.device.q4_integer_prefill();
         let widths = |spare| {
             prefill::transient_widths(new_ids, spare, |width| {
-                Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3)
+                Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3, q4_integer)
             })
         };
         let reclaim = self.device.hot_pair_bytes();

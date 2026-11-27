@@ -255,6 +255,10 @@ pub(super) struct MoeBatchArgs {
     pub(super) sum_off: u32,
 }
 
+// Matches the by-value 128-byte MoeBatchArgs in decode_common.h.
+unsafe impl rocmrc::DeviceRepr for MoeBatchArgs {}
+unsafe impl rocmrc::DeviceRepr for HotArgs<MoeBatchArgs> {}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct NormJob {

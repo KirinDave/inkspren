@@ -111,6 +111,25 @@ struct MoeBatchArgs {
 };
 static_assert(sizeof(MoeBatchArgs) == 128);
 
+struct HotWeights {
+    uint gu_lo, gu_hi, dn_lo, dn_hi, mask0, mask1, mask2, mask3;
+
+    __device__ __forceinline__ const uchar *expert(const uchar *fallback, uint id, uint stride,
+                                                   uint lo, uint hi) const {
+        const ulong lower = (ulong(mask1) << 32) | mask0;
+        const ulong upper = (ulong(mask3) << 32) | mask2;
+        const ulong mask = id < 64 ? lower : upper;
+        const ulong bit = ulong(1) << (id & 63);
+        if (!(mask & bit)) return fallback;
+        const uint rank = __popcll(mask & (bit - 1)) + (id < 64 ? 0 : __popcll(lower));
+        return reinterpret_cast<const uchar *>((ulong(hi) << 32) | lo) + ulong(rank) * stride;
+    }
+};
+
+template <typename T> struct HotArgs { HotWeights hot; T moe; };
+static_assert(sizeof(HotWeights) == 32);
+static_assert(sizeof(HotArgs<MoeArgs>) == 144 && sizeof(HotArgs<MoeBatchArgs>) == 160);
+
 struct alignas(16) ArgPack { uchar bytes[1024]; };
 
 #define INK_KERNEL(name) extern "C" __global__ void name( \
