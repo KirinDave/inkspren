@@ -1,35 +1,41 @@
-//! Conversation scopes for prefix reuse, taken from the provider's existing
-//! Polytoken headers.
-//!
-//! `X-Polytoken-Session` and `X-Polytoken-Conversation` name the conversation a
-//! request belongs to. Each must arrive as a single bounded opaque value: a
-//! request that is missing either, repeats one, or carries something that is not
-//! a conversation id is simply cold. The transport only borrows these headers;
-//! it never publishes, derives or stores a scope of its own.
+//! Explicit conversation scopes for Messages prefix reuse.
 
 use axum::http::header::HeaderMap;
 use std::fmt;
 
+pub(crate) const CONVERSATION_ID: &str = "x-conversation-id";
 pub(crate) const SESSION_HEADER: &str = "x-polytoken-session";
 pub(crate) const CONVERSATION_HEADER: &str = "x-polytoken-conversation";
-/// Longest accepted header value; anything past this is not a conversation id.
 const MAX_VALUE_LEN: usize = 128;
 
-/// The conversation a request belongs to. Opaque and never printed.
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(crate) struct PrefixScope {
-    session: String,
-    conversation: String,
+pub(crate) enum PrefixScope {
+    Conversation(String),
+    Polytoken {
+        session: String,
+        conversation: String,
+    },
 }
 
 impl PrefixScope {
     pub(crate) fn bytes(&self) -> u64 {
-        (self.session.capacity() + self.conversation.capacity()) as u64
+        match self {
+            Self::Conversation(id) => id.capacity() as u64,
+            Self::Polytoken {
+                session,
+                conversation,
+            } => (session.capacity() + conversation.capacity()) as u64,
+        }
     }
 
-    /// The scope named by the request headers, or `None` when the request is cold.
     pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
-        Some(Self {
+        if headers.contains_key(CONVERSATION_ID) {
+            if headers.contains_key(SESSION_HEADER) || headers.contains_key(CONVERSATION_HEADER) {
+                return None;
+            }
+            return single_value(headers, CONVERSATION_ID).map(Self::Conversation);
+        }
+        Some(Self::Polytoken {
             session: single_value(headers, SESSION_HEADER)?,
             conversation: single_value(headers, CONVERSATION_HEADER)?,
         })

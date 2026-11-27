@@ -2,7 +2,7 @@
 //! Supports text and automatic client tools. No tool execution, images, or beta options.
 //! Limits: 256 KiB JSON body, 1–4096 requested tokens, one request in flight, no queue.
 //! Native clients on this machine are trusted; browser requests are not supported.
-//! The provider's `X-Polytoken-Session`/`-Conversation` headers name a conversation scope.
+//! Requests can name a conversation scope for exact prefix reuse.
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request as HttpRequest, State};
 use axum::http::{header::HOST, uri::Authority, HeaderValue, StatusCode};
@@ -990,12 +990,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_without_one_bounded_pair_is_cold() {
+    async fn arbitrary_clients_can_reuse_an_explicit_conversation_id() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let mut scopes = Vec::new();
+        for id in ["c-1", "c-1", "c-2"] {
+            let req = scope_headers(
+                post_request(valid_body()),
+                &[(prefix::CONVERSATION_ID, id.as_bytes())],
+            );
+            let answer = tokio::spawn(app.clone().oneshot(req));
+            let job = within(worker.recv()).await.unwrap();
+            scopes.push(
+                job.request
+                    .prefix_scope
+                    .clone()
+                    .expect("explicit conversation ID"),
+            );
+            job.execute(&mut |_, _| Ok(reply("ok")));
+            assert_eq!(
+                within(answer).await.unwrap().unwrap().status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(scopes[0], scopes[1]);
+        assert_ne!(scopes[0], scopes[2]);
+        let legacy = scope_request(post_request(valid_body()), "s-1", "c-1");
+        assert_ne!(
+            Some(&scopes[0]),
+            PrefixScope::from_headers(legacy.headers()).as_ref()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_without_an_unambiguous_scope_is_cold() {
         let (sender, mut worker) = mpsc::channel(1);
         let app = router(sender);
         let too_long = "x".repeat(129);
         let cold = [
             vec![],
+            vec![(prefix::CONVERSATION_ID, b"".as_slice())],
+            vec![(prefix::CONVERSATION_ID, b"c-1,c-2".as_slice())],
+            vec![(prefix::CONVERSATION_ID, too_long.as_bytes())],
+            vec![(prefix::CONVERSATION_ID, b"c".as_slice()); 2],
+            vec![
+                (prefix::CONVERSATION_ID, b"c".as_slice()),
+                (prefix::SESSION_HEADER, b"s".as_slice()),
+            ],
             vec![(prefix::SESSION_HEADER, b"s-1".as_slice())],
             vec![(prefix::CONVERSATION_HEADER, b"c-1".as_slice())],
             vec![

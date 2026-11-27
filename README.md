@@ -78,9 +78,11 @@ Set `"stream": true` for server-sent events. For tool use, the client runs
 the requested tool and returns a `tool_result` with its `tool_use_id`.
 
 Send the full conversation history with every request. The server can reuse
-an exact prompt prefix when both `X-Polytoken-Session` and
-`X-Polytoken-Conversation` match the saved conversation. Missing headers or
-an incompatible prefix trigger a fresh prefill. Input token usage still
+an exact prompt prefix when you send `X-Conversation-ID` with the same unique
+ID on each turn (for example, a UUID generated once per conversation). The
+Polytoken session/conversation header pair also works, in a separate namespace.
+Use one scheme per request. Missing or ambiguous IDs, or an incompatible
+prefix, trigger a fresh prefill. Input token usage still
 counts the full prompt. Checkpoints can include paged FP16 rows. Long prompts
 may reuse only an earlier part of the history so the checkpoint fits.
 
