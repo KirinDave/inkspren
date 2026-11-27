@@ -3,12 +3,14 @@ use super::cache::{fence_for_drop, DedicatedBuffer, DenseKv, Geometry, PrefixLay
 use super::decode_graph::{DecodeGraph, GraphBuilder};
 use super::embedding::EmbeddingStage;
 use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_SLOT, OUTPUT_SET, TOPK};
+use super::prefill::PrefillPolicy;
 use super::{abi::ArgPack, reload, Result};
 #[cfg(feature = "rocm-iq3")]
 use super::{
     iq3_bridge::{Bridge, BridgeApi, ExpertRows, PostOffsets},
     model::Iq3Experts,
     native_experts::NativeExperts,
+    prefill::iq3_switch,
 };
 use rocmrc::hiprtc::Hsaco;
 use rocmrc::{
@@ -287,8 +289,35 @@ enum Iq3Mode {
 
 #[cfg(feature = "rocm-iq3")]
 impl Iq3Mode {
+    fn fast_defaults(self, prefill: PrefillPolicy) -> bool {
+        self == Self::Native && prefill.is_fast()
+    }
+
+    fn packed_dense(self, prefill: PrefillPolicy, value: Option<&std::ffi::OsStr>) -> bool {
+        self.fast_defaults(prefill) && iq3_switch(value, true)
+    }
+
     fn uses_native(self, generation: bool, rows: usize) -> bool {
         self == Self::Native || (self == Self::Hybrid && generation && rows == 1)
+    }
+}
+
+#[cfg(all(test, feature = "rocm-iq3"))]
+#[test]
+fn iq3_fast_defaults_only_apply_to_native_fast() {
+    use std::ffi::OsStr;
+    for mode in [Iq3Mode::Native, Iq3Mode::Hybrid, Iq3Mode::Ggml] {
+        for prefill in [
+            PrefillPolicy::Fast,
+            PrefillPolicy::Reference,
+            PrefillPolicy::ReferenceWide,
+        ] {
+            let expected = mode == Iq3Mode::Native && prefill == PrefillPolicy::Fast;
+            assert_eq!(mode.fast_defaults(prefill), expected);
+            assert_eq!(mode.packed_dense(prefill, None), expected);
+            assert_eq!(mode.packed_dense(prefill, Some(OsStr::new("1"))), expected);
+            assert!(!mode.packed_dense(prefill, Some(OsStr::new("0"))));
+        }
     }
 }
 
@@ -326,16 +355,21 @@ impl WeightStorage {
 fn load_iq3(
     model: &RuntimeModel,
     stream: &Arc<HipStream>,
-    width: usize,
+    prefill: PrefillPolicy,
     mode: Iq3Mode,
     api: Option<BridgeApi>,
 ) -> Result<WeightStorage> {
+    let width = prefill.width();
     let backend = Box::new(match mode {
-        Iq3Mode::Native => Iq3Backend::Native(NativeExperts::new(stream, width)?),
+        Iq3Mode::Native => Iq3Backend::Native(NativeExperts::new(
+            stream,
+            width,
+            mode.fast_defaults(prefill),
+        )?),
         Iq3Mode::Ggml => Iq3Backend::Reference(Bridge::new(stream, width, api.unwrap())?),
         Iq3Mode::Hybrid => Iq3Backend::Hybrid {
             reference: Bridge::new(stream, width, api.unwrap())?,
-            native: NativeExperts::new(stream, 1)?,
+            native: NativeExperts::new(stream, 1, false)?,
         },
     });
     let mut host = Vec::new();
@@ -405,7 +439,7 @@ impl Device {
         cs: usize,
         kv: [usize; 2],
         kv_workspace_bytes: usize,
-        prefill_width: usize,
+        prefill: PrefillPolicy,
         placement: reload::Placement<'_>,
     ) -> Result<Self> {
         #[cfg(feature = "rocm-iq3")]
@@ -428,6 +462,7 @@ impl Device {
                 BridgeApi::load(std::path::Path::new(&path))
             })
             .transpose()?;
+        let prefill_width = prefill.width();
         let ctx = HipContext::new(ordinal)?;
         let arch = ctx.gfx_arch()?;
         let props = ctx.properties()?;
@@ -459,14 +494,12 @@ impl Device {
         #[cfg(not(feature = "rocm-iq3"))]
         let mix_b1 = None;
         #[cfg(feature = "rocm-iq3")]
-        let packed_dense = (prefill_width == 256
-            && model.is_iq3()
-            && iq3_mode == Iq3Mode::Native
-            && std::env::var_os("INK_IQ3_PACKED_DENSE").as_deref() == Some("1".as_ref()))
-        .then_some((
-            include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.hsaco")).as_slice(),
-            ["k_mv_qk_wmma"].as_slice(),
-        ));
+        let packed_dense = iq3_mode
+            .packed_dense(prefill, std::env::var_os("INK_IQ3_PACKED_DENSE").as_deref())
+            .then_some((
+                include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.hsaco")).as_slice(),
+                ["k_mv_qk_wmma"].as_slice(),
+            ));
         #[cfg(not(feature = "rocm-iq3"))]
         let packed_dense = None;
         for &(bytes, names) in MODULES
@@ -512,10 +545,7 @@ impl Device {
             };
             #[cfg(feature = "rocm-iq3")]
             let (embedding, weights) = if model.is_iq3() {
-                (
-                    None,
-                    load_iq3(model, &stream, prefill_width, iq3_mode, iq3_api)?,
-                )
+                (None, load_iq3(model, &stream, prefill, iq3_mode, iq3_api)?)
             } else {
                 load_q4()?
             };

@@ -135,7 +135,7 @@ impl Engine {
             cache.allocation(),
             cache.allocation().iter().sum::<usize>() * size_of::<u16>()
                 + Self::pager_workspace(prefill_width),
-            prefill_width,
+            prefill,
             placement,
         )?;
         device.stream.synchronize()?;

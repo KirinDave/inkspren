@@ -16,12 +16,12 @@ cargo build --locked --release --features rocm-iq3
 ```
 
 Native experts are the default and need no GGML library, companion, or
-GGML environment variables. They cover all four gate/up formats,
-both down formats and physical expert scales. Busy prefill tiles use FP16
-WMMA operands with FP32 accumulation; sparse tiles and singleton generation
-keep the native FP32 path. Neither path promises bitwise GGML agreement.
-The embedded quantization codebook data is from the pinned GGML revision;
-see the [MIT notice](ggml-license.txt).
+GGML environment variables. Fast uses staged Q8 for busy gate/up and down
+tiles, Q8_1 for single-token generation, and packed WMMA for eligible
+Q5_K/Q6_K attention projections. Sparse routes, short batches and ragged
+rows keep their existing fallback kernels. These paths need not agree
+bitwise with the FP16, FP32, or GGML paths. See the [MIT notice](ggml-license.txt)
+for the embedded quantization codebooks.
 
 ## Pinned GGML comparison
 
@@ -47,13 +47,17 @@ for all prompt work and native projections for single-token generation.
 It shares the resident weights and adds only single-token native scratch.
 This is a comparison mode, not a required fallback for the native path.
 
-### Packed dense prefill
+### Native comparison controls
 
-`INK_IQ3_PACKED_DENSE=1` opts native IQ3 Fast prefill into wave32 WMMA for
-supported Q5_K/Q6_K attention input and output projections. Rows use FP16
-operands with FP32 accumulation; results are not bit-exact against the vector
-path. Short batches, ragged tails, Reference, and single-token generation
-retain their existing kernels. The default and Q4 are unchanged.
+`--profile reference` keeps the Reference policy. To keep Fast scheduling
+while disabling individual kernels, set any of these overrides:
+
+| Override | Effect |
+| --- | --- |
+| `INK_IQ3_Q8_GU=0` | Use FP16 WMMA for busy gate/up tiles. Use `1` for Q8 on IQ3_XXS only. |
+| `INK_IQ3_Q8_DOWN=0` | Use FP16 WMMA for busy down tiles. |
+| `INK_IQ3_MMVQ=off` | Use FP32 experts for native generation. Use `gu` for Q8_1 gate/up only. |
+| `INK_IQ3_PACKED_DENSE=0` | Use unpacked Q5_K/Q6_K attention projections. |
 
 ### Experimental native gate/up for IQ3_XXS
 

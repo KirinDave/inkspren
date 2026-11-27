@@ -1,11 +1,11 @@
 use super::iq3_bridge::{stack_span, ExpertRows, PostOffsets};
 use super::model::{Iq3Experts, E, FF, TOPK};
-use super::prefill::FAST_PREFILL_WIDTH;
+use super::prefill::{iq3_switch, FAST_PREFILL_WIDTH};
 use super::routed_mmvq::{MmvqWeights, RoutedMmvq};
 use super::Result;
 use rocmrc::hiprtc::Hsaco;
 use rocmrc::{DevicePtr, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
-use std::sync::Arc;
+use std::{ffi::OsStr, sync::Arc};
 
 #[repr(C)]
 struct Rows {
@@ -61,6 +61,46 @@ impl MatrixProjection {
         } else {
             &self.direct
         }
+    }
+}
+
+fn q8_gu_formats(value: Option<&OsStr>, fast_defaults: bool) -> Option<bool> {
+    match value {
+        None => fast_defaults.then_some(true),
+        Some(value) if value == "all" => Some(true),
+        Some(value) if value == "1" => Some(false),
+        _ => None,
+    }
+}
+
+#[test]
+fn native_expert_comparison_options_override_defaults() {
+    for defaults in [false, true] {
+        assert_eq!(q8_gu_formats(None, defaults), defaults.then_some(true));
+        for (value, expected) in [("0", None), ("1", Some(false)), ("all", Some(true))] {
+            assert_eq!(q8_gu_formats(Some(OsStr::new(value)), defaults), expected);
+        }
+        assert_eq!(iq3_switch(None, defaults), defaults);
+        assert!(iq3_switch(Some(OsStr::new("1")), defaults));
+        assert!(!iq3_switch(Some(OsStr::new("0")), defaults));
+        assert_eq!(mmvq_full(None, defaults).unwrap(), defaults.then_some(true));
+        for (value, expected) in [("off", None), ("gu", Some(false)), ("full", Some(true))] {
+            assert_eq!(
+                mmvq_full(Some(OsStr::new(value)), defaults).unwrap(),
+                expected
+            );
+        }
+        assert!(mmvq_full(Some(OsStr::new("invalid")), defaults).is_err());
+    }
+}
+
+fn mmvq_full(value: Option<&OsStr>, fast_defaults: bool) -> Result<Option<bool>> {
+    match value {
+        None => Ok(fast_defaults.then_some(true)),
+        Some(value) if value == "off" => Ok(None),
+        Some(value) if value == "gu" => Ok(Some(false)),
+        Some(value) if value == "full" => Ok(Some(true)),
+        _ => Err("INK_IQ3_MMVQ must be off, gu or full".into()),
     }
 }
 
@@ -128,7 +168,7 @@ pub(super) struct NativeExperts {
 }
 
 impl NativeExperts {
-    pub fn new(stream: &Arc<HipStream>, capacity: usize) -> Result<Self> {
+    pub fn new(stream: &Arc<HipStream>, capacity: usize, fast_defaults: bool) -> Result<Self> {
         let ctx = stream.context();
         let module = ctx.load_module(Hsaco::from_binary(
             include_bytes!(concat!(env!("OUT_DIR"), "/routed_gu.hsaco")).to_vec(),
@@ -171,35 +211,38 @@ impl NativeExperts {
                 group_tail: module.load_function("k_wmma_group_tail")?,
                 gu: gu("wmma")?,
                 down: down("wmma")?,
-                q8_gu: match std::env::var("INK_IQ3_Q8_GU").as_deref() {
-                    Ok(mode @ ("1" | "all")) => Some(Q8Gu {
-                        all_formats: mode == "all",
-                        quantize: module.load_function("k_route_quantize_q8")?,
-                        projection: gu("wmma_q8")?,
-                    }),
-                    _ => None,
-                },
-                q8_down: (std::env::var("INK_IQ3_Q8_DOWN").as_deref() == Ok("1"))
-                    .then(|| -> Result<_> {
-                        let module = ctx.load_module(Hsaco::from_binary(
-                            include_bytes!(concat!(env!("OUT_DIR"), "/routed_down_q8.hsaco"))
-                                .to_vec(),
-                            ctx.gfx_version()?,
-                        ))?;
-                        let load = |t| -> Result<_> {
-                            Ok(MatrixProjection {
-                                direct: module
-                                    .load_function(&format!("k_routed_down_mmq_{t}_direct"))?,
-                                indirect: module
-                                    .load_function(&format!("k_routed_down_mmq_{t}_indirect"))?,
-                            })
-                        };
-                        Ok(Q8Down {
-                            quantize: module.load_function("k_routed_down_quant_q8")?,
-                            projection: [load("nvfp4")?, load("iq4_nl")?],
+                q8_gu: q8_gu_formats(std::env::var_os("INK_IQ3_Q8_GU").as_deref(), fast_defaults)
+                    .map(|all_formats| -> Result<_> {
+                        Ok(Q8Gu {
+                            all_formats,
+                            quantize: module.load_function("k_route_quantize_q8")?,
+                            projection: gu("wmma_q8")?,
                         })
                     })
                     .transpose()?,
+                q8_down: iq3_switch(
+                    std::env::var_os("INK_IQ3_Q8_DOWN").as_deref(),
+                    fast_defaults,
+                )
+                .then(|| -> Result<_> {
+                    let module = ctx.load_module(Hsaco::from_binary(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/routed_down_q8.hsaco")).to_vec(),
+                        ctx.gfx_version()?,
+                    ))?;
+                    let load = |t| -> Result<_> {
+                        Ok(MatrixProjection {
+                            direct: module
+                                .load_function(&format!("k_routed_down_mmq_{t}_direct"))?,
+                            indirect: module
+                                .load_function(&format!("k_routed_down_mmq_{t}_indirect"))?,
+                        })
+                    };
+                    Ok(Q8Down {
+                        quantize: module.load_function("k_routed_down_quant_q8")?,
+                        projection: [load("nvfp4")?, load("iq4_nl")?],
+                    })
+                })
+                .transpose()?,
                 sparse: bounded
                     .then(|| -> Result<_> {
                         Ok(SparseProjection {
@@ -212,12 +255,9 @@ impl NativeExperts {
         } else {
             None
         };
-        let mmvq = match std::env::var("INK_IQ3_MMVQ").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("off") => None,
-            Ok("gu") => Some((RoutedMmvq::new(stream)?, false)),
-            Ok("full") => Some((RoutedMmvq::new(stream)?, true)),
-            _ => return Err("INK_IQ3_MMVQ must be off, gu or full".into()),
-        };
+        let mmvq = mmvq_full(std::env::var_os("INK_IQ3_MMVQ").as_deref(), fast_defaults)?
+            .map(|full| -> Result<_> { Ok((RoutedMmvq::new(stream)?, full)) })
+            .transpose()?;
         let slots = capacity * TOPK;
         Ok(Self {
             stream: stream.clone(),
@@ -815,7 +855,7 @@ mod tests {
         assert_eq!(ctx.properties()?.warpSize, 32);
         let stream = ctx.new_stream()?;
         let pb = stream.clone_htod(&model.pb)?;
-        let mut native = NativeExperts::new(&stream, BATCH)?;
+        let mut native = NativeExperts::new(&stream, BATCH, false)?;
         let mut arena = vec![f32::NAN; STRIDE * BATCH];
         for (t, row) in arena.chunks_exact_mut(STRIDE).enumerate() {
             for (k, x) in row[..E].iter_mut().enumerate() {

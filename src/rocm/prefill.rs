@@ -45,6 +45,11 @@ impl Profile {
     }
 }
 
+#[cfg(feature = "rocm-iq3")]
+pub(super) fn iq3_switch(value: Option<&std::ffi::OsStr>, default: bool) -> bool {
+    value.map_or(default, |value| value == "1")
+}
+
 pub(super) const ATTENTION_PREFILL_WIDTH: usize = 128;
 pub(super) const FAST_PREFILL_WIDTH: usize = 256;
 const MIN_WIDE: usize = 512;
