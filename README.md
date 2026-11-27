@@ -27,7 +27,8 @@ shorter reasoning pass. `inkling --help` lists the other options.
 
 `run`, `chat`, and `serve` use LoopCD-Hidden guidance by default. Pass
 `--loopcd off` for unguided generation. `INK_ROCM_DEVICE` selects the device
-ordinal (default `0`). For IQ3 weights, see [IQ3 setup](docs/iq3.md).
+ordinal (default `0`). For IQ3 weights, build with `--features rocm-iq3`;
+the default native backend needs no GGML installation. See [IQ3 setup](docs/iq3.md).
 
 ROCm `run`, `chat` (including `/reuse`), `serve`, and `bench` default to the
 Fast profile. Pass `--profile reference` to compare against the reference

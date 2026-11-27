@@ -411,9 +411,9 @@ impl Device {
         #[cfg(feature = "rocm-iq3")]
         let iq3_mode = if model.is_iq3() {
             match std::env::var("INK_IQ3_EXPERTS").as_deref() {
-                Ok("native") => Iq3Mode::Native,
+                Ok("native") | Err(std::env::VarError::NotPresent) => Iq3Mode::Native,
                 Ok("hybrid") => Iq3Mode::Hybrid,
-                Ok("ggml") | Err(std::env::VarError::NotPresent) => Iq3Mode::Ggml,
+                Ok("ggml") => Iq3Mode::Ggml,
                 _ => return Err("INK_IQ3_EXPERTS must be ggml, native, or hybrid".into()),
             }
         } else {

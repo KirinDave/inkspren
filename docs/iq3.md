@@ -5,15 +5,18 @@ Use `rocm-iq3,serve` to enable the loopback Messages API. The Q4 build does
 not need the IQ3 companion. Dense projections use native GGUF decoding for
 Q5_K and Q8_0; see the [GGML notice](ggml-license.txt).
 
-## Native expert path
+## Quick start
+
+Set `IQ3_MODEL` to the path of your IQ3 GGUF.
 
 ```sh
 nix develop "path:$PWD"
 cargo build --locked --release --features rocm-iq3
-INK_IQ3_EXPERTS=native ./target/release/inkling chat -m "$IQ3_MODEL" --greedy
+./target/release/inkling chat -m "$IQ3_MODEL" --greedy
 ```
 
-The native path loads no GGML library. It covers all four gate/up formats,
+Native experts are the default and need no GGML library, companion, or
+GGML environment variables. They cover all four gate/up formats,
 both down formats and physical expert scales. Busy prefill tiles use FP16
 WMMA operands with FP32 accumulation; sparse tiles and singleton generation
 keep the native FP32 path. Neither path promises bitwise GGML agreement.
@@ -22,8 +25,8 @@ see the [MIT notice](ggml-license.txt).
 
 ## Pinned GGML comparison
 
-The GGML companion remains the default during qualification. It requires
-trusted local GGML and bridge inputs; they are not distributed here.
+Select `INK_IQ3_EXPERTS=ggml` explicitly to compare with the GGML companion.
+It requires trusted local GGML and bridge inputs; they are not distributed here.
 
 ```sh
 nix develop "path:$PWD#iq3"
@@ -46,17 +49,18 @@ This is a comparison mode, not a required fallback for the native path.
 
 ### Experimental native gate/up for IQ3_XXS
 
-The default uses the pinned GGML companion for all expert projections. To
-try the native wave32 kernel, build the companion with its optional GU-input
-entry point, then set `INK_IQ3_NATIVE_GU`:
+With `INK_IQ3_EXPERTS=ggml`, you can compare just the native IQ3_XXS
+gate/up kernel. Build the companion with its optional GU-input entry point:
 
 ```sh
 tools/build-iq3-companion.sh target/iq3-companion --native-gu
-INK_IQ3_NATIVE_GU=iq3-xxs ./target/release/inkling chat -m "$IQ3_MODEL" --profile fast
+INK_IQ3_EXPERTS=ggml INK_IQ3_NATIVE_GU=iq3-xxs \
+  ./target/release/inkling chat -m "$IQ3_MODEL" --profile fast
 ```
 
 This only replaces IQ3_XXS gate/up during single-token generation. It uses
-the same native IQ3_XXS magnitude codebook. The kernel and wave reduction are native; they keep activations in
-FP32 instead of quantizing to Q8, so outputs need not match GGML bitwise.
+the same native IQ3_XXS magnitude codebook. It keeps activations in FP32 instead of quantizing to Q8, so outputs need
+not match GGML bitwise.
 Other gate/up types, all down projections, scales, and prefill still use
-the same companion code. Unset `INK_IQ3_NATIVE_GU` to restore GGML.
+the same companion code. Unset `INK_IQ3_NATIVE_GU` to compare against
+GGML for all expert projections.
