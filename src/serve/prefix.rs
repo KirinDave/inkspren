@@ -4,6 +4,8 @@ use axum::http::header::HeaderMap;
 use std::fmt;
 
 pub(crate) const CONVERSATION_ID: &str = "x-conversation-id";
+pub(crate) const OPENCODE_SESSION: &str = "x-opencode-session-id";
+pub(crate) const CLAUDE_CODE_SESSION: &str = "x-claude-code-session-id";
 pub(crate) const SESSION_HEADER: &str = "x-polytoken-session";
 pub(crate) const CONVERSATION_HEADER: &str = "x-polytoken-conversation";
 const MAX_VALUE_LEN: usize = 128;
@@ -11,6 +13,8 @@ const MAX_VALUE_LEN: usize = 128;
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PrefixScope {
     Conversation(String),
+    OpenCode(String),
+    ClaudeCode(String),
     Polytoken {
         session: String,
         conversation: String,
@@ -20,7 +24,9 @@ pub(crate) enum PrefixScope {
 impl PrefixScope {
     pub(crate) fn bytes(&self) -> u64 {
         match self {
-            Self::Conversation(id) => id.capacity() as u64,
+            Self::Conversation(id) | Self::OpenCode(id) | Self::ClaudeCode(id) => {
+                id.capacity() as u64
+            }
             Self::Polytoken {
                 session,
                 conversation,
@@ -29,16 +35,34 @@ impl PrefixScope {
     }
 
     pub(crate) fn from_headers(headers: &HeaderMap) -> Option<Self> {
-        if headers.contains_key(CONVERSATION_ID) {
-            if headers.contains_key(SESSION_HEADER) || headers.contains_key(CONVERSATION_HEADER) {
-                return None;
+        match (
+            headers.contains_key(CONVERSATION_ID),
+            headers.contains_key(OPENCODE_SESSION),
+            headers.contains_key(CLAUDE_CODE_SESSION),
+            headers.contains_key(SESSION_HEADER) || headers.contains_key(CONVERSATION_HEADER),
+        ) {
+            (true, false, false, false) => Some(Self::Conversation(
+                single_value(headers, CONVERSATION_ID)?.to_owned(),
+            )),
+            (false, true, false, false) => {
+                let id = single_value(headers, OPENCODE_SESSION)?;
+                // OpenCode also sends one of these alias sets, depending on the provider.
+                for alias in ["x-opencode-session", "x-session-affinity", "x-session-id"] {
+                    if headers.contains_key(alias) && single_value(headers, alias) != Some(id) {
+                        return None;
+                    }
+                }
+                Some(Self::OpenCode(id.to_owned()))
             }
-            return single_value(headers, CONVERSATION_ID).map(Self::Conversation);
+            (false, false, true, false) => Some(Self::ClaudeCode(
+                single_value(headers, CLAUDE_CODE_SESSION)?.to_owned(),
+            )),
+            (false, false, false, true) => Some(Self::Polytoken {
+                session: single_value(headers, SESSION_HEADER)?.to_owned(),
+                conversation: single_value(headers, CONVERSATION_HEADER)?.to_owned(),
+            }),
+            _ => None,
         }
-        Some(Self::Polytoken {
-            session: single_value(headers, SESSION_HEADER)?,
-            conversation: single_value(headers, CONVERSATION_HEADER)?,
-        })
     }
 }
 
@@ -48,16 +72,17 @@ impl fmt::Debug for PrefixScope {
     }
 }
 
-/// Exactly one bounded, non-empty ASCII value, and not a comma-separated list.
-fn single_value(headers: &HeaderMap, name: &str) -> Option<String> {
+/// Exactly one bounded ASCII identifier, without whitespace or comma-separated lists.
+fn single_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut values = headers.get_all(name).iter();
     let value = values.next()?;
     if values.next().is_some() {
         return None;
     }
     let value = value.to_str().ok()?;
-    let bounded = (1..=MAX_VALUE_LEN).contains(&value.len()) && !value.contains(',');
-    bounded.then(|| value.to_owned())
+    let valid = (1..=MAX_VALUE_LEN).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_graphic() && b != b',');
+    valid.then_some(value)
 }
 
 #[cfg(test)]

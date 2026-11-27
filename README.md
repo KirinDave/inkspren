@@ -77,14 +77,17 @@ curl http://127.0.0.1:8899/v1/messages -H 'content-type: application/json' \
 Set `"stream": true` for server-sent events. For tool use, the client runs
 the requested tool and returns a `tool_result` with its `tool_use_id`.
 
-Send the full conversation history with every request. The server can reuse
-an exact prompt prefix when you send `X-Conversation-ID` with the same unique
-ID on each turn (for example, a UUID generated once per conversation). The
-Polytoken session/conversation header pair also works, in a separate namespace.
-Use one scheme per request. Missing or ambiguous IDs, or an incompatible
-prefix, trigger a fresh prefill. Input token usage still
-counts the full prompt. Checkpoints can include paged FP16 rows. Long prompts
-may reuse only an earlier part of the history so the checkpoint fits.
+Send the full conversation history with every request. For exact prefix reuse,
+send a stable `X-Conversation-ID` (for example, a UUID per conversation). On
+compatible Messages requests, `X-OpenCode-Session-Id`,
+`X-Claude-Code-Session-Id`, and the `X-Polytoken-Session` /
+`X-Polytoken-Conversation` pair also work. Each scheme has its own namespace.
+Use one scheme per request. IDs must be 1–128 ASCII bytes with no spaces,
+control characters, or commas. OpenCode aliases may accompany its canonical
+header if they agree; other session or request headers do not enable reuse.
+Missing, invalid, or ambiguous IDs and incompatible prefixes use fresh prefill.
+Input token usage still counts the full prompt. Checkpoints can include paged
+FP16 rows, but long prompts may reuse only the portion that fits.
 
 The server retains up to eight checkpoints in a shared 512 MiB host budget.
 Use `--parking-sessions` or `--parking-ram-mib` to change those limits (zero

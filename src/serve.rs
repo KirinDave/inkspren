@@ -1023,12 +1023,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn harness_session_ids_name_independent_scopes() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let id = b"same-id".as_slice();
+        let neutral = [(prefix::CONVERSATION_ID, id)];
+        let claude = [
+            (prefix::CLAUDE_CODE_SESSION, id),
+            ("x-client-request-id", b"req-1"),
+            ("x-claude-remote-session-id", b"remote-1"),
+        ];
+        let opencode = [
+            (prefix::OPENCODE_SESSION, id),
+            ("x-session-id", id),
+            ("x-session-affinity", id),
+            ("x-opencode-parent-session-id", b"parent-1"),
+            ("x-parent-session-id", b"parent-1"),
+        ];
+        let opencode_service = [
+            (prefix::OPENCODE_SESSION, id),
+            ("x-opencode-session", id),
+            ("x-opencode-request", b"msg-1"),
+        ];
+        let polytoken = [
+            (prefix::SESSION_HEADER, id),
+            (prefix::CONVERSATION_HEADER, id),
+        ];
+        let mut scopes = Vec::new();
+        for (stream, values) in [
+            (false, neutral.as_slice()),
+            (false, claude.as_slice()),
+            (false, opencode.as_slice()),
+            (false, polytoken.as_slice()),
+            (true, opencode_service.as_slice()),
+            (true, claude.as_slice()),
+        ] {
+            let request = if stream {
+                stream_request()
+            } else {
+                post_request(valid_body())
+            };
+            let answer = tokio::spawn(app.clone().oneshot(scope_headers(request, values)));
+            let job = within(worker.recv()).await.unwrap();
+            scopes.push(job.request.prefix_scope.clone().expect("scope"));
+            job.execute(&mut |_, output| {
+                if stream {
+                    assert!(output.start(56));
+                }
+                Ok(reply("ok"))
+            });
+            let response = within(answer).await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(values
+                .iter()
+                .all(|(name, _)| !response.headers().contains_key(*name)));
+        }
+        assert_eq!(scopes[0], PrefixScope::Conversation("same-id".into()));
+        assert_eq!(scopes[1], PrefixScope::ClaudeCode("same-id".into()));
+        assert_eq!(scopes[2], PrefixScope::OpenCode("same-id".into()));
+        assert_ne!(scopes[0], scopes[3]);
+        assert_ne!(scopes[1], scopes[3]);
+        assert_ne!(scopes[2], scopes[3]);
+        assert_eq!(scopes[2], scopes[4]);
+        assert_eq!(scopes[1], scopes[5]);
+    }
+
+    #[tokio::test]
     async fn a_request_without_an_unambiguous_scope_is_cold() {
         let (sender, mut worker) = mpsc::channel(1);
         let app = router(sender);
         let too_long = "x".repeat(129);
-        let cold = [
+        let same = b"same-id".as_slice();
+        let mut cold = vec![
             vec![],
+            vec![
+                ("x-session-id", same),
+                ("x-session-affinity", same),
+                ("x-opencode-session", same),
+                ("x-client-request-id", same),
+                ("x-opencode-request", same),
+                ("x-parent-session-id", same),
+                ("x-opencode-parent-session-id", same),
+                ("x-claude-remote-session-id", same),
+                ("session-id", same),
+                ("thread-id", same),
+            ],
+            vec![
+                (prefix::CLAUDE_CODE_SESSION, same),
+                (prefix::OPENCODE_SESSION, same),
+            ],
+            vec![
+                (prefix::CLAUDE_CODE_SESSION, same),
+                (prefix::CONVERSATION_ID, same),
+            ],
+            vec![
+                (prefix::OPENCODE_SESSION, same),
+                (prefix::CONVERSATION_ID, b"".as_slice()),
+            ],
+            vec![
+                (prefix::CLAUDE_CODE_SESSION, same),
+                (prefix::SESSION_HEADER, same),
+            ],
+            vec![
+                (prefix::OPENCODE_SESSION, same),
+                (prefix::CONVERSATION_HEADER, same),
+            ],
+            vec![
+                (prefix::OPENCODE_SESSION, same),
+                ("x-session-id", b"other".as_slice()),
+            ],
+            vec![
+                (prefix::OPENCODE_SESSION, same),
+                ("x-session-affinity", b"a,b".as_slice()),
+            ],
+            vec![
+                (prefix::OPENCODE_SESSION, same),
+                ("x-opencode-session", same),
+                ("x-opencode-session", same),
+            ],
             vec![(prefix::CONVERSATION_ID, b"".as_slice())],
             vec![(prefix::CONVERSATION_ID, b"c-1,c-2".as_slice())],
             vec![(prefix::CONVERSATION_ID, too_long.as_bytes())],
@@ -1067,6 +1179,12 @@ mod tests {
                 (prefix::CONVERSATION_HEADER, b"c-1".as_slice()),
             ],
         ];
+        for name in [prefix::OPENCODE_SESSION, prefix::CLAUDE_CODE_SESSION] {
+            cold.push(vec![(name, same); 2]);
+            for value in [b"".as_slice(), b"a b", b"a,b", b"\xff", too_long.as_bytes()] {
+                cold.push(vec![(name, value)]);
+            }
+        }
         for values in cold {
             let request = scope_headers(post_request(valid_body()), &values);
             let answer = tokio::spawn(app.clone().oneshot(request));
