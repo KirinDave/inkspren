@@ -65,7 +65,8 @@ impl<K: Eq, M, R: Payload> Parking<K, M, R> {
             parking: self,
             key,
             key_bytes,
-            pending: false,
+            candidate: None,
+            discard: false,
         }
     }
 
@@ -162,20 +163,22 @@ impl<K: Eq, M, R: Payload> Parking<K, M, R> {
         // I/O failure makes the optional checkpoint cold; no partial file is kept.
     }
 
-    fn make_room(&mut self, bytes: u64) {
+    fn make_ram_room(&mut self, bytes: u64, protected: &K) {
         let available = self.limits.ram_bytes - bytes;
-        while self.entries.len() >= self.limits.sessions {
-            self.entries.remove(0);
-        }
         while self.ram_bytes() > available {
             if let Some(i) = self
                 .entries
                 .iter()
-                .position(|entry| entry.payload.tier() == Tier::Ram)
+                .position(|entry| &entry.key != protected && entry.payload.tier() == Tier::Ram)
             {
                 self.demote_or_evict(i);
             } else {
-                self.entries.remove(0);
+                let i = self
+                    .entries
+                    .iter()
+                    .position(|entry| &entry.key != protected)
+                    .unwrap();
+                self.entries.remove(i);
             }
         }
     }
@@ -185,7 +188,8 @@ pub(super) struct Turn<'a, K: Eq, M, R> {
     parking: &'a mut Parking<K, M, R>,
     key: K,
     key_bytes: u64,
-    pending: bool,
+    candidate: Option<Entry<K, M, R>>,
+    discard: bool,
 }
 
 impl<K: Eq + Clone, M, R: Payload> Turn<'_, K, M, R> {
@@ -201,73 +205,83 @@ impl<K: Eq + Clone, M, R: Payload> Turn<'_, K, M, R> {
         if self.parking.limits.sessions == 0 {
             return 0;
         }
-        self.parking.limits.ram_bytes.saturating_sub(self.key_bytes)
+        let protected = self
+            .parking
+            .entries
+            .iter()
+            .find(|entry| entry.key == self.key)
+            .map_or(0, |entry| {
+                entry.metadata_bytes
+                    + if entry.payload.tier() == Tier::Ram {
+                        entry.payload.bytes()
+                    } else {
+                        0
+                    }
+            });
+        self.parking
+            .limits
+            .ram_bytes
+            .saturating_sub(self.key_bytes + protected)
     }
 
-    /// Call only after the old checkpoint is no longer needed for this request.
-    /// Admission precedes capture; the writer never needs an unbounded intermediate.
+    /// The candidate and prior checkpoint must both fit until response completion.
     pub(super) fn capture<E>(
         &mut self,
         metadata_bytes: u64,
         payload_bytes: u64,
         capture: impl FnOnce() -> Result<(M, R), E>,
     ) -> Result<bool, E> {
-        let limits = &self.parking.limits;
+        assert!(self.candidate.is_none());
+        let budget = self.payload_budget();
+        if metadata_bytes
+            .checked_add(payload_bytes)
+            .is_none_or(|bytes| bytes > budget)
+            || budget == 0
+        {
+            return Ok(false);
+        }
         let Some(metadata_bytes) = metadata_bytes.checked_add(self.key_bytes) else {
             return Ok(false);
         };
         let Some(bytes) = metadata_bytes.checked_add(payload_bytes) else {
             return Ok(false);
         };
-        if bytes > limits.ram_bytes || limits.sessions == 0 {
-            return Ok(false);
-        }
-        self.discard();
-        self.parking.make_room(bytes);
+        self.parking.make_ram_room(bytes, &self.key);
         let (metadata, payload) = capture()?;
         assert_eq!(payload.bytes(), payload_bytes);
-        self.parking.entries.push(Entry {
+        self.candidate = Some(Entry {
             key: self.key.clone(),
             metadata,
             metadata_bytes,
             payload: Residence::Ram(payload),
             completed: Duration::MAX,
         });
-        self.pending = true;
         Ok(true)
     }
 
     pub(super) fn discard(&mut self) {
-        self.remove();
-        self.pending = false;
+        self.discard = true;
     }
 
-    /// Only a completed response refreshes age. Cancellation leaves an unchanged
-    /// old checkpoint at its old timestamp, or drops a new unpublished one.
+    /// A completed response commits the new candidate (if any). On drop the
+    /// unpublished candidate disappears and the authoritative entry stays intact.
     pub(super) fn complete(mut self, at: Duration) {
-        if let Some(mut entry) = self.remove() {
-            entry.completed = at;
-            self.parking.entries.push(entry);
-        }
-        self.pending = false;
-    }
-}
-
-impl<K: Eq, M, R> Turn<'_, K, M, R> {
-    fn remove(&mut self) -> Option<Entry<K, M, R>> {
-        let i = self
+        let old = self
             .parking
             .entries
             .iter()
-            .position(|entry| entry.key == self.key)?;
-        Some(self.parking.entries.remove(i))
-    }
-}
-
-impl<K: Eq, M, R> Drop for Turn<'_, K, M, R> {
-    fn drop(&mut self) {
-        if self.pending {
-            self.remove();
+            .position(|entry| entry.key == self.key)
+            .map(|i| self.parking.entries.remove(i));
+        if let Some(mut entry) =
+            self.candidate
+                .take()
+                .or_else(|| if self.discard { None } else { old })
+        {
+            while self.parking.entries.len() >= self.parking.limits.sessions {
+                self.parking.entries.remove(0);
+            }
+            entry.completed = at;
+            self.parking.entries.push(entry);
         }
     }
 }

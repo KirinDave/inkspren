@@ -173,3 +173,33 @@ fn demotion_writes_exact_chunks_to_an_unlinked_private_inode() {
     drop(p);
     assert!(!open_inodes().contains(own[0]));
 }
+
+#[test]
+fn cancelled_or_failed_replacement_preserves_authoritative_entry_and_budget() {
+    let mut p = cache(20, 1, None);
+    save(&mut p, "A", &[9; 4], 1);
+    let mut a = p.turn("A", 0);
+    assert_eq!(a.payload_budget(), 8);
+    assert!(!a
+        .capture(4, 6, || -> io::Result<_> {
+            panic!("must charge the old entry")
+        })
+        .unwrap());
+    assert!(a
+        .capture(4, 4, || Err::<_, _>(io::Error::other("copy fault")))
+        .is_err());
+    a.discard();
+    assert!(a
+        .capture(4, 4, || Ok::<_, io::Error>((456, Words(vec![5, 6]))))
+        .unwrap());
+    assert_eq!(*a.checkpoint().unwrap().0, 123);
+    drop(a);
+    let mut a = p.turn("A", 0);
+    assert_eq!(*a.checkpoint().unwrap().0, 123);
+    assert!(a
+        .capture(4, 4, || Ok::<_, io::Error>((456, Words(vec![5, 6]))))
+        .unwrap());
+    a.complete(secs(2));
+    assert_eq!(p.ram_bytes(), 8);
+    assert_eq!(*p.turn("A", 0).checkpoint().unwrap().0, 456);
+}

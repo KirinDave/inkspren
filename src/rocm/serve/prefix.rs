@@ -101,15 +101,6 @@ pub(super) fn prefill(
     let reserve_started = Instant::now();
     session.engine.reserve(tokens.len())?;
     let reserve_ms = reserve_started.elapsed().as_secs_f64() * 1000.;
-    if !session.engine.dense_covers(tokens.len()) {
-        let first = session.prefill_inner(tokens, Some(cancelled))?;
-        if first.is_some() {
-            eprintln!("[inkling] Messages prefix: outcome=paged_cold logical={} processed={} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
-                tokens.len(), tokens.len(), started.elapsed().as_secs_f64() * 1000.0);
-        }
-        return Ok(first);
-    }
-    let after = session.engine.cache.full_cap();
     let mode = session.engine.guidance();
     let time = Instant::now();
     let (outcome, reused, mut bytes) = match turn.as_deref_mut() {
@@ -124,7 +115,7 @@ pub(super) fn prefill(
     let mut capture = Duration::ZERO;
     let mut pos = reused;
     if let Some(turn) = turn {
-        let end = boundary(
+        let budget_end = boundary(
             tokens.len(),
             session.engine.prefill_width,
             turn.payload_budget(),
@@ -135,7 +126,13 @@ pub(super) fn prefill(
                     .prefix_state_bytes(&session.engine.cache, pos)
             },
         );
-        if end > pos {
+        let width = session.engine.prefill_width;
+        if budget_end > pos {
+            session.engine.reserve(budget_end)?;
+        }
+        let dense_end = session.engine.cache.full_cap() / width * width;
+        let end = budget_end.min(dense_end);
+        if end >= MIN_PREFIX && end > pos && session.engine.dense_covers(end) {
             if !session.prefill_range(pos, &tokens[pos..end], false, Some(&cancelled))?
                 || cancelled()
             {
@@ -176,6 +173,7 @@ pub(super) fn prefill(
         return Ok(None);
     }
     session.commit_prefill(tokens.len(), tokens.len(), started);
+    let after = session.engine.cache.full_cap();
     eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
         outcome.label(), tokens.len(), tokens.len() - reused,
         capture.as_secs_f64() * 1000., restore.as_secs_f64() * 1000., started.elapsed().as_secs_f64() * 1000.);
@@ -191,13 +189,25 @@ fn restore(
     let Some((meta, snapshot)) = turn.checkpoint() else {
         return Ok((Outcome::Empty, 0, 0));
     };
-    let device = &mut session.engine.device;
-    let cache = &session.engine.cache;
-    if let Some(miss) = incompatible(&meta.tokens, meta.mode, tokens, mode, || {
-        device.prefix_shape_fits(cache, &meta.shape)
-    }) {
+    if let Some(miss) = incompatible(&meta.tokens, meta.mode, tokens, mode, || true) {
         turn.discard();
         return Ok((miss, 0, 0));
+    }
+    let saved = meta.tokens.len();
+    session.engine.reserve(saved)?;
+    if !session.engine.dense_covers(saved) {
+        // Placement pressure is not grounds to invalidate a valid host snapshot.
+        return Ok((Outcome::ShapeMismatch, 0, 0));
+    }
+    session
+        .engine
+        .device
+        .reserve_tokens(saved + 1, session.engine.max_ctx + 1)?;
+    let device = &mut session.engine.device;
+    let cache = &session.engine.cache;
+    if !device.prefix_shape_fits(cache, &meta.shape) {
+        turn.discard();
+        return Ok((Outcome::ShapeMismatch, 0, 0));
     }
     let (outcome, bytes) = match snapshot {
         Residence::Ram(state) => {
