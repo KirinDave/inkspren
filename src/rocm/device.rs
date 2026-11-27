@@ -1329,14 +1329,19 @@ impl Device {
         (ids, resident, stage, self.embedding.tile().len())
     }
 
-    pub(super) fn load_paged(&mut self, v8: bool) -> Result<()> {
+    pub(super) fn load_paged(&mut self, encoding: Encoding, v8: bool) -> Result<()> {
         if self.functions.contains_key("k_paged_kv_prepare") {
             return Ok(());
         }
-        let module = self.ctx.load_module(Hsaco::from_binary(
-            include_bytes!(concat!(env!("OUT_DIR"), "/paged_attention.hsaco")).to_vec(),
-            self.ctx.gfx_version()?,
-        ))?;
+        assert!(!(encoding.is_kv8() && v8));
+        let bytes: &[u8] = if encoding.is_kv8() {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kv8_paged_attention.hsaco"))
+        } else {
+            include_bytes!(concat!(env!("OUT_DIR"), "/paged_attention.hsaco"))
+        };
+        let module = self
+            .ctx
+            .load_module(Hsaco::from_binary(bytes.to_vec(), self.ctx.gfx_version()?))?;
         for name in [
             "k_paged_kv_prepare",
             "k_paged_attn_history",
@@ -1349,10 +1354,14 @@ impl Device {
         ] {
             self.functions.insert(name, module.load_function(name)?);
         }
-        let tensor = self.ctx.load_module(Hsaco::from_binary(
-            include_bytes!(concat!(env!("OUT_DIR"), "/paged_tensor.hsaco")).to_vec(),
-            self.ctx.gfx_version()?,
-        ))?;
+        let bytes: &[u8] = if encoding.is_kv8() {
+            include_bytes!(concat!(env!("OUT_DIR"), "/kv8_paged_tensor.hsaco"))
+        } else {
+            include_bytes!(concat!(env!("OUT_DIR"), "/paged_tensor.hsaco"))
+        };
+        let tensor = self
+            .ctx
+            .load_module(Hsaco::from_binary(bytes.to_vec(), self.ctx.gfx_version()?))?;
         for name in ["k_paged_tensor_history", "k_paged_tensor_current"] {
             self.functions.insert(name, tensor.load_function(name)?);
         }
@@ -1655,6 +1664,13 @@ pub(super) struct PrefixShape {
     pub(super) pos: usize,
     pub(super) dense_rows: usize,
     cs: usize,
+}
+
+impl PrefixShape {
+    #[cfg(feature = "serve")]
+    pub(super) fn encoding(&self) -> Encoding {
+        self.layout.encoding
+    }
 }
 
 pub(super) struct PrefixState {

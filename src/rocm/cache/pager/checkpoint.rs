@@ -45,13 +45,14 @@ impl Pager {
         cancelled: &impl Fn() -> bool,
     ) -> Result<bool> {
         let visit = self.visit(slot);
-        assert!(dst.len().is_multiple_of(ROW_WORDS));
-        assert!(dst.len() / ROW_WORDS <= visit.rows);
-        for (page, words) in visit.pages.iter().zip(dst.chunks_mut(TILE_WORDS)) {
+        let row_words = self.encoding.row_words();
+        assert!(dst.len().is_multiple_of(row_words));
+        assert!(dst.len() / row_words <= visit.rows);
+        for (page, words) in visit.pages.iter().zip(dst.chunks_mut(self.tile_words())) {
             if cancelled() {
                 return Ok(false);
             }
-            assert!(words.len() <= page.rows * ROW_WORDS);
+            assert!(words.len() <= page.rows * row_words);
             match &page.storage {
                 Storage::Device(buffer) => {
                     device
@@ -60,7 +61,7 @@ impl Pager {
                     device.stream.synchronize()?;
                 }
                 Storage::V8(page) => {
-                    assert_eq!(words.len(), TILE_WORDS);
+                    assert_eq!(words.len(), self.tile_words());
                     device
                         .stream
                         .memcpy_dtoh(page.buffer(), &mut words[..V8_WORDS])?;
@@ -82,11 +83,12 @@ impl Pager {
         start: usize,
         words: &[u16],
     ) -> Result<()> {
-        assert!(words.len().is_multiple_of(ROW_WORDS));
+        let row_words = self.encoding.row_words();
+        assert!(words.len().is_multiple_of(row_words));
         self.append_rows(
             device,
             slot,
-            start..start + words.len() / ROW_WORDS,
+            start..start + words.len() / row_words,
             Some(words),
         )
     }

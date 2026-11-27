@@ -1,5 +1,8 @@
 #include "paged_attention.h"
 #include "paged_v8.h"
+#ifdef INK_KV8
+#include "kv8_device.h"
+#endif
 
 namespace {
 constexpr uint QTile = 16, KTile = 64, Wave = 32, Waves = 4, Fragment = 8;
@@ -97,7 +100,16 @@ __device__ __forceinline__ F16x8 page_fragment(const PagedArgs &a,
         return value;
     } else {
         const size_t word = a.tile.word(key, group, Value);
+#ifdef INK_KV8
+        const auto *p = ink_kv8::row(kv + word);
+        const float scale = ink_kv8::scale(ink_kv8::stored_code(p));
+        F16x8 v;
+#pragma unroll
+        for (uint i = 0; i < Fragment; ++i) v[i] = static_cast<_Float16>(p[frag * Fragment + i] * scale);
+        return v;
+#else
         return reinterpret_cast<const F16x8 *>(kv + word)[frag];
+#endif
     }
 }
 

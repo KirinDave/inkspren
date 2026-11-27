@@ -1,5 +1,8 @@
 #include "paged_attention.h"
 #include "paged_v8.h"
+#ifdef INK_KV8
+#include "kv8_device.h"
+#endif
 
 namespace {
 // HIP has no half4; two half2s give the same 8-byte load
@@ -64,6 +67,9 @@ __device__ __forceinline__ float2 normalize_kv(float kx, float vx, const float r
 // pair becomes that query's FP32 current row; pack rounds it after attention.
 __device__ __forceinline__ void kv_prepare(
     const PagedArgs &chunk, const uchar *PB, float *A, float *CS
+#ifdef INK_KV8
+    , half *KV
+#endif
 ) {
     const AttnArgs &a = chunk.attn;
     const uint tid = threadIdx.x, g = blockIdx.x, c = g * HD + tid;
@@ -79,8 +85,15 @@ __device__ __forceinline__ void kv_prepare(
         reduce_kv(kx, vx, red, sg, lane);
         __syncthreads();
         const auto [k, v] = normalize_kv(kx, vx, red);
+#ifdef INK_KV8
+        half *out = KV + size_t(row) * (2 * NKV * a.istr);
+        const auto stored = ink_kv8::store(out + g * a.istr, out + (NKV + g) * a.istr, tid, k, v);
+        arena[a.k_off + c] = stored.x;
+        arena[a.v_off + c] = stored.y;
+#else
         arena[a.k_off + c] = k;
         arena[a.v_off + c] = v;
+#endif
         // No wave may overwrite this row's reduction while another wave reads it.
         __syncthreads();
     }
@@ -105,8 +118,12 @@ __device__ __forceinline__ float4 load_history(
         const auto &a = chunk.attn;
         const float *src = chunk.arena(act, pos - a.pos) + (value ? a.v_off : a.k_off) + g * HD + d;
         const auto v = *reinterpret_cast<const float4 *>(src);
+#ifdef INK_KV8
+        return v;
+#else
         return make_float4(__half2float(__float2half_rn(v.x)), __half2float(__float2half_rn(v.y)),
                            __half2float(__float2half_rn(v.z)), __half2float(__float2half_rn(v.w)));
+#endif
     } else if constexpr (Packed) {
         const uchar *row = v8_row(kv, pos - chunk.tile.start);
         const uint c = g * HD + d;
@@ -115,7 +132,11 @@ __device__ __forceinline__ float4 load_history(
         const float scale = v8_scale(row, g);
         return make_float4(q[0] * scale, q[1] * scale, q[2] * scale, q[3] * scale);
     } else {
+#ifdef INK_KV8
+        return ink_kv8::load4(kv + chunk.tile.word(pos, g, value), d);
+#else
         return to_f4(*reinterpret_cast<const hv4 *>(kv + chunk.tile.word(pos, g, value) + d));
+#endif
     }
 }
 
@@ -292,7 +313,11 @@ __device__ __forceinline__ void attn_combine(float *A, const CombineArgs a, uint
 } // namespace
 
 INK_KERNEL(k_paged_kv_prepare) {
+#ifdef INK_KV8
+    kv_prepare(arg<PagedArgs>(packed_args), PB, A, CS, KV);
+#else
     kv_prepare(arg<PagedArgs>(packed_args), PB, A, CS);
+#endif
 }
 
 INK_KERNEL(k_paged_attn_history) {
@@ -384,8 +409,9 @@ __device__ __forceinline__ void paged_pages(
     } else {
         const uint overflow = logical - prefix_pages;
         const uint start = prefix_rows + overflow * PAGED_ROWS;
+        const uint words = chunk.attn.istr;
         chunk.tile = {start, min(PAGED_ROWS, chunk.attn.pos - start), {0, 0},
-                      {NKV * HD, 0}, 2 * NKV * HD, {HD, 0}};
+                      {NKV * words, 0}, 2 * NKV * words, {words, 0}};
         auto ptr = table[size_t(params.table_offset) + overflow];
         if constexpr (V8) { packed = ptr & 1; ptr &= ~uint64_t(1); }
         kv = reinterpret_cast<const half *>(ptr);

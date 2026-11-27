@@ -186,7 +186,7 @@ impl Engine {
             cache.allocation(),
             cache.encoding(),
             cache.allocation().iter().sum::<usize>() * size_of::<u16>()
-                + Self::pager_workspace(prefill_width),
+                + Self::pager_workspace(prefill_width, encoding),
             prefill,
             placement,
         )?;
@@ -216,9 +216,9 @@ impl Engine {
         }
     }
 
-    fn pager_workspace(width: usize) -> usize {
+    fn pager_workspace(width: usize, encoding: cache::Encoding) -> usize {
         // One pack buffer and a bounded pair of host-spill device stages.
-        cache::pager::Pager::device_workspace_bytes(width)
+        cache::pager::Pager::device_workspace_bytes(width, encoding)
     }
 
     fn position_limit(&self) -> usize {
@@ -244,7 +244,7 @@ impl Engine {
                 self.position_limit(),
                 &mut self.device,
                 self.pager_policy.contiguous_cap,
-                Self::pager_workspace(self.prefill_width),
+                Self::pager_workspace(self.prefill_width, self.cache.encoding()),
             )?;
         }
         Ok(())
@@ -265,7 +265,7 @@ impl Engine {
             self.position_limit(),
             &mut self.device,
             self.pager_policy.contiguous_cap,
-            Self::pager_workspace(self.prefill_width),
+            Self::pager_workspace(self.prefill_width, self.cache.encoding()),
         )? {
             return Ok(());
         }
@@ -283,16 +283,16 @@ impl Engine {
     }
 
     fn start_pager(&mut self, start: usize) -> Result<cache::pager::Pager> {
-        if self.cache.encoding().is_kv8() {
-            return Err("ROCm KV8 paging is not available".into());
-        }
+        let encoding = self.cache.encoding();
         self.device.release_hot_pairs()?;
-        self.device.load_paged(self.pager_policy.v8_on_spill)?;
+        self.device
+            .load_paged(encoding, self.pager_policy.v8_on_spill)?;
         let pager = cache::pager::Pager::new(
             &self.device,
             start,
             self.position_limit(),
             self.prefill_width,
+            encoding,
             |slot| self.cache.is_full(slot),
             self.pager_policy.page_device_cap,
         )?;
@@ -570,7 +570,10 @@ impl Session<'_> {
                 break;
             }
             if i == 0 && self.engine.pager.is_none() {
-                let reserve = Engine::pager_workspace(self.engine.prefill_width);
+                let reserve = Engine::pager_workspace(
+                    self.engine.prefill_width,
+                    self.engine.cache.encoding(),
+                );
                 self.engine
                     .device
                     .install_hot_pairs(&self.engine.model, reserve)?;

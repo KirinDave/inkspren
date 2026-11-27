@@ -25,7 +25,7 @@ impl Visit {
 impl Pager {
     fn remaining_device_pages(&self) -> usize {
         self.device_page_cap.map_or(usize::MAX, |bytes| {
-            bytes.saturating_sub(self.device_payload()) / TILE_BYTES
+            bytes.saturating_sub(self.device_payload()) / self.tile_bytes()
         })
     }
 
@@ -47,7 +47,7 @@ impl Pager {
         let (count, stop) = self.promote_spare(device)?;
         if count > 0 {
             eprintln!(
-                "[inkling] FP16 decode: promoted {count} sealed RAM pages to spare VRAM ({stop:?})"
+                "[inkling] paged decode: promoted {count} sealed RAM pages to spare VRAM ({stop:?})"
             );
         }
         Ok(())
@@ -60,11 +60,12 @@ impl Pager {
                 self.allocated_device_bytes(),
                 self.page_allocation_reserve(candidate.0)?,
             )?;
-            if headroom.gpu_pages(NonZeroUsize::new(TILE_BYTES).unwrap(), 1) == 0 {
+            if headroom.gpu_pages(NonZeroUsize::new(self.tile_bytes()).unwrap(), 1) == 0 {
                 return Ok((promoted, PromotionStop::Headroom));
             }
-            let Some(page) = DevicePage::allocate(
+            let Some(page) = DevicePage::allocate_words(
                 &device.stream,
+                self.tile_words(),
                 #[cfg(test)]
                 false,
             )?
@@ -83,6 +84,7 @@ impl Pager {
         (slot, index, offset): (usize, usize, u64),
         mut dst: DevicePage,
     ) -> Result<()> {
+        let tile_bytes = self.tile_bytes() as u64;
         let visit = self.visits[slot].as_mut().unwrap();
         let host = &mut self
             .staging
@@ -103,10 +105,10 @@ impl Pager {
         retired?;
         visit.pages[index].storage = Storage::Device(dst);
         visit.device_pages += 1;
-        visit.ram.discard_ram_prefix(offset + TILE_BYTES as u64);
+        visit.ram.discard_ram_prefix(offset + tile_bytes);
         self.traffic.gpu_pages += 1;
         self.traffic.ram_pages -= 1;
-        self.traffic.h2d += TILE_BYTES as u64;
+        self.traffic.h2d += tile_bytes;
         Ok(())
     }
 }

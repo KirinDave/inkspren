@@ -127,9 +127,17 @@ impl<'a> Step<'a> {
             )
         };
         pager.check_start(slot, pos)?;
-        issue(self.device, "k_paged_kv_prepare", &args, (NKV, 1, 1), None)?;
+        let kv8 = self.cache.encoding().is_kv8();
+        issue(
+            self.device,
+            "k_paged_kv_prepare",
+            &args,
+            (NKV, 1, 1),
+            kv8.then_some(&mut pager.current),
+        )?;
         let origin = pager.resident_rows;
-        let head_stride = base.cap as usize * HD;
+        let vector_words = base.istr as usize;
+        let head_stride = base.gstr as usize;
         let mut start = 0;
         let mut page_index = 0;
         if self.generation && rows == 1 {
@@ -140,6 +148,7 @@ impl<'a> Step<'a> {
                 base.k_base as usize,
                 base.v_base as usize,
                 head_stride,
+                vector_words,
             );
             let v8 = pager.has_v8_pages(slot);
             for (first, count) in windows(origin.div_ceil(TILE_ROWS) + page_index) {
@@ -155,9 +164,10 @@ impl<'a> Step<'a> {
                 let tile = HistoryTile::prefix(
                     start,
                     n,
-                    base.k_base as usize + start * HD,
-                    base.v_base as usize + start * HD,
+                    base.k_base as usize + start * vector_words,
+                    base.v_base as usize + start * vector_words,
                     head_stride,
+                    vector_words,
                 );
                 issue(
                     self.device,
@@ -179,7 +189,7 @@ impl<'a> Step<'a> {
             issue(
                 self.device,
                 reader,
-                &args.history(HistoryTile::packed(start, n), start == 0),
+                &args.history(HistoryTile::packed(start, n, vector_words), start == 0),
                 grid,
                 Some(page),
             )?;
@@ -196,13 +206,15 @@ impl<'a> Step<'a> {
                 None,
             )?;
         }
-        issue(
-            self.device,
-            "k_paged_kv_pack",
-            &args.pack(0),
-            (rows, NKV, 1),
-            Some(&mut pager.current),
-        )?;
+        if !kv8 {
+            issue(
+                self.device,
+                "k_paged_kv_pack",
+                &args.pack(0),
+                (rows, NKV, 1),
+                Some(&mut pager.current),
+            )?;
+        }
         pager.commit(self.device, slot, pos..pos + rows)
     }
 

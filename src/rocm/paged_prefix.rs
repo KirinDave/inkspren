@@ -1,6 +1,7 @@
 use super::cache::{
     backing::PageBacking,
-    pager::{ROW_WORDS, TILE_ROWS, V8_WORDS},
+    pager::{TILE_ROWS, V8_WORDS},
+    Encoding,
 };
 use super::device::{PrefixShape, PrefixState};
 use super::model::N_SLOT;
@@ -12,8 +13,8 @@ pub(super) struct CheckpointShape {
     packed_pages: [u32; N_SLOT],
 }
 
-/// Host-only checkpoint. Tail tiles retain logical FP16-sized offsets. Packed
-/// tiles store their original bytes in the front of the tile, with unused padding.
+/// Host-only checkpoint. Tail offsets follow the sequence encoding. Sealed
+/// V8 tiles retain their original bytes at the front of the FP16 tile envelope.
 pub(super) struct Checkpoint {
     dense: PrefixState,
     pages: Box<[u16]>,
@@ -45,8 +46,8 @@ pub(super) enum Restored {
     Cancelled,
 }
 
-fn tail_range(visit: usize, rows: usize) -> Range<usize> {
-    let words = rows * ROW_WORDS;
+fn tail_range(visit: usize, rows: usize, encoding: Encoding) -> Range<usize> {
+    let words = rows * encoding.row_words();
     visit * words..(visit + 1) * words
 }
 
@@ -66,8 +67,10 @@ impl Engine {
             shape.dense_rows = pager.resident_rows;
         }
         let rows = shape.pos - shape.dense_rows;
+        let encoding = self.cache.encoding();
         let visits = (0..N_SLOT).filter(|&s| self.cache.is_full(s));
-        let mut pages = vec![0; tail_range(visits.clone().count(), rows).start].into_boxed_slice();
+        let mut pages =
+            vec![0; tail_range(visits.clone().count(), rows, encoding).start].into_boxed_slice();
         let mut packed_pages = [0; N_SLOT];
         if let Some(pager) = &self.pager {
             for (visit, slot) in visits.enumerate() {
@@ -76,7 +79,7 @@ impl Engine {
                 if !pager.export_rows(
                     &self.device,
                     slot,
-                    &mut pages[tail_range(visit, rows)],
+                    &mut pages[tail_range(visit, rows, encoding)],
                     cancelled,
                 )? {
                     return Ok(None);
@@ -102,7 +105,8 @@ impl Engine {
     pub(super) fn checkpoint_compatible(&self, checkpoint: &CheckpointShape) -> bool {
         let policy = self.pager_policy;
         let shape = &checkpoint.dense;
-        (!policy.contiguous_only || shape.pos == shape.dense_rows)
+        shape.encoding() == self.cache.encoding()
+            && (!policy.contiguous_only || shape.pos == shape.dense_rows)
             && policy
                 .contiguous_cap
                 .is_none_or(|cap| shape.dense_rows <= cap)
@@ -120,6 +124,7 @@ impl Engine {
         if !self.checkpoint_compatible(checkpoint) {
             return Ok(Restored::Incompatible);
         }
+        let encoding = self.cache.encoding();
         let rows = shape.pos - shape.dense_rows;
         // Restore a dense image even if the request's total extent won't fit.
         // For a page-bearing image reserve only the original logical origin;
@@ -138,7 +143,7 @@ impl Engine {
         }
         let visits = (0..N_SLOT).filter(|&s| self.cache.is_full(s)).count();
         let total = self.checkpoint_size(shape.pos);
-        let page_bytes = tail_range(visits, rows).start * size_of::<u16>();
+        let page_bytes = tail_range(visits, rows, encoding).start * size_of::<u16>();
         let dense_bytes = total - page_bytes;
         match source {
             Restore::Ram(state) => self
@@ -164,10 +169,10 @@ impl Engine {
         let mut pager = self.start_pager(shape.dense_rows)?;
         let mut scratch = match source {
             Restore::Ram(_) => Vec::new(),
-            Restore::Disk(_) => vec![0; rows.min(TILE_ROWS) * ROW_WORDS],
+            Restore::Disk(_) => vec![0; rows.min(TILE_ROWS) * encoding.row_words()],
         };
         for (visit, slot) in (0..N_SLOT).filter(|&s| self.cache.is_full(s)).enumerate() {
-            let words = tail_range(visit, rows);
+            let words = tail_range(visit, rows, encoding);
             for (index, offset) in (0..rows).step_by(TILE_ROWS).enumerate() {
                 if cancelled() {
                     return Ok(Restored::Cancelled);
@@ -176,9 +181,9 @@ impl Engine {
                 let count = if packed {
                     V8_WORDS
                 } else {
-                    (rows - offset).min(TILE_ROWS) * ROW_WORDS
+                    (rows - offset).min(TILE_ROWS) * encoding.row_words()
                 };
-                let start = words.start + offset * ROW_WORDS;
+                let start = words.start + offset * encoding.row_words();
                 let tile = match source {
                     Restore::Ram(state) => &state.pages[start..start + count],
                     Restore::Disk(file) => {
@@ -220,11 +225,13 @@ mod tests {
     #[test]
     fn visit_tail_ranges_never_include_padding_or_dense_rows() {
         let rows = TILE_ROWS + 17;
-        for visit in 0..8 {
-            let range = tail_range(visit, rows);
-            assert_eq!(range.len(), TILE_ROWS * ROW_WORDS + 17 * ROW_WORDS);
-            assert_eq!(range.end, tail_range(visit + 1, rows).start);
-            assert_eq!(tail_range(visit, 0), 0..0);
+        for encoding in [Encoding::Fp16, Encoding::Kv8] {
+            for visit in 0..8 {
+                let range = tail_range(visit, rows, encoding);
+                assert_eq!(range.len(), rows * encoding.row_words());
+                assert_eq!(range.end, tail_range(visit + 1, rows, encoding).start);
+                assert_eq!(tail_range(visit, 0, encoding), 0..0);
+            }
         }
     }
 }

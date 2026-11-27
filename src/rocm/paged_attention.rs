@@ -32,25 +32,26 @@ impl HistoryTile {
         k_base: usize,
         v_base: usize,
         head_stride: usize,
+        vector_words: usize,
     ) -> Self {
         Self {
             start: start as u32,
             rows: rows as u32,
             k_base: wide_words(k_base),
             v_base: wide_words(v_base),
-            row_stride: HD as u32,
+            row_stride: vector_words as u32,
             head_stride: wide_words(head_stride),
         }
     }
 
-    pub(super) fn packed(start: usize, rows: usize) -> Self {
+    pub(super) fn packed(start: usize, rows: usize, vector_words: usize) -> Self {
         Self {
             start: start as u32,
             rows: rows as u32,
             k_base: [0; 2],
-            v_base: wide_words(NKV * HD),
-            row_stride: (2 * NKV * HD) as u32,
-            head_stride: wide_words(HD),
+            v_base: wide_words(NKV * vector_words),
+            row_stride: (2 * NKV * vector_words) as u32,
+            head_stride: wide_words(vector_words),
         }
     }
 }
@@ -93,16 +94,32 @@ impl PagedArgs {
 
     pub(super) fn history(self, tile: HistoryTile, initialize: bool) -> Self {
         debug_assert!((1..=PAGE_ROWS as u32).contains(&tile.rows));
-        debug_assert!(tile.start.checked_add(tile.rows).is_some_and(|end| end <= self.attn.pos));
-        Self { tile, initialize: u32::from(initialize), ..self }
+        debug_assert!(tile
+            .start
+            .checked_add(tile.rows)
+            .is_some_and(|end| end <= self.attn.pos));
+        Self {
+            tile,
+            initialize: u32::from(initialize),
+            ..self
+        }
     }
 
     pub(super) fn current(self, initialize: bool) -> Self {
-        Self { initialize: u32::from(initialize), ..self }
+        Self {
+            initialize: u32::from(initialize),
+            ..self
+        }
     }
 
     pub(super) fn pack(self, word_offset: usize) -> Self {
-        Self { tile: HistoryTile { k_base: wide_words(word_offset), ..self.tile }, ..self }
+        Self {
+            tile: HistoryTile {
+                k_base: wide_words(word_offset),
+                ..self.tile
+            },
+            ..self
+        }
     }
 }
 
@@ -131,8 +148,11 @@ impl MultiArgs {
         debug_assert_eq!((prefix.start, prefix.rows as usize), (0, prefix_rows));
         debug_assert!(prefix_rows <= chunk.attn.pos as usize);
         debug_assert!((1..=WINDOW_PAGES).contains(&count));
-        debug_assert!(first + count <= prefix_rows.div_ceil(PAGE_ROWS)
-            + (chunk.attn.pos as usize - prefix_rows).div_ceil(PAGE_ROWS));
+        debug_assert!(
+            first + count
+                <= prefix_rows.div_ceil(PAGE_ROWS)
+                    + (chunk.attn.pos as usize - prefix_rows).div_ceil(PAGE_ROWS)
+        );
         Self {
             chunk,
             prefix,
@@ -144,7 +164,8 @@ impl MultiArgs {
 }
 
 pub(super) fn windows(pages: usize) -> impl Iterator<Item = (usize, usize)> {
-    (0..pages).step_by(WINDOW_PAGES)
+    (0..pages)
+        .step_by(WINDOW_PAGES)
         .map(move |first| (first, (pages - first).min(WINDOW_PAGES)))
 }
 
@@ -155,7 +176,9 @@ mod tests {
     #[test]
     fn windows_keep_chronology_and_bound_workspace() {
         for pages in [0, 1, 2, 63, 64, 65, 127, 128, 129, 1024] {
-            let keys: Vec<_> = windows(pages).flat_map(|(first, n)| first..first + n).collect();
+            let keys: Vec<_> = windows(pages)
+                .flat_map(|(first, n)| first..first + n)
+                .collect();
             assert_eq!(keys, (0..pages).collect::<Vec<_>>());
             assert!(windows(pages).all(|(_, n)| (1..=64).contains(&n)));
         }
@@ -165,14 +188,23 @@ mod tests {
     #[test]
     fn large_absolute_history_does_not_narrow_device_words() {
         let pos = 200_003;
-        let args = PagedArgs::new(AttnArgs { pos, ..AttnArgs::default() }, 4096, 512, &[1.25]);
-        let prefix = HistoryTile::prefix(0, 135_169, 0x1_0000_0400, 0x2_0000_0800, 0x3_0000_1000);
+        let args = PagedArgs::new(
+            AttnArgs {
+                pos,
+                ..AttnArgs::default()
+            },
+            4096,
+            512,
+            &[1.25],
+        );
+        let prefix =
+            HistoryTile::prefix(0, 135_169, 0x1_0000_0400, 0x2_0000_0800, 0x3_0000_1000, HD);
         let multi = MultiArgs::new(args, 135_169, prefix, 128, 64, 17);
         assert_eq!(multi.prefix.k_base, [1024, 1]);
         assert_eq!(multi.prefix.v_base, [2048, 2]);
         assert_eq!(multi.prefix.head_stride, [4096, 3]);
         assert_eq!(multi.chunk.attn.pos, pos);
-        let ragged = args.history(HistoryTile::packed(199_998, 5), false);
+        let ragged = args.history(HistoryTile::packed(199_998, 5, HD), false);
         assert_eq!(ragged.tile.v_base, [1024, 0]);
         assert_eq!(ragged.tile.row_stride, 2048);
         assert_eq!(&ragged.tau[..2], &[1.25, 0.0]);

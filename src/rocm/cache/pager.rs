@@ -63,26 +63,27 @@ struct Staging {
 }
 
 impl Staging {
-    fn new(device: &Device) -> Result<Self> {
+    fn new(device: &Device, tile_words: usize) -> Result<Self> {
         let stream = &device.stream;
         let host = || -> Result<_> {
-            let mut buf = unsafe { stream.context().alloc_pinned::<u16>(TILE_WORDS)? };
-            unsafe { buf.as_mut_ptr()?.write_bytes(0, TILE_WORDS) };
+            let mut buf = unsafe { stream.context().alloc_pinned::<u16>(tile_words)? };
+            unsafe { buf.as_mut_ptr()?.write_bytes(0, tile_words) };
             Ok(buf)
         };
         Ok(Self {
             host: [host()?, host()?],
             device: [
-                stream.alloc_zeros(TILE_WORDS)?,
-                stream.alloc_zeros(TILE_WORDS)?,
+                stream.alloc_zeros(tile_words)?,
+                stream.alloc_zeros(tile_words)?,
             ],
-            commit: vec![0; TILE_WORDS],
+            commit: vec![0; tile_words],
         })
     }
 }
 
 pub(in crate::rocm) struct Pager {
     pub resident_rows: usize,
+    encoding: super::Encoding,
     pub current: HipSlice<u16>,
     fold: HipSlice<f32>,
     empty_table: HipSlice<u64>,
@@ -102,6 +103,7 @@ impl Pager {
         origin: usize,
         limit: usize,
         width: usize,
+        encoding: super::Encoding,
         full: impl Fn(usize) -> bool,
         device_page_cap: Option<usize>,
     ) -> Result<Self> {
@@ -109,6 +111,7 @@ impl Pager {
             limit
                 .checked_sub(origin)
                 .ok_or("KV origin exceeds context")?,
+            encoding.row_words(),
         )?;
         let visits = std::array::from_fn(|slot| {
             full(slot).then(|| Visit {
@@ -123,7 +126,8 @@ impl Pager {
         });
         Ok(Self {
             resident_rows: origin,
-            current: device.stream.alloc_zeros(width * ROW_WORDS)?,
+            encoding,
+            current: device.stream.alloc_zeros(width * encoding.row_words())?,
             fold: device.stream.alloc_zeros(Self::fold_words())?,
             empty_table: device.stream.alloc_zeros(1)?,
             traffic: Traffic::default(),
@@ -141,11 +145,18 @@ impl Pager {
         crate::rocm::paged_attention::WINDOW_PAGES * crate::rocm::paged_attention::STATE_WORDS
     }
 
-    pub const fn device_workspace_bytes(width: usize) -> usize {
-        width * ROW_WORDS * size_of::<u16>()
+    const fn tile_words(&self) -> usize {
+        TILE_ROWS * self.encoding.row_words()
+    }
+
+    const fn tile_bytes(&self) -> usize {
+        self.tile_words() * size_of::<u16>()
+    }
+
+    pub const fn device_workspace_bytes(width: usize, encoding: super::Encoding) -> usize {
+        (width + 2 * TILE_ROWS) * encoding.row_words() * size_of::<u16>()
             + Self::fold_words() * size_of::<f32>()
             + size_of::<u64>()
-            + 2 * TILE_BYTES
     }
 
     pub fn window(&mut self, slot: usize) -> (&HipSlice<u64>, &mut HipSlice<f32>) {
@@ -184,7 +195,7 @@ impl Pager {
             + size_of::<u64>()
             + tables;
         match &self.staging {
-            Some(_) => (device + 2 * TILE_BYTES, 3 * TILE_BYTES),
+            Some(_) => (device + 2 * self.tile_bytes(), 3 * self.tile_bytes()),
             None => (device, 0),
         }
     }
@@ -232,7 +243,7 @@ impl Pager {
         let expected = self.resident_rows + self.visit(slot).rows;
         if expected != start {
             return Err(format!(
-                "FP16 cache discontinuity at slot {slot}: expected {expected}, received {start}"
+                "KV cache discontinuity at slot {slot}: expected {expected}, received {start}"
             )
             .into());
         }
@@ -246,6 +257,8 @@ impl Pager {
         index: usize,
         stage: usize,
     ) -> Result<(&mut HipSlice<u16>, usize, bool)> {
+        let tile_bytes = self.tile_bytes();
+        let row_words = self.encoding.row_words();
         let visit = self.visits[slot]
             .as_mut()
             .expect("paged full-attention visit");
@@ -261,7 +274,7 @@ impl Pager {
             .as_mut()
             .expect("host staging allocated before spill");
         let host = &mut io.host[stage];
-        let words = page.rows * ROW_WORDS;
+        let words = page.rows * row_words;
         let dst = host.as_mut_slice()?;
         if on_disk {
             visit
@@ -269,13 +282,13 @@ impl Pager {
                 .as_ref()
                 .expect("live disk backing")
                 .read(offset, &mut dst[..words])?;
-            self.traffic.disk_read += row_offset(page.rows)?;
+            self.traffic.disk_read += row_offset(page.rows, row_words)?;
         } else {
             visit.ram.read(offset, &mut dst[..words])?;
         }
         dst[words..].fill(0);
         device.stream.memcpy_htod(host, &mut io.device[stage])?;
-        self.traffic.h2d += TILE_BYTES as u64;
+        self.traffic.h2d += tile_bytes as u64;
         Ok((&mut io.device[stage], page.rows, false))
     }
 
@@ -289,14 +302,16 @@ impl Pager {
         if let Some(old) = old {
             // All table readers and publishers are on this stream. The tracked
             // allocation keeps the source alive until the copy retires.
-            device.stream.memcpy_dtod(old, &mut table.slice_mut(..old.len()))?;
+            device
+                .stream
+                .memcpy_dtod(old, &mut table.slice_mut(..old.len()))?;
         }
         visit.table = Some(table);
         Ok(())
     }
 
     fn device_payload(&self) -> usize {
-        self.traffic.gpu_pages * TILE_BYTES - self.v8.savings()
+        self.traffic.gpu_pages * self.tile_bytes() - self.v8.savings()
     }
 
     fn page_allocation_reserve(&self, slot: usize) -> Result<usize> {
@@ -308,7 +323,7 @@ impl Pager {
             // Allow the full replacement while the old table is still live.
             table_capacity(required)? * size_of::<u64>()
         };
-        Ok(table_bytes + 2 * TILE_BYTES)
+        Ok(table_bytes + 2 * self.tile_bytes())
     }
 
     fn try_device_page(
@@ -369,9 +384,9 @@ impl Pager {
 
     fn allocate_page(&mut self, device: &Device, slot: usize) -> Result<Storage> {
         if !self.device_closed {
-            let mut page = self.try_device_page(device, slot, TILE_WORDS)?;
+            let mut page = self.try_device_page(device, slot, self.tile_words())?;
             if page.is_none() && self.v8.enabled && !self.v8.active && self.activate_v8(device)? {
-                page = self.try_device_page(device, slot, TILE_WORDS)?;
+                page = self.try_device_page(device, slot, self.tile_words())?;
             }
             if let Some(page) = page {
                 self.publish_new_page(device, slot, &page, false)?;
@@ -380,10 +395,11 @@ impl Pager {
             self.device_closed = true;
         }
         if self.staging.is_none() {
-            self.staging = Some(Staging::new(device)?);
+            self.staging = Some(Staging::new(device, self.tile_words())?);
         }
+        let tile_bytes = self.tile_bytes();
         let visit = self.visits[slot].as_mut().unwrap();
-        if visit.disk.is_none() && !host_fits_page().unwrap_or(false) {
+        if visit.disk.is_none() && !host_fits_page(tile_bytes).unwrap_or(false) {
             visit.disk = Some(open_disk(&mut self.disk_dir, self.max_bytes)?);
         }
         Ok(if let Some(disk) = &visit.disk {
@@ -405,6 +421,7 @@ impl Pager {
         host_source: Option<&[u16]>,
     ) -> Result<()> {
         self.check_start(slot, positions.start)?;
+        let row_words = self.encoding.row_words();
         let mut copied = 0;
         while copied < positions.len() {
             if self
@@ -417,7 +434,7 @@ impl Pager {
                 let visit = self.visits[slot].as_mut().unwrap();
                 match storage {
                     Storage::Device(_) => visit.device_pages += 1,
-                    Storage::V8(_) => unreachable!("appends require FP16"),
+                    Storage::V8(_) => unreachable!("sealed V8 pages cannot be appended"),
                     Storage::Ram(_) => self.traffic.ram_pages += 1,
                     Storage::Disk(_) => self.traffic.disk_pages += 1,
                 }
@@ -436,16 +453,16 @@ impl Pager {
             let visit = self.visits[slot].as_mut().unwrap();
             let page = visit.pages.last_mut().unwrap();
             let count = (TILE_ROWS - page.rows).min(positions.len() - copied);
-            let words = count * ROW_WORDS;
-            let source = copied * ROW_WORDS..copied * ROW_WORDS + words;
+            let words = count * row_words;
+            let source = copied * row_words..copied * row_words + words;
             match &mut page.storage {
                 Storage::Device(d) => {
-                    let offset = page.rows * ROW_WORDS;
+                    let offset = page.rows * row_words;
                     let mut dst = d.buffer_mut().slice_mut(offset..offset + words);
                     if let Some(host) = host_source {
                         device.stream.memcpy_htod(&host[source], &mut dst)?;
                         device.stream.synchronize()?;
-                        self.traffic.h2d += row_offset(count)?;
+                        self.traffic.h2d += row_offset(count, row_words)?;
                     } else {
                         device
                             .stream
@@ -462,14 +479,14 @@ impl Pager {
                             .stream
                             .memcpy_dtoh(&self.current.slice(source), host)?;
                         device.stream.synchronize()?;
-                        self.traffic.d2h += row_offset(count)?;
+                        self.traffic.d2h += row_offset(count, row_words)?;
                         host
                     };
                     match *storage {
                         Storage::Ram(offset) => {
                             debug_assert_eq!(
                                 visit.ram.len_bytes(),
-                                offset + row_offset(page.rows)?
+                                offset + row_offset(page.rows, row_words)?
                             );
                             if let Err(error) = visit.ram.append(host) {
                                 if error.kind() != io::ErrorKind::OutOfMemory {
@@ -477,7 +494,7 @@ impl Pager {
                                 }
                                 let mut disk = open_disk(&mut self.disk_dir, self.max_bytes)?;
                                 let previous =
-                                    &mut io.host[0].as_mut_slice()?[..page.rows * ROW_WORDS];
+                                    &mut io.host[0].as_mut_slice()?[..page.rows * row_words];
                                 if !previous.is_empty() {
                                     visit.ram.read(offset, previous)?;
                                     disk.append(previous)?;
@@ -486,18 +503,24 @@ impl Pager {
                                 visit.ram.truncate(offset)?;
                                 self.traffic.ram_pages -= 1;
                                 self.traffic.disk_pages += 1;
-                                self.traffic.disk_written += row_offset(page.rows + count)?;
+                                self.traffic.disk_written +=
+                                    row_offset(page.rows + count, row_words)?;
                                 visit.disk = Some(disk);
                                 *storage = Storage::Disk(0);
                             }
                         }
                         Storage::Disk(offset) => {
                             let disk = visit.disk.as_mut().unwrap();
-                            debug_assert_eq!(disk.len_bytes(), offset + row_offset(page.rows)?);
+                            debug_assert_eq!(
+                                disk.len_bytes(),
+                                offset + row_offset(page.rows, row_words)?
+                            );
                             disk.append(host)?;
-                            self.traffic.disk_written += row_offset(count)?;
+                            self.traffic.disk_written += row_offset(count, row_words)?;
                         }
-                        Storage::Device(_) | Storage::V8(_) => unreachable!("appends require FP16"),
+                        Storage::Device(_) | Storage::V8(_) => {
+                            unreachable!("sealed V8 pages cannot be appended")
+                        }
                     }
                 }
             }
@@ -518,13 +541,13 @@ impl Drop for Pager {
     }
 }
 
-fn row_offset(rows: usize) -> Result<u64> {
+fn row_offset(rows: usize, row_words: usize) -> Result<u64> {
     u64::try_from(rows)?
-        .checked_mul((ROW_WORDS * size_of::<u16>()) as u64)
-        .ok_or_else(|| "FP16 cache row offset overflow".into())
+        .checked_mul((row_words * size_of::<u16>()) as u64)
+        .ok_or_else(|| "KV cache row offset overflow".into())
 }
 
-fn host_fits_page() -> io::Result<bool> {
+fn host_fits_page(tile_bytes: usize) -> io::Result<bool> {
     // Linux can overcommit successful heap reservations. Check tier placement before
     // touching another page; low available RAM selects disk, not request rejection.
     let info = std::fs::read_to_string("/proc/meminfo")?;
@@ -536,7 +559,7 @@ fn host_fits_page() -> io::Result<bool> {
         })
         .and_then(|v| v.parse::<u64>().ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing MemAvailable"))?;
-    Ok(kib >= TILE_BYTES.div_ceil(1024) as u64)
+    Ok(kib >= tile_bytes.div_ceil(1024) as u64)
 }
 
 fn open_disk(dir: &mut Option<PathBuf>, limit: u64) -> io::Result<PageBacking> {
@@ -554,13 +577,22 @@ fn spill_directory() -> PathBuf {
 }
 
 fn table_capacity(required: usize) -> Result<usize> {
-    Ok(required.checked_next_power_of_two().ok_or("page table capacity overflow")?)
+    Ok(required
+        .checked_next_power_of_two()
+        .ok_or("page table capacity overflow")?)
 }
 
 #[cfg(test)]
 #[test]
 fn pointer_table_tracks_page_count() {
-    for (required, cap) in [(1, 1), (2, 2), (3, 4), (1024, 1024), (1025, 2048), (1075, 2048)] {
+    for (required, cap) in [
+        (1, 1),
+        (2, 2),
+        (3, 4),
+        (1024, 1024),
+        (1025, 2048),
+        (1075, 2048),
+    ] {
         assert_eq!(table_capacity(required).unwrap(), cap);
     }
     assert!(table_capacity(usize::MAX).is_err());

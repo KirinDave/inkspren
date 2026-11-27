@@ -22,6 +22,7 @@ fn old_complete_pages(pages: usize, open_tail: bool) -> usize {
 
 impl Pager {
     pub(in crate::rocm) fn enable_v8(&mut self) {
+        assert_eq!(self.encoding, super::super::Encoding::Fp16);
         self.v8.enabled = true;
         self.v8.active = self.v8.pages != 0;
     }
