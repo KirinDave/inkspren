@@ -16,6 +16,7 @@ use std::ops::Range;
 
 mod controller;
 mod loopcd;
+mod tail;
 
 const SPLIT_TARGET: usize = 8;
 const TENSOR_QUERY_TILE: usize = 16;
@@ -250,6 +251,7 @@ impl<'a> Step<'a> {
         readout: Option<&mut LogitReadout<'_>>,
     ) -> Result<()> {
         let positions = start..start + ids.len();
+        let first_readout = readout.as_ref().map(|readout| readout.first);
         self.device.stage_embedding(self.model, ids)?;
         let group_ffn_prep = self.prefill.is_fast();
         let last = positions.end - 1;
@@ -265,8 +267,10 @@ impl<'a> Step<'a> {
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 self.loopcd_before(visit, positions.len(), blocks, cur)?;
                 if group_ffn_prep {
+                    let trim = self.final_tail_start(visit, &positions, first_readout);
                     let out = self.grouped_ffn_visit(
                         positions.clone(),
+                        trim,
                         visit,
                         cur,
                         blocks,
@@ -283,7 +287,7 @@ impl<'a> Step<'a> {
                 if batched {
                     for pos in positions.clone() {
                         self.arena_index = last - pos;
-                        self.layer_attention_head(pos, visit, cur, blocks, msg)?;
+                        self.layer_attention_head(visit, cur, blocks, msg)?;
                     }
                     self.visit += 1;
                     let base = self.attention_args(positions.start, visit);
@@ -340,6 +344,7 @@ impl<'a> Step<'a> {
     fn grouped_ffn_visit(
         &mut self,
         positions: Range<usize>,
+        query_start: usize,
         visit: Visit,
         cur: usize,
         blocks: &mut Vec<usize>,
@@ -348,11 +353,12 @@ impl<'a> Step<'a> {
         routed: &mut Vec<MoeArgs>,
         pinned: &[usize],
     ) -> Result<usize> {
-        let tokens = positions.len();
         self.bind_attention(visit.layer)?;
-        let xin = self.attention_prep(cur, blocks, msg, tokens)?;
-        self.attention_projections(positions.clone(), visit, xin)?;
-        let mid = self.attention_output_chunk(positions, visit, cur, blocks, va, pinned)?;
+        let xin = self.attention_prep(cur, blocks, msg, positions.len())?;
+        let tokens = positions.end - query_start;
+        self.attention_projections(positions.len(), tokens, visit, xin)?;
+        let mid =
+            self.attention_output_chunk(positions, query_start, visit, cur, blocks, va, pinned)?;
         let x_off = self.ffn_prep(blocks, mid, msg.is_some(), tokens)?;
         self.router_projection(visit.layer, x_off, tokens)?;
         let (out, moe) = self.route_args(visit, blocks, mid, x_off, va, pinned);
@@ -720,7 +726,7 @@ impl<'a> Step<'a> {
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> Result<(usize, MoeArgs)> {
-        self.layer_attention_head(pos, visit, cur, blocks, msg)?;
+        self.layer_attention_head(visit, cur, blocks, msg)?;
         let (mid, output) = self.attention_tail_layout(pos, visit, cur, blocks, va, pinned)?;
         // No route-dependent copies in this region. A staged set aliases the
         // next cold bind, so only a stable per-layer allocation can be recorded.
@@ -766,7 +772,6 @@ impl<'a> Step<'a> {
 
     fn layer_attention_head(
         &mut self,
-        pos: usize,
         visit: Visit,
         cur: usize,
         blocks: &[usize],
@@ -774,7 +779,7 @@ impl<'a> Step<'a> {
     ) -> Result<()> {
         self.bind_attention(visit.layer)?;
         let xin = self.attention_prep(cur, blocks, msg, 1)?;
-        self.attention_projections(pos..pos + 1, visit, xin)
+        self.attention_projections(1, 1, visit, xin)
     }
 
     fn bind_attention(&mut self, ip: usize) -> Result<()> {
@@ -871,7 +876,8 @@ impl<'a> Step<'a> {
 
     fn attention_projections(
         &mut self,
-        positions: Range<usize>,
+        rows: usize,
+        query_rows: usize,
         visit: Visit,
         xin: [u32; 3],
     ) -> Result<()> {
@@ -890,12 +896,15 @@ impl<'a> Step<'a> {
             segs.push(Self::seg(vp, xin[2], ar.vdyn));
         }
         debug_assert!(segs.iter().all(|s| s.epi == 0));
-        if self.prefill.is_fast() && positions.len() >= 4 {
-            self.attention_projection_tiles(&segs, positions.len())?;
+        if query_rows < rows {
+            let (query, kv) = segs.split_at(4);
+            self.attention_projection_tiles(kv, rows)?;
+            self.attention_projection_tiles(query, query_rows)
+        } else if self.prefill.is_fast() && rows >= 4 {
+            self.attention_projection_tiles(&segs, rows)
         } else {
-            self.mv_rows(&segs, positions.len())?;
+            self.mv_rows(&segs, rows)
         }
-        Ok(())
     }
 
     fn attention_projection_tiles(&mut self, segs: &[Seg], tokens: usize) -> Result<()> {
@@ -1131,21 +1140,29 @@ impl<'a> Step<'a> {
     fn attention_output_chunk(
         &mut self,
         positions: Range<usize>,
+        query_start: usize,
         visit: Visit,
         cur: usize,
         blocks: &mut Vec<usize>,
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> Result<usize> {
-        let tokens = positions.len();
+        let tokens = positions.end - query_start;
         self.visit += 1;
-        // The packed attention ABI owns at most 128 queries. Each span retires its
-        // SWA readers before committing, while the rest of the visit keeps its wide batch.
+        // Keep the original attention spans: even a span with no queries still
+        // advances K/V and its convolution taps for every row.
         for start in
             (positions.start..positions.end).step_by(super::prefill::ATTENTION_PREFILL_WIDTH)
         {
             let end = (start + super::prefill::ATTENTION_PREFILL_WIDTH).min(positions.end);
-            self.attention_chunk(start..end, positions.end - start, visit)?;
+            let first = start.max(query_start);
+            let kv_prepared = first > start;
+            if kv_prepared {
+                self.prepare_full_kv(start..end, positions.end - start, visit)?;
+            }
+            if first < end {
+                self.attention_chunk(first..end, positions.end - first, visit, kv_prepared)?;
+            }
         }
         let (mid, so) = self.attention_output_layout(visit, cur, blocks, va, pinned);
         let raw = Seg { epi: 0, ..so };
@@ -1167,11 +1184,28 @@ impl<'a> Step<'a> {
         Ok(mid)
     }
 
+    fn prepare_full_kv(
+        &mut self,
+        positions: Range<usize>,
+        remaining: usize,
+        visit: Visit,
+    ) -> Result<()> {
+        let (arenas, arena_stride) = self.act_rows(remaining);
+        let args = self.full_attention_args(
+            positions,
+            visit,
+            (remaining - 1) as u32 * arena_stride,
+            arena_stride,
+        );
+        self.go_in("k_full_kv_prepare", &args, (NKV, 1, 1), 128, arenas, 0)
+    }
+
     fn attention_chunk(
         &mut self,
         positions: Range<usize>,
         remaining: usize,
         visit: Visit,
+        kv_prepared: bool,
     ) -> Result<()> {
         let tokens = positions.len();
         self.arena_index = 0;
@@ -1209,8 +1243,10 @@ impl<'a> Step<'a> {
                 &mut args,
                 swa,
                 tensor,
+                kv_prepared,
             )?;
         } else {
+            debug_assert!(!kv_prepared);
             for (row, pos) in positions.clone().enumerate() {
                 self.arena_index = remaining - 1 - row;
                 let nsplit = self.attention(pos, visit)?;
@@ -1230,6 +1266,24 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
+    fn full_attention_args(
+        &self,
+        positions: Range<usize>,
+        visit: Visit,
+        arena_base: u32,
+        arena_stride: u32,
+    ) -> FullAttentionArgs {
+        FullAttentionArgs {
+            attn: self.attention_args(positions.start, visit),
+            arena_base,
+            arena_stride,
+            tokens: positions.len() as u32,
+            tau: [0.; super::prefill::ATTENTION_PREFILL_WIDTH],
+            partition: [0; super::prefill::ATTENTION_PREFILL_WIDTH],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn grouped_attention(
         &mut self,
         positions: Range<usize>,
@@ -1238,16 +1292,15 @@ impl<'a> Step<'a> {
         combine: &mut CombineChunkArgs,
         swa: bool,
         tensor: bool,
+        kv_prepared: bool,
     ) -> Result<()> {
         let tokens = positions.len();
-        let mut args = FullAttentionArgs {
-            attn: self.attention_args(positions.start, visit),
-            arena_base: combine.arena_base,
-            arena_stride: combine.arena_stride,
-            tokens: tokens as u32,
-            tau: [0.; super::prefill::ATTENTION_PREFILL_WIDTH],
-            partition: [0; super::prefill::ATTENTION_PREFILL_WIDTH],
-        };
+        let mut args = self.full_attention_args(
+            positions.clone(),
+            visit,
+            combine.arena_base,
+            combine.arena_stride,
+        );
         for (i, pos) in positions.enumerate() {
             let a = self.attention_args(pos, visit);
             args.tau[i] = a.tau;
@@ -1257,7 +1310,7 @@ impl<'a> Step<'a> {
         let max_splits = *combine.nsplit[..tokens].iter().max().unwrap() as usize;
         let queries = (tokens, max_splits, NKV);
         if swa {
-            debug_assert!(tokens <= args.attn.cap as usize);
+            debug_assert!(!kv_prepared && tokens <= args.attn.cap as usize);
             let args = SlidingAttentionArgs {
                 chunk: args,
                 kv_stage_off: self.ar.act,
@@ -1278,14 +1331,16 @@ impl<'a> Step<'a> {
             }
             self.go_in("k_swa_kv_commit", &args, (tokens, NKV, 1), 128, arenas, 0)
         } else {
-            self.go_in(
-                "k_full_kv_prepare",
-                &args,
-                (NKV, 1, 1),
-                128,
-                arenas.clone(),
-                0,
-            )?;
+            if !kv_prepared {
+                self.go_in(
+                    "k_full_kv_prepare",
+                    &args,
+                    (NKV, 1, 1),
+                    128,
+                    arenas.clone(),
+                    0,
+                )?;
+            }
             if tensor {
                 self.tensor_attention(&args, arenas)
             } else {
