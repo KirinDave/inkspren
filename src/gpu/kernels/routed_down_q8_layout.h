@@ -2,7 +2,7 @@
 #include "routed_gu_layout.h"
 #include "routed_codebooks.h"
 
-#ifdef __HIPCC__
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define INK_DOWN_LAYOUT __host__ __device__ __forceinline__
 #else
 #define INK_DOWN_LAYOUT inline

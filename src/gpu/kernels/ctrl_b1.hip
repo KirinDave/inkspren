@@ -35,18 +35,18 @@ INK_KERNEL(k_ctrl_norm_b1) {
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-        const uint prior = __hip_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        const uint prior = ink_atomic_fetch_add_acq_rel(counter, 1u);
         last = prior == E / 32 - 1;
     }
     __syncthreads();
     if (!last) return;
     // This CTA is the last arrival. Each consumer explicitly acquires the chain.
-    (void) __hip_atomic_load(counter, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    (void) ink_atomic_load_acquire(counter);
     const float r = rms_gain(A + J.ss_off, E / 32, 1e-6f);
     const float *w = reinterpret_cast<const float *>(PB + J.norm_w);
     for (uint i = tid; i < E; i += 256) {
         A[J.res_out + i] = rms_weighted(A[J.res_out + i], r, w[i]);
     }
     __syncthreads();
-    if (tid == 0) __hip_atomic_store(counter, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    if (tid == 0) ink_atomic_store_release(counter, 0u);
 }

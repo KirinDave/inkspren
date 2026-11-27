@@ -1,13 +1,9 @@
 #include "dense_dequant.h"
 
 namespace {
-using F16x8 = _Float16 __attribute__((ext_vector_type(8)));
-using F32x8 = float __attribute__((ext_vector_type(8)));
-using U8x8 = uchar __attribute__((ext_vector_type(8)));
-
 __device__ __forceinline__ U8x8 bytes(const uchar *p) {
     U8x8 result;
-    __builtin_memcpy(&result, p, sizeof(result));
+    memcpy(&result, p, sizeof(result));
     return result;
 }
 
@@ -19,8 +15,8 @@ __device__ __forceinline__ F16x8 fragment(const ink_quant::block_q5_K &b, uint f
     const uint l = K16 % 2 * 16 + frag;
     const U8x8 lo = bytes(b.qs + j / 2 * 32 + l), hi = bytes(b.qh + l);
     const U8x8 q = ((lo >> (j % 2 * 4)) & 15) | (((hi >> j) & 1) << 4);
-    const F32x8 fq = __builtin_convertvector(q, F32x8);
-    return __builtin_convertvector(fq * sm.scale - sm.min, F16x8);
+    const F32x8 fq = ink_u8x8_to_f32x8(q);
+    return ink_f32x8_to_f16x8(fq * sm.scale - sm.min);
 }
 
 template<uint K16>
@@ -29,23 +25,26 @@ __device__ __forceinline__ F16x8 fragment(const ink_quant::block_q6_K &b, uint f
     const uint l = l0 + frag;
     const U8x8 lo = bytes(b.ql + 64 * n + (g & 1) * 32 + l), hi = bytes(b.qh + 32 * n + l);
     const U8x8 q = ((lo >> (g / 2 * 4)) & 15) | (((hi >> (g * 2)) & 3) << 4);
-    const F32x8 fq = __builtin_convertvector(q, F32x8) - 32.0f;
+    const F32x8 fq = ink_u8x8_to_f32x8(q) - 32.0f;
     const float scale = d * float(b.scales[8 * n + 2 * g + l0 / 16]);
-    return __builtin_convertvector(fq * scale, F16x8);
+    return ink_f32x8_to_f16x8(fq * scale);
 }
 
 __device__ __forceinline__ F16x8 activation(const float *x) {
     const auto *p = reinterpret_cast<const float4 *>(x);
     const float4 lo = p[0], hi = p[1];
-    return __builtin_convertvector((F32x8){lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w}, F16x8);
+    F32x8 v;
+    v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
+    v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
+    return ink_f32x8_to_f16x8(v);
 }
 
 template<uint K16, bool TwoTiles, class Block>
 __device__ __forceinline__ void accumulate(const Block &b, uint frag, float d, float dm,
                                            const float *x, const float *x2, F32x8 &c, F32x8 &c2) {
     const F16x8 w = fragment<K16>(b, frag, d, dm);
-    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w, activation(x + K16 * 16), c);
-    if constexpr (TwoTiles) c2 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(w, activation(x2 + K16 * 16), c2);
+    c = ink_wmma_f32_16x16x16_f16(w, activation(x + K16 * 16), c);
+    if constexpr (TwoTiles) c2 = ink_wmma_f32_16x16x16_f16(w, activation(x2 + K16 * 16), c2);
     if constexpr (K16 < 15) accumulate<K16 + 1, TwoTiles>(b, frag, d, dm, x, x2, c, c2);
 }
 
@@ -61,12 +60,12 @@ __device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, ui
     for (uint k = 0; k < s.K; k += 256, ++w) {
         const float d = __half2float(w->d);
         float dm = 0;
-        if constexpr (__is_same(Block, ink_quant::block_q5_K)) dm = __half2float(w->dmin);
+        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K>) dm = __half2float(w->dmin);
         accumulate<0, TwoTiles>(*w, frag, d, dm, x + k, x2 + k, c, c2);
     }
     float *y = A + (token + col) * stride + s.out_off + row0 + frag;
-    __builtin_memcpy(y, &c, sizeof(c));
-    if constexpr (TwoTiles) __builtin_memcpy(y + 16 * stride, &c2, sizeof(c2));
+    memcpy(y, &c, sizeof(c));
+    if constexpr (TwoTiles) memcpy(y + 16 * stride, &c2, sizeof(c2));
 }
 
 template<class Block>

@@ -29,7 +29,9 @@ SOFTWARE.
 
 namespace ink_routed_gu {
 
-#ifdef __HIPCC__
+#if defined(__CUDACC__)
+#define INK_CODEBOOK __device__ __constant__
+#elif defined(__HIPCC__)
 #define INK_CODEBOOK __device__ const
 #else
 #define INK_CODEBOOK inline constexpr

@@ -3,7 +3,7 @@
 #include "routed_codebooks.h"
 #include "routed_q8.h"
 
-#ifdef __HIPCC__
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define INK_IQ2_Q8 __device__ __forceinline__
 #else
 #define INK_IQ2_Q8 inline

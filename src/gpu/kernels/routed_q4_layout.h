@@ -2,7 +2,7 @@
 #include <stdint.h>
 
 namespace ink_routed_q4 {
-#ifdef __HIPCC__
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define INK_Q4_INLINE __host__ __device__ __forceinline__
 #else
 #define INK_Q4_INLINE inline

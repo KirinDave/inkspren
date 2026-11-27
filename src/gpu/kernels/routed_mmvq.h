@@ -4,7 +4,7 @@
 namespace ink_mmvq {
 using namespace ink_routed_gu;
 
-#ifdef __HIPCC__
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define INK_B1 inline __host__ __device__
 #else
 #define INK_B1 inline

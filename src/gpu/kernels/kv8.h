@@ -1,7 +1,7 @@
 #pragma once
 
 // Scale code is stored in the low bits of the first eight signed bytes.
-#ifdef __HIPCC__
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define INK_KV8_INLINE __device__ __forceinline__
 #else
 #include <cmath>

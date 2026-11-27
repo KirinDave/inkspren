@@ -1,9 +1,6 @@
 #pragma once
 
-#include <hip/hip_fp16.h>
-#include <hip/hip_runtime.h>
-#include <cstddef>
-#include <cstdint>
+#include "gpu_compat.h"
 
 using uchar = unsigned char;
 using ushort = unsigned short;
@@ -142,14 +139,16 @@ template <class T>
 __device__ __forceinline__ T arg(const ArgPack &pack, uint index = 0) {
     static_assert(sizeof(T) <= sizeof(ArgPack));
     T value;
-    __builtin_memcpy(&value, pack.bytes + sizeof(T) * index, sizeof(T));
+    memcpy(&value, pack.bytes + sizeof(T) * index, sizeof(T));
     return value;
 }
 
 template <class To, class From>
 __device__ __forceinline__ To as_type(From value) {
     static_assert(sizeof(To) == sizeof(From));
-    return __builtin_bit_cast(To, value);
+    To out;
+    memcpy(&out, &value, sizeof(To));
+    return out;
 }
 
 __device__ inline float bf16f(ushort value) { return __uint_as_float(uint(value) << 16); }
@@ -162,9 +161,9 @@ template <class T>
 __device__ inline T clamp(T value, T lo, T hi) { return min(max(value, lo), hi); }
 
 template <class T>
-__device__ __forceinline__ T simd_shuffle(T value, int lane) { return __shfl(value, lane, 32); }
+__device__ __forceinline__ T simd_shuffle(T value, int lane) { return ink_shfl32(value, lane); }
 template <class T>
-__device__ __forceinline__ T simd_shuffle_xor(T value, int lane) { return __shfl_xor(value, lane, 32); }
+__device__ __forceinline__ T simd_shuffle_xor(T value, int lane) { return ink_shfl_xor32(value, lane); }
 template <class T>
 __device__ __forceinline__ T simd_sum(T value) {
 #pragma unroll

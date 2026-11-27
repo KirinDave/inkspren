@@ -26,7 +26,7 @@ __device__ __forceinline__ void quantize(const float *x, Q8_1 *out) {
     const uint32_t group = blockIdx.x * 16 + threadIdx.x / 8;
     if (group >= Width / 32) return;
     float values[4];
-    __builtin_memcpy(values, x + group * 32 + 4 * part, sizeof(values));
+    memcpy(values, x + group * 32 + 4 * part, sizeof(values));
     float high = 0.0f;
     uint32_t bad = 0;
     for (float v : values) {
@@ -34,8 +34,8 @@ __device__ __forceinline__ void quantize(const float *x, Q8_1 *out) {
         bad |= !isfinite(v);
     }
     for (uint32_t step = 4; step != 0; step /= 2) {
-        high = fmaxf(high, __shfl_xor(high, step, 8));
-        bad |= __shfl_xor(bad, step, 8);
+        high = fmaxf(high, ink_subwarp_xor<8>(high, int(step)));
+        bad |= ink_subwarp_xor<8>(bad, int(step));
     }
     const float d = bad ? invalid() : high / 127.0f;
     uint32_t word = 0;
@@ -48,7 +48,7 @@ __device__ __forceinline__ void quantize(const float *x, Q8_1 *out) {
             sum += q;
         }
     }
-    for (uint32_t step = 4; step != 0; step /= 2) sum += __shfl_xor(sum, step, 8);
+    for (uint32_t step = 4; step != 0; step /= 2) sum += ink_subwarp_xor<8>(sum, int(step));
     out[group].q[part] = word;
     if (part == 0) {
         out[group].ds = uint32_t(__half_as_ushort(__float2half_rn(d)))
@@ -57,7 +57,7 @@ __device__ __forceinline__ void quantize(const float *x, Q8_1 *out) {
 }
 
 __device__ __forceinline__ int dot4(uint32_t a, uint32_t b, int sum = 0) {
-    return __builtin_amdgcn_sudot4(true, int(a), true, int(b), sum, false);
+    return ink_dot4_s8(a, b, sum);
 }
 
 template <Format F>
@@ -76,8 +76,8 @@ __device__ __forceinline__ float contribution(const uint8_t *block, const Q8_1 &
     const auto w1 = signed_codebook_word(uint32_t(packed >> 32), code.signs >> 4);
     const uint32_t part = lane % 4;
     int sum = dot4(w1, q.q[2 * part + 1], dot4(w0, q.q[2 * part]));
-    sum += __shfl_xor(sum, 1, 4);
-    const int other = __shfl_xor(sum, 2, 4);
+    sum += ink_subwarp_xor<4>(sum, 1);
+    const int other = ink_subwarp_xor<4>(sum, 2);
     if (part != 0) return 0.0f;
     const int ls = int(code.twice_scale / 2);
     int adjusted;

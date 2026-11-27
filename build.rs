@@ -8,6 +8,7 @@ fn main() {
         return;
     }
 
+    println!("cargo:rerun-if-changed=src/gpu/kernels/gpu_compat.h");
     println!("cargo:rerun-if-changed=src/gpu/kernels/decode_common.h");
     println!("cargo:rerun-if-changed=src/gpu/kernels/dense_dequant.h");
     println!("cargo:rerun-if-changed=src/gpu/kernels/controller_common.h");

@@ -244,7 +244,7 @@ static __device__ __forceinline__ void mv(const MvArgs &args, const uchar *W, co
         else if (S.wtype == 14) dot_q6k<MV_NR>(wp, S.K / 256, x, lane, sumf);
         else if (S.wtype == 8) dot_q8_0<MV_NR>(wp, S.K / QK8_0, x, lane, sumf);
         else if (S.wtype == 30) dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
-        else __builtin_trap();
+        else ink_trap();
         for (int rr = 0; rr < MV_NR; rr++) {
             const float y = simd_sum(sumf[rr]);
             if (lane == 0 && row0 + rr < S.nrows) mv_epilogue(S, row0 + rr, y, A, CS, PB);

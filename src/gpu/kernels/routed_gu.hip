@@ -218,13 +218,11 @@ __device__ __forceinline__ void grouped_down(const uint8_t *stack, const ExpertA
 
 constexpr uint32_t tensor_width = 16;
 constexpr uint32_t tensor_min = 8;
-using F16x8 = _Float16 __attribute__((ext_vector_type(8)));
-using F32x8 = float __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ F16x8 half_fragment(const float *input) {
     F32x8 values;
-    __builtin_memcpy(&values, input, sizeof(values));
-    return __builtin_convertvector(values, F16x8);
+    memcpy(&values, input, sizeof(values));
+    return ink_f32x8_to_f16x8(values);
 }
 
 template <Format F>
@@ -238,7 +236,7 @@ __device__ __forceinline__ F16x8 gu_fragment(const uint8_t *row, uint32_t col) {
     for (uint32_t i = 0; i < 8; ++i) {
         weight[i] = ds * float(level(uint32_t(bits >> (i / 4 * 32)), code.signs, i));
     }
-    return __builtin_convertvector(weight, F16x8);
+    return ink_f32x8_to_f16x8(weight);
 }
 
 template <Down F>
@@ -256,7 +254,7 @@ __device__ __forceinline__ F16x8 down_fragment(const uint8_t *row, uint32_t col)
         #pragma unroll
         for (uint32_t i = 0; i < 8; ++i) weight[i] = scale * levels_iq4_nl[iq4_nl_code(b, start + i)];
     }
-    return __builtin_convertvector(weight, F16x8);
+    return ink_f32x8_to_f16x8(weight);
 }
 
 template <Format F, bool Indirect>
@@ -277,8 +275,8 @@ __device__ __forceinline__ void tensor_gu(const uint8_t *stack, const ExpertAddr
         const float *x = arena + rows.x + int64_t(assignment / slots) * rows.stride;
         for (uint32_t k = 0; k < width; k += tensor_width) {
             const F16x8 input = live ? half_fragment(x + k + frag) : F16x8{};
-            gate = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(gu_fragment<F>(w0, k + frag), input, gate);
-            up = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(gu_fragment<F>(w1, k + frag), input, up);
+            gate = ink_wmma_f32_16x16x16_f16(gu_fragment<F>(w0, k + frag), input, gate);
+            up = ink_wmma_f32_16x16x16_f16(gu_fragment<F>(w1, k + frag), input, up);
         }
     }
     if (!live) return;
@@ -306,7 +304,7 @@ __device__ __forceinline__ void tensor_down(const uint8_t *stack, const ExpertAd
         const float *x = act + assignment * hidden;
         for (uint32_t k = 0; k < hidden; k += tensor_width) {
             const F16x8 input = live ? half_fragment(x + k + frag) : F16x8{};
-            values = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(down_fragment<F>(w, k + frag), input, values);
+            values = ink_wmma_f32_16x16x16_f16(down_fragment<F>(w, k + frag), input, values);
         }
     }
     if (!live) return;
@@ -605,8 +603,8 @@ __device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertA
                     const float su = scale<F>(du, iq3 ? 1 + 2 * (mu >> 28) : unpack<F>(wu, octet).twice_scale);
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) {
-                        gate[i] = fmaf(__shfl(sg, frag + i, 32) * x.d, float(ng[i]), gate[i]);
-                        up[i] = fmaf(__shfl(su, frag + i, 32) * x.d, float(nu[i]), up[i]);
+                        gate[i] = fmaf(ink_shfl32(sg, int(frag + i)) * x.d, float(ng[i]), gate[i]);
+                        up[i] = fmaf(ink_shfl32(su, int(frag + i)) * x.d, float(nu[i]), up[i]);
                     }
                 }
             }
@@ -677,8 +675,8 @@ __device__ __forceinline__ void tensor_gu_q8_pair(const uint8_t *stack, const Ex
                     const float su = scale<F>(du, iq3 ? 1 + 2 * (mu >> 28) : unpack<F>(wu, octet).twice_scale);
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) {
-                        const float gscale = __shfl(sg, frag + i, 32);
-                        const float uscale = __shfl(su, frag + i, 32);
+                        const float gscale = ink_shfl32(sg, int(frag + i));
+                        const float uscale = ink_shfl32(su, int(frag + i));
                         gate[0][i] = fmaf(gscale * x0.d, float(ng[0][i]), gate[0][i]);
                         gate[1][i] = fmaf(gscale * x1.d, float(ng[1][i]), gate[1][i]);
                         up[0][i] = fmaf(uscale * x0.d, float(nu[0][i]), up[0][i]);
@@ -782,7 +780,7 @@ __device__ __forceinline__ float routed_sum(const float *scales, const float *va
                                           const float *routes, uint32_t *failed) {
     float sum;
     const bool valid = routed_fold<width>(scales, values, routes, sum);
-    if (__ballot(!valid) && (threadIdx.x & 31) == 0) atomicOr(failed, 1u);
+    if (ink_ballot32(!valid) && (threadIdx.x & 31) == 0) atomicOr(failed, 1u);
     return valid ? sum : invalid_number();
 }
 

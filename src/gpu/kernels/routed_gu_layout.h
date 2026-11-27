@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <math.h>
 
-#ifdef __HIPCC__
+#if defined(__HIPCC__) || defined(__CUDACC__)
 #define INK_LAYOUT __host__ __device__ __forceinline__
 #else
 #define INK_LAYOUT inline
@@ -41,7 +41,11 @@ INK_LAYOUT uint32_t le32(const uint8_t *p) {
 
 INK_LAYOUT uint32_t signed_octet_mask(uint32_t bits) {
     // The format stores seven bits and makes the high bit their parity.
+#if defined(__CUDA_ARCH__)
+    const auto parity = uint32_t(__popc(bits)) & 1u;
+#else
     const auto parity = uint32_t(__builtin_popcount(bits)) & 1u;
+#endif
     return bits | parity << 7;
 }
 
@@ -131,7 +135,7 @@ INK_LAYOUT bool routed_fold(const float *scales, const float *values, const floa
                            float &sum) {
     sum = 0.0f;
     bool valid = true;
-    #ifdef __HIPCC__
+    #if defined(__HIPCC__) || defined(__CUDACC__)
     #pragma unroll
     #endif
     for (uint32_t s = 0; s < slots; ++s) {

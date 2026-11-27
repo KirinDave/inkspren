@@ -8,7 +8,6 @@ using namespace ink_routed_q4;
 using ink_quant::block_q4_K;
 
 constexpr uint columns = 16, groups_per_block = 8, groups_per_row = E / 32;
-using F32x8 = float __attribute__((ext_vector_type(8)));
 static_assert(groups_per_block * columns == 128);
 
 __device__ __forceinline__ uint expert_of(float *arena, MoeBatchArgs batch, uint assignment) {
@@ -58,8 +57,8 @@ __device__ __forceinline__ void matrix(const uchar *weights, float *arena, const
                 const uint row = plane * 8 + i;
                 const float qsum = float(x.sum), dx = x.values.d;
                 // The unsigned nibble dot alone omits Q4_K's affine minimum.
-                gate[i] += dx * (__shfl(cgd, row, 32) * float(ng[i]) - __shfl(cgm, row, 32) * qsum);
-                up[i] += dx * (__shfl(cud, row, 32) * float(nu[i]) - __shfl(cum, row, 32) * qsum);
+                gate[i] += dx * (ink_shfl32(cgd, int(row)) * float(ng[i]) - ink_shfl32(cgm, int(row)) * qsum);
+                up[i] += dx * (ink_shfl32(cud, int(row)) * float(nu[i]) - ink_shfl32(cum, int(row)) * qsum);
             }
         }
         __syncthreads();
@@ -129,7 +128,7 @@ extern "C" __global__ __launch_bounds__(128) void k_q4_route_quantize(float *are
     int32_t sum = 0;
     #pragma unroll
     for (uint i = 0; i < 4; ++i) sum += int8_t(uint8_t(packed >> (8 * i)));
-    for (uint offset = 4; offset != 0; offset /= 2) sum += __shfl_xor(sum, offset, 8);
+    for (uint offset = 4; offset != 0; offset /= 2) sum += ink_subwarp_xor<8>(sum, int(offset));
     if (part == 0) out.sum = sum;
 }
 

@@ -7,11 +7,9 @@
 namespace {
 constexpr uint QTile = 16, KTile = 64, Wave = 32, Waves = 4, Fragment = 8;
 constexpr float PScale = 2048.0f;
-using F16x8 = _Float16 __attribute__((ext_vector_type(8)));
-using F32x8 = float __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ F32x8 matrix(F16x8 a, F16x8 b, F32x8 c) {
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    return ink_wmma_f32_16x16x16_f16(a, b, c);
 }
 
 struct TensorLds {
@@ -47,12 +45,12 @@ __device__ __forceinline__ void pack_queries(
         const float factor = clamp(QK_CLIP / (sqrtf(norm[0] + norm[1] + norm[2] + norm[3]) + 1e-6f),
                                    0.0f, 1.0f) * tau * 0.08838834764831845f;
         float own = 0.0f;
-        auto *packed = reinterpret_cast<_Float16 *>(lds.q[q]);
+        auto *packed = reinterpret_cast<ink_f16 *>(lds.q[q]);
 #pragma unroll
         for (uint i = 0; i < 4; ++i) {
             const uint d = i * Wave + lane;
             const float f = raw[i] * factor;
-            packed[d] = static_cast<_Float16>(f);
+            packed[d] = ink_to_f16(f);
             own += f * query[a.k_off + (head / 3) * HD + d];
         }
         own = simd_sum(own);
@@ -61,7 +59,7 @@ __device__ __forceinline__ void pack_queries(
             const float r = query[a.r_off + head * NREL + lane] * rclip[lane];
             float n = r * r;
 #pragma unroll
-            for (uint i = 1; i < NREL; i *= 2) n += simd_shuffle_xor(n, i);
+            for (uint i = 1; i < NREL; i *= 2) n += ink_subwarp_xor<16>(n, int(i));
             lds.relative[q][lane] = r * clamp(REL_CLIP / (sqrtf(n) + 1e-6f), 0.0f, 1.0f) * tau;
         }
     }
@@ -86,7 +84,7 @@ __device__ __forceinline__ F16x8 page_fragment(const PagedArgs &a,
             (Value ? a.attn.v_off : a.attn.k_off) + group * HD + frag * Fragment;
         F16x8 value;
 #pragma unroll
-        for (uint i = 0; i < Fragment; ++i) value[i] = static_cast<_Float16>(src[i]);
+        for (uint i = 0; i < Fragment; ++i) value[i] = ink_to_f16(src[i]);
         return value;
     } else if constexpr (Packed) {
         const uchar *row = v8_row(kv, key - a.tile.start);
@@ -96,7 +94,7 @@ __device__ __forceinline__ F16x8 page_fragment(const PagedArgs &a,
         const auto *code = reinterpret_cast<const signed char *>(row + 2 * V8_PLANE) + channel;
         F16x8 value;
 #pragma unroll
-        for (uint i = 0; i < Fragment; ++i) value[i] = static_cast<_Float16>(code[i] * scale);
+        for (uint i = 0; i < Fragment; ++i) value[i] = ink_to_f16(code[i] * scale);
         return value;
     } else {
         const size_t word = a.tile.word(key, group, Value);
@@ -105,7 +103,7 @@ __device__ __forceinline__ F16x8 page_fragment(const PagedArgs &a,
         const float scale = ink_kv8::scale(ink_kv8::stored_code(p));
         F16x8 v;
 #pragma unroll
-        for (uint i = 0; i < Fragment; ++i) v[i] = static_cast<_Float16>(p[frag * Fragment + i] * scale);
+        for (uint i = 0; i < Fragment; ++i) v[i] = ink_to_f16(p[frag * Fragment + i] * scale);
         return v;
 #else
         return reinterpret_cast<const F16x8 *>(kv + word)[frag];
@@ -201,7 +199,7 @@ __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
             const float weight = expf(score[i] - mx);
             ll += weight;
             if (has_own && k_output + i == pos) p_own = weight * PScale;
-            else p[i] = static_cast<_Float16>(weight * PScale);
+            else p[i] = ink_to_f16(weight * PScale);
         }
         lds.sums[warp * 2 + half_frag][q] = ll;
         lds.prob[warp][lane] = p;
@@ -220,7 +218,7 @@ __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
             F16x8 v0, v1;
 #pragma unroll
             for (uint j = 0; j < Fragment; ++j) {
-                const auto *v = reinterpret_cast<const _Float16 *>(lds.value[i * 16 + half_frag * Fragment + j]);
+                const auto *v = reinterpret_cast<const ink_f16 *>(lds.value[i * 16 + half_frag * Fragment + j]);
                 v0[j] = v[warp * 32 + q];
                 v1[j] = v[warp * 32 + 16 + q];
             }
