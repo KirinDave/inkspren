@@ -508,14 +508,11 @@ impl Device {
                 };
                 let embedding = embed()?;
                 let weights = WeightStorage::Q4(WeightCache::load(model, &stream, budget)?);
-                Ok((embedding, weights))
+                Ok((Some(embedding), weights))
             };
             #[cfg(feature = "rocm-iq3")]
             let (embedding, weights) = if model.is_iq3() {
-                (
-                    embed()?,
-                    load_iq3(model, &stream, prefill_width, iq3_mode, iq3_api)?,
-                )
+                (None, load_iq3(model, &stream, prefill_width, iq3_mode, iq3_api)?)
             } else {
                 load_q4()?
             };
@@ -541,7 +538,12 @@ impl Device {
                 reload_key,
                 #[cfg(all(test, feature = "serve"))]
                 paged_calls: Default::default(),
-                embedding,
+                // Construct IQ3 staging after the backend and model buffers; early
+                // construction regresses prefill even when staging is never used.
+                embedding: match embedding {
+                    Some(stage) => stage,
+                    None => embed()?,
+                },
             })
         };
         let mut device = match build() {
