@@ -85,25 +85,44 @@ fn transient_width_respects_new_ids_and_live_spare() {
     assert!(choices(7702, bytes(512) - 1).is_empty());
 }
 
-pub(super) fn wide_prefill_eligible(
-    policy: PrefillPolicy,
-    cancelled: bool,
-    new_ids: usize,
-) -> bool {
-    policy.is_fast() && !cancelled && new_ids > MIN_WIDE - ATTENTION_PREFILL_WIDTH
+pub(super) fn wide_prefill_eligible(policy: PrefillPolicy, new_ids: usize) -> bool {
+    policy.is_fast() && new_ids > MIN_WIDE - ATTENTION_PREFILL_WIDTH
 }
 
 #[test]
-fn transient_prefill_only_changes_uncancelled_long_fast() {
+fn transient_prefill_only_changes_long_fast_ranges() {
     use PrefillPolicy::{Fast, Reference};
-    for (policy, cancelled, ids, eligible) in [
-        (Fast, false, 2611, true),
-        (Fast, false, 384, false),
-        (Fast, true, 7702, false),
-        (Reference, false, 7702, false),
+    for (policy, ids, eligible) in [
+        (Fast, 2611, true),
+        (Fast, 384, false),
+        (Reference, 7702, false),
     ] {
-        assert_eq!(wide_prefill_eligible(policy, cancelled, ids), eligible);
+        assert_eq!(wide_prefill_eligible(policy, ids), eligible);
     }
+}
+
+#[derive(Debug)]
+pub(super) struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("prefill cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+pub(super) fn checkpoint(
+    stream: &rocmrc::HipStream,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> crate::Result<()> {
+    if let Some(cancel) = cancel {
+        stream.synchronize()?;
+        if cancel() {
+            return Err(Cancelled.into());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

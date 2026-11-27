@@ -252,6 +252,7 @@ impl<'a> Step<'a> {
         ids: &[u32],
         emit: bool,
         readout: Option<&mut LogitReadout<'_>>,
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<()> {
         let positions = start..start + ids.len();
         let first_readout = readout.as_ref().map(|readout| readout.first);
@@ -262,6 +263,9 @@ impl<'a> Step<'a> {
         for (tile, pos) in positions.clone().enumerate() {
             self.arena_index = last - pos;
             self.embed(pos, tile)?;
+            if (tile + 1).is_multiple_of(super::prefill::FAST_PREFILL_WIDTH) || pos == last {
+                super::prefill::checkpoint(&self.device.stream, cancel)?;
+            }
         }
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let grouped = self.prefill.batches_experts();
@@ -280,8 +284,10 @@ impl<'a> Step<'a> {
                         &mut va,
                         &mut routed,
                         pinned,
+                        cancel,
                     )?;
                     self.loopcd_after(visit, positions.len(), blocks, out)?;
+                    super::prefill::checkpoint(&self.device.stream, cancel)?;
                     return Ok(out);
                 }
                 let old_visit = self.visit;
@@ -354,6 +360,7 @@ impl<'a> Step<'a> {
         va: &mut VecAlloc,
         routed: &mut Vec<MoeArgs>,
         pinned: &[usize],
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<usize> {
         self.bind_attention(visit.layer)?;
         let xin = self.attention_prep(cur, blocks, msg, positions.len())?;
@@ -363,8 +370,17 @@ impl<'a> Step<'a> {
             .native_final_post_rows(visit, &positions, first_readout)
             .unwrap_or(tokens);
         self.attention_projections(positions.len(), tokens, visit, xin)?;
-        let mid =
-            self.attention_output_chunk(positions, query_start, visit, cur, blocks, va, pinned)?;
+        super::prefill::checkpoint(&self.device.stream, cancel)?;
+        let mid = self.attention_output_chunk(
+            positions,
+            query_start,
+            visit,
+            cur,
+            blocks,
+            va,
+            pinned,
+            cancel,
+        )?;
         let x_off = self.ffn_prep(blocks, mid, msg.is_some(), tokens)?;
         self.router_projection(visit.layer, x_off, tokens)?;
         let (out, moe) = self.route_args(visit, blocks, mid, x_off, va, pinned);
@@ -1170,15 +1186,15 @@ impl<'a> Step<'a> {
         blocks: &mut Vec<usize>,
         va: &mut VecAlloc,
         pinned: &[usize],
+        cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<usize> {
         let tokens = positions.end - query_start;
         self.visit += 1;
         // Keep the original attention spans: even a span with no queries still
         // advances K/V and its convolution taps for every row.
-        for start in
-            (positions.start..positions.end).step_by(super::prefill::ATTENTION_PREFILL_WIDTH)
-        {
-            let end = (start + super::prefill::ATTENTION_PREFILL_WIDTH).min(positions.end);
+        let width = super::prefill::ATTENTION_PREFILL_WIDTH;
+        for (tile, start) in (positions.start..positions.end).step_by(width).enumerate() {
+            let end = (start + width).min(positions.end);
             let first = start.max(query_start);
             let kv_prepared = first > start;
             if kv_prepared {
@@ -1186,6 +1202,10 @@ impl<'a> Step<'a> {
             }
             if first < end {
                 self.attention_chunk(first..end, positions.end - first, visit, kv_prepared)?;
+            }
+            // Large histories make attention dominate a visit; bound outstanding tiles too.
+            if (tile + 1).is_multiple_of(4) || end == positions.end {
+                super::prefill::checkpoint(&self.device.stream, cancel)?;
             }
         }
         let (mid, so) = self.attention_output_layout(visit, cur, blocks, va, pinned);

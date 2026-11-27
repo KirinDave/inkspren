@@ -319,9 +319,9 @@ impl Engine {
         self.device.read_logits(self.arena, self.model.n_vocab)
     }
 
-    fn try_wide_prefill(&mut self, end: usize, new_ids: usize, cancelled: bool) -> Result<bool> {
+    fn try_wide_prefill(&mut self, end: usize, new_ids: usize) -> Result<bool> {
         let iq3 = self.model.is_iq3();
-        if !prefill::wide_prefill_eligible(self.prefill, cancelled, new_ids)
+        if !prefill::wide_prefill_eligible(self.prefill, new_ids)
             || !self.dense_covers(end)
             || (iq3 && !self.device.supports_wide_iq3())
         {
@@ -354,6 +354,28 @@ impl Engine {
         Ok(false)
     }
 
+    fn prefill_with_lease(
+        &mut self,
+        pos: usize,
+        tokens: &[u32],
+        emit_last: bool,
+        cancelled: Option<&impl Fn() -> bool>,
+    ) -> Result<bool> {
+        if cancelled.is_some_and(|check| check()) {
+            return Ok(false);
+        }
+        if !self.try_wide_prefill(pos + tokens.len(), tokens.len())? {
+            return self.prefill_range(pos, tokens, emit_last, cancelled, None);
+        }
+        let result = self.prefill_range(pos, tokens, emit_last, cancelled, None);
+        let cleanup = self
+            .device
+            .finish_wide_prefill(self.arena, emit_last && matches!(result, Ok(true)));
+        let completed = result?;
+        cleanup?;
+        Ok(completed && !cancelled.is_some_and(|check| check()))
+    }
+
     fn prefill_range(
         &mut self,
         pos: usize,
@@ -365,6 +387,9 @@ impl Engine {
         let end = pos + tokens.len();
         self.set_tokens(pos, tokens)?;
         let (arena, width) = self.device.prefill_geometry(self.arena, self.prefill_width);
+        let checkpoint = cancelled
+            .filter(|_| width > self.prefill_width)
+            .map(|check| check as &dyn Fn() -> bool);
         for start in (pos..end).step_by(width) {
             if cancelled.is_some_and(|check| check()) {
                 return Ok(false);
@@ -388,11 +413,14 @@ impl Engine {
                     self.prefill,
                 );
                 step.use_pager(self.pager.as_mut());
-                step.prefill_chunk(start, ids, emit, readout.as_mut())?;
+                match step.prefill_chunk(start, ids, emit, readout.as_mut(), checkpoint) {
+                    Err(error) if error.is::<prefill::Cancelled>() => return Ok(false),
+                    result => result?,
+                }
             }
-            // A cancellable caller must not queue more than one chunk ahead of the GPU.
-            // The final chunk is drained by the existing host readback.
-            if cancelled.is_some() && !emit {
+            // Narrow paths with no interior fences drain each intermediate chunk.
+            // The final chunk is drained by the host readback.
+            if cancelled.is_some() && checkpoint.is_none() && !emit {
                 self.device.stream.synchronize()?;
             }
         }
@@ -444,20 +472,10 @@ impl Session<'_> {
         }
         let end = self.pos + input.len();
         self.engine.reserve(end)?;
-        let wide = self
+        if !self
             .engine
-            .try_wide_prefill(end, input.len(), cancelled.is_some())?;
-        let result = self.prefill_range(self.pos, &input, true, cancelled.as_ref());
-        let cleanup = if wide {
-            self.engine
-                .device
-                .finish_wide_prefill(self.engine.arena, matches!(result, Ok(true)))
-        } else {
-            Ok(())
-        };
-        let completed = result?;
-        cleanup?;
-        if !completed {
+            .prefill_with_lease(self.pos, &input, true, cancelled.as_ref())?
+        {
             return Ok(None);
         }
         let first = self.engine.next_token(end)?;
@@ -475,8 +493,13 @@ impl Session<'_> {
         emit_last: bool,
         cancelled: Option<&impl Fn() -> bool>,
     ) -> Result<bool> {
-        self.engine
-            .prefill_range(pos, tokens, emit_last, cancelled, None)
+        if cancelled.is_some() {
+            self.engine
+                .prefill_with_lease(pos, tokens, emit_last, cancelled)
+        } else {
+            self.engine
+                .prefill_range(pos, tokens, emit_last, cancelled, None)
+        }
     }
 
     fn commit_prefill(&mut self, end: usize, prompt_tokens: usize, started: Instant) {
