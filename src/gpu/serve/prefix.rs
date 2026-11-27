@@ -1,5 +1,6 @@
 use super::parking::{Parking, Payload, Residence, Turn};
 use crate::guidance::Guidance;
+use crate::serve::cache_control::Ttl;
 use crate::serve::parking::Limits;
 use crate::serve::prefix::{PrefixAccess, PrefixScope};
 use std::time::{Duration, Instant};
@@ -14,7 +15,12 @@ use super::super::{
 #[derive(Clone, Copy)]
 pub(super) struct Bound {
     pub tokens: usize,
-    pub ttl: crate::serve::cache_control::Ttl,
+    pub ttl: Ttl,
+}
+
+pub(super) struct Boundaries {
+    pub marks: Vec<Bound>,
+    pub turns: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,7 +50,8 @@ pub(super) struct Metadata {
     tokens: Box<[u32]>,
     mode: Guidance,
     shape: CheckpointShape,
-    ttl: Option<crate::serve::cache_control::Ttl>,
+    ttl: Option<Ttl>,
+    anchor: bool,
 }
 
 impl Payload for Checkpoint {
@@ -97,16 +104,65 @@ fn capture_boundary(
     best
 }
 
+fn plan_capture(
+    tokens: usize,
+    bounds: &Boundaries,
+    width: usize,
+    budget: u64,
+    state_bytes: impl Fn(usize) -> usize,
+) -> Capture {
+    let (at, ttl) = capture_boundary(tokens, &bounds.marks, width, budget, &state_bytes);
+    if !bounds.marks.is_empty() {
+        return Capture {
+            at,
+            ttl,
+            anchor: ttl.is_some(),
+        };
+    }
+    // Exact message ends may be ragged, including the last input row. A lookup
+    // still requires a strict extension; we never restore a whole prompt.
+    let cost = |pos| (state_bytes(pos) + pos * size_of::<u32>()) as u64;
+    let count = bounds.turns.partition_point(|&pos| cost(pos) <= budget);
+    if let Some(end) = count
+        .checked_sub(1)
+        .map(|i| bounds.turns[i])
+        .filter(|&pos| pos >= 512)
+    {
+        return Capture {
+            at: end,
+            ttl: None,
+            anchor: true,
+        };
+    }
+    Capture {
+        at,
+        ttl: None,
+        anchor: false,
+    }
+}
+
+fn matches_anchor(saved: &Metadata, tip: &Metadata) -> bool {
+    saved.anchor && saved.mode == tip.mode && strict_match(&saved.tokens, &tip.tokens)
+}
+
+pub(super) fn complete_turn(turn: Lease<'_>, at: Duration) {
+    turn.complete_with_anchor(at, matches_anchor);
+}
+
+pub(super) fn complete_claim(claim: RequestClaim, cache: &mut Cache, at: Duration) -> bool {
+    claim.complete_with_anchor(cache, at, matches_anchor)
+}
+
 pub(super) fn turn<'a>(
     cache: &'a mut Cache,
     access: PrefixAccess,
     tokens: &[u32],
-    bounds: &[Bound],
+    bounds: &Boundaries,
     engine: &Engine,
     now: Duration,
 ) -> Option<Lease<'a>> {
     cache.expire(now, |m| m.ttl.map(|ttl| ttl.duration()));
-    let cap = bounds.last().map_or(tokens.len(), |b| b.tokens);
+    let cap = bounds.marks.last().map_or(tokens.len(), |b| b.tokens);
     let hint = match access {
         PrefixAccess::Headerless => None,
         PrefixAccess::Scoped(hint) => Some(hint),
@@ -114,19 +170,22 @@ pub(super) fn turn<'a>(
     };
     let mode = engine.guidance();
     let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
-    Some(
-        cache.turn_distinct(hint.clone(), hint_bytes, |saved_hint, meta| {
-            let compatible = mode == meta.mode
-                && meta.tokens.len() <= cap
-                && engine.checkpoint_compatible(&meta.shape);
-            match_score(
-                &meta.tokens,
-                tokens,
-                compatible,
-                hint.is_some() && hint == *saved_hint,
-            )
-        }),
-    )
+    let score = |saved_hint: &Option<PrefixScope>, meta: &Metadata| {
+        let compatible = mode == meta.mode
+            && meta.tokens.len() <= cap
+            && engine.checkpoint_compatible(&meta.shape);
+        match_score(
+            &meta.tokens,
+            tokens,
+            compatible,
+            hint.is_some() && hint == *saved_hint,
+        )
+    };
+    Some(if hint.is_some() {
+        cache.turn_by(hint.clone(), hint_bytes, score)
+    } else {
+        cache.turn_distinct(None, hint_bytes, score)
+    })
 }
 
 pub(super) fn match_score(
@@ -142,7 +201,8 @@ pub(super) fn prefill(
     session: &mut Session<'_>,
     mut turn: Option<&mut Lease<'_>>,
     tokens: &[u32],
-    bounds: &[Bound],
+    bounds: &Boundaries,
+    request_id: &str,
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<u32>> {
     assert!(session.pos == 0 && session.pending.is_none());
@@ -159,6 +219,7 @@ pub(super) fn prefill(
     }) else {
         return Ok(None);
     };
+    let restored_bytes = bytes - size_of_val(&tokens[..reused]) as u64;
     let restore = if reused == 0 {
         Duration::ZERO
     } else {
@@ -172,18 +233,30 @@ pub(super) fn prefill(
     let reserve_ms = reserve_started.elapsed().as_secs_f64() * 1000.;
     let mut snapshot_page_rows = 0;
     let mut capture = Duration::ZERO;
+    let mut captured = 0;
+    let mut captured_bytes = 0;
     let mut pos = reused;
+    let source_revision = turn
+        .as_ref()
+        .and_then(|turn| turn.source_revision())
+        .filter(|_| reused != 0)
+        .unwrap_or(0);
     if let Some(turn) = turn {
-        let (end, ttl) = capture_boundary(
+        let plan = plan_capture(
             tokens.len(),
             bounds,
             session.engine.prefill_width,
             turn.payload_budget(),
             |pos| session.engine.checkpoint_size(pos),
         );
+        let end = plan.at;
         if end > pos {
-            if !session.prefill_range(pos, &tokens[pos..end], false, Some(&cancelled))?
-                || cancelled()
+            if !session.prefill_range(
+                pos,
+                &tokens[pos..end],
+                end == tokens.len(),
+                Some(&cancelled),
+            )? || cancelled()
             {
                 return Ok(None);
             }
@@ -200,10 +273,13 @@ pub(super) fn prefill(
                     tokens: tokens[..end].into(),
                     mode,
                     shape,
-                    ttl,
+                    ttl: plan.ttl,
+                    anchor: plan.anchor,
                 };
                 Ok(Some((metadata, state)))
             })? {
+                captured = end;
+                captured_bytes = payload;
                 bytes = token_bytes + payload;
             }
             if cancelled() {
@@ -213,7 +289,7 @@ pub(super) fn prefill(
             pos = end;
         }
     }
-    if !session.prefill_range(pos, &tokens[pos..], true, Some(&cancelled))? {
+    if pos < tokens.len() && !session.prefill_range(pos, &tokens[pos..], true, Some(&cancelled))? {
         return Ok(None);
     }
     let first = session.engine.next_token(tokens.len())?;
@@ -222,7 +298,7 @@ pub(super) fn prefill(
     }
     session.commit_prefill(tokens.len(), tokens.len(), started);
     let after = session.engine.cache.full_cap();
-    eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} restored_page_rows={restored_page_rows} snapshot_page_rows={snapshot_page_rows} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
+    eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} request={request_id} restored_page_rows={restored_page_rows} snapshot_page_rows={snapshot_page_rows} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} source_revision={source_revision} restored={reused} restored_bytes={restored_bytes} captured={captured} captured_bytes={captured_bytes} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
         outcome.label(), tokens.len(), tokens.len() - reused,
         capture.as_secs_f64() * 1000., restore.as_secs_f64() * 1000., started.elapsed().as_secs_f64() * 1000.);
     Ok(Some(first))
@@ -282,13 +358,15 @@ pub(super) type RequestClaim = super::parking::Claim<Option<PrefixScope>, Metada
 
 pub(super) struct PlannedPrefix {
     pub reused: usize,
+    pub restored_bytes: u64,
     pub capture: Option<Capture>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Capture {
     pub at: usize,
-    ttl: Option<crate::serve::cache_control::Ttl>,
+    ttl: Option<Ttl>,
+    anchor: bool,
 }
 
 pub(super) fn prepare_claim(
@@ -296,17 +374,18 @@ pub(super) fn prepare_claim(
     parking: &Cache,
     mut claim: Option<&mut RequestClaim>,
     tokens: &[u32],
-    bounds: &[Bound],
+    bounds: &Boundaries,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<PlannedPrefix>> {
     if cancelled() {
         return Ok(None);
     }
     let mut reused = 0;
+    let mut restored_bytes = 0;
     if let Some(claim) = claim.as_deref_mut() {
         if let Some((meta, snapshot)) = claim.checkpoint() {
             let (read, status) = read_snapshot(session, meta, snapshot, cancelled)?;
-            let Some((_, n, _, _)) = read else {
+            let Some((_, n, bytes, _)) = read else {
                 return Ok(None);
             };
             match status {
@@ -315,6 +394,7 @@ pub(super) fn prepare_claim(
                 _ => {}
             }
             reused = n;
+            restored_bytes = bytes - size_of_val(&tokens[..n]) as u64;
         }
     }
     if cancelled() {
@@ -322,17 +402,21 @@ pub(super) fn prepare_claim(
     }
     session.engine.reserve(tokens.len())?;
     let capture = claim.and_then(|claim| {
-        let (end, ttl) = capture_boundary(
+        let plan = plan_capture(
             tokens.len(),
             bounds,
             session.engine.prefill_width,
             claim.payload_budget(parking),
             |pos| session.engine.checkpoint_size(pos),
         );
-        (end > reused).then_some(Capture { at: end, ttl })
+        (plan.at > reused).then_some(plan)
     });
     session.pos = reused;
-    Ok(Some(PlannedPrefix { reused, capture }))
+    Ok(Some(PlannedPrefix {
+        reused,
+        restored_bytes,
+        capture,
+    }))
 }
 
 pub(super) fn capture_claim(
@@ -357,6 +441,7 @@ pub(super) fn capture_claim(
                 mode,
                 shape,
                 ttl: capture.ttl,
+                anchor: capture.anchor,
             },
             state,
         )))
@@ -367,7 +452,7 @@ pub(super) fn claim(
     cache: &mut Cache,
     access: PrefixAccess,
     tokens: &[u32],
-    bounds: &[Bound],
+    bounds: &Boundaries,
     engine: &Engine,
 ) -> Option<RequestClaim> {
     let hint = match access {
@@ -377,7 +462,7 @@ pub(super) fn claim(
     };
     let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
     let mode = engine.guidance();
-    let cap = bounds.last().map_or(tokens.len(), |b| b.tokens);
+    let cap = bounds.marks.last().map_or(tokens.len(), |b| b.tokens);
     let score = |saved_hint: &Option<PrefixScope>, meta: &Metadata| {
         match_score(
             &meta.tokens,
@@ -454,6 +539,83 @@ mod tests {
             ),
             (0, None)
         );
+    }
+
+    #[test]
+    fn checkpoint_plan_prefers_complete_turns_and_keeps_marker_bounds() {
+        let mut bounds = Boundaries {
+            marks: vec![],
+            turns: vec![531, 793, 1049],
+        };
+        let full = plan_capture(1049, &bounds, 128, 8192, |_| 0);
+        assert_eq!((full.at, full.anchor, full.ttl), (1049, true, None));
+        let earlier = plan_capture(1049, &bounds, 128, 3500, |_| 0);
+        assert_eq!((earlier.at, earlier.anchor), (793, true));
+        bounds.turns[0] = 400;
+        let partial = plan_capture(1049, &bounds, 128, 2120, |_| 0);
+        assert_eq!((partial.at, partial.anchor), (512, false));
+        bounds.marks.push(Bound {
+            tokens: 800,
+            ttl: Ttl::OneHour,
+        });
+        let marked = plan_capture(1049, &bounds, 128, 8192, |_| 0);
+        assert_eq!(
+            (marked.at, marked.anchor, marked.ttl),
+            (768, true, Some(Ttl::OneHour))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires the canonical GGUF; uses CPU tokenizer, no engine or GPU"]
+    fn real_tokenizer_canonical_fork_turns() -> Result<()> {
+        use super::super::{encode_request, Protocol, Request, Tokenizer, Turn};
+        let g = crate::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
+        let tk = Tokenizer::load(&g);
+        let protocol = Protocol::load(&tk)?;
+        let user = "Read the sealed record: Indigo-39, transfer at Rowan Annex. ".repeat(80);
+        let request = |prompt: &str, branch: Option<&str>| {
+            let mut request = Request {
+                system: Some("Use the recorded value.".into()),
+                messages: vec![Turn::User(prompt.into())],
+                tools: vec![],
+                max_tokens: 32,
+                prefix_access: Default::default(),
+                cache_marks: vec![],
+            };
+            if let Some(branch) = branch {
+                request.messages.extend([
+                    Turn::Assistant {
+                        text: "The record is Indigo-39.".into(),
+                        calls: vec![],
+                    },
+                    Turn::User(branch.into()),
+                ]);
+            }
+            request
+        };
+        let encode = |request: &Request| {
+            encode_request(&protocol, &tk, request, "none").map_err(|_| "prompt encoding failed")
+        };
+        let (root, root_bounds) = encode(&request(&user, None))?;
+        let (parent, parent_bounds) = encode(&request(&user, Some("Use Rowan Annex.")))?;
+        let (child, child_bounds) = encode(&request(&user, Some("Use Larch Quay instead.")))?;
+        let (other, _) = encode(&request(
+            &user.replacen("sealed", "open", 1),
+            Some("Use Rowan Annex."),
+        ))?;
+        assert!(root.len() > 512);
+        assert_eq!(root_bounds.turns, vec![root.len()]);
+        assert_eq!(parent_bounds.turns[0], root.len());
+        assert_eq!(parent_bounds.turns[..2], child_bounds.turns[..2]);
+        assert_eq!(parent[parent_bounds.turns[1] - 1], protocol.eos);
+        assert_eq!(parent.last(), Some(&protocol.end_message));
+        assert!(strict_match(&root, &parent) && strict_match(&root, &child));
+        assert!(!strict_match(&parent, &child) && !strict_match(&root, &other));
+        assert_eq!(
+            plan_capture(root.len(), &root_bounds, 256, 512 << 20, |_| 0).at,
+            root.len()
+        );
+        Ok(())
     }
 
     #[test]

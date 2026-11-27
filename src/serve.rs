@@ -241,12 +241,12 @@ impl Job {
         (self.request, self.output, self.completion)
     }
 
-    fn execute(self, infer: &mut impl FnMut(Request, &mut Output) -> Outcome) {
+    fn execute(self, infer: &mut impl FnMut(Request, &mut Output, &str) -> Outcome) {
         let (request, mut output, completion) = self.start_parts();
         let outcome = if output.cancelled() {
             Err(Failure::Cancelled)
         } else {
-            infer(request, &mut output)
+            infer(request, &mut output, completion.request_id())
         };
         completion.finish(output, outcome);
     }
@@ -331,7 +331,7 @@ pub(crate) fn run_worker(
 pub(crate) fn run<T>(
     port: u16,
     state: T,
-    infer: impl FnMut(&mut T, Request, &mut Output) -> Outcome,
+    infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
     idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
 ) -> crate::Result<()> {
     run_serial(port, QueueLimits::new(1, 64 * 1024)?, state, infer, idle)
@@ -341,7 +341,7 @@ pub(crate) fn run_serial<T>(
     port: u16,
     limits: QueueLimits,
     mut state: T,
-    mut infer: impl FnMut(&mut T, Request, &mut Output) -> Outcome,
+    mut infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
     mut idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
 ) -> crate::Result<()> {
     run_worker(port, limits, |mut worker| loop {
@@ -349,7 +349,7 @@ pub(crate) fn run_serial<T>(
         match worker.try_recv() {
             Ok(mut job) => {
                 job.output.serial = true;
-                job.execute(&mut |request, output| infer(&mut state, request, output));
+                job.execute(&mut |request, output, id| infer(&mut state, request, output, id));
             }
             Err(TryRecvError::Disconnected) => return Ok(()),
             Err(TryRecvError::Empty) => worker.wait(idle(&mut state)?),
@@ -946,7 +946,7 @@ mod tests {
             );
             assert_eq!(job.request.max_tokens, 12);
             assert!(job.request.tools.is_empty());
-            job.execute(&mut |_, output| {
+            job.execute(&mut |_, output, _| {
                 assert!(output.start(56));
                 assert!(output.delta("not the JSON reply"));
                 Ok(Reply {
@@ -998,7 +998,7 @@ mod tests {
                 }]
             );
             let expected = tool_reply(text, capped).calls;
-            job.execute(&mut |_, _| Ok(tool_reply(text, capped)));
+            job.execute(&mut |_, _, _| Ok(tool_reply(text, capped)));
             let response = within(answer).await.unwrap().unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let answer = json_body(response).await;
@@ -1151,7 +1151,7 @@ mod tests {
 
         let client = tokio::spawn(app.oneshot(post_request(valid_body())));
         let job = worker.recv().await.unwrap();
-        job.execute(&mut |_, _| Err(Failure::Invalid("context cannot fit request".into())));
+        job.execute(&mut |_, _, _| Err(Failure::Invalid("context cannot fit request".into())));
         let response = client.await.unwrap().unwrap();
         let err = assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
         assert_eq!(err["error"]["message"], "context cannot fit request");
@@ -1165,7 +1165,7 @@ mod tests {
         let answer = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
         let job = within(worker.recv()).await.unwrap();
         assert_eq!(job.request.prefix_access, PrefixAccess::Headerless);
-        job.execute(&mut |_, _| Ok(reply("plain")));
+        job.execute(&mut |_, _, _| Ok(reply("plain")));
         let cold = within(answer).await.unwrap().unwrap();
         assert_eq!(cold.status(), StatusCode::OK);
         let cold_json = header_names(&cold);
@@ -1173,7 +1173,7 @@ mod tests {
 
         let answer = tokio::spawn(app.clone().oneshot(stream_request()));
         let job = within(worker.recv()).await.unwrap();
-        job.execute(&mut |_, output| {
+        job.execute(&mut |_, output, _| {
             assert!(output.start(56));
             Ok(reply("plain"))
         });
@@ -1192,7 +1192,7 @@ mod tests {
             .scope()
             .cloned()
             .expect("conversation scope");
-        job.execute(&mut |_, _| Ok(reply("warm")));
+        job.execute(&mut |_, _, _| Ok(reply("warm")));
         let warm = within(answer).await.unwrap().unwrap();
         assert_eq!(header_names(&warm), cold_json);
         drop(warm);
@@ -1205,7 +1205,7 @@ mod tests {
         )));
         let job = within(worker.recv()).await.unwrap();
         assert_eq!(job.request.prefix_access.scope(), Some(&scope));
-        job.execute(&mut |_, output| {
+        job.execute(&mut |_, output, _| {
             assert!(output.start(56));
             Ok(reply("streamed"))
         });
@@ -1221,7 +1221,7 @@ mod tests {
         )));
         let job = within(worker.recv()).await.unwrap();
         assert_ne!(job.request.prefix_access.scope(), Some(&scope));
-        job.execute(&mut |_, _| Ok(reply("other")));
+        job.execute(&mut |_, _, _| Ok(reply("other")));
         within(answer).await.unwrap().unwrap();
     }
 
@@ -1244,7 +1244,7 @@ mod tests {
                     .cloned()
                     .expect("explicit conversation ID"),
             );
-            job.execute(&mut |_, _| Ok(reply("ok")));
+            job.execute(&mut |_, _, _| Ok(reply("ok")));
             assert_eq!(
                 within(answer).await.unwrap().unwrap().status(),
                 StatusCode::OK
@@ -1303,7 +1303,7 @@ mod tests {
             let answer = tokio::spawn(app.clone().oneshot(scope_headers(request, values)));
             let job = within(worker.recv()).await.unwrap();
             scopes.push(job.request.prefix_access.scope().cloned().expect("scope"));
-            job.execute(&mut |_, output| {
+            job.execute(&mut |_, output, _| {
                 if stream {
                     assert!(output.start(56));
                 }
@@ -1430,7 +1430,7 @@ mod tests {
                 PrefixAccess::Cold,
                 "accepted {values:?}"
             );
-            job.execute(&mut |_, _| Ok(reply("cold")));
+            job.execute(&mut |_, _, _| Ok(reply("cold")));
             // A missing or ambiguous scope is cold, never a request error.
             let response = within(answer).await.unwrap().unwrap();
             assert_eq!(response.status(), StatusCode::OK);
@@ -1507,7 +1507,7 @@ mod tests {
         let (prefill, prefill_gate) = sync_mpsc::channel();
         let (finish, finish_gate) = sync_mpsc::channel();
         let fake = tokio::task::spawn_blocking(move || {
-            job.execute(&mut |_, output| {
+            job.execute(&mut |_, output, _| {
                 assert!(output.start(56));
                 prefill_gate.recv_timeout(TEST_TIMEOUT).unwrap();
                 assert!(output.delta("café\n"));
@@ -1594,7 +1594,7 @@ mod tests {
                 assert_eq!(delta["delta"], json!({"type":"text_delta", "text":text}));
                 assert!(body.next().now_or_never().is_none());
             }
-            job.execute(&mut |_, _| Ok(tool_reply(text, false)));
+            job.execute(&mut |_, _, _| Ok(tool_reply(text, false)));
             if first_tool > 0 {
                 assert_eq!(
                     next_event(&mut body, "content_block_stop").await["index"],
@@ -1635,7 +1635,7 @@ mod tests {
         for capped in [true, false] {
             let answer = tokio::spawn(app.clone().oneshot(post_request(tools_body(true))));
             let job = within(worker.recv()).await.unwrap();
-            job.execute(&mut |_, output| {
+            job.execute(&mut |_, output, _| {
                 assert!(output.start(91));
                 if capped {
                     // Even a previously closed call in a capped reply must be discarded.
@@ -1681,7 +1681,7 @@ mod tests {
             request["max_tokens"] = json!(output_tokens);
             let answer = tokio::spawn(app.clone().oneshot(post_request(request)));
             let job = within(worker.recv()).await.unwrap();
-            job.execute(&mut |_, output| {
+            job.execute(&mut |_, output, _| {
                 assert!(output.start(56));
                 assert!(output.delta(""));
                 Ok(Reply {
@@ -1715,7 +1715,7 @@ mod tests {
         let app = router(sender);
         let answer = tokio::spawn(app.clone().oneshot(stream_request()));
         let job = within(worker.recv()).await.unwrap();
-        job.execute(&mut |_, _| Err(Failure::Invalid("context cannot fit request".into())));
+        job.execute(&mut |_, _, _| Err(Failure::Invalid("context cannot fit request".into())));
         let response = within(answer).await.unwrap().unwrap();
         assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
         let error = assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
@@ -1723,7 +1723,7 @@ mod tests {
 
         let answer = tokio::spawn(app.oneshot(stream_request()));
         let job = within(worker.recv()).await.unwrap();
-        job.execute(&mut |_, output| {
+        job.execute(&mut |_, output, _| {
             assert!(output.start(56));
             assert!(output.delta("partial"));
             Err(Failure::Internal("private inference diagnostics".into()))
@@ -1754,7 +1754,7 @@ mod tests {
         let (cancelled, confirmed) = oneshot::channel();
         let mut cancelled = Some(cancelled);
         let fake = tokio::task::spawn_blocking(move || {
-            job.execute(&mut |_, output| {
+            job.execute(&mut |_, output, _| {
                 assert!(output.start(56));
                 disconnect_gate.recv_timeout(TEST_TIMEOUT).unwrap();
                 // No visible tokens are required to observe the dropped body.
@@ -1778,7 +1778,7 @@ mod tests {
 
         let next = tokio::spawn(app.oneshot(post_request(valid_body())));
         let job = within(worker.recv()).await.unwrap();
-        job.execute(&mut |_, output| {
+        job.execute(&mut |_, output, _| {
             assert!(output.start(56));
             Ok(Reply {
                 text: "next".into(),
@@ -1819,7 +1819,7 @@ mod tests {
         b.abort();
         assert!(within(b).await.unwrap_err().is_cancelled());
         assert!(dropped.cancelled());
-        dropped.execute(&mut |_, _| panic!("disconnected queued job touched inference"));
+        dropped.execute(&mut |_, _, _| panic!("disconnected queued job touched inference"));
         let (request, output, completion) = first.start_parts();
         assert_eq!(request.max_tokens, 12);
         let request_id = completion.request_id().to_owned();
@@ -1835,8 +1835,8 @@ mod tests {
         )
         .await;
         assert_eq!(json_body(pending).await["content"][0]["text"], "first");
-        third.execute(&mut |_, _| Ok(reply("third")));
-        fourth.execute(&mut |_, _| Ok(reply("fourth")));
+        third.execute(&mut |_, _, _| Ok(reply("third")));
+        fourth.execute(&mut |_, _, _| Ok(reply("fourth")));
         assert_eq!(
             json_body(within(c).await.unwrap().unwrap()).await["content"][0]["text"],
             "third"
@@ -1868,7 +1868,7 @@ mod tests {
         within(worker.recv())
             .await
             .unwrap()
-            .execute(&mut |_, output| {
+            .execute(&mut |_, output, _| {
                 assert!(output.start(56));
                 assert!(output.delta("other"));
                 Ok(reply("other"))
@@ -1902,7 +1902,7 @@ mod tests {
             within(worker.recv())
                 .await
                 .unwrap()
-                .execute(&mut |_, _| Ok(reply("next")));
+                .execute(&mut |_, _, _| Ok(reply("next")));
         }
         assert!(within(c).await.unwrap().unwrap().status().is_success());
         assert!(within(d).await.unwrap().unwrap().status().is_success());
@@ -1920,7 +1920,7 @@ mod tests {
         within(worker.recv())
             .await
             .unwrap()
-            .execute(&mut |_, output| {
+            .execute(&mut |_, output, _| {
                 assert!(output.start(56));
                 assert!(output.delta("123456789"));
                 assert!(output.delta("XYZ"));

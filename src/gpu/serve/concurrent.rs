@@ -19,7 +19,7 @@ struct Waiting {
     access: PrefixAccess,
     decoder: tool_codec::Decoder<'static>,
     tokens: Vec<u32>,
-    bounds: Vec<prefix::Bound>,
+    bounds: prefix::Boundaries,
     max_tokens: usize,
     charge: usize,
 }
@@ -179,8 +179,8 @@ impl Active {
                     .map_err(quantum::internal)?
                     .ok_or(Failure::Cancelled)?;
                 if let Some(claim) = &self.claim {
-                    eprintln!("[concurrency] event=cache-read request={} active={active} revision={} claim_revision={} reused={}",
-                        completion.request_id(), claim.source_revision().unwrap_or(0), claim.revision(), plan.reused);
+                    eprintln!("[concurrency] event=cache-read request={} active={active} revision={} claim_revision={} reused={} restored_bytes={}",
+                        completion.request_id(), claim.source_revision().unwrap_or(0), claim.revision(), plan.reused, plan.restored_bytes);
                 }
                 self.phase = Phase::Prefill {
                     capture: plan.capture,
@@ -200,11 +200,11 @@ impl Active {
                         &cancel,
                     )
                 })?;
-                if self.live.pos == tokens.len() {
-                    self.phase = Phase::Decode;
-                } else if let Some(plan) = capture.filter(|plan| plan.at == self.live.pos) {
+                if let Some(plan) = capture.filter(|plan| plan.at == self.live.pos) {
                     self.phase = Phase::Capture(plan);
                     self.solo_prefill_planned = false;
+                } else if self.live.pos == tokens.len() {
+                    self.phase = Phase::Decode;
                 }
             }
             Phase::Capture(capture) => {
@@ -223,7 +223,11 @@ impl Active {
                 if cancel() {
                     return Err(Failure::Cancelled);
                 }
-                self.phase = Phase::Prefill { capture: None };
+                self.phase = if self.live.pos == tokens.len() {
+                    Phase::Decode
+                } else {
+                    Phase::Prefill { capture: None }
+                };
             }
             Phase::Decode => {
                 let begin_solo = solo && !self.solo_decode_started;
@@ -297,7 +301,7 @@ impl Active {
         });
         if let Some(claim) = claim {
             let revision = claim.revision();
-            let published = result.is_ok() && claim.complete(cache, now);
+            let published = result.is_ok() && prefix::complete_claim(claim, cache, now);
             let event = if published { "cache-put" } else { "cache-skip" };
             eprintln!(
                 "[concurrency] event={event} request={} active={active} revision={revision}",

@@ -81,7 +81,8 @@ struct Entry<K, M, R: Payload> {
     image: Rc<Image<M, R>>,
     revision: u64,
     // An evicted newer entry must still fence any older live claim.
-    _fence: Option<Rc<Cell<u64>>>,
+    fence: Option<Rc<Cell<u64>>>,
+    anchor: bool,
     completed: Duration,
 }
 
@@ -126,11 +127,14 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         key_bytes: u64,
         score: impl FnMut(&K, &M) -> Option<S>,
     ) -> Claim<K, M, R> {
-        let prior = self
+        let mut prior = [None, None];
+        for entry in self
             .entries
             .iter()
-            .find(|e| e._fence.is_some() && e.key == key)
-            .map(|e| e.image.clone());
+            .filter(|e| e.fence.is_some() && e.key == key)
+        {
+            prior[usize::from(entry.anchor)] = Some(entry.image.clone());
+        }
         let mut claim = self.claim_distinct(key, key_bytes, score);
         self.fences.retain(|(_, fence)| fence.strong_count() != 0);
         let fence = self
@@ -146,6 +150,19 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         claim.fence = Some(fence);
         claim.prior = prior;
         claim
+    }
+
+    pub(super) fn turn_by<S: Ord>(
+        &mut self,
+        key: K,
+        key_bytes: u64,
+        score: impl FnMut(&K, &M) -> Option<S>,
+    ) -> Turn<'_, K, M, R> {
+        let claim = self.claim_by(key, key_bytes, score);
+        Turn {
+            parking: self,
+            claim,
+        }
     }
 
     pub(super) fn turn_distinct<S: Ord>(
@@ -184,7 +201,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
             key_bytes: hint_bytes,
             revision: self.revision,
             fence: None,
-            prior: None,
+            prior: [None, None],
             source,
             candidate: None,
             used: false,
@@ -311,7 +328,7 @@ pub(super) struct Claim<K, M, R: Payload> {
     key_bytes: u64,
     revision: u64,
     fence: Option<Rc<Cell<u64>>>,
-    prior: Option<Rc<Image<M, R>>>,
+    prior: [Option<Rc<Image<M, R>>>; 2],
     source: Option<(u64, Rc<Image<M, R>>)>,
     candidate: Option<Rc<Image<M, R>>>,
     used: bool,
@@ -398,14 +415,23 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
     }
 
     /// Returns whether this completed request published a new checkpoint.
-    pub(super) fn complete(mut self, parking: &mut Parking<K, M, R>, at: Duration) -> bool {
+    pub(super) fn complete(self, parking: &mut Parking<K, M, R>, at: Duration) -> bool {
+        self.complete_with_anchor(parking, at, |_, _| false)
+    }
+
+    pub(super) fn complete_with_anchor(
+        mut self,
+        parking: &mut Parking<K, M, R>,
+        at: Duration,
+        matches_anchor: impl Fn(&M, &M) -> bool,
+    ) -> bool {
         let source = self.source.take().and_then(|(_, image)| {
             parking
                 .entries
                 .iter()
                 .position(|entry| Rc::ptr_eq(&entry.image, &image))
         });
-        self.prior.take();
+        self.prior = [None, None];
         if let Some(i) = source.filter(|_| self.used || self.discard) {
             let mut entry = parking.entries.remove(i);
             if !self.discard {
@@ -416,17 +442,39 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
         let Some(image) = self.candidate.take().filter(|_| self.may_publish()) else {
             return false;
         };
-        let dest = self.fence.as_ref().and_then(|fence| {
-            parking.entries.iter().position(|entry| {
+        if let Some(fence) = &self.fence {
+            let belongs = |entry: &Entry<K, M, R>| {
                 entry
-                    ._fence
+                    .fence
                     .as_ref()
                     .is_some_and(|owner| Rc::ptr_eq(owner, fence))
-            })
-        });
-        if let Some(i) = dest {
-            parking.entries.remove(i);
-        } else if parking.entries.len() >= parking.limits.sessions {
+            };
+            // Keep the oldest still-useful anchor, or promote the previous tip
+            // without evicting an unrelated entry just to make an extra slot.
+            let mut anchored = false;
+            parking.entries.retain(|entry| {
+                if !belongs(entry) || !entry.anchor {
+                    return true;
+                }
+                anchored = matches_anchor(&entry.image.metadata, &image.metadata);
+                anchored
+            });
+            if let Some(i) = parking
+                .entries
+                .iter()
+                .position(|entry| belongs(entry) && !entry.anchor)
+            {
+                if !anchored
+                    && parking.entries.len() < parking.limits.sessions
+                    && matches_anchor(&parking.entries[i].image.metadata, &image.metadata)
+                {
+                    parking.entries[i].anchor = true;
+                } else {
+                    parking.entries.remove(i);
+                }
+            }
+        }
+        if parking.entries.len() >= parking.limits.sessions {
             let Some(i) = parking.entries.iter().position(evictable) else {
                 return false;
             };
@@ -439,7 +487,8 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
             key: self.key,
             image,
             revision: self.revision,
-            _fence: self.fence,
+            fence: self.fence,
+            anchor: false,
             completed: at,
         });
         true
@@ -454,6 +503,9 @@ pub(super) struct Turn<'a, K, M, R: Payload> {
 impl<K: Eq + Clone, M, R: Payload> Turn<'_, K, M, R> {
     pub(super) fn checkpoint(&self) -> Option<(&M, &Residence<R>)> {
         self.claim.checkpoint()
+    }
+    pub(super) fn source_revision(&self) -> Option<u64> {
+        self.claim.source_revision()
     }
     pub(super) fn payload_budget(&self) -> u64 {
         self.claim.payload_budget(self.parking)
@@ -475,6 +527,14 @@ impl<K: Eq + Clone, M, R: Payload> Turn<'_, K, M, R> {
     }
     pub(super) fn complete(self, at: Duration) {
         self.claim.complete(self.parking, at);
+    }
+    pub(super) fn complete_with_anchor(
+        self,
+        at: Duration,
+        matches_anchor: impl Fn(&M, &M) -> bool,
+    ) {
+        self.claim
+            .complete_with_anchor(self.parking, at, matches_anchor);
     }
 }
 

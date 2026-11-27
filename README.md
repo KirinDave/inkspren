@@ -129,6 +129,11 @@ reuse, and a checkpoint can be evicted sooner to meet the shared budget.
 Small or incompatible prefixes may run cold. Unmarked requests retain automatic
 exact-prefix reuse.
 
+Without a marker, the server prefers to save a complete input turn. A scoped
+conversation can retain one older exact anchor alongside its latest checkpoint
+when both fit. A fork with a different ID can reuse the older anchor if its
+canonical input matches, then prefill from the point where it diverges.
+
 The server retains up to eight checkpoints in a shared 512 MiB host budget.
 Use `--parking-sessions` or `--parking-ram-mib` to change those limits (zero
 turns reuse off). `--parking-disk DIR` allows anonymous temporary checkpoints

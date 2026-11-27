@@ -55,7 +55,7 @@ impl Protocol {
         effort: &str,
         mut encode_text: impl FnMut(&str) -> std::result::Result<Vec<u32>, Failure>,
         mut measure: impl FnMut(&str, &[u32], usize) -> usize,
-    ) -> std::result::Result<(Vec<u32>, Vec<prefix::Bound>), Failure> {
+    ) -> std::result::Result<(Vec<u32>, prefix::Boundaries), Failure> {
         use crate::serve::cache_control::Site;
         let mut tokens = Vec::new();
         let mut bounds: Vec<_> = request
@@ -141,6 +141,7 @@ impl Protocol {
             &effort_message,
             None,
         )?;
+        let mut turns = Vec::new();
         for (i, turn) in request.messages.iter().enumerate() {
             let site = Some(Site::Text(i));
             match turn {
@@ -201,8 +202,15 @@ impl Protocol {
                     )?;
                 }
             }
+            turns.push(tokens.len());
         }
-        Ok((tokens, bounds))
+        Ok((
+            tokens,
+            prefix::Boundaries {
+                marks: bounds,
+                turns,
+            },
+        ))
     }
 
     #[cfg(test)]
@@ -312,7 +320,7 @@ fn encode_request(
     tk: &Tokenizer,
     request: &Request,
     effort: &str,
-) -> std::result::Result<(Vec<u32>, Vec<prefix::Bound>), Failure> {
+) -> std::result::Result<(Vec<u32>, prefix::Boundaries), Failure> {
     protocol.prompt_with_marks(
         &request,
         &effort,
@@ -363,7 +371,7 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     crate::serve::run(
         options.port,
         (&mut *session, cache, device_idle),
-        |state, request, output| {
+        |state, request, output, request_id| {
             let (session, cache, device_idle) = state;
             let (tokens, bounds) = encode_request(&protocol, tk, &request, &effort)?;
             check_budget(
@@ -386,9 +394,14 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
                     session.engine,
                     origin.elapsed(),
                 );
-                let first = prefix::prefill(session, parked.as_mut(), &tokens, &bounds, || {
-                    output.cancelled()
-                })
+                let first = prefix::prefill(
+                    session,
+                    parked.as_mut(),
+                    &tokens,
+                    &bounds,
+                    request_id,
+                    || output.cancelled(),
+                )
                 .map_err(internal)?
                 .ok_or(Failure::Cancelled)?;
                 let mut sampler = Sampler::new(
@@ -431,7 +444,7 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
                     return Err(Failure::Cancelled);
                 }
                 if let Some(parked) = parked {
-                    parked.complete(origin.elapsed());
+                    prefix::complete_turn(parked, origin.elapsed());
                 }
                 Ok(reply)
             })();
@@ -868,6 +881,7 @@ mod cache_marker_tests {
             .prompt(&request, "none", encode)
             .unwrap_or_else(|_| panic!("render"));
         assert_eq!(marked, plain);
+        let bounds = bounds.marks;
         assert_eq!(bounds.len(), 1);
         assert_eq!(bounds[0].ttl, Ttl::OneHour);
         assert_eq!(marked[bounds[0].tokens - 1], 1);

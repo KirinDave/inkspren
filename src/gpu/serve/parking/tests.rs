@@ -497,3 +497,137 @@ fn cancelled_foreign_capture_preserves_source_and_does_not_publish_candidate() {
     disk(backing).read(0, &mut words).unwrap();
     assert_eq!((*meta, words), (123, [11; 4]));
 }
+
+type BranchParking = Parking<&'static str, Vec<u32>, Words>;
+
+fn branch_claim(
+    p: &mut BranchParking,
+    scope: &'static str,
+    tokens: &[u32],
+) -> Claim<&'static str, Vec<u32>, Words> {
+    p.claim_by(scope, 0, |hint, saved| {
+        super::super::prefix::match_score(saved, tokens, true, *hint == scope)
+    })
+}
+
+fn branch_seed(
+    p: &mut BranchParking,
+    claim: &mut Claim<&'static str, Vec<u32>, Words>,
+    tokens: &[u32],
+) -> bool {
+    claim
+        .capture(p, size_of_val(tokens) as u64, 8, || {
+            Ok::<_, io::Error>(Some((tokens.to_vec(), Words(vec![0; 4]))))
+        })
+        .unwrap()
+}
+
+fn branch_publish(
+    p: &mut BranchParking,
+    claim: Claim<&'static str, Vec<u32>, Words>,
+    at: u64,
+) -> bool {
+    claim.complete_with_anchor(p, secs(at), |saved, tip| {
+        crate::gpu::prompt_prefix::strict_match(saved, tip)
+    })
+}
+
+#[test]
+fn fork_children_use_the_older_anchor_and_parent_append_uses_the_tip() {
+    let mut p = BranchParking::new(Limits {
+        sessions: 4,
+        ram_bytes: 128,
+        disk: None,
+    });
+    let mut root = branch_claim(&mut p, "parent", &[1, 2]);
+    assert!(branch_seed(&mut p, &mut root, &[1, 2]));
+    assert!(branch_publish(&mut p, root, 1));
+    let mut parent = branch_claim(&mut p, "parent", &[1, 2, 3]);
+    assert_eq!(parent.checkpoint().unwrap().0, &[1, 2]);
+    parent.used();
+    assert!(branch_seed(&mut p, &mut parent, &[1, 2, 3]));
+    assert!(branch_publish(&mut p, parent, 2));
+    let mut sibling = branch_claim(&mut p, "sibling", &[1, 2, 4]);
+    let mut child = branch_claim(&mut p, "child", &[1, 2, 5]);
+    assert_eq!(child.source_revision(), sibling.source_revision());
+    assert_eq!(child.checkpoint().unwrap().0, &[1, 2]);
+    child.used();
+    assert!(branch_seed(&mut p, &mut child, &[1, 2, 5]));
+    assert!(branch_publish(&mut p, child, 3));
+    sibling.used();
+    assert!(branch_seed(&mut p, &mut sibling, &[1, 2, 4]));
+    drop(sibling); // Cancel after capture, before publication.
+    assert_eq!(p.ram_bytes(), 56);
+    assert_eq!(
+        branch_claim(&mut p, "sibling", &[1, 2, 4, 9])
+            .checkpoint()
+            .unwrap()
+            .0,
+        &[1, 2]
+    );
+    assert_eq!(
+        branch_claim(&mut p, "child", &[1, 2, 5, 9])
+            .checkpoint()
+            .unwrap()
+            .0,
+        &[1, 2, 5]
+    );
+    assert_eq!(
+        branch_claim(&mut p, "parent", &[1, 2, 3, 9])
+            .checkpoint()
+            .unwrap()
+            .0,
+        &[1, 2, 3]
+    );
+    let mut replace = branch_claim(&mut p, "parent", &[1, 2, 6]);
+    assert!(branch_seed(&mut p, &mut replace, &[1, 2, 6]));
+    assert!(branch_publish(&mut p, replace, 4));
+    assert_eq!(
+        branch_claim(&mut p, "parent", &[1, 2, 3, 9])
+            .checkpoint()
+            .unwrap()
+            .0,
+        &[1, 2]
+    );
+    assert_eq!(
+        branch_claim(&mut p, "parent", &[1, 2, 6, 9])
+            .checkpoint()
+            .unwrap()
+            .0,
+        &[1, 2, 6]
+    );
+    assert_eq!(p.entries.len(), 3);
+    assert_eq!(p.ram_bytes(), 56);
+}
+
+#[test]
+fn optional_older_anchor_does_not_take_an_unavailable_slot_or_displace_a_claim() {
+    for (sessions, ram) in [(1, 96), (2, 36)] {
+        let mut p = BranchParking::new(Limits {
+            sessions,
+            ram_bytes: ram,
+            disk: None,
+        });
+        let mut root = branch_claim(&mut p, "a", &[1, 2]);
+        assert!(branch_seed(&mut p, &mut root, &[1, 2]));
+        assert!(branch_publish(&mut p, root, 1));
+        let mut tip = branch_claim(&mut p, "a", &[1, 2, 3]);
+        assert_eq!(tip.payload_budget(&p), ram - 16);
+        assert!(branch_seed(&mut p, &mut tip, &[1, 2, 3]));
+        assert!(branch_publish(&mut p, tip, 2));
+        assert!(p.ram_bytes() <= ram && p.entries.len() <= sessions);
+        if sessions == 1 {
+            assert!(branch_claim(&mut p, "fork", &[1, 2, 4])
+                .checkpoint()
+                .is_none());
+        } else {
+            let read = branch_claim(&mut p, "fork", &[1, 2, 4]);
+            assert_eq!(read.checkpoint().unwrap().0, &[1, 2]);
+            let mut cold = branch_claim(&mut p, "elsewhere", &[8, 9]);
+            assert!(branch_seed(&mut p, &mut cold, &[8, 9]));
+            assert!(branch_publish(&mut p, cold, 3));
+            assert_eq!(read.checkpoint().unwrap().0, &[1, 2]);
+            assert_eq!(p.ram_bytes(), 32);
+        }
+    }
+}
