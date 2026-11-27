@@ -14,8 +14,9 @@ INK_IQ3_EXPERTS=native ./target/release/inkling chat -m "$IQ3_MODEL" --greedy
 ```
 
 The native path loads no GGML library. It covers all four gate/up formats,
-both down formats, physical expert scales, and grouped prefill. It uses
-FP32 activations, so it is not a bitwise match for GGML's Q8 activations.
+both down formats and physical expert scales. Busy prefill tiles use FP16
+WMMA operands with FP32 accumulation; sparse tiles and singleton generation
+keep the native FP32 path. Neither path promises bitwise GGML agreement.
 The embedded quantization codebook data is from the pinned GGML revision;
 see the [MIT notice](ggml-license.txt).
 

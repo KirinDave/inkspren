@@ -35,6 +35,29 @@ fn max_tiles(assignments: usize) -> usize {
     (assignments + (GROUP_WIDTH - 1) * populated) / GROUP_WIDTH
 }
 
+const MATRIX_MIN: usize = 8;
+
+struct MatrixProjection {
+    direct: HipFunction,
+    indirect: HipFunction,
+}
+
+impl MatrixProjection {
+    fn kernel(&self, indirect: bool) -> &HipFunction {
+        if indirect {
+            &self.indirect
+        } else {
+            &self.direct
+        }
+    }
+}
+
+struct Matrix {
+    group: HipFunction,
+    gu: [MatrixProjection; 4],
+    down: [MatrixProjection; 2],
+}
+
 struct Projection {
     direct: HipFunction,
     indirect: HipFunction,
@@ -59,6 +82,7 @@ pub(super) struct NativeExperts {
     down: [Projection; 2],
     reduce: HipFunction,
     route_group: HipFunction,
+    matrix: Option<Matrix>,
     assignments: HipSlice<u32>,
     tiles: HipSlice<u32>,
     tile_count: HipSlice<u32>,
@@ -83,6 +107,26 @@ impl NativeExperts {
                 grouped_indirect: module.load_function(&format!("k_grouped_{name}_indirect"))?,
             })
         };
+        let matrix = if capacity >= MATRIX_MIN {
+            let projection = |name: &str| -> Result<MatrixProjection> {
+                Ok(MatrixProjection {
+                    direct: module.load_function(&format!("k_wmma_{name}_direct"))?,
+                    indirect: module.load_function(&format!("k_wmma_{name}_indirect"))?,
+                })
+            };
+            Some(Matrix {
+                group: module.load_function("k_wmma_group")?,
+                gu: [
+                    projection("gu_iq2_xxs")?,
+                    projection("gu_iq2_xs")?,
+                    projection("gu_iq2_s")?,
+                    projection("gu_iq3_xxs")?,
+                ],
+                down: [projection("down_nvfp4")?, projection("down_iq4_nl")?],
+            })
+        } else {
+            None
+        };
         let slots = capacity * TOPK;
         Ok(Self {
             stream: stream.clone(),
@@ -96,8 +140,11 @@ impl NativeExperts {
             reduce: module.load_function("k_routed_reduce")?,
             route_group: module.load_function("k_routed_group")?,
             assignments: stream.alloc_zeros(slots)?,
-            tiles: stream.alloc_zeros(max_tiles(slots) * 3)?,
-            tile_count: stream.alloc_zeros(1)?,
+            tiles: stream.alloc_zeros(
+                (max_tiles(slots) + matrix.as_ref().map_or(0, |_| slots / MATRIX_MIN)) * 3,
+            )?,
+            tile_count: stream.alloc_zeros(1 + usize::from(matrix.is_some()))?,
+            matrix,
             act: stream.alloc_zeros(slots * FF)?,
             projected: stream.alloc_zeros(slots * E)?,
             failed: stream.alloc_zeros(1)?,
@@ -208,22 +255,37 @@ impl NativeExperts {
         let proj_y = if grouped { tiles } else { TOPK as u32 };
         let inv_beta = beta.recip();
         let inv_linear_beta = linear_beta.recip();
+        let matrix = self
+            .matrix
+            .as_ref()
+            .filter(|_| grouped && rows.tokens >= MATRIX_MIN);
+        let sparse_capacity =
+            u32::try_from(max_tiles(assignments as usize).min(super::model::NEXP * 2))?;
+        let matrix_max = assignments / MATRIX_MIN as u32;
+        let proj_y = if matrix.is_some() {
+            sparse_capacity
+        } else {
+            proj_y
+        };
         // All scratch belongs to this stream. Each valid reduction operand is published in its original slot.
         unsafe {
             if grouped {
-                stream
-                    .launch_builder(&self.route_group)
-                    .arg(&*arena)
+                let plan = matrix.map_or(&self.route_group, |m| &m.group);
+                let mut call = stream.launch_builder(plan);
+                call.arg(&*arena)
                     .arg(&row)
                     .arg(&assignments)
                     .arg(&mut self.assignments)
                     .arg(&mut self.tiles)
-                    .arg(&mut self.tile_count)
-                    .launch(LaunchConfig {
-                        grid_dim: (1, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
+                    .arg(&mut self.tile_count);
+                if matrix.is_some() {
+                    call.arg(&sparse_capacity);
+                }
+                call.launch(LaunchConfig {
+                    grid_dim: (1, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
             }
             let mut call = stream.launch_builder(self.gu[gi].kernel(grouped, indirect));
             call.arg(&gu_ptr)
@@ -243,6 +305,26 @@ impl NativeExperts {
             }
             call.launch(grid((FF / 4) as u32, proj_y, 1))?;
 
+            if let Some(m) = matrix {
+                stream
+                    .launch_builder(m.gu[gi].kernel(indirect))
+                    .arg(&gu_ptr)
+                    .arg(&table)
+                    .arg(&gscale)
+                    .arg(&*arena)
+                    .arg(&mut self.act)
+                    .arg(&row)
+                    .arg(&beta)
+                    .arg(&linear_beta)
+                    .arg(&inv_beta)
+                    .arg(&inv_linear_beta)
+                    .arg(&self.assignments)
+                    .arg(&self.tiles)
+                    .arg(&self.tile_count)
+                    .arg(&sparse_capacity)
+                    .launch(grid((FF / 64) as u32, matrix_max, 1))?;
+            }
+
             let mut call = stream.launch_builder(self.down[di].kernel(grouped, indirect));
             call.arg(&down_ptr).arg(&table);
             if !grouped {
@@ -257,6 +339,19 @@ impl NativeExperts {
                 call.arg(&row);
             }
             call.launch(grid((E / 4) as u32, proj_y, 1))?;
+            if let Some(m) = matrix {
+                stream
+                    .launch_builder(m.down[di].kernel(indirect))
+                    .arg(&down_ptr)
+                    .arg(&table)
+                    .arg(&self.act)
+                    .arg(&mut self.projected)
+                    .arg(&self.assignments)
+                    .arg(&self.tiles)
+                    .arg(&self.tile_count)
+                    .arg(&sparse_capacity)
+                    .launch(grid((E / 64) as u32, matrix_max, 1))?;
+            }
             stream
                 .launch_builder(&self.reduce)
                 .arg(&dscale)
@@ -290,10 +385,30 @@ mod tests {
     }
 
     #[test]
+    fn sparse_and_matrix_metadata_bounds_cover_realistic_counts() {
+        let assignments = 2048usize;
+        for pattern in 0..8usize {
+            let mut routes = [0usize; 128];
+            for a in 0..assignments {
+                let expert = (a.wrapping_mul(97) + (a / 8).wrapping_mul(59)) % (1 << pattern);
+                routes[expert] += 1;
+            }
+            let mut sparse = 0;
+            let mut matrix = 0;
+            for count in routes {
+                let rem = count % 16;
+                matrix += count / 16 + usize::from(rem >= 8);
+                sparse += if rem < 8 { rem.div_ceil(4) } else { 0 };
+            }
+            assert!(matrix <= assignments / 8 && sparse <= max_tiles(assignments).min(256));
+        }
+    }
+
+    #[test]
     #[ignore = "requires the guarded gfx1201 slot and canonical IQ3 GGUF"]
-    fn grouped_matches_reversed_singletons() -> Result<()> {
+    fn matrix_and_sparse_prefill_agree_with_reversed_singletons() -> Result<()> {
         use crate::rocm::model::RuntimeExperts;
-        const BATCH: usize = 16;
+        let batch = 15;
         let model = std::env::var("INK_TEST_IQ3_MODEL")?;
         assert_eq!(std::env::var("INK_IQ3_EXPERTS").as_deref(), Ok("native"));
         let mut e = Engine::load(
@@ -304,7 +419,7 @@ mod tests {
             crate::guidance::Guidance::Off,
         )?;
         let stride = e.arena.stride as usize;
-        assert!(e.prefill_width >= BATCH);
+        assert!(e.prefill_width >= batch);
         let x = e.arena.fin as usize;
         let routes = e.arena.sel_log as usize;
         let y = e.arena.part as usize;
@@ -328,20 +443,22 @@ mod tests {
                 continue;
             }
             exercised[family] = true;
-            for t in 0..BATCH {
-                let base = (BATCH - 1 - t) * stride;
+            for t in 0..batch {
+                let base = (batch - 1 - t) * stride;
                 let input: Vec<f32> = (0..E)
                     .map(|i| (((i * 71 + t * 29) % 211) as f32 - 105.0) / 128.0)
                     .collect();
                 let mut route = [0.0f32; 2 * TOPK];
-                // Include expert 127 (four full tiles), expert 1 (ragged tile),
-                // and many singleton tiles. Keep each token's route slots distinct.
+                // Cover a ragged WMMA tile (127), a ten-row busy tile (1),
+                // a five-row sparse tail (0), and singleton experts.
                 route[(t + 2) % TOPK] = 127.0;
                 let mut j = 0;
                 for s in 0..TOPK {
                     if s != (t + 2) % TOPK {
-                        route[s] = if t < 3 && j == 0 {
+                        route[s] = if t < 10 && j == 0 {
                             1.0
+                        } else if t >= 10 && j == 0 {
+                            0.0
                         } else {
                             (2 + t * 7 + j) as f32
                         };
@@ -376,9 +493,9 @@ mod tests {
             }
             e.device.check_experts()?;
             let read = |e: &Engine| -> Result<Vec<Vec<u32>>> {
-                (0..BATCH)
+                (0..batch)
                     .map(|t| {
-                        let base = (BATCH - 1 - t) * stride + y;
+                        let base = (batch - 1 - t) * stride + y;
                         let vals = e
                             .device
                             .stream
@@ -389,7 +506,7 @@ mod tests {
                     .collect()
             };
             let scalar = read(&e)?;
-            let oldest = (BATCH - 1) * stride;
+            let oldest = (batch - 1) * stride;
             e.device.iq3_experts(
                 &e.model,
                 layer,
@@ -399,20 +516,30 @@ mod tests {
                     routes: oldest + routes,
                     y: oldest + y,
                     stride: -(stride as i32),
-                    tokens: BATCH,
+                    tokens: batch,
                 },
                 None,
                 false,
             )?;
             e.device.check_experts()?;
-            for (t, (want, actual)) in scalar.iter().zip(read(&e)?).enumerate() {
-                assert_eq!(
-                    want.iter().zip(&actual).position(|(a, b)| a != b),
-                    None,
-                    "layer {layer} token {t}"
-                );
+            let grouped = read(&e)?;
+            let mut error = 0.0;
+            let mut energy = 0.0;
+            let mut worst = 0.0f64;
+            let mut peak = 0.0f64;
+            for (want, actual) in scalar.iter().flatten().zip(grouped.iter().flatten()) {
+                let exact = f64::from(f32::from_bits(*want));
+                let found = f64::from(f32::from_bits(*actual));
+                let delta = (exact - found).abs();
+                energy += exact * exact;
+                error += delta * delta;
+                worst = worst.max(delta);
+                peak = peak.max(exact.abs());
             }
-            eprintln!("[native IQ3 witness] layer {layer} family {family}: {BATCH} reversed output rows exact");
+            let relative_rms = (error / energy).sqrt();
+            let max_over_peak = worst / peak;
+            eprintln!("[native IQ3 witness] family={family} layer={layer} batch={batch} relative_rms={relative_rms:.8e} max_over_peak={max_over_peak:.8e}");
+            assert!(relative_rms <= 0.005 && max_over_peak <= 0.02);
         }
         assert_eq!(exercised, [true; 5]);
         Ok(())

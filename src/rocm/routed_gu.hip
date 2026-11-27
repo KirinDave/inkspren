@@ -239,13 +239,114 @@ __device__ __forceinline__ void grouped_down(const uint8_t *stack, const ExpertA
         }
     }
 }
+
+constexpr uint32_t tensor_width = 16;
+constexpr uint32_t tensor_min = 8;
+using F16x8 = _Float16 __attribute__((ext_vector_type(8)));
+using F32x8 = float __attribute__((ext_vector_type(8)));
+
+__device__ __forceinline__ F16x8 half_fragment(const float *input) {
+    F32x8 values;
+    __builtin_memcpy(&values, input, sizeof(values));
+    return __builtin_convertvector(values, F16x8);
+}
+
+template <Format F>
+__device__ __forceinline__ F16x8 gu_fragment(const uint8_t *row, uint32_t col) {
+    const auto *block = row + col / block_cols * block_bytes<F>;
+    const auto code = unpack<F>(block, (col % block_cols) / 8);
+    const auto bits = grid<F>(code.grid);
+    const float ds = scale<F>(__half2float(__ushort_as_half(uint16_t(le16(block)))), code.twice_scale);
+    F32x8 weight;
+    #pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+        weight[i] = ds * float(level(uint32_t(bits >> (i / 4 * 32)), code.signs, i));
+    }
+    return __builtin_convertvector(weight, F16x8);
+}
+
+template <Down F>
+__device__ __forceinline__ F16x8 down_fragment(const uint8_t *row, uint32_t col) {
+    // 8-value fragments cannot straddle a scale or quant-block boundary.
+    const auto *b = row + col / down_block_cols<F> * down_block_bytes<F>;
+    const uint32_t start = col % down_block_cols<F>;
+    F32x8 weight;
+    if constexpr (F == Down::nvfp4) {
+        const float scale = nvfp4_scale(b[start / 16]);
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) weight[i] = scale * nvfp4_level(nvfp4_code(b, start + i));
+    } else {
+        const float scale = __half2float(__ushort_as_half(uint16_t(le16(b))));
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) weight[i] = scale * levels_iq4_nl[iq4_nl_code(b, start + i)];
+    }
+    return __builtin_convertvector(weight, F16x8);
+}
+
+template <Format F, bool Indirect>
+__device__ __forceinline__ void tensor_gu(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *scales, const float *arena, float *act, Rows rows, const uint32_t *perm,
+    Tile tile, float beta, float lbeta, float inv_beta, float inv_lbeta) {
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t token = lane % tensor_width;
+    const uint32_t frag = (lane / tensor_width) * 8;
+    const uint32_t output = (blockIdx.x * waves + threadIdx.x / 32) * tensor_width;
+    const auto *base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<F>);
+    const bool live = token < tile.count;
+    const uint32_t assignment = live ? perm[tile.first + token] : 0;
+    F32x8 gate{}, up{};
+    if (base) {
+        const auto *w0 = base + (output + token) * row_bytes<F>;
+        const auto *w1 = w0 + hidden * row_bytes<F>;
+        const float *x = arena + rows.x + int64_t(assignment / slots) * rows.stride;
+        for (uint32_t k = 0; k < width; k += tensor_width) {
+            const F16x8 input = live ? half_fragment(x + k + frag) : F16x8{};
+            gate = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(gu_fragment<F>(w0, k + frag), input, gate);
+            up = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(gu_fragment<F>(w1, k + frag), input, up);
+        }
+    }
+    if (!live) return;
+    const float scale = scales ? scales[tile.expert] : 1.0f;
+    #pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+        act[assignment * hidden + output + frag + i] = base
+            ? situ(gate[i], up[i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+    }
+}
+
+template <Down F, bool Indirect>
+__device__ __forceinline__ void tensor_down(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *act, float *out, const uint32_t *perm, Tile tile) {
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t token = lane % tensor_width;
+    const uint32_t frag = (lane / tensor_width) * 8;
+    const uint32_t output = (blockIdx.x * waves + threadIdx.x / 32) * tensor_width;
+    const auto *base = expert_base<Indirect, false>(stack, addresses, tile.expert, width * down_row_bytes<F>);
+    const bool live = token < tile.count;
+    const uint32_t assignment = live ? perm[tile.first + token] : 0;
+    F32x8 values{};
+    if (base) {
+        const auto *w = base + (output + token) * down_row_bytes<F>;
+        const float *x = act + assignment * hidden;
+        for (uint32_t k = 0; k < hidden; k += tensor_width) {
+            const F16x8 input = live ? half_fragment(x + k + frag) : F16x8{};
+            values = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(down_fragment<F>(w, k + frag), input, values);
+        }
+    }
+    if (!live) return;
+    #pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+        out[assignment * width + output + frag + i] = base ? values[i] : invalid_number();
+    }
+}
 }  // namespace
 
 // One direct B1 launch, otherwise a device counting sort. The permutation stores
 // original flat assignments (token * 8 + slot), so no reduction order changes.
-extern "C" __global__ __launch_bounds__(256) void k_routed_group(const float *arena, Rows rows,
-    uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *tile_count) {
-    __shared__ uint32_t counts[experts], begin[experts], fill[experts], tile_begin[experts];
+template <bool Tensor>
+__device__ __forceinline__ void group(const float *arena, Rows rows,
+    uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *tile_count, uint32_t sparse_capacity) {
+    __shared__ uint32_t counts[experts], begin[experts], fill[experts], tile_begin[experts], tensor_begin[experts];
     const uint32_t lane = threadIdx.x;
     if (lane < experts) { counts[lane] = 0; fill[lane] = 0; }
     __syncthreads();
@@ -255,14 +356,23 @@ extern "C" __global__ __launch_bounds__(256) void k_routed_group(const float *ar
     }
     __syncthreads();
     if (lane == 0) {
-        uint32_t assignments = 0, jobs = 0;
+        uint32_t assignments = 0, jobs = 0, matrix_jobs = 0;
         for (uint32_t e = 0; e < experts; ++e) {
             begin[e] = assignments;
             tile_begin[e] = jobs;
-            assignments += counts[e];
-            jobs += (counts[e] + tile_width - 1) / tile_width;
+            tensor_begin[e] = matrix_jobs;
+            const uint32_t count = counts[e];
+            assignments += count;
+            if constexpr (Tensor) {
+                matrix_jobs += count / tensor_width + (count % tensor_width >= tensor_min);
+                const uint32_t rest = count % tensor_width;
+                jobs += rest < tensor_min ? (rest + tile_width - 1) / tile_width : 0;
+            } else {
+                jobs += (count + tile_width - 1) / tile_width;
+            }
         }
-        *tile_count = jobs;
+        tile_count[0] = jobs;
+        if constexpr (Tensor) tile_count[1] = matrix_jobs;
     }
     __syncthreads();
     for (uint32_t a = lane; a < n; a += blockDim.x) {
@@ -273,10 +383,28 @@ extern "C" __global__ __launch_bounds__(256) void k_routed_group(const float *ar
         }
     }
     if (lane < experts) {
-        for (uint32_t i = 0; i < counts[lane]; i += tile_width) {
-            tiles[tile_begin[lane] + i / tile_width] = {lane, begin[lane] + i, min(tile_width, counts[lane] - i)};
+        uint32_t used = 0;
+        if constexpr (Tensor) {
+            uint32_t j = 0;
+            while (counts[lane] - used >= tensor_min) {
+                const uint32_t n = min(tensor_width, counts[lane] - used);
+                tiles[sparse_capacity + tensor_begin[lane] + j++] = {lane, begin[lane] + used, n};
+                used += n;
+            }
+        }
+        for (uint32_t i = used; i < counts[lane]; i += tile_width) {
+            tiles[tile_begin[lane] + (i - used) / tile_width] = {lane, begin[lane] + i, min(tile_width, counts[lane] - i)};
         }
     }
+}
+
+extern "C" __global__ __launch_bounds__(256) void k_routed_group(const float *arena, Rows rows,
+    uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *count) {
+    group<false>(arena, rows, n, perm, tiles, count, 0);
+}
+extern "C" __global__ __launch_bounds__(256) void k_wmma_group(const float *arena, Rows rows,
+    uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *counts, uint32_t sparse_capacity) {
+    group<true>(arena, rows, n, perm, tiles, counts, sparse_capacity);
 }
 
 #define GU(format, mode, indirect) \
@@ -320,6 +448,37 @@ DOWN(nvfp4, indirect, true)
 DOWN(iq4_nl, direct, false)
 DOWN(iq4_nl, indirect, true)
 #undef DOWN
+
+
+#define MATRIX_GU(format, mode, indirect) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_gu_##format##_##mode( \
+        const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
+        const float *arena, float *act, Rows rows, float beta, float lbeta, float inv_beta, float inv_lbeta, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity) { \
+        if (blockIdx.y >= counts[1]) return; \
+        tensor_gu<Format::format, indirect>(stack, addresses, scales, arena, act, rows, perm, \
+            tiles[sparse_capacity + blockIdx.y], beta, lbeta, inv_beta, inv_lbeta); \
+    }
+#define MATRIX_GU_FORMAT(format) MATRIX_GU(format, direct, false) MATRIX_GU(format, indirect, true)
+MATRIX_GU_FORMAT(iq2_xxs)
+MATRIX_GU_FORMAT(iq2_xs)
+MATRIX_GU_FORMAT(iq2_s)
+MATRIX_GU_FORMAT(iq3_xxs)
+#undef MATRIX_GU_FORMAT
+#undef MATRIX_GU
+
+#define MATRIX_DOWN(format, mode, indirect) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_down_##format##_##mode( \
+        const uint8_t *stack, const ExpertAddress *addresses, const float *act, float *out, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity) { \
+        if (blockIdx.y >= counts[1]) return; \
+        tensor_down<Down::format, indirect>(stack, addresses, act, out, perm, tiles[sparse_capacity + blockIdx.y]); \
+    }
+MATRIX_DOWN(nvfp4, direct, false)
+MATRIX_DOWN(nvfp4, indirect, true)
+MATRIX_DOWN(iq4_nl, direct, false)
+MATRIX_DOWN(iq4_nl, indirect, true)
+#undef MATRIX_DOWN
 
 extern "C" __global__ __launch_bounds__(128) void k_routed_reduce(
     const float *scales, const float *down, float *arena, uint32_t *failed, Rows rows) {
