@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use super::super::{
     cache::backing::PageBacking,
-    device::{PrefixShape, PrefixState},
+    device::PrefixShape,
+    paged_prefix::{Checkpoint, Restore, Restored},
     Result, Session,
 };
 
@@ -45,7 +46,7 @@ pub(super) struct Metadata {
     shape: PrefixShape,
 }
 
-impl Payload for PrefixState {
+impl Payload for Checkpoint {
     fn bytes(&self) -> u64 {
         self.bytes() as u64
     }
@@ -80,7 +81,7 @@ fn boundary(
     }
 }
 
-pub(super) type Cache = Parking<PrefixScope, Metadata, PrefixState>;
+pub(super) type Cache = Parking<PrefixScope, Metadata, Checkpoint>;
 
 pub(super) fn cache(limits: Limits) -> Cache {
     Parking::new(limits)
@@ -88,7 +89,7 @@ pub(super) fn cache(limits: Limits) -> Cache {
 
 pub(super) fn prefill(
     session: &mut Session<'_>,
-    mut turn: Option<&mut Turn<'_, PrefixScope, Metadata, PrefixState>>,
+    mut turn: Option<&mut Turn<'_, PrefixScope, Metadata, Checkpoint>>,
     tokens: &[u32],
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<u32>> {
@@ -98,41 +99,36 @@ pub(super) fn prefill(
         return Ok(None);
     }
     let before = session.engine.cache.full_cap();
-    let reserve_started = Instant::now();
-    session.engine.reserve(tokens.len())?;
-    let reserve_ms = reserve_started.elapsed().as_secs_f64() * 1000.;
     let mode = session.engine.guidance();
     let time = Instant::now();
-    let (outcome, reused, mut bytes) = match turn.as_deref_mut() {
-        None => (Outcome::Anonymous, 0, 0),
-        Some(turn) => restore(session, turn, tokens, mode)?,
+    let Some((outcome, reused, mut bytes, restored_page_rows)) = (match turn.as_deref_mut() {
+        None => Some((Outcome::Anonymous, 0, 0, 0)),
+        Some(turn) => restore(session, turn, tokens, mode, &cancelled)?,
+    }) else {
+        return Ok(None);
     };
     let restore = if reused == 0 {
         Duration::ZERO
     } else {
         time.elapsed()
     };
+    if cancelled() {
+        return Ok(None);
+    }
+    let reserve_started = Instant::now();
+    session.engine.reserve(tokens.len())?;
+    let reserve_ms = reserve_started.elapsed().as_secs_f64() * 1000.;
+    let mut snapshot_page_rows = 0;
     let mut capture = Duration::ZERO;
     let mut pos = reused;
     if let Some(turn) = turn {
-        let budget_end = boundary(
+        let end = boundary(
             tokens.len(),
             session.engine.prefill_width,
             turn.payload_budget(),
-            |pos| {
-                session
-                    .engine
-                    .device
-                    .prefix_state_bytes(&session.engine.cache, pos)
-            },
+            |pos| session.engine.checkpoint_size(pos),
         );
-        let width = session.engine.prefill_width;
-        if budget_end > pos {
-            session.engine.reserve(budget_end)?;
-        }
-        let dense_end = session.engine.cache.full_cap() / width * width;
-        let end = budget_end.min(dense_end);
-        if end >= MIN_PREFIX && end > pos && session.engine.dense_covers(end) {
+        if end > pos {
             if !session.prefill_range(pos, &tokens[pos..end], false, Some(&cancelled))?
                 || cancelled()
             {
@@ -140,26 +136,24 @@ pub(super) fn prefill(
             }
             let time = Instant::now();
             let token_bytes = size_of_val(&tokens[..end]) as u64;
-            let payload = session
-                .engine
-                .device
-                .prefix_state_bytes(&session.engine.cache, end) as u64;
+            let payload = session.engine.checkpoint_size(end) as u64;
             if turn.capture(token_bytes, payload, || -> Result<_> {
+                let Some((shape, state)) = session.engine.capture_checkpoint(end, &cancelled)?
+                else {
+                    return Ok(None);
+                };
+                snapshot_page_rows = shape.pos - shape.dense_rows;
                 let metadata = Metadata {
                     tokens: tokens[..end].into(),
                     mode,
-                    shape: session
-                        .engine
-                        .device
-                        .prefix_shape(&session.engine.cache, end),
+                    shape,
                 };
-                let state = session
-                    .engine
-                    .device
-                    .capture_prefix_state(&session.engine.cache, end)?;
-                Ok((metadata, state))
+                Ok(Some((metadata, state)))
             })? {
                 bytes = token_bytes + payload;
+            }
+            if cancelled() {
+                return Ok(None);
             }
             capture = time.elapsed();
             pos = end;
@@ -174,7 +168,7 @@ pub(super) fn prefill(
     }
     session.commit_prefill(tokens.len(), tokens.len(), started);
     let after = session.engine.cache.full_cap();
-    eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
+    eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} restored_page_rows={restored_page_rows} snapshot_page_rows={snapshot_page_rows} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
         outcome.label(), tokens.len(), tokens.len() - reused,
         capture.as_secs_f64() * 1000., restore.as_secs_f64() * 1000., started.elapsed().as_secs_f64() * 1000.);
     Ok(Some(first))
@@ -182,53 +176,44 @@ pub(super) fn prefill(
 
 fn restore(
     session: &mut Session<'_>,
-    turn: &mut Turn<'_, PrefixScope, Metadata, PrefixState>,
+    turn: &mut Turn<'_, PrefixScope, Metadata, Checkpoint>,
     tokens: &[u32],
     mode: Guidance,
-) -> Result<(Outcome, usize, u64)> {
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<(Outcome, usize, u64, usize)>> {
     let Some((meta, snapshot)) = turn.checkpoint() else {
-        return Ok((Outcome::Empty, 0, 0));
+        return Ok(Some((Outcome::Empty, 0, 0, 0)));
     };
-    if let Some(miss) = incompatible(&meta.tokens, meta.mode, tokens, mode, || true) {
-        turn.discard();
-        return Ok((miss, 0, 0));
+    if let Some(miss) = incompatible(&meta.tokens, meta.mode, tokens, mode) {
+        return Ok(Some((miss, 0, 0, 0)));
     }
-    let saved = meta.tokens.len();
-    session.engine.reserve(saved)?;
-    if !session.engine.dense_covers(saved) {
-        // Placement pressure is not grounds to invalidate a valid host snapshot.
-        return Ok((Outcome::ShapeMismatch, 0, 0));
-    }
-    session
+    let (source, outcome, bytes) = match snapshot {
+        Residence::Ram(state) => (Restore::Ram(state), Outcome::Ram, state.bytes() as u64),
+        Residence::Disk(file) => (Restore::Disk(file), Outcome::Disk, file.len_bytes()),
+    };
+    match session
         .engine
-        .device
-        .reserve_tokens(saved + 1, session.engine.max_ctx + 1)?;
-    let device = &mut session.engine.device;
-    let cache = &session.engine.cache;
-    if !device.prefix_shape_fits(cache, &meta.shape) {
-        turn.discard();
-        return Ok((Outcome::ShapeMismatch, 0, 0));
+        .restore_checkpoint(&meta.shape, source, cancelled)?
+    {
+        Restored::Ready => Ok(Some((
+            outcome,
+            meta.tokens.len(),
+            bytes + size_of_val(meta.tokens.as_ref()) as u64,
+            meta.shape.pos - meta.shape.dense_rows,
+        ))),
+        Restored::NoRoom => Ok(Some((Outcome::ShapeMismatch, 0, 0, 0))),
+        Restored::Incompatible => {
+            turn.discard();
+            Ok(Some((Outcome::ShapeMismatch, 0, 0, 0)))
+        }
+        Restored::Unreadable => {
+            // The device may have received part of a disposable image.
+            session.engine.reset()?;
+            turn.discard();
+            Ok(Some((Outcome::Unreadable, 0, 0, 0)))
+        }
+        Restored::Cancelled => Ok(None),
     }
-    let (outcome, bytes) = match snapshot {
-        Residence::Ram(state) => {
-            device.restore_prefix_state(cache, state)?;
-            (Outcome::Ram, state.bytes() as u64)
-        }
-        Residence::Disk(file) => {
-            if !device.restore_parked_prefix(cache, &meta.shape, file)? {
-                // Half a restore, if any, is not a usable prefix.
-                session.engine.device.reset()?;
-                turn.discard();
-                return Ok((Outcome::Unreadable, 0, 0));
-            }
-            (Outcome::Disk, file.len_bytes())
-        }
-    };
-    Ok((
-        outcome,
-        meta.tokens.len(),
-        bytes + size_of_val(meta.tokens.as_ref()) as u64,
-    ))
 }
 
 fn incompatible(
@@ -236,14 +221,11 @@ fn incompatible(
     saved_mode: Guidance,
     tokens: &[u32],
     mode: Guidance,
-    fits: impl FnOnce() -> bool,
 ) -> Option<Outcome> {
     if mode != saved_mode {
         Some(Outcome::ModeMismatch)
     } else if tokens.len() <= saved.len() || !tokens.starts_with(saved) {
         Some(Outcome::TokenMismatch)
-    } else if !fits() {
-        Some(Outcome::ShapeMismatch)
     } else {
         None
     }
@@ -254,27 +236,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_hit_requires_strict_canonical_extension_mode_and_shape() {
+    fn a_hit_requires_strict_canonical_extension_and_matching_mode() {
         let saved = [1, 127, 13];
         let mode = Guidance::Hidden;
-        let never = || panic!("must not inspect incompatible shape");
         assert!(matches!(
-            incompatible(&saved, mode, &[1, 127, 13, 6], Guidance::Off, never),
+            incompatible(&saved, mode, &[1, 127, 13, 6], Guidance::Off),
             Some(Outcome::ModeMismatch)
         ));
         assert!(matches!(
-            incompatible(&saved, mode, &saved, mode, never),
+            incompatible(&saved, mode, &saved, mode),
             Some(Outcome::TokenMismatch)
         ));
         assert!(matches!(
-            incompatible(&saved, mode, &[1, 127, 14, 6], mode, never),
+            incompatible(&saved, mode, &[1, 127, 14, 6], mode),
             Some(Outcome::TokenMismatch)
         ));
-        assert!(matches!(
-            incompatible(&saved, mode, &[1, 127, 13, 6], mode, || false),
-            Some(Outcome::ShapeMismatch)
-        ));
-        assert!(incompatible(&saved, mode, &[1, 127, 13, 6], mode, || true).is_none());
+        assert!(incompatible(&saved, mode, &[1, 127, 13, 6], mode).is_none());
     }
 
     #[test]

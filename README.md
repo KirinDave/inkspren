@@ -76,7 +76,8 @@ Send the full conversation history with every request. The server can reuse
 an exact prompt prefix when both `X-Polytoken-Session` and
 `X-Polytoken-Conversation` match the saved conversation. Missing headers or
 an incompatible prefix trigger a fresh prefill. Input token usage still
-counts the full prompt.
+counts the full prompt. Checkpoints can include paged FP16 rows. Long prompts
+may reuse only an earlier part of the history so the checkpoint fits.
 
 The server retains up to eight checkpoints in a shared 512 MiB host budget.
 Use `--parking-sessions` or `--parking-ram-mib` to change those limits (zero

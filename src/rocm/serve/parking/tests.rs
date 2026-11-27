@@ -48,10 +48,10 @@ fn cache(
 fn save(cache: &mut Parking<&'static str, u32, Words>, key: &'static str, words: &[u16], at: u64) {
     let mut turn = cache.turn(key, 0);
     assert!(turn
-        .capture(4, size_of_val(words) as u64, || Ok::<_, io::Error>((
+        .capture(4, size_of_val(words) as u64, || Ok::<_, io::Error>(Some((
             123,
             Words(words.to_vec())
-        )))
+        ))))
         .unwrap());
     turn.complete(secs(at));
 }
@@ -113,18 +113,18 @@ fn partial_capture_cancellation_and_unusable_paths_do_not_publish_state() {
     let mut p = cache(8, 1, None);
     let mut a = p.turn("A", 0);
     assert!(!a
-        .capture(4, 6, || -> io::Result<(u32, Words)> {
+        .capture(4, 6, || -> io::Result<Option<(u32, Words)>> {
             panic!("must reject before allocation")
         })
         .unwrap());
     assert!(a
-        .capture(4, 4, || Err::<(u32, Words), _>(io::Error::other(
+        .capture(4, 4, || Err::<Option<(u32, Words)>, _>(io::Error::other(
             "test copy fault"
         )))
         .is_err());
     assert!(a.checkpoint().is_none());
     assert!(a
-        .capture(4, 4, || Ok::<_, io::Error>((123, Words(vec![1, 2]))))
+        .capture(4, 4, || Ok::<_, io::Error>(Some((123, Words(vec![1, 2])))))
         .unwrap());
     drop(a);
     assert!(p.turn("A", 0).checkpoint().is_none());
@@ -190,16 +190,31 @@ fn cancelled_or_failed_replacement_preserves_authoritative_entry_and_budget() {
         .is_err());
     a.discard();
     assert!(a
-        .capture(4, 4, || Ok::<_, io::Error>((456, Words(vec![5, 6]))))
+        .capture(4, 4, || Ok::<_, io::Error>(Some((456, Words(vec![5, 6])))))
         .unwrap());
     assert_eq!(*a.checkpoint().unwrap().0, 123);
     drop(a);
     let mut a = p.turn("A", 0);
     assert_eq!(*a.checkpoint().unwrap().0, 123);
     assert!(a
-        .capture(4, 4, || Ok::<_, io::Error>((456, Words(vec![5, 6]))))
+        .capture(4, 4, || Ok::<_, io::Error>(Some((456, Words(vec![5, 6])))))
         .unwrap());
     a.complete(secs(2));
     assert_eq!(p.ram_bytes(), 8);
     assert_eq!(*p.turn("A", 0).checkpoint().unwrap().0, 456);
+}
+
+#[test]
+fn cancelled_capture_cannot_indirectly_evict_its_parked_disk_entry() {
+    let mut p = cache(24, 3, Some(8));
+    save(&mut p, "A", &[11; 4], 0);
+    p.maintain(secs(10));
+    save(&mut p, "B", &[22; 4], 10);
+    let mut a = p.turn("A", 0);
+    assert!(!a.capture(4, 16, || Ok::<_, io::Error>(None)).unwrap());
+    drop(a);
+    let a = p.turn("A", 0);
+    let mut words = [0; 4];
+    disk(a.checkpoint().unwrap().1).read(0, &mut words).unwrap();
+    assert_eq!(words, [11; 4]);
 }

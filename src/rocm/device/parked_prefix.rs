@@ -24,14 +24,19 @@ impl Device {
         cache: &Geometry,
         shape: &PrefixShape,
         backing: &PageBacking,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<bool> {
         if !self.prefix_shape_fits(cache, shape)
-            || backing.len_bytes() != self.prefix_state_bytes(cache, shape.pos) as u64
+            || backing.len_bytes() < self.prefix_state_bytes_at(cache, *shape) as u64
         {
             return Ok(false);
         }
-        let [swa, full] = cache.prefix_planes(shape.pos);
-        let mut input = Reader { backing, offset: 0 };
+        let [swa, full] = cache.prefix_planes(shape.pos, shape.dense_rows);
+        let mut input = Reader {
+            backing,
+            offset: 0,
+            cancelled,
+        };
         let mut scratch = vec![0u32; CHUNK_WORDS / 2];
         if !restore_plane(
             &mut input,
@@ -60,7 +65,10 @@ impl Device {
         )? {
             return Ok(false);
         }
-        assert_eq!(input.offset, backing.len_bytes());
+        assert_eq!(
+            input.offset,
+            self.prefix_state_bytes_at(cache, *shape) as u64
+        );
         Ok(true)
     }
 }
@@ -68,11 +76,12 @@ impl Device {
 struct Reader<'a> {
     backing: &'a PageBacking,
     offset: u64,
+    cancelled: &'a dyn Fn() -> bool,
 }
 
 impl Reader<'_> {
     fn read(&mut self, dst: &mut [u16]) -> bool {
-        if self.backing.read(self.offset, dst).is_err() {
+        if (self.cancelled)() || self.backing.read(self.offset, dst).is_err() {
             return false;
         }
         self.offset += size_of_val(dst) as u64;
@@ -154,6 +163,7 @@ mod tests {
         let mut reader = Reader {
             backing: &backing,
             offset: 0,
+            cancelled: &|| false,
         };
         let mut buf = [0u32; 3];
         let cs: &mut [f32] = bit_slice_mut(&mut buf);

@@ -93,7 +93,7 @@ impl<K: Eq, M, R: Payload> Parking<K, M, R> {
                 .iter()
                 .position(|entry| entry.payload.tier() == Tier::Ram)
                 .unwrap();
-            self.demote_or_evict(i);
+            self.demote_or_evict(i, None);
             processed += 1;
         }
         eprintln!("[inkling] Messages idle parking: processed={processed} ram_before={ram_before} ram_after={} disk_before={disk_before} disk_after={} elapsed_ms={:.3}",
@@ -122,7 +122,7 @@ impl<K: Eq, M, R: Payload> Parking<K, M, R> {
             .sum()
     }
 
-    fn demote_or_evict(&mut self, mut i: usize) {
+    fn demote_or_evict(&mut self, mut i: usize, protected: Option<&K>) {
         let mut entry = self.entries.remove(i);
         let len = entry.payload.bytes();
         let Some(disk) = &self.limits.disk else {
@@ -131,18 +131,24 @@ impl<K: Eq, M, R: Payload> Parking<K, M, R> {
         let Some(available) = disk.bytes.checked_sub(len) else {
             return;
         };
-        let newer_disk_bytes: u64 = self.entries[i..]
+        let protected_disk_bytes: u64 = self
+            .entries
             .iter()
-            .filter(|other| other.payload.tier() == Tier::Disk)
-            .map(|other| other.payload.bytes())
+            .enumerate()
+            .filter(|(index, other)| {
+                other.payload.tier() == Tier::Disk && (*index >= i || protected == Some(&other.key))
+            })
+            .map(|(_, other)| other.payload.bytes())
             .sum();
-        if newer_disk_bytes > available {
+        if protected_disk_bytes > available {
             return;
         }
         while self.disk_bytes() > available {
             let older = self.entries[..i]
                 .iter()
-                .position(|other| other.payload.tier() == Tier::Disk)
+                .position(|other| {
+                    other.payload.tier() == Tier::Disk && protected != Some(&other.key)
+                })
                 .unwrap();
             self.entries.remove(older);
             i -= 1;
@@ -171,7 +177,7 @@ impl<K: Eq, M, R: Payload> Parking<K, M, R> {
                 .iter()
                 .position(|entry| &entry.key != protected && entry.payload.tier() == Tier::Ram)
             {
-                self.demote_or_evict(i);
+                self.demote_or_evict(i, Some(protected));
             } else {
                 let i = self
                     .entries
@@ -229,7 +235,7 @@ impl<K: Eq + Clone, M, R: Payload> Turn<'_, K, M, R> {
         &mut self,
         metadata_bytes: u64,
         payload_bytes: u64,
-        capture: impl FnOnce() -> Result<(M, R), E>,
+        capture: impl FnOnce() -> Result<Option<(M, R)>, E>,
     ) -> Result<bool, E> {
         assert!(self.candidate.is_none());
         let budget = self.payload_budget();
@@ -247,7 +253,9 @@ impl<K: Eq + Clone, M, R: Payload> Turn<'_, K, M, R> {
             return Ok(false);
         };
         self.parking.make_ram_room(bytes, &self.key);
-        let (metadata, payload) = capture()?;
+        let Some((metadata, payload)) = capture()? else {
+            return Ok(false);
+        };
         assert_eq!(payload.bytes(), payload_bytes);
         self.candidate = Some(Entry {
             key: self.key.clone(),

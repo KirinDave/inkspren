@@ -1293,9 +1293,11 @@ pub(super) fn within_prefix_budget(prefix_tokens: usize, state_bytes: usize) -> 
         .is_some_and(|bytes| bytes <= PREFIX_BUDGET)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct PrefixShape {
     layout: PrefixLayout,
-    pos: usize,
+    pub(super) pos: usize,
+    pub(super) dense_rows: usize,
     cs: usize,
 }
 
@@ -1320,8 +1322,12 @@ impl PrefixState {
 
 impl Device {
     pub(super) fn prefix_state_bytes(&self, cache: &Geometry, pos: usize) -> usize {
-        let [swa, full] = cache.prefix_planes(pos);
-        state_buffer_bytes(swa.words(), full.words(), self.cs.len(), pos)
+        self.prefix_state_bytes_at(cache, self.prefix_shape(cache, pos))
+    }
+
+    fn prefix_state_bytes_at(&self, cache: &Geometry, shape: PrefixShape) -> usize {
+        let [swa, full] = cache.prefix_planes(shape.pos, shape.dense_rows);
+        state_buffer_bytes(swa.words(), full.words(), shape.cs, shape.pos)
     }
 
     pub(super) fn prefix_state_fits(&self, cache: &Geometry, state: &PrefixState) -> bool {
@@ -1332,26 +1338,39 @@ impl Device {
         PrefixShape {
             layout: cache.prefix_layout(),
             pos,
+            dense_rows: pos,
             cs: self.cs.len(),
         }
     }
 
     pub(super) fn prefix_shape_fits(&self, cache: &Geometry, shape: &PrefixShape) -> bool {
+        let [swa, full] = cache.capacities_now();
         shape.layout == cache.prefix_layout()
-            && cache.has_prefix_room(shape.pos)
+            && shape.dense_rows <= shape.pos
+            && shape.pos.min(super::model::EXT) <= swa
+            && shape.dense_rows <= full
             && self.cs.len() == shape.cs
             && self.toks.len() >= shape.pos
     }
 
     pub(super) fn capture_prefix_state(&self, cache: &Geometry, pos: usize) -> Result<PrefixState> {
         assert!(cache.has_prefix_room(pos));
-        let [swa, full] = cache.prefix_planes(pos);
+        self.capture_prefix_at(cache, self.prefix_shape(cache, pos))
+    }
+
+    pub(super) fn capture_prefix_at(
+        &self,
+        cache: &Geometry,
+        shape: PrefixShape,
+    ) -> Result<PrefixState> {
+        assert!(self.prefix_shape_fits(cache, &shape));
+        let [swa, full] = cache.prefix_planes(shape.pos, shape.dense_rows);
         let state = PrefixState {
-            shape: self.prefix_shape(cache, pos),
+            shape,
             swa: capture_kv(&self.stream, self.swa.buffer(), swa)?,
             full: capture_kv(&self.stream, self.full.buffer(), full)?,
             cs: self.stream.clone_dtoh(&self.cs)?,
-            toks: self.stream.clone_dtoh(&self.toks.slice(..pos))?,
+            toks: self.stream.clone_dtoh(&self.toks.slice(..shape.pos))?,
         };
         self.stream.synchronize()?;
         Ok(state)
@@ -1365,7 +1384,7 @@ impl Device {
         if !self.prefix_state_fits(cache, state) {
             return Err("prefix snapshot no longer matches the cache geometry".into());
         }
-        let [swa, full] = cache.prefix_planes(state.shape.pos);
+        let [swa, full] = cache.prefix_planes(state.shape.pos, state.shape.dense_rows);
         let stream = &self.stream;
         restore_kv(stream, self.swa.buffer_mut(), swa, &state.swa)?;
         restore_kv(stream, self.full.buffer_mut(), full, &state.full)?;
@@ -1387,6 +1406,9 @@ fn capture_kv(
     src: &HipSlice<u16>,
     plane: PrefixPlane,
 ) -> Result<Vec<u16>> {
+    if plane.width == 0 {
+        return Ok(Vec::new());
+    }
     if plane.width == plane.pitch {
         return Ok(stream.clone_dtoh(src)?);
     }
@@ -1403,6 +1425,9 @@ fn restore_kv(
     plane: PrefixPlane,
     host: &[u16],
 ) -> Result<()> {
+    if plane.width == 0 {
+        return Ok(());
+    }
     if plane.width == plane.pitch {
         stream.memcpy_htod(host, dst)?;
     } else {

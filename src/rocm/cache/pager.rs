@@ -6,6 +6,8 @@ use crate::rocm::Result;
 use rocmrc::{HipSlice, PinnedHostSlice};
 use std::{io, num::NonZeroUsize, ops::Range, path::PathBuf};
 
+#[cfg(feature = "serve")]
+mod checkpoint;
 #[cfg(feature = "rocm-iq3")]
 mod promotion;
 
@@ -302,6 +304,16 @@ impl Pager {
     }
 
     pub fn commit(&mut self, device: &Device, slot: usize, positions: Range<usize>) -> Result<()> {
+        self.append_rows(device, slot, positions, None)
+    }
+
+    fn append_rows(
+        &mut self,
+        device: &Device,
+        slot: usize,
+        positions: Range<usize>,
+        host_source: Option<&[u16]>,
+    ) -> Result<()> {
         self.check_start(slot, positions.start)?;
         let mut copied = 0;
         while copied < positions.len() {
@@ -332,22 +344,34 @@ impl Pager {
             let page = visit.pages.last_mut().unwrap();
             let count = (TILE_ROWS - page.rows).min(positions.len() - copied);
             let words = count * ROW_WORDS;
-            let src = self
-                .current
-                .slice(copied * ROW_WORDS..copied * ROW_WORDS + words);
+            let source = copied * ROW_WORDS..copied * ROW_WORDS + words;
             match &mut page.storage {
                 Storage::Device(d) => {
                     let offset = page.rows * ROW_WORDS;
-                    device
-                        .stream
-                        .memcpy_dtod(&src, &mut d.buffer_mut().slice_mut(offset..offset + words))?;
+                    let mut dst = d.buffer_mut().slice_mut(offset..offset + words);
+                    if let Some(host) = host_source {
+                        device.stream.memcpy_htod(&host[source], &mut dst)?;
+                        device.stream.synchronize()?;
+                        self.traffic.h2d += row_offset(count)?;
+                    } else {
+                        device
+                            .stream
+                            .memcpy_dtod(&self.current.slice(source), &mut dst)?;
+                    }
                 }
                 storage => {
                     let io = self.staging.as_mut().unwrap();
-                    let host = &mut io.commit[..words];
-                    device.stream.memcpy_dtoh(&src, host)?;
-                    device.stream.synchronize()?;
-                    self.traffic.d2h += row_offset(count)?;
+                    let host = if let Some(host) = host_source {
+                        &host[source]
+                    } else {
+                        let host = &mut io.commit[..words];
+                        device
+                            .stream
+                            .memcpy_dtoh(&self.current.slice(source), host)?;
+                        device.stream.synchronize()?;
+                        self.traffic.d2h += row_offset(count)?;
+                        host
+                    };
                     match *storage {
                         Storage::Ram(offset) => {
                             debug_assert_eq!(

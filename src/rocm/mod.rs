@@ -13,6 +13,8 @@ mod model;
 #[cfg(feature = "rocm-iq3")]
 mod native_experts;
 mod paged_attention;
+#[cfg(feature = "serve")]
+mod paged_prefix;
 mod prefill;
 mod private_chat;
 mod reload;
@@ -211,20 +213,25 @@ impl Engine {
         }
         assert!(start <= self.cache.capacities_now()[1]);
         self.cache.reserve_swa(end, &mut self.device)?;
+        self.pager = Some(self.start_pager(start)?);
+        Ok(())
+    }
+
+    fn start_pager(&mut self, start: usize) -> Result<cache::pager::Pager> {
         self.device.load_paged()?;
-        self.pager = Some(cache::pager::Pager::new(
+        let pager = cache::pager::Pager::new(
             &self.device,
             start,
             self.max_ctx,
             self.prefill_width,
             |slot| self.cache.is_full(slot),
             self.pager_policy.page_device_cap,
-        )?);
+        )?;
         eprintln!(
             "[inkling] FP16 paging from logical row {start}, immutable dense stride {}",
             self.cache.capacities_now()[1]
         );
-        Ok(())
+        Ok(pager)
     }
 
     fn reset(&mut self) -> Result<()> {

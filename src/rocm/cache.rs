@@ -113,8 +113,8 @@ impl Geometry {
         PrefixLayout { slots: self.slots }
     }
 
-    pub(super) fn prefix_planes(&self, pos: usize) -> [PrefixPlane; 2] {
-        let rows = Self::capacities(pos);
+    pub(super) fn prefix_planes(&self, pos: usize, dense_rows: usize) -> [PrefixPlane; 2] {
+        let rows = [pos.min(EXT), dense_rows];
         std::array::from_fn(|i| PrefixPlane {
             heads: self.count[i] * HEAD_ROWS,
             pitch: self.cap[i] * HD,
@@ -333,11 +333,20 @@ mod tests {
         assert!(!cache.has_prefix_room(pos));
         cache.cap = [EXT, 1_600];
         assert!(cache.has_prefix_room(pos));
-        let [swa, old_full] = cache.prefix_planes(pos);
+        let [swa, old_full] = cache.prefix_planes(pos, pos);
         let layout = cache.prefix_layout();
         cache.cap[1] = 2_112;
-        let [wrapped, full] = cache.prefix_planes(pos);
+        let [wrapped, full] = cache.prefix_planes(pos, pos);
         assert_eq!(cache.prefix_layout(), layout);
+        let [same_ring, dense_origin] = cache.prefix_planes(pos, 601);
+        assert_eq!(same_ring.width, old_full.width.min(EXT * HD));
+        assert_eq!(same_ring.words(), wrapped.words());
+        assert_eq!(dense_origin.pitch, full.pitch);
+        assert_eq!(dense_origin.width, 601 * HD);
+        assert_eq!(
+            dense_origin.words() + dense_origin.heads * (pos - 601) * HD,
+            full.words()
+        );
         assert_eq!(
             swa.ranges().collect::<Vec<_>>(),
             wrapped.ranges().collect::<Vec<_>>()
@@ -355,9 +364,9 @@ mod tests {
         let pos = 512;
         cache.cap = [576, 576];
         assert!(cache.has_prefix_room(pos));
-        let [first, _] = cache.prefix_planes(pos);
+        let [first, _] = cache.prefix_planes(pos, pos);
         cache.cap = [EXT, 1_088];
-        let [grown, _] = cache.prefix_planes(pos);
+        let [grown, _] = cache.prefix_planes(pos, pos);
         assert_eq!(first.words(), grown.words());
         assert_eq!(grown.width, pos * HD);
         assert_ne!(first.ranges().nth(1), grown.ranges().nth(1));
