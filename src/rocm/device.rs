@@ -3,7 +3,7 @@ use super::cache::{DenseKv, Geometry, PrefixLayout, PrefixPlane};
 use super::decode_graph::{DecodeGraph, GraphBuilder};
 use super::embedding::EmbeddingStage;
 use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_SLOT, OUTPUT_SET, TOPK};
-use super::{abi::ArgPack, Result};
+use super::{abi::ArgPack, reload, Result};
 #[cfg(feature = "rocm-iq3")]
 use super::{
     iq3_bridge::{Bridge, BridgeApi, ExpertRows, PostOffsets},
@@ -140,24 +140,19 @@ impl WeightCache {
             .map(|(_, weights)| weights.size())
             .max()
             .unwrap();
-        if budget < largest {
-            return Err("insufficient VRAM for one staged weight set".into());
-        }
         let fit_all = cacheable
             .clone()
             .map(|(_, weights)| weights.size())
             .sum::<usize>()
             <= budget;
-        let mut left = if fit_all { budget } else { budget - largest };
+        let mut left = if fit_all {
+            budget
+        } else {
+            budget.saturating_sub(largest)
+        };
         let mut resident: Vec<_> = (0..model.weights.len()).map(|_| None).collect();
-        let order = [OUTPUT_SET]
-            .into_iter()
-            .chain(LOOP_START..LOOP_END)
-            .chain(0..LOOP_START)
-            .chain(LOOP_END..EMBED_SET);
         let mut host = vec![0; largest];
-        let mut load_bytes = 0usize;
-        for index in order {
+        for index in Self::priority() {
             let weights = &model.weights[index];
             let length = weights.size();
             if length <= left {
@@ -165,27 +160,10 @@ impl WeightCache {
                 weights.pack(&model.g, bytes);
                 resident[index] = Some(stream.clone_htod(bytes)?);
                 left -= length;
-                load_bytes += length;
             }
         }
         let staged = cacheable.filter(|(index, _)| resident[*index].is_none());
-        let resident_ids: Vec<_> = resident
-            .iter()
-            .enumerate()
-            .filter_map(|(index, set)| set.as_ref().map(|_| index))
-            .collect();
-        let staging_size = staged
-            .clone()
-            .map(|(_, weights)| weights.size())
-            .max()
-            .unwrap_or(1);
-        eprintln!(
-            "[inkling] {:.2} GiB packed weights resident, {} of {} sets staged ({} MiB buffer), resident sets {resident_ids:?}",
-            load_bytes as f64 / GIB as f64,
-            staged.count(),
-            resident.len() - 1,
-            staging_size.div_ceil(1 << 20)
-        );
+        let staging_size = staged.map(|(_, weights)| weights.size()).max().unwrap_or(1);
         Ok(Self {
             resident,
             staging: stream.alloc_zeros(staging_size)?,
@@ -193,6 +171,55 @@ impl WeightCache {
             active_cold: None,
             staged_experts: 0,
         })
+    }
+
+    fn priority() -> impl Iterator<Item = usize> {
+        [OUTPUT_SET]
+            .into_iter()
+            .chain(LOOP_START..LOOP_END)
+            .chain(0..LOOP_START)
+            .chain(LOOP_END..EMBED_SET)
+    }
+
+    fn recover(
+        &mut self,
+        model: &RuntimeModel,
+        stream: &Arc<HipStream>,
+        previous: &[bool],
+    ) -> Result<()> {
+        for index in Self::priority().filter(|&index| previous[index]) {
+            let weights = &model.weights[index];
+            let Some(mut destination) = reload::optional_weight(stream, weights.size())? else {
+                break;
+            };
+            let bytes = &mut self.host[..weights.size()];
+            weights.pack(&model.g, bytes);
+            stream.memcpy_htod(bytes, &mut destination)?;
+            self.resident[index] = Some(destination);
+        }
+        Ok(())
+    }
+
+    fn report(&self) {
+        let resident_ids: Vec<_> = self
+            .resident
+            .iter()
+            .enumerate()
+            .filter_map(|(index, set)| set.as_ref().map(|_| index))
+            .collect();
+        let load_bytes = self
+            .resident
+            .iter()
+            .flatten()
+            .map(HipSlice::num_bytes)
+            .sum::<usize>();
+        eprintln!(
+            "[inkling] {:.2} GiB packed weights resident, {} of {} sets staged ({} MiB buffer), resident sets {resident_ids:?}",
+            load_bytes as f64 / GIB as f64,
+            self.resident.len() - 1 - resident_ids.len(),
+            self.resident.len() - 1,
+            self.staging.len().div_ceil(1 << 20)
+        );
     }
 
     fn bind(&mut self, index: usize, model: &RuntimeModel, stream: &Arc<HipStream>) -> Result<()> {
@@ -297,6 +324,7 @@ pub(super) struct Device {
     sysfs: PathBuf,
     functions: HashMap<&'static str, HipFunction>,
     weights: WeightStorage,
+    reload_key: Option<reload::PlacementKey>,
     #[cfg(all(test, feature = "serve"))]
     pub paged_calls: std::collections::BTreeMap<String, u64>,
     embedding: EmbeddingStage,
@@ -317,6 +345,7 @@ impl Device {
         kv: [usize; 2],
         kv_workspace_bytes: usize,
         prefill_width: usize,
+        placement: reload::Placement<'_>,
     ) -> Result<Self> {
         #[cfg(feature = "rocm-iq3")]
         let iq3_api = model
@@ -342,6 +371,8 @@ impl Device {
             "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.0",
             props.pciDomainID, props.pciBusID, props.pciDeviceID
         ));
+        let reload_key = placement.plan(model, &sysfs)?;
+        let previous = placement.previous(reload_key.as_ref());
         let stream = ctx.new_stream()?;
         let mut functions = HashMap::new();
         let fast = if prefill_width == 256 {
@@ -376,40 +407,85 @@ impl Device {
         let tile_bytes = prefill_width * row_bytes;
         let token_capacity = 65;
         let embed = || EmbeddingStage::new(&stream, tile_bytes, row_bytes);
-        let load_q4 = || -> Result<_> {
-            let workspace =
-                model.pb.len() + (act + cs + token_capacity) * 4 + kv_workspace_bytes + tile_bytes;
-            let budget = free_vram(&ctx, &sysfs)?
-                .checked_sub(RESERVE + DRIVER_HEADROOM + workspace)
-                .ok_or("insufficient VRAM for the cache and a 2 GiB reserve; lower --ctx")?;
-            let embedding = embed()?;
-            let weights = WeightStorage::Q4(WeightCache::load(model, &stream, budget)?);
-            Ok((embedding, weights))
+        let build = || -> Result<Self> {
+            let load_q4 = || -> Result<_> {
+                let workspace = model.pb.len()
+                    + (act + cs + token_capacity) * 4
+                    + kv_workspace_bytes
+                    + tile_bytes;
+                // The estimate governs optional residency, not admission of mandatory buffers.
+                let budget = if previous.is_some() {
+                    0
+                } else {
+                    free_vram(&ctx, &sysfs)?.saturating_sub(RESERVE + DRIVER_HEADROOM + workspace)
+                };
+                let embedding = embed()?;
+                let weights = WeightStorage::Q4(WeightCache::load(model, &stream, budget)?);
+                Ok((embedding, weights))
+            };
+            #[cfg(feature = "rocm-iq3")]
+            let (embedding, weights) = match iq3_api {
+                Some(api) => (embed()?, load_iq3(model, &stream, prefill_width, api)?),
+                None => load_q4()?,
+            };
+            #[cfg(not(feature = "rocm-iq3"))]
+            let (embedding, weights) = load_q4()?;
+            Ok(Self {
+                decode_graphs: (prefill_width == 256)
+                    .then(|| Box::new(std::array::from_fn(|_| None))),
+                pb: stream.clone_htod(&model.pb)?,
+                act: stream.alloc_zeros(act)?,
+                swa: DenseKv::allocate(&stream, kv[0])?
+                    .ok_or("initial SWA KV allocation failed")?,
+                full: DenseKv::allocate(&stream, kv[1])?
+                    .ok_or("initial full KV allocation failed")?,
+                cs: stream.alloc_zeros(cs)?,
+                toks: stream.alloc_zeros(token_capacity)?,
+                stream: Arc::clone(&stream),
+                ctx,
+                sysfs,
+                functions,
+                weights,
+                reload_key,
+                #[cfg(all(test, feature = "serve"))]
+                paged_calls: Default::default(),
+                embedding,
+            })
         };
-        #[cfg(feature = "rocm-iq3")]
-        let (embedding, weights) = match iq3_api {
-            Some(api) => (embed()?, load_iq3(model, &stream, prefill_width, api)?),
-            None => load_q4()?,
+        let mut device = match build() {
+            Err(error) if previous.is_some() => return Err(reload::after_failure(error, &stream)),
+            result => result?,
         };
-        #[cfg(not(feature = "rocm-iq3"))]
-        let (embedding, weights) = load_q4()?;
-        Ok(Self {
-            decode_graphs: (prefill_width == 256).then(|| Box::new(std::array::from_fn(|_| None))),
-            pb: stream.clone_htod(&model.pb)?,
-            act: stream.alloc_zeros(act)?,
-            swa: DenseKv::allocate(&stream, kv[0])?.ok_or("initial SWA KV allocation failed")?,
-            full: DenseKv::allocate(&stream, kv[1])?.ok_or("initial full KV allocation failed")?,
-            cs: stream.alloc_zeros(cs)?,
-            toks: stream.alloc_zeros(token_capacity)?,
-            stream,
-            ctx,
-            sysfs,
-            functions,
-            weights,
-            #[cfg(all(test, feature = "serve"))]
-            paged_calls: Default::default(),
-            embedding,
-        })
+        match &mut device.weights {
+            WeightStorage::Q4(cache) => {
+                if let Some(previous) = previous {
+                    let recovered = reload::drain(&stream)
+                        .and_then(|()| cache.recover(model, &stream, previous))
+                        .and_then(|()| reload::drain(&stream));
+                    if let Err(error) = recovered {
+                        drop(device);
+                        return Err(reload::after_failure(error, &stream));
+                    }
+                }
+                cache.report();
+            }
+            #[cfg(feature = "rocm-iq3")]
+            WeightStorage::Iq3 { .. } => {}
+        }
+        Ok(device)
+    }
+
+    pub(super) fn take_reload_hint(&mut self) -> Option<reload::Hint> {
+        let key = self.reload_key.take()?;
+        let cache = match &self.weights {
+            WeightStorage::Q4(cache) => cache,
+            #[cfg(feature = "rocm-iq3")]
+            WeightStorage::Iq3 { .. } => unreachable!("only Q4 chat tracks placement"),
+        };
+        Some(reload::Hint::new(
+            key,
+            cache.resident.iter().map(Option::is_some).collect(),
+        ))
     }
 
     pub(super) fn read_logits(&self, arena: Arena, n_vocab: usize) -> Result<Vec<f32>> {

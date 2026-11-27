@@ -65,7 +65,7 @@ pub(crate) fn command<S: InferenceSession>(
 ) -> Result<()> {
     match cmd {
         "run" => run(o, tk, s),
-        "chat" => chat(o, tk, s),
+        "chat" => chat(o, tk, s, false).map(|_| ()),
         "bench" => bench(o, tk, s),
         _ => Ok(()),
     }
@@ -92,7 +92,31 @@ fn run<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> {
     Ok(())
 }
 
-fn chat<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatExit {
+    Done,
+    Reload,
+}
+
+fn is_reload(line: &str, enabled: bool) -> bool {
+    enabled && line.trim() == "/reload"
+}
+
+#[cfg(test)]
+#[test]
+fn reload_is_an_exact_command_and_only_enabled_by_the_owner() {
+    assert!(is_reload(" /reload\r\n", true));
+    assert!(!is_reload("/reload", false));
+    assert!(!is_reload("/reload another.gguf", true));
+    assert!(!is_reload("/reuse", true));
+}
+
+pub(crate) fn chat<S: InferenceSession>(
+    o: &Opts,
+    tk: &Tokenizer,
+    s: &mut S,
+    reload: bool,
+) -> Result<ChatExit> {
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, s.softcap(), o.seed);
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
@@ -102,7 +126,12 @@ fn chat<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> 
     } else {
         ""
     };
-    eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.{reuse_help}",
+    let reload_help = if reload {
+        " /reload to reopen the model and clear the context."
+    } else {
+        ""
+    };
+    eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.{reuse_help}{reload_help}",
               o.effort, if sampler.greedy() { "greedy".to_string() } else { format!("temp {}", o.temp) });
     let mut is_first_turn = true;
     loop {
@@ -121,6 +150,9 @@ fn chat<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> 
         let line = line.trim_end_matches(['\n', '\r']);
         if line.trim().is_empty() {
             break;
+        }
+        if is_reload(line, reload) {
+            return Ok(ChatExit::Reload);
         }
         if line.trim() == "/reset" {
             s.reset()?;
@@ -157,7 +189,7 @@ fn chat<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> 
                   rate(pt, st.prompt_time - before.prompt_time), rate(gt, st.gen_time - before.gen_time),
                   s.position(), s.max_ctx(), s.memory_note(false));
     }
-    Ok(())
+    Ok(ChatExit::Done)
 }
 
 fn bench<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> {

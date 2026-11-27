@@ -12,6 +12,7 @@ mod model;
 mod paged_attention;
 mod prefill;
 mod private_chat;
+mod reload;
 mod schedule;
 #[cfg(feature = "serve")]
 mod serve;
@@ -77,7 +78,15 @@ impl Engine {
         kind: SessionKind,
         guidance: Guidance,
     ) -> Result<Self> {
-        Self::load_with_prefill(path, max_ctx, ordinal, kind, guidance, Profile::Reference)
+        Self::load_with_prefill(
+            path,
+            max_ctx,
+            ordinal,
+            kind,
+            guidance,
+            Profile::Reference,
+            reload::Placement::Untracked,
+        )
     }
 
     fn load_with_prefill(
@@ -87,6 +96,7 @@ impl Engine {
         kind: SessionKind,
         guidance: Guidance,
         profile: Profile,
+        placement: reload::Placement<'_>,
     ) -> Result<Self> {
         let started = Instant::now();
         let model = RuntimeModel::load_runtime(path)?;
@@ -119,6 +129,7 @@ impl Engine {
             cache.allocation().iter().sum::<usize>() * size_of::<u16>()
                 + Self::pager_workspace(prefill_width),
             prefill_width,
+            placement,
         )?;
         device.stream.synchronize()?;
         eprintln!(
@@ -657,6 +668,9 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         _ => SessionKind::Command,
     };
     let profile = Profile::select(cmd, options.rocm_profile);
+    if cmd == "chat" && options.reuse_prefix_tokens.is_none() {
+        return ordinary_chat(options, device, profile);
+    }
     let mut engine = Engine::load_with_prefill(
         &options.model,
         options.ctx,
@@ -664,26 +678,14 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         kind,
         options.guidance,
         profile,
+        reload::Placement::Untracked,
     )?;
-    eprintln!(
-        "[inkling] native prefill: {} B{}",
-        engine.prefill.label(),
-        engine.prefill_width
-    );
-    if options.guidance == Guidance::Hidden {
-        eprintln!("[inkling] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
-    }
+    report_policy(&engine);
     if cmd == "check" {
         return check(&mut engine, &options.reference);
     }
     let tk = Tokenizer::load(&engine.model.g);
-    let mut session = Session {
-        engine: &mut engine,
-        eos: tk.eos,
-        pos: 0,
-        pending: None,
-        stats: Stats::default(),
-    };
+    let mut session = fresh_session(&mut engine, tk.eos);
     if cmd == "chat" {
         if let Some(tokens) = options.reuse_prefix_tokens {
             let mut chat = private_chat::PrivateChat::new(session, tokens)?;
@@ -695,6 +697,58 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         return serve::run(options, &tk, &mut session);
     }
     cli_runtime::command(cmd, options, &tk, &mut session)
+}
+
+fn ordinary_chat(options: &Opts, ordinal: usize, profile: Profile) -> Result<()> {
+    let mut previous = None;
+    loop {
+        // Options are fixed for the lifetime of the loop. The model file and PCI
+        // device are reidentified by the loader, not inferred from the ordinal.
+        let mut engine = Engine::load_with_prefill(
+            &options.model,
+            options.ctx,
+            ordinal,
+            SessionKind::Command,
+            options.guidance,
+            profile,
+            reload::Placement::Chat(previous.as_ref()),
+        )?;
+        if previous.take().is_some() {
+            eprintln!("[model reloaded; context cleared]");
+        }
+        report_policy(&engine);
+        let tk = Tokenizer::load(&engine.model.g);
+        let allow_reload = !engine.model.is_iq3();
+        let mut session = fresh_session(&mut engine, tk.eos);
+        if cli_runtime::chat(options, &tk, &mut session, allow_reload)?
+            == cli_runtime::ChatExit::Done
+        {
+            return Ok(());
+        }
+        previous = engine.device.take_reload_hint();
+        reload::retire(engine)?;
+    }
+}
+
+fn fresh_session(engine: &mut Engine, eos: u32) -> Session<'_> {
+    Session {
+        engine,
+        eos,
+        pos: 0,
+        pending: None,
+        stats: Stats::default(),
+    }
+}
+
+fn report_policy(engine: &Engine) {
+    eprintln!(
+        "[inkling] native prefill: {} B{}",
+        engine.prefill.label(),
+        engine.prefill_width
+    );
+    if engine.guidance() == Guidance::Hidden {
+        eprintln!("[inkling] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
+    }
 }
 
 #[cfg(test)]

@@ -36,6 +36,9 @@ weight layout rules out an optimized kernel. `check --ref` compares the selected
 profile’s prompt logits against a supplied dump; `bench` remains greedy and
 unguided.
 
+In ordinary local Q4 `chat`, enter `/reload` to reopen the model and clear
+the conversation.
+
 To reuse a fixed prefix in ROCm chat, add `--reuse-prefix-tokens 1024`. Enter
 `/reuse` before sending a new prompt with the same first 1,024 tokens. The
 prefix length must be a multiple of 16 and leave room for a suffix. `/reset`
