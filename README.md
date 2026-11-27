@@ -52,6 +52,15 @@ spill as usual. Private `/reuse` chat stays dense.
 inkling run -m /path/to/model.gguf --kv-v8-on-spill -f prompt.txt
 ```
 
+For lossy 8-bit storage of both keys and values from the first token, use
+`--kv8` with ROCm `run`, `chat`, or `serve`. It applies to both sliding-window
+and full attention, including pages that spill. It cannot be combined with
+`--kv-v8-on-spill`. Model weights and other buffers are unchanged.
+
+```sh
+inkling run -m /path/to/model.gguf --kv8 -f prompt.txt
+```
+
 ### Local chat
 
 For follow-up questions, just keep typing in `chat`: it retains the preceding

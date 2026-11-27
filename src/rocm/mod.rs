@@ -135,6 +135,7 @@ impl Engine {
         )
     }
 
+    #[cfg(test)]
     fn load_with_prefill(
         path: &str,
         context_cap: impl Into<Option<usize>>,
@@ -146,7 +147,7 @@ impl Engine {
     ) -> Result<Self> {
         Self::load_encoded(
             path,
-            max_ctx,
+            context_cap,
             ordinal,
             kind,
             guidance,
@@ -158,7 +159,7 @@ impl Engine {
 
     fn load_encoded(
         path: &str,
-        max_ctx: usize,
+        context_cap: impl Into<Option<usize>>,
         ordinal: usize,
         kind: SessionKind,
         guidance: Guidance,
@@ -297,7 +298,8 @@ impl Engine {
             self.pager_policy.page_device_cap,
         )?;
         eprintln!(
-            "[inkling] FP16 paging from logical row {start}, immutable dense stride {}",
+            "[inkling] {} paging from logical row {start}, immutable dense stride {}",
+            if encoding.is_kv8() { "KV8" } else { "FP16" },
             self.cache.capacities_now()[1]
         );
         Ok(pager)
@@ -721,8 +723,14 @@ impl InferenceSession for Session<'_> {
 
     fn memory_note(&self, bench: bool) -> String {
         let mib = |bytes| bytes as f64 / 1048576.0;
-        let bytes = self.engine.cache.allocation().iter().sum::<usize>() * 2;
-        let mut note = format!("K/V cache {:.1} MiB dense", mib(bytes));
+        let bytes = self.engine.device.swa.buffer().num_bytes()
+            + self.engine.device.full.buffer().num_bytes();
+        let encoding = if self.engine.cache.encoding().is_kv8() {
+            " KV8"
+        } else {
+            ""
+        };
+        let mut note = format!("K/V cache{encoding} {:.1} MiB dense", mib(bytes));
         if let Some(pager) = &self.engine.pager {
             let t = &pager.traffic;
             note.push_str(&format!(
@@ -867,9 +875,10 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         "serve" => {}
         _ => return Err(format!("command {cmd:?} is not available on the ROCm backend").into()),
     }
-    if options.kv8 || options.kv_disk {
-        return Err("--kv8 and --kv-disk are Metal-only options".into());
+    if options.kv_disk {
+        return Err("--kv-disk is a Metal-only option".into());
     }
+    let encoding = cache_encoding(cmd, options.kv8, options.kv_v8_on_spill)?;
     let device = std::env::var("INK_ROCM_DEVICE")
         .ok()
         .map(|s| s.parse())
@@ -882,9 +891,9 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     };
     let profile = Profile::select(cmd, options.rocm_profile);
     if cmd == "chat" && options.reuse_prefix_tokens.is_none() && !options.local_slots {
-        return ordinary_chat(options, device, profile);
+        return ordinary_chat(options, device, profile, encoding);
     }
-    let mut engine = Engine::load_with_prefill(
+    let mut engine = Engine::load_encoded(
         &options.model,
         options.ctx,
         device,
@@ -892,6 +901,7 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         options.guidance,
         profile,
         reload::Placement::Untracked,
+        encoding,
     )?;
     engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
     report_policy(&engine);
@@ -917,12 +927,31 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     cli_runtime::command(cmd, options, &tk, &mut session)
 }
 
-fn ordinary_chat(options: &Opts, ordinal: usize, profile: Profile) -> Result<()> {
+fn cache_encoding(cmd: &str, kv8: bool, v8_on_spill: bool) -> Result<cache::Encoding> {
+    if kv8 && v8_on_spill {
+        return Err("--kv8 and --kv-v8-on-spill are mutually exclusive".into());
+    }
+    if kv8 && !matches!(cmd, "run" | "chat" | "serve") {
+        return Err("ROCm --kv8 is available for run, chat, and serve".into());
+    }
+    Ok(if kv8 {
+        cache::Encoding::Kv8
+    } else {
+        cache::Encoding::Fp16
+    })
+}
+
+fn ordinary_chat(
+    options: &Opts,
+    ordinal: usize,
+    profile: Profile,
+    encoding: cache::Encoding,
+) -> Result<()> {
     let mut previous = None;
     loop {
         // Options are fixed for the lifetime of the loop. The model file and PCI
         // device are reidentified by the loader, not inferred from the ordinal.
-        let mut engine = Engine::load_with_prefill(
+        let mut engine = Engine::load_encoded(
             &options.model,
             options.ctx,
             ordinal,
@@ -930,6 +959,7 @@ fn ordinary_chat(options: &Opts, ordinal: usize, profile: Profile) -> Result<()>
             options.guidance,
             profile,
             reload::Placement::Chat(previous.as_ref()),
+            encoding,
         )?;
         if previous.take().is_some() {
             eprintln!("[model reloaded; context cleared]");
@@ -973,10 +1003,16 @@ fn report_policy(engine: &Engine) {
         engine.prefill.label(),
         engine.prefill_width
     );
+    if engine.cache.encoding().is_kv8() {
+        eprintln!("[inkling] cache: KV8 (keys and values)");
+    }
     if engine.guidance() == Guidance::Hidden {
         eprintln!("[inkling] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
     }
 }
+
+#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+mod kv8_witness;
 
 #[cfg(test)]
 mod tests;

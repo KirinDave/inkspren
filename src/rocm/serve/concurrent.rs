@@ -469,6 +469,11 @@ impl Scheduler<'_> {
                     } else {
                         "dense"
                     };
+                    let encoding = if self.engine.cache.encoding().is_kv8() {
+                        "kv8"
+                    } else {
+                        "fp16"
+                    };
                     let (
                         encoding,
                         page_origin,
@@ -483,12 +488,12 @@ impl Scheduler<'_> {
                         d2h_bytes,
                         packed_pages,
                     ) = request.live.pager.as_ref().map_or(
-                        ("fp16", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                        (encoding, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
                         |pager| {
                             let (gpu, ram, disk, rows) = pager.serving_memory();
                             let packed = pager.total_packed_pages();
                             (
-                                if packed > 0 { "v8" } else { "fp16" },
+                                if packed > 0 { "v8" } else { encoding },
                                 pager.resident_rows,
                                 pager.traffic.gpu_pages,
                                 pager.traffic.ram_pages,

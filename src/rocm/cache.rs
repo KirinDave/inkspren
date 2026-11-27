@@ -171,6 +171,7 @@ impl Geometry {
     #[cfg(feature = "serve")]
     pub(super) fn initial_sequence(&self, extent: usize) -> Self {
         Self {
+            encoding: self.encoding,
             cap: [extent.min(EXT), MIN_CAP],
             count: self.count,
             slots: self.slots,
@@ -193,10 +194,8 @@ impl Geometry {
             * size_of::<u16>();
         // Token growth can double once. Reserve one partially filled tile per
         // full-attention visit, plus the two persistently pinned stages and commit buffer.
-        dense
-            + (2 * capacity + 2) * size_of::<i32>()
-            + self.count[1] * pager::TILE_BYTES
-            + 3 * pager::TILE_BYTES
+        let tile_bytes = self.encoding.row_words() * pager::TILE_ROWS * size_of::<u16>();
+        dense + (2 * capacity + 2) * size_of::<i32>() + (self.count[1] + 3) * tile_bytes
     }
 
     pub fn allocation(&self) -> [usize; 2] {
@@ -404,6 +403,31 @@ fn resize_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "serve")]
+    #[test]
+    fn sequence_admission_charges_encoded_dense_and_page_payload() {
+        let raw = Geometry::for_layers(Encoding::Fp16, |i| i % 2 == 0);
+        let kv8 = Geometry::for_layers(Encoding::Kv8, |i| i % 2 == 0);
+        let extent = 1803;
+        let (raw_live, kv8_live) = (raw.initial_sequence(extent), kv8.initial_sequence(extent));
+        assert_eq!(kv8_live.prefix_layout(), kv8.prefix_layout());
+        assert_ne!(raw_live.prefix_layout(), kv8_live.prefix_layout());
+        assert_eq!(raw_live.capacities_now(), [EXT, MIN_CAP]);
+        assert_eq!(raw_live.allocation(), kv8_live.allocation().map(|n| 2 * n));
+        let capacity = 1920;
+        let tape = (2 * capacity + 2) * size_of::<i32>();
+        let dense = (kv8.count[0] * EXT + kv8.count[1] * capacity) * 2048;
+        let page_allowance = (kv8.count[1] + 3) * (2 << 20);
+        assert_eq!(
+            kv8.sequence_charge(extent, 4096),
+            dense + tape + page_allowance
+        );
+        assert_eq!(
+            raw.sequence_charge(extent, 4096),
+            2 * (dense + page_allowance) + tape
+        );
+    }
 
     #[test]
     fn packed_layout_accounts_for_k_v_scale_bits_and_live_rows() {

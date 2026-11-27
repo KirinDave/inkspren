@@ -1682,6 +1682,11 @@ pub(super) struct PrefixState {
 }
 
 impl PrefixState {
+    #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+    pub(super) fn test_kv_words(&self) -> [&[u16]; 2] {
+        [&self.swa, &self.full]
+    }
+
     pub(super) fn bytes(&self) -> usize {
         state_buffer_bytes(
             self.swa.len(),

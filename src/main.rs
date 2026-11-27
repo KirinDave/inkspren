@@ -52,7 +52,6 @@ options:
   --hide-thinking   do not print the reasoning stream
   --kv-disk         (Metal) keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
-  --kv8             (Metal) 8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)
   --port PORT       serve on 127.0.0.1 (default 8899; 0 selects a free port)
   --raw             do not apply the chat template; print special tokens";
 
@@ -91,9 +90,12 @@ fn supports_private_chat(command: &str) -> bool {
 
 fn print_usage(command: &str) {
     println!("{USAGE}");
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    println!("  --kv8             (Metal) 8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)");
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     {
         println!("  --loopcd hidden|off  ROCm run/chat/serve guidance (default: hidden, alpha=0.30)\n  --kv-v8-on-spill     ROCm run/chat/serve: allow lossy V8 on old GPU pages before spill");
+        println!("  --kv8                ROCm run/chat/serve: store both K and V as lossy 8-bit vectors from the first token");
         if rocm::Profile::selectable(command) || matches!(command, "help" | "--help" | "-h") {
             println!("  --profile fast|reference  ROCm inference profile (default: fast)");
         }

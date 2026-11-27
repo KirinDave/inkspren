@@ -86,7 +86,10 @@ pub(super) fn decode(
         session.engine.device.begin_hot_turn();
     }
     if begin_solo && session.engine.pager.is_none() {
-        let reserve = super::super::Engine::pager_workspace(session.engine.prefill_width);
+        let reserve = super::super::Engine::pager_workspace(
+            session.engine.prefill_width,
+            session.engine.cache.encoding(),
+        );
         session
             .engine
             .device

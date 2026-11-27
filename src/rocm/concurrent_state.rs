@@ -34,7 +34,7 @@ impl Engine {
     pub(super) fn sequence_charge(&self, extent: usize) -> usize {
         self.cache.sequence_charge(extent, self.position_limit())
             + N_SLOT * NCH * 3 * size_of::<f32>()
-            + Self::pager_workspace(self.prefill_width)
+            + Self::pager_workspace(self.prefill_width, self.cache.encoding())
     }
 
     pub(super) fn live_device_minimum(&self, extent: usize) -> usize {
@@ -45,7 +45,7 @@ impl Engine {
             .sum::<usize>()
             * size_of::<u16>()
             + self.device.sequence_fixed_bytes(extent + 1)
-            + Self::pager_workspace(self.prefill_width)
+            + Self::pager_workspace(self.prefill_width, self.cache.encoding())
     }
 
     pub(super) fn new_live(&self, extent: usize) -> Result<Live> {
