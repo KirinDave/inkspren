@@ -51,10 +51,12 @@ fn replay(
     for start in (0..COMMITTED).step_by(WIDTH) {
         if start + WIDTH > cap {
             let next = cap + MIN_CAP;
-            let (true, Some(swa)) = resize_plane(stream, &planes[0], cap, next, VISITS[0])? else {
+            let (true, Some(swa)) = resize_plane(stream, &planes[0], cap, next, VISITS[0], HD)?
+            else {
                 return Err("SWA plane could not grow".into());
             };
-            let (true, Some(full)) = resize_plane(stream, &planes[1], cap, next, VISITS[1])? else {
+            let (true, Some(full)) = resize_plane(stream, &planes[1], cap, next, VISITS[1], HD)?
+            else {
                 return Err("full plane could not grow".into());
             };
             stream.synchronize()?;

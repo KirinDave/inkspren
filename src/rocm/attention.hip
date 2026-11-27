@@ -1,5 +1,5 @@
 // Inkling 2 Mini (inkling2_loop) decode attention for ROCm/HIP: k_attn and k_attn_combine from
-// kernels.metal, fp16 K/V cache only.
+// kernels.metal, with separate FP16 and KV8 modules.
 //
 // A layer's key range is reduced to split-K partials by one k_attn dispatch; the partial softmax
 // combine and the output gate are always a second dispatch, so no workgroup waits on another one. The
@@ -30,6 +30,9 @@
 //    full cap >= pos + 1). A smaller ring would let the current token's store overwrite values another
 //    split is still reading, with no in-kernel way to observe the ordering.
 #include "decode_common.h"
+#ifdef INK_KV8
+#include "kv8_device.h"
+#endif
 
 static constexpr uint PREFILL_WIDTH = 128;
 
@@ -116,9 +119,14 @@ __device__ __forceinline__ void store_kv(
 ) {
     const auto [k, v] = normalize_kv(kx, vx, red);
     const uint idx = KVIDX(a.pos);
+#ifdef INK_KV8
+    const auto stored = ink_kv8::store(KV + a.k_base + KVROW(g, idx), KV + a.v_base + KVROW(g, idx), tid, k, v);
+    kc[tid] = stored.x; vc[tid] = stored.y;
+#else
     kc[tid] = k; vc[tid] = v;
     KV[a.k_base + KVROW(g, idx) + tid] = __float2half_rn(k);
     KV[a.v_base + KVROW(g, idx) + tid] = __float2half_rn(v);
+#endif
 }
 
 #if defined(INK_FULL_ATTN_ONLY) || defined(INK_SWA_ATTN_ONLY)
@@ -181,11 +189,18 @@ __device__ __forceinline__ void kv_prepare(
         __syncthreads();
         if constexpr (Sliding) {
             const auto [k, v] = normalize_kv(kx, vx, red);
+            half *stage = reinterpret_cast<half *>(arena + stage_off);
+#ifdef INK_KV8
+            const auto stored = ink_kv8::store(stage + g * a.istr,
+                stage + (NKV + g) * a.istr, tid, k, v);
+            arena[a.k_off + c] = stored.x;
+            arena[a.v_off + c] = stored.y;
+#else
             arena[a.k_off + c] = k;
             arena[a.v_off + c] = v;
-            half *stage = reinterpret_cast<half *>(arena + stage_off);
             stage[c] = __float2half_rn(k);
             stage[NKV * HD + c] = __float2half_rn(v);
+#endif
         } else {
             store_kv(a, KV, g, tid, kx, vx, red, arena + a.k_off + g * HD, arena + a.v_off + g * HD);
         }
@@ -217,15 +232,23 @@ struct AttentionLds {
 };
 
 template<bool Sliding>
-__device__ __forceinline__ const hv4 *history_row(
-    const AttnArgs &a, const half *KV, uint g, uint pos, uint offset, bool value, SlidingHistory history
+__device__ __forceinline__ const half *history_row(
+    const AttnArgs &a, const half *KV, uint g, uint pos, bool value, SlidingHistory history
 ) {
     if constexpr (Sliding) {
         if (pos >= history.start) {
-            return reinterpret_cast<const hv4 *>(history.row(pos) + (value ? NKV * HD : 0) + g * HD + offset);
+            return history.row(pos) + ((value ? NKV : 0) + g) * a.istr;
         }
     }
-    return reinterpret_cast<const hv4 *>(KV + (value ? a.v_base : a.k_base) + KVROW(g, KVIDX(pos)) + offset);
+    return KV + (value ? a.v_base : a.k_base) + KVROW(g, KVIDX(pos));
+}
+
+__device__ __forceinline__ float4 load_history4(const half *base, uint d) {
+#ifdef INK_KV8
+    return ink_kv8::load4(base, d);
+#else
+    return to_f4(*reinterpret_cast<const hv4 *>(base + d));
+#endif
 }
 
 template<bool Prepared, bool Sliding = false>
@@ -306,9 +329,9 @@ __device__ __forceinline__ void attn_partial(
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         } else {
-            const hv4 *kr = history_row<Sliding>(a, KV, g, p, pp * 32, false, history);
+            const half *kr = history_row<Sliding>(a, KV, g, p, false, history);
             for (int c = 0; c < 8; c++) {
-                const float4 kf = to_f4(kr[c]);
+                const float4 kf = load_history4(kr, pp * 32 + c * 4);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         }
@@ -337,7 +360,7 @@ __device__ __forceinline__ void attn_partial(
             const uint pq = a.first_pos + jq;
             const float4 v = (pq == a.pos)
                 ? *reinterpret_cast<const float4 *>(&vc[lane * 4])
-                : to_f4(*history_row<Sliding>(a, KV, g, pq, lane * 4, true, history));
+                : load_history4(history_row<Sliding>(a, KV, g, pq, true, history), lane * 4);
             for (int h = 0; h < 3; h++) o[h] = fma4(o[h], simd_shuffle(pr[h], (int) (ks * 4)), v);
         }
     }
@@ -406,10 +429,12 @@ INK_KERNEL(k_swa_kv_commit) {
     const auto &chunk = args.chunk;
     const auto &a = chunk.attn;
     const uint row = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
-    const uint c = g * HD + tid, idx = (a.pos + row) % a.cap;
+    const uint idx = (a.pos + row) % a.cap;
     const half *stage = reinterpret_cast<const half *>(chunk.arena(A, row) + args.kv_stage_off);
-    KV[a.k_base + KVROW(g, idx) + tid] = stage[c];
-    KV[a.v_base + KVROW(g, idx) + tid] = stage[NKV * HD + c];
+    if (tid < a.istr) {
+        KV[a.k_base + KVROW(g, idx) + tid] = stage[g * a.istr + tid];
+        KV[a.v_base + KVROW(g, idx) + tid] = stage[(NKV + g) * a.istr + tid];
+    }
 }
 #else
 INK_KERNEL(k_attn) {

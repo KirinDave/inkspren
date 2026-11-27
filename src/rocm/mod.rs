@@ -144,6 +144,28 @@ impl Engine {
         profile: Profile,
         placement: reload::Placement<'_>,
     ) -> Result<Self> {
+        Self::load_encoded(
+            path,
+            max_ctx,
+            ordinal,
+            kind,
+            guidance,
+            profile,
+            placement,
+            cache::Encoding::Fp16,
+        )
+    }
+
+    fn load_encoded(
+        path: &str,
+        max_ctx: usize,
+        ordinal: usize,
+        kind: SessionKind,
+        guidance: Guidance,
+        profile: Profile,
+        placement: reload::Placement<'_>,
+        encoding: cache::Encoding,
+    ) -> Result<Self> {
         let started = Instant::now();
         let context_cap = validate_context_cap(context_cap.into())?;
         let model = RuntimeModel::load_runtime(path)?;
@@ -155,13 +177,14 @@ impl Engine {
             prefill_width,
             guidance,
         );
-        let cache = Geometry::new(&model);
+        let cache = Geometry::new(&model, encoding);
         let device = Device::new(
             &model,
             ordinal,
             arena,
             N_SLOT * NCH * 3,
             cache.allocation(),
+            cache.encoding(),
             cache.allocation().iter().sum::<usize>() * size_of::<u16>()
                 + Self::pager_workspace(prefill_width),
             prefill,
@@ -207,7 +230,8 @@ impl Engine {
             return Err(match self.context_cap {
                 Some(cap) => format!("context full ({cap} tokens)"),
                 None => format!("ROCm position encoding limit ({MAX_POSITION_ROWS} tokens)"),
-            }.into());
+            }
+            .into());
         }
         Ok(())
     }
@@ -259,6 +283,9 @@ impl Engine {
     }
 
     fn start_pager(&mut self, start: usize) -> Result<cache::pager::Pager> {
+        if self.cache.encoding().is_kv8() {
+            return Err("ROCm KV8 paging is not available".into());
+        }
         self.device.release_hot_pairs()?;
         self.device.load_paged(self.pager_policy.v8_on_spill)?;
         let pager = cache::pager::Pager::new(
@@ -325,7 +352,8 @@ impl Engine {
 
     fn reserve_token_tape(&mut self, occupied: usize) -> Result<()> {
         self.check_position(occupied)?;
-        self.device.reserve_tokens(occupied + 1, self.position_limit() + 1)
+        self.device
+            .reserve_tokens(occupied + 1, self.position_limit() + 1)
     }
 
     fn step(&mut self, pos: usize, token: u32, logits: bool, argmax: bool) -> Result<()> {
@@ -449,7 +477,9 @@ impl Engine {
         cancelled: Option<&impl Fn() -> bool>,
         mut readout: Option<LogitReadout<'_>>,
     ) -> Result<bool> {
-        let end = pos.checked_add(tokens.len()).ok_or("token position overflow")?;
+        let end = pos
+            .checked_add(tokens.len())
+            .ok_or("token position overflow")?;
         self.set_tokens(pos, tokens)?;
         let (arena, width) = self.device.prefill_geometry(self.arena, self.prefill_width);
         let checkpoint = cancelled
@@ -584,7 +614,10 @@ impl Session<'_> {
         if input.is_empty() {
             return Err("empty prompt".into());
         }
-        let end = self.pos.checked_add(input.len()).ok_or("token position overflow")?;
+        let end = self
+            .pos
+            .checked_add(input.len())
+            .ok_or("token position overflow")?;
         self.engine.reserve(end)?;
         if !self
             .engine
@@ -645,7 +678,11 @@ impl InferenceSession for Session<'_> {
         self.engine.model.softcap
     }
     fn prepare(&mut self, tokens: usize) -> Result<()> {
-        self.engine.reserve(self.pos.checked_add(tokens).ok_or("token position overflow")?)
+        self.engine.reserve(
+            self.pos
+                .checked_add(tokens)
+                .ok_or("token position overflow")?,
+        )
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {

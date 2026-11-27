@@ -1090,6 +1090,7 @@ impl<'a> Step<'a> {
         let ar = self.ar;
         let cs_slot = (slot * NCH * 3) as u32;
         let (kb, vb, kcap) = self.cache.slot(slot);
+        let words = self.cache.encoding().vector_words() as u32;
         let tau = if l.swa {
             1.0
         } else {
@@ -1118,8 +1119,8 @@ impl<'a> Step<'a> {
             ctr: 0,
             gate_off: ar.gate,
             out_off: ar.attn_g,
-            gstr: kcap * HD as u32,
-            istr: HD as u32,
+            gstr: kcap * words,
+            istr: words,
             ..Default::default()
         };
         let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };

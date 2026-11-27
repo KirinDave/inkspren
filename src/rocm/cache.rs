@@ -18,6 +18,30 @@ const HEAD_ROWS: usize = 2 * NKV;
 const MIN_CAP: usize = 64;
 const EXACT_CTX: usize = 65_536;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Encoding {
+    #[default]
+    Fp16,
+    Kv8,
+}
+
+impl Encoding {
+    pub(super) const fn vector_words(self) -> usize {
+        match self {
+            Self::Fp16 => HD,
+            Self::Kv8 => HD / 2,
+        }
+    }
+
+    pub(super) const fn row_words(self) -> usize {
+        HEAD_ROWS * self.vector_words()
+    }
+
+    pub(super) const fn is_kv8(self) -> bool {
+        matches!(self, Self::Kv8)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Layout {
     Elastic,
@@ -36,6 +60,7 @@ impl Layout {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct PrefixLayout {
+    pub(super) encoding: Encoding,
     slots: [(usize, usize); N_SLOT],
 }
 
@@ -57,6 +82,7 @@ impl PrefixPlane {
 }
 
 pub(super) struct Geometry {
+    encoding: Encoding,
     cap: [usize; 2],
     #[cfg(all(test, feature = "serve"))]
     pub growth: Vec<serde_json::Value>,
@@ -67,11 +93,11 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
-    pub fn new(model: &RuntimeModel) -> Self {
-        Self::for_layers(|layer| model.layers[layer].swa)
+    pub fn new(model: &RuntimeModel, encoding: Encoding) -> Self {
+        Self::for_layers(encoding, |layer| model.layers[layer].swa)
     }
 
-    fn for_layers(mut is_swa: impl FnMut(usize) -> bool) -> Self {
+    fn for_layers(encoding: Encoding, mut is_swa: impl FnMut(usize) -> bool) -> Self {
         let mut count = [0, 0];
         let slots = std::array::from_fn(|slot| {
             let kind = usize::from(!is_swa(physical_layer(slot)));
@@ -80,6 +106,7 @@ impl Geometry {
             (kind, index)
         });
         Self {
+            encoding,
             cap: [MIN_CAP; 2],
             #[cfg(all(test, feature = "serve"))]
             growth: Vec::new(),
@@ -90,10 +117,14 @@ impl Geometry {
         }
     }
 
+    pub(super) fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
     pub fn slot(&self, index: usize) -> (u32, u32, u32) {
         let (kind, slot) = self.slots[index];
         let cap = self.cap[kind];
-        let plane = NKV * HD * cap;
+        let plane = NKV * self.encoding.vector_words() * cap;
         (
             (2 * slot * plane) as u32,
             ((2 * slot + 1) * plane) as u32,
@@ -106,19 +137,22 @@ impl Geometry {
     }
 
     fn elements(&self, cap: [usize; 2]) -> [usize; 2] {
-        std::array::from_fn(|kind| self.count[kind] * HEAD_ROWS * HD * cap[kind])
+        std::array::from_fn(|kind| self.count[kind] * self.encoding.row_words() * cap[kind])
     }
 
     pub(super) fn prefix_layout(&self) -> PrefixLayout {
-        PrefixLayout { slots: self.slots }
+        PrefixLayout {
+            slots: self.slots,
+            encoding: self.encoding,
+        }
     }
 
     pub(super) fn prefix_planes(&self, pos: usize, dense_rows: usize) -> [PrefixPlane; 2] {
         let rows = [pos.min(EXT), dense_rows];
         std::array::from_fn(|i| PrefixPlane {
             heads: self.count[i] * HEAD_ROWS,
-            pitch: self.cap[i] * HD,
-            width: rows[i] * HD,
+            pitch: self.cap[i] * self.encoding.vector_words(),
+            width: rows[i] * self.encoding.vector_words(),
         })
     }
 
@@ -194,11 +228,11 @@ impl Geometry {
             .ok_or("KV capacity overflow")?
             .min(max_ctx);
         let cap_rows = cap.map_or(max_ctx, |bytes| {
-            bytes / (self.count[1] * pager::ROW_WORDS * size_of::<u16>())
+            bytes / (self.count[1] * self.encoding.row_words() * size_of::<u16>())
         });
         let shape = KvShape {
             heads: NKV,
-            head_width: HD,
+            head_width: self.encoding.vector_words(),
             dtype_bytes: size_of::<u16>(),
             window_visits: self.count[0],
             full_visits: self.count[1],
@@ -293,11 +327,26 @@ impl Geometry {
 
     fn resize(&mut self, device: &mut Device, new: [usize; 2]) -> Result<bool> {
         let stream = &device.stream;
-        let (true, swa) = resize_plane(stream, &device.swa, self.cap[0], new[0], self.count[0])?
+        let words = self.encoding.vector_words();
+        let (true, swa) = resize_plane(
+            stream,
+            &device.swa,
+            self.cap[0],
+            new[0],
+            self.count[0],
+            words,
+        )?
         else {
             return Ok(false);
         };
-        let (true, full) = resize_plane(stream, &device.full, self.cap[1], new[1], self.count[1])?
+        let (true, full) = resize_plane(
+            stream,
+            &device.full,
+            self.cap[1],
+            new[1],
+            self.count[1],
+            words,
+        )?
         else {
             return Ok(false);
         };
@@ -328,13 +377,14 @@ fn resize_plane(
     from: usize,
     to: usize,
     slots: usize,
+    vector_words: usize,
 ) -> Result<(bool, Option<DenseKv>)> {
     if from == to {
         return Ok((true, None));
     }
     let heads = slots * HEAD_ROWS;
     // Keep a non-null kernel operand even when no dense rows are addressable.
-    let words = (heads * to * HD).max(1);
+    let words = (heads * to * vector_words).max(1);
     let Some(mut new) = DenseKv::allocate(stream, words)? else {
         return Ok((false, None));
     };
@@ -344,8 +394,8 @@ fn resize_plane(
     let old = old.buffer();
     let dst = new.buffer_mut();
     for row in 0..heads {
-        let begin = row * to * HD;
-        let slice = old.slice(row * from * HD..(row + 1) * from * HD);
+        let begin = row * to * vector_words;
+        let slice = old.slice(row * from * vector_words..(row + 1) * from * vector_words);
         stream.memcpy_dtod(&slice, &mut dst.slice_mut(begin..begin + slice.len()))?;
     }
     Ok((true, Some(new)))
@@ -354,6 +404,27 @@ fn resize_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_layout_accounts_for_k_v_scale_bits_and_live_rows() {
+        let mut raw = Geometry::for_layers(Encoding::Fp16, |i| i % 2 == 0);
+        let mut packed = Geometry::for_layers(Encoding::Kv8, |i| i % 2 == 0);
+        raw.cap = [EXT, 2049];
+        packed.cap = raw.cap;
+        assert_ne!(raw.prefix_layout(), packed.prefix_layout());
+        for kind in 0..2 {
+            assert_eq!(raw.allocation()[kind], 2 * packed.allocation()[kind]);
+        }
+        for slot in 0..N_SLOT {
+            let (k, v, cap) = raw.slot(slot);
+            assert_eq!(packed.slot(slot), (k / 2, v / 2, cap));
+        }
+        let [swa, full] = packed.prefix_planes(2047, 2003);
+        assert_eq!(swa.width, EXT * 64);
+        assert_eq!(full.width, 2003 * 64);
+        assert_eq!(full.pitch, 2049 * 64);
+        assert_eq!(Encoding::Kv8.row_words() * 2, 2048);
+    }
 
     #[test]
     fn only_explicit_ordinary_64k_selects_the_reference_wide_layout() {
@@ -367,7 +438,7 @@ mod tests {
 
     #[test]
     fn prompt_ceiling_and_profile_do_not_preallocate_full_history() {
-        let g = Geometry::for_layers(|layer| layer % 2 == 0);
+        let g = Geometry::for_layers(Encoding::Fp16, |layer| layer % 2 == 0);
         assert_eq!(g.capacities_now(), [64, 64]);
         assert_eq!(
             g.allocation(),
@@ -377,7 +448,7 @@ mod tests {
 
     #[test]
     fn compact_prefix_restrides_grown_full_heads_without_rotating_wrapped_swa() {
-        let mut cache = Geometry::for_layers(|layer| layer % 2 == 0);
+        let mut cache = Geometry::for_layers(Encoding::Fp16, |layer| layer % 2 == 0);
         let pos = EXT + 512;
         assert!(!cache.has_prefix_room(pos));
         cache.cap = [EXT, 1_600];
@@ -409,7 +480,7 @@ mod tests {
 
     #[test]
     fn unwrapped_swa_packs_only_written_rows_at_either_pitch() {
-        let mut cache = Geometry::for_layers(|layer| layer % 2 == 0);
+        let mut cache = Geometry::for_layers(Encoding::Fp16, |layer| layer % 2 == 0);
         let pos = 512;
         cache.cap = [576, 576];
         assert!(cache.has_prefix_room(pos));

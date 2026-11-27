@@ -1,5 +1,7 @@
 use super::arena::Arena;
-use super::cache::{fence_for_drop, DedicatedBuffer, DenseKv, Geometry, PrefixLayout, PrefixPlane};
+use super::cache::{
+    fence_for_drop, DedicatedBuffer, DenseKv, Encoding, Geometry, PrefixLayout, PrefixPlane,
+};
 use super::decode_graph::{DecodeGraph, GraphBuilder};
 use super::embedding::EmbeddingStage;
 use super::model::{
@@ -551,6 +553,7 @@ impl Device {
         arena: Arena,
         cs: usize,
         kv: [usize; 2],
+        encoding: Encoding,
         kv_workspace_bytes: usize,
         prefill: PrefillPolicy,
         placement: reload::Placement<'_>,
@@ -621,6 +624,26 @@ impl Device {
             .chain(&mix_b1)
             .chain(&packed_dense)
         {
+            let bytes: &[u8] = if encoding.is_kv8() {
+                match names[0] {
+                    "k_attn" => include_bytes!(concat!(env!("OUT_DIR"), "/kv8_attention.hsaco")),
+                    "k_full_kv_prepare" => {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_full_attention.hsaco"))
+                    }
+                    "k_swa_kv_prepare" => {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_sliding_attention.hsaco"))
+                    }
+                    "k_full_attn_tensor" => {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_tensor_attention.hsaco"))
+                    }
+                    "k_swa_attn_tensor" => {
+                        include_bytes!(concat!(env!("OUT_DIR"), "/kv8_swa_tensor_attention.hsaco"))
+                    }
+                    _ => bytes,
+                }
+            } else {
+                bytes
+            };
             let module = ctx.load_module(Hsaco::from_binary(bytes.to_vec(), ctx.gfx_version()?))?;
             for &name in names {
                 functions.insert(name, module.load_function(name)?);

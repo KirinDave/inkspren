@@ -81,18 +81,30 @@ struct TensorHistory {
     uint cache_head, stride;
 
     template<bool Value>
-    __device__ __forceinline__ const F16x8 *row(uint key) const {
+    __device__ __forceinline__ const half *row(uint key) const {
         if constexpr (Sliding) {
             if (key >= staged.start) {
-                return reinterpret_cast<const F16x8 *>(
-                    staged.row(key) + cache_head * HD + (Value ? NKV * HD : 0));
+                return staged.row(key) + (cache_head + (Value ? NKV : 0)) * stride;
             }
             static_assert((EXT & (EXT - 1)) == 0);
             key %= EXT; // Fixed-16k SWA uses exactly EXT physical rows.
         }
-        return reinterpret_cast<const F16x8 *>((Value ? values : keys) + key * stride);
+        return (Value ? values : keys) + key * stride;
     }
 };
+
+__device__ __forceinline__ F16x8 history8(const half *row, uint fragment) {
+#ifdef INK_KV8
+    const auto *p = ink_kv8::row(row);
+    const float scale = ink_kv8::scale(ink_kv8::stored_code(p));
+    F16x8 v;
+#pragma unroll
+    for (uint i = 0; i < Fragment; ++i) v[i] = static_cast<_Float16>(p[fragment * Fragment + i] * scale);
+    return v;
+#else
+    return reinterpret_cast<const F16x8 *>(row)[fragment];
+#endif
+}
 } // namespace
 
 // Each CTA owns a full causal key traversal for 16 rows of one Q head. In the gfx12
@@ -137,7 +149,7 @@ __device__ __forceinline__ void tensor_attention(
 #pragma unroll
         for (uint i = 0; i < HD / 16; ++i) {
             F16x8 k{};
-            if (k_row) k = k_row[i * 2 + half_frag];
+            if (k_row) k = history8(k_row, i * 2 + half_frag);
             score = matrix(k, qk[i], score);
         }
 
@@ -157,7 +169,7 @@ __device__ __forceinline__ void tensor_attention(
         for (uint i = threadIdx.x; i < KTile * Blocks; i += Waves * Wave) {
             const uint key = kb + i / Blocks;
             F16x8 v{};
-            if (key < end) v = history.template row<true>(key)[i % Blocks];
+            if (key < end) v = history8(history.template row<true>(key), i % Blocks);
             lds.value[i / Blocks][i % Blocks] = v;
         }
         __syncthreads();

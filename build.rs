@@ -27,6 +27,8 @@ fn main() {
     println!("cargo:rerun-if-changed=src/rocm/routed_iq2_q8.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_down_q8_layout.h");
     println!("cargo:rerun-if-changed=src/rocm/routed_codebooks.h");
+    println!("cargo:rerun-if-changed=src/rocm/kv8.h");
+    println!("cargo:rerun-if-changed=src/rocm/kv8_device.h");
     for (module, stem, defines) in [
         ("state", "state", &[][..]),
         ("matvec", "matvec", &[][..]),
@@ -35,6 +37,27 @@ fn main() {
         ("routed_down_q8", "routed_down_q8", &[][..]),
         ("routed_mmvq", "routed_mmvq", &[][..]),
         ("attention", "attention", &[][..]),
+        ("kv8_attention", "attention", &["-DINK_KV8"][..]),
+        (
+            "kv8_full_attention",
+            "attention",
+            &["-DINK_KV8", "-DINK_FULL_ATTN_ONLY"][..],
+        ),
+        (
+            "kv8_sliding_attention",
+            "attention",
+            &["-DINK_KV8", "-DINK_SWA_ATTN_ONLY"][..],
+        ),
+        (
+            "kv8_tensor_attention",
+            "tensor_attention",
+            &["-DINK_KV8"][..],
+        ),
+        (
+            "kv8_swa_tensor_attention",
+            "tensor_attention",
+            &["-DINK_KV8", "-DINK_SWA_TENSOR"][..],
+        ),
         ("loopcd", "loopcd", &[][..]),
         ("ctrl_b1", "ctrl_b1", &[][..]),
         ("ctrl_row", "ctrl_row", &[][..]),
