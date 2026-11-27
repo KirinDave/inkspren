@@ -13,26 +13,41 @@ __device__ __forceinline__ uint64_t grid(uint32_t code) {
     return uint64_t(grid_iq3_xxs[code >> 8]) << 32 | grid_iq3_xxs[code & 255];
 }
 
-template <Format F>
-__device__ __forceinline__ float gu_dot(const uint8_t *weight, const float *x, uint32_t lane) {
-    x += lane * 8;
-    float sum = 0.0f;
+template <Format F, uint32_t Tile>
+__device__ __forceinline__ void gu_rows(const uint8_t *weight, const float *const (&x)[Tile],
+    uint32_t count, uint32_t lane, float (&sum)[Tile]) {
     for (uint32_t b = 0; b < width / block_cols; ++b) {
-        const auto * block = weight + b * block_bytes<F>;
+        const auto *block = weight + b * block_bytes<F>;
         const auto code = unpack<F>(block, lane);
         const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
+        const float ds = scale<F>(d, code.twice_scale);
         const uint64_t packed = grid<F>(code.grid);
-        const auto low = uint32_t(packed);
-        const auto high = uint32_t(packed >> 32);
-        float partial = 0.0f;
         #pragma unroll
-        for (uint32_t i = 0; i < 8; ++i) {
-            partial = fmaf(float(level(i < 4 ? low : high, code.signs, i)), x[i], partial);
+        for (uint32_t token = 0; token < Tile; ++token) {
+            if (token >= count) break;
+            const float *input = x[token] + b * block_cols + lane * 8;
+            float partial = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t word = uint32_t(packed >> (i / 4 * 32));
+                partial = fmaf(float(level(word, code.signs, i)), input[i], partial);
+            }
+            sum[token] = fmaf(ds, partial, sum[token]);
         }
-        sum = fmaf(scale<F>(d, code.twice_scale), partial, sum);
-        x += block_cols;
     }
-    return simd_sum(sum);
+    #pragma unroll
+    for (uint32_t token = 0; token < Tile; ++token) {
+        if (token >= count) break;
+        sum[token] = simd_sum(sum[token]);
+    }
+}
+
+template <Format F>
+__device__ __forceinline__ float gu_dot(const uint8_t *weight, const float *x, uint32_t lane) {
+    const float *inputs[]{x};
+    float sums[1]{};
+    gu_rows<F>(weight, inputs, 1, lane, sums);
+    return sums[0];
 }
 
 __device__ __forceinline__ bool valid_route(float id) {
@@ -81,6 +96,16 @@ __device__ __forceinline__ const uint8_t *expert_base(const uint8_t *stack,
     }
 }
 
+__device__ __forceinline__ float situ(float gate, float up, float scale,
+    float beta, float lbeta, float inv_beta, float inv_lbeta) {
+    gate *= scale;
+    up *= scale;
+    if (!isfinite(gate) || !isfinite(up)) return invalid_number();
+    const float g = beta * tanhf(gate * inv_beta);
+    const float sigmoid = 1.0f / (1.0f + expf(-gate));
+    return (g * sigmoid) * (lbeta * tanhf(up * inv_lbeta));
+}
+
 template <Format F, bool Indirect>
 __device__ __forceinline__ void gate_up(const uint8_t *stack, const ExpertAddress *addresses,
     const float *scales, const float *arena, float *act, Rows rows, float beta, float lbeta,
@@ -99,18 +124,7 @@ __device__ __forceinline__ void gate_up(const uint8_t *stack, const ExpertAddres
             const float *x = arena + rows.x + delta;
             float gate = gu_dot<F>(base + row * row_bytes<F>, x, lane);
             float up = gu_dot<F>(base + (row + hidden) * row_bytes<F>, x, lane);
-            if (lane == 0) {
-                if (scales) {
-                    const float scale = scales[expert];
-                    gate *= scale;
-                    up *= scale;
-                }
-                if (isfinite(gate) && isfinite(up)) {
-                    const float g = beta * tanhf(gate * inv_beta);
-                    const float sigmoid = 1.0f / (1.0f + expf(-gate));
-                    value = (g * sigmoid) * (lbeta * tanhf(up * inv_lbeta));
-                }
-            }
+            if (lane == 0) value = situ(gate, up, scales ? scales[expert] : 1.0f, beta, lbeta, inv_beta, inv_lbeta);
         }
     }
     if (lane == 0) act[(token * slots + slot) * hidden + row] = value;
@@ -151,13 +165,134 @@ __device__ __forceinline__ void down(const uint8_t *stack, const ExpertAddress *
     }
     if (lane == 0) out[assignment * width + row] = sum;
 }
+constexpr uint32_t tile_width = 4;
+struct Tile { uint32_t expert, first, count; };
+static_assert(sizeof(Tile) == 3 * sizeof(uint32_t));
+
+template <uint32_t Width, Format F, bool Indirect>
+__device__ __forceinline__ void grouped_gu(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *scales, const float *arena, float *act, Rows rows, const uint32_t *perm,
+    Tile tile, float beta, float lbeta, float inv_beta, float inv_lbeta) {
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t output = blockIdx.x * waves + threadIdx.x / 32;
+    const auto *base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<F>);
+    const float *inputs[Width];
+    uint32_t assignments[Width];
+    #pragma unroll
+    for (uint32_t i = 0; i < Width; ++i) {
+        if (i >= tile.count) break;
+        assignments[i] = perm[tile.first + i];
+        inputs[i] = arena + rows.x + int64_t(assignments[i] / slots) * rows.stride;
+    }
+    float gate[Width]{}, up[Width]{};
+    if (base) {
+        gu_rows<F>(base + output * row_bytes<F>, inputs, tile.count, lane, gate);
+        gu_rows<F>(base + (output + hidden) * row_bytes<F>, inputs, tile.count, lane, up);
+    }
+    if (lane == 0) {
+        const float scale = scales ? scales[tile.expert] : 1.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < Width; ++i) {
+            if (i >= tile.count) break;
+            act[assignments[i] * hidden + output] = base ? situ(gate[i], up[i], scale,
+                beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+        }
+    }
+}
+
+template <uint32_t Width, Down F, bool Indirect>
+__device__ __forceinline__ void grouped_down(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *act, float *out, const uint32_t *perm, Tile tile) {
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t output = blockIdx.x * waves + threadIdx.x / 32;
+    const auto *base = expert_base<Indirect, false>(stack, addresses, tile.expert, width * down_row_bytes<F>);
+    const float *inputs[Width];
+    uint32_t assignments[Width];
+    #pragma unroll
+    for (uint32_t i = 0; i < Width; ++i) {
+        if (i >= tile.count) break;
+        assignments[i] = perm[tile.first + i];
+        inputs[i] = act + assignments[i] * hidden;
+    }
+    float sums[Width]{};
+    if (base) {
+        const auto *w = base + output * down_row_bytes<F>;
+        for (uint32_t col = lane; col < hidden; col += 32) {
+            const float d = down_value<F>(w, col);
+            #pragma unroll
+            for (uint32_t i = 0; i < Width; ++i) {
+                if (i >= tile.count) break;
+                sums[i] = fmaf(d, inputs[i][col], sums[i]);
+            }
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < Width; ++i) {
+            if (i >= tile.count) break;
+            sums[i] = simd_sum(sums[i]);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (uint32_t i = 0; i < Width; ++i) {
+            if (i >= tile.count) break;
+            out[assignments[i] * width + output] = base ? sums[i] : invalid_number();
+        }
+    }
+}
 }  // namespace
+
+// One direct B1 launch, otherwise a device counting sort. The permutation stores
+// original flat assignments (token * 8 + slot), so no reduction order changes.
+extern "C" __global__ __launch_bounds__(256) void k_routed_group(const float *arena, Rows rows,
+    uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *tile_count) {
+    __shared__ uint32_t counts[experts], begin[experts], fill[experts], tile_begin[experts];
+    const uint32_t lane = threadIdx.x;
+    if (lane < experts) { counts[lane] = 0; fill[lane] = 0; }
+    __syncthreads();
+    for (uint32_t a = lane; a < n; a += blockDim.x) {
+        const float id = arena[rows.routes + int64_t(a / slots) * rows.stride + a % slots];
+        if (valid_route(id)) atomicAdd(counts + uint32_t(id), 1u);
+    }
+    __syncthreads();
+    if (lane == 0) {
+        uint32_t assignments = 0, jobs = 0;
+        for (uint32_t e = 0; e < experts; ++e) {
+            begin[e] = assignments;
+            tile_begin[e] = jobs;
+            assignments += counts[e];
+            jobs += (counts[e] + tile_width - 1) / tile_width;
+        }
+        *tile_count = jobs;
+    }
+    __syncthreads();
+    for (uint32_t a = lane; a < n; a += blockDim.x) {
+        const float id = arena[rows.routes + int64_t(a / slots) * rows.stride + a % slots];
+        if (valid_route(id)) {
+            const auto e = uint32_t(id);
+            perm[begin[e] + atomicAdd(fill + e, 1u)] = a;
+        }
+    }
+    if (lane < experts) {
+        for (uint32_t i = 0; i < counts[lane]; i += tile_width) {
+            tiles[tile_begin[lane] + i / tile_width] = {lane, begin[lane] + i, min(tile_width, counts[lane] - i)};
+        }
+    }
+}
 
 #define GU(format, mode, indirect) \
     extern "C" __global__ __launch_bounds__(128) void k_routed_gu_##format##_##mode( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
         const float *arena, float *act, Rows rows, float beta, float lbeta, float inv_beta, float inv_lbeta) { \
         gate_up<Format::format, indirect>(stack, addresses, scales, arena, act, rows, beta, lbeta, inv_beta, inv_lbeta); \
+    } \
+    extern "C" __global__ __launch_bounds__(128) void k_grouped_gu_##format##_##mode( \
+        const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
+        const float *arena, float *act, Rows rows, float beta, float lbeta, float inv_beta, float inv_lbeta, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *count) { \
+        if (blockIdx.y >= *count) return; \
+        const Tile tile = tiles[blockIdx.y]; \
+        if (tile.count == 1) grouped_gu<1, Format::format, indirect>(stack, addresses, scales, arena, act, rows, perm, tile, beta, lbeta, inv_beta, inv_lbeta); \
+        else grouped_gu<tile_width, Format::format, indirect>(stack, addresses, scales, arena, act, rows, perm, tile, beta, lbeta, inv_beta, inv_lbeta); \
     }
 #define GU_FORMAT(format) GU(format, direct, false) GU(format, indirect, true)
 GU_FORMAT(iq2_xxs)
@@ -171,6 +306,14 @@ GU_FORMAT(iq3_xxs)
     extern "C" __global__ __launch_bounds__(128) void k_routed_down_##format##_##mode( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *arena, const float *act, float *out, Rows rows) { \
         down<Down::format, indirect>(stack, addresses, arena, act, out, rows); \
+    } \
+    extern "C" __global__ __launch_bounds__(128) void k_grouped_down_##format##_##mode( \
+        const uint8_t *stack, const ExpertAddress *addresses, const float *act, float *out, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *count) { \
+        if (blockIdx.y >= *count) return; \
+        const Tile tile = tiles[blockIdx.y]; \
+        if (tile.count == 1) grouped_down<1, Down::format, indirect>(stack, addresses, act, out, perm, tile); \
+        else grouped_down<tile_width, Down::format, indirect>(stack, addresses, act, out, perm, tile); \
     }
 DOWN(nvfp4, direct, false)
 DOWN(nvfp4, indirect, true)
