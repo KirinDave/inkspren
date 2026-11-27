@@ -458,7 +458,23 @@ impl Device {
         ));
         #[cfg(not(feature = "rocm-iq3"))]
         let mix_b1 = None;
-        for &(bytes, names) in MODULES.iter().chain(fast).chain(mix_b1.iter()) {
+        #[cfg(feature = "rocm-iq3")]
+        let packed_dense = (prefill_width == 256
+            && model.is_iq3()
+            && iq3_mode == Iq3Mode::Native
+            && std::env::var_os("INK_IQ3_PACKED_DENSE").as_deref() == Some("1".as_ref()))
+        .then_some((
+            include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.hsaco")).as_slice(),
+            ["k_mv_qk_wmma"].as_slice(),
+        ));
+        #[cfg(not(feature = "rocm-iq3"))]
+        let packed_dense = None;
+        for &(bytes, names) in MODULES
+            .iter()
+            .chain(fast)
+            .chain(&mix_b1)
+            .chain(&packed_dense)
+        {
             let module = ctx.load_module(Hsaco::from_binary(bytes.to_vec(), ctx.gfx_version()?))?;
             for &name in names {
                 functions.insert(name, module.load_function(name)?);
@@ -845,6 +861,10 @@ impl Device {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn packed_dense(&self) -> bool {
+        self.functions.contains_key("k_mv_qk_wmma")
     }
 
     pub(super) fn uses_native_iq3_prefill(&self) -> bool {

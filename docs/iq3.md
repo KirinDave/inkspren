@@ -47,6 +47,14 @@ for all prompt work and native projections for single-token generation.
 It shares the resident weights and adds only single-token native scratch.
 This is a comparison mode, not a required fallback for the native path.
 
+### Packed dense prefill
+
+`INK_IQ3_PACKED_DENSE=1` opts native IQ3 Fast prefill into wave32 WMMA for
+supported Q5_K/Q6_K attention input and output projections. Rows use FP16
+operands with FP32 accumulation; results are not bit-exact against the vector
+path. Short batches, ragged tails, Reference, and single-token generation
+retain their existing kernels. The default and Q4 are unchanged.
+
 ### Experimental native gate/up for IQ3_XXS
 
 With `INK_IQ3_EXPERTS=ggml`, you can compare just the native IQ3_XXS

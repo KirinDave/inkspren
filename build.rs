@@ -33,6 +33,7 @@ fn main() {
         ("paged_tensor", "paged_tensor", &[][..]),
         ("attn_output", "attn_output", &[][..]),
         ("q8_wmma", "q8_wmma", &[][..]),
+        ("qk_wmma", "qk_wmma", &[][..]),
         (
             "attn_combine",
             "attention",
@@ -54,7 +55,7 @@ fn main() {
         let source = format!("src/rocm/{stem}.hip");
         println!("cargo:rerun-if-changed={source}");
         let mut command = Command::new(&compiler);
-        if module == "routed_gu" && !iq3 {
+        if matches!(module, "routed_gu" | "qk_wmma") && !iq3 {
             continue;
         }
         if module == "matvec" && iq3 {

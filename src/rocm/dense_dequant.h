@@ -14,17 +14,18 @@ __device__ __forceinline__ float2 load_q8_pair(const uchar *w, uint block, uint 
 // 8a97fa98ab1a454709bbf5ac979661feaeadec40; see docs/ggml-license.txt.
 struct ScaleMin { float scale, min; };
 
-__device__ __forceinline__ ScaleMin q5k_scale_min(const block_q5_K &b, uint group) {
+__device__ __forceinline__ ScaleMin q5k_scale_min(const block_q5_K &b, uint group, float d, float dmin) {
     const uchar *s = b.scales;
     const uint scale = group < 4 ? s[group] & 63u : (s[group + 4] & 15u) | (s[group - 4] >> 6u) << 4u;
     const uint min = group < 4 ? s[group + 4] & 63u : (s[group + 4] >> 4u) | (s[group] >> 6u) << 4u;
-    return {__half2float(b.d) * scale, __half2float(b.dmin) * min};
+    return {d * scale, dmin * min};
 }
 
 // A wave32 lane owns four consecutive columns in each of two adjacent groups.
 __device__ __forceinline__ void load_q5k_lane(const block_q5_K &b, uint lane, float *tile) {
     const uint group = 2 * (lane / 8), col = 4 * (lane % 8);
-    const auto lo = q5k_scale_min(b, group), hi = q5k_scale_min(b, group + 1);
+    const float d = __half2float(b.d), dmin = __half2float(b.dmin);
+    const auto lo = q5k_scale_min(b, group, d, dmin), hi = q5k_scale_min(b, group + 1, d, dmin);
     float *out = tile + 32 * group + col;
     const uchar *packed = b.qs + 16 * group + col;
     #pragma unroll

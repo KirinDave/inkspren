@@ -16,7 +16,10 @@ use std::ops::Range;
 
 mod controller;
 mod loopcd;
+mod packed_dense;
 mod tail;
+
+use packed_dense::Projection;
 
 const SPLIT_TARGET: usize = 8;
 const TENSOR_QUERY_TILE: usize = 16;
@@ -919,12 +922,7 @@ impl<'a> Step<'a> {
             .into_iter()
             .partition(|s| matches!(s.wtype, T_Q5_K | T_Q6_K));
         if !qk.is_empty() {
-            let shared = if qk.iter().any(|s| s.wtype == T_Q5_K) {
-                4096
-            } else {
-                0
-            };
-            self.mv_projection_tile::<4>("k_mv_qk_proj", &qk, tokens, shared)?;
+            self.mv_qk_projection(&qk, tokens, Projection::Input)?;
         }
         if !fallback.is_empty() {
             self.mv_rows(&fallback, tokens)?;
@@ -963,19 +961,7 @@ impl<'a> Step<'a> {
             &split_segs
         };
         let split = arenas.start + covered * stride as usize;
-        let (mv, blocks) = self.mv_args(segs, stride, 64);
-        let args = MvQ8Args {
-            mv,
-            tokens: covered as u32,
-        };
-        self.go_in(
-            "k_mv_q8_wmma",
-            &args,
-            (blocks, covered.div_ceil(32), 1),
-            128,
-            arenas.start..split,
-            0,
-        )?;
+        self.mv_matrix_in("k_mv_q8_wmma", segs, covered, arenas.start..split, stride)?;
         if covered != tokens {
             // Advance from the lowest physical address, not the oldest logical token.
             let tail = tokens - covered;
@@ -996,6 +982,29 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
+    fn mv_matrix_in(
+        &mut self,
+        kernel: &'static str,
+        segs: &[Seg],
+        tokens: usize,
+        arenas: Range<usize>,
+        stride: u32,
+    ) -> Result<()> {
+        let (mv, blocks) = self.mv_args(segs, stride, 64);
+        let args = MvQ8Args {
+            mv,
+            tokens: tokens as u32,
+        };
+        self.go_in(
+            kernel,
+            &args,
+            (blocks, tokens.div_ceil(32), 1),
+            128,
+            arenas,
+            0,
+        )
+    }
+
     fn mv_projection_tile<const RHS: usize>(
         &mut self,
         kernel: &'static str,
@@ -1004,6 +1013,18 @@ impl<'a> Step<'a> {
         shared: u32,
     ) -> Result<()> {
         let (arenas, stride) = self.act_rows(tokens);
+        self.mv_projection_tile_in::<RHS>(kernel, segs, tokens, shared, arenas, stride)
+    }
+
+    fn mv_projection_tile_in<const RHS: usize>(
+        &mut self,
+        kernel: &'static str,
+        segs: &[Seg],
+        tokens: usize,
+        shared: u32,
+        arenas: Range<usize>,
+        stride: u32,
+    ) -> Result<()> {
         let (mv, blocks) = self.mv_args(segs, stride, 8);
         let args = MvQ8Args {
             mv,
@@ -1171,6 +1192,8 @@ impl<'a> Step<'a> {
         let raw = Seg { epi: 0, ..so };
         if self.prefill.is_fast() && raw.wtype == T_Q8_0 && tokens >= 4 {
             self.mv_q8_projection(&[raw], tokens)?;
+        } else if matches!(raw.wtype, T_Q5_K | T_Q6_K) {
+            self.mv_qk_projection(&[raw], tokens, Projection::Output)?;
         } else {
             self.mv_rows(&[raw], tokens)?;
         }
