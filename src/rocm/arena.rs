@@ -1,4 +1,6 @@
 use super::model::{E, FF, HD, NEXP, NH, NKV, NREL, TOPK};
+use crate::guidance::Guidance;
+use std::ops::Range;
 
 // ----------------------------------------------------------------------------- activation arena (f32 offsets)
 #[derive(Clone, Copy)]
@@ -28,12 +30,18 @@ pub struct Arena {
     pub logits: u32,
     pub amax: u32,
     pub loopcd_reference: Option<u32>,
-    pub total: u32,
+    pub stride: u32,
 }
 pub(super) const N_VEC: usize = 16;
+pub(super) const ARGMAX_PARTS: usize = 128;
 
 impl Arena {
-    pub(super) fn new(max_split: usize, vocab_pad: usize) -> Arena {
+    pub(super) fn new(
+        max_split: usize,
+        vocab_pad: usize,
+        width: usize,
+        guidance: Guidance,
+    ) -> Arena {
         let mut o = (N_VEC * E) as u32;
         let mut take = |n: usize| {
             let r = o;
@@ -62,8 +70,15 @@ impl Arena {
         let sel_log = take(64 * 16);
         let act = take(TOPK * FF);
         let part = take(NH * max_split * (HD + 2));
-        let logits = take(vocab_pad);
-        let amax = take(2 * 256);
+        let loopcd_reference = match guidance {
+            Guidance::Off => None,
+            Guidance::Hidden => Some(take(2 * E)),
+        };
+        let stride = o;
+        // The head projects one row at a time. The staged Q4 router borrows
+        // this tail before the head runs, outside every row's live operands.
+        let logits = stride * width as u32;
+        let amax = logits + vocab_pad.max(width * TOPK).next_multiple_of(64) as u32;
         Arena {
             q,
             gate,
@@ -89,14 +104,18 @@ impl Arena {
             part,
             logits,
             amax,
-            loopcd_reference: None,
-            total: o,
+            loopcd_reference,
+            stride,
         }
     }
-    pub(super) fn with_loopcd(mut self) -> Self {
-        self.loopcd_reference = Some(self.total);
-        self.total += (2 * E) as u32;
-        self
+
+    pub(super) fn rows(self, rows: Range<usize>) -> Range<usize> {
+        let stride = self.stride as usize;
+        rows.start * stride..rows.end * stride
+    }
+
+    pub(super) fn allocation_words(self) -> usize {
+        self.amax as usize + 2 * ARGMAX_PARTS
     }
 
     pub fn vec(i: usize) -> u32 {
@@ -120,5 +139,48 @@ impl VecAlloc {
             }
         }
         panic!("vector pool exhausted");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rocm::{PrefillPolicy, MAX_SPLIT};
+
+    #[test]
+    fn output_scratch_follows_all_rows_and_hidden_references() {
+        const VOCAB_PAD: usize = 201_024;
+        for policy in [
+            PrefillPolicy::Reference,
+            PrefillPolicy::ReferenceWide,
+            PrefillPolicy::Fast,
+        ] {
+            let width = policy.width();
+            let split = if policy.is_fast() { 8 } else { MAX_SPLIT };
+            let off = Arena::new(split, VOCAB_PAD, width, Guidance::Off);
+            let hidden = Arena::new(split, VOCAB_PAD, width, Guidance::Hidden);
+            assert_eq!(off.loopcd_reference, None);
+            assert_eq!(hidden.loopcd_reference, Some(off.stride));
+            assert_eq!(hidden.stride, off.stride + (2 * E) as u32);
+            for arena in [off, hidden] {
+                assert_eq!(arena.rows(0..width).end, arena.logits as usize);
+                assert_eq!(arena.amax - arena.logits, VOCAB_PAD as u32);
+                assert_eq!(
+                    arena.allocation_words() - arena.amax as usize,
+                    2 * ARGMAX_PARTS
+                );
+                assert!(arena.fout as usize + E <= arena.rows(0..1).end);
+                let final_row = arena.rows(width - 1..width);
+                assert!(final_row.start + arena.sel_log as usize + 48 * 2 * TOPK <= final_row.end);
+                assert!(arena.logits as usize + width * TOPK <= arena.amax as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn small_vocabulary_still_leaves_room_for_the_fast_route_gather() {
+        let width = PrefillPolicy::Fast.width();
+        let arena = Arena::new(8, 129, width, Guidance::Off);
+        assert_eq!(arena.amax as usize - arena.logits as usize, width * TOPK);
     }
 }

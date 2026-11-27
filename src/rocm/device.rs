@@ -371,7 +371,7 @@ impl Device {
                 functions.insert(name, module.load_function(name)?);
             }
         }
-        let act = arena.total as usize * prefill_width;
+        let act = arena.allocation_words();
         let row_bytes = model.tok_embd.row_bytes as usize;
         let tile_bytes = prefill_width * row_bytes;
         let token_capacity = 65;
@@ -410,6 +410,11 @@ impl Device {
             paged_calls: Default::default(),
             embedding,
         })
+    }
+
+    pub(super) fn read_logits(&self, arena: Arena, n_vocab: usize) -> Result<Vec<f32>> {
+        let start = arena.logits as usize;
+        Ok(self.stream.clone_dtoh(&self.act.slice(start..start + n_vocab))?)
     }
 
     pub fn stage_experts(
@@ -471,9 +476,12 @@ impl Device {
         }
         assert_eq!(cache.active_cold, Some(index));
         let count = batch.token_count as usize * TOPK;
+        let start = dest as usize;
+        let end = start + count;
         assert!(
-            batch.moe.sel_off + TOPK as u32 <= dest
-                && dest as usize + count <= batch.arena_stride as usize
+            batch.moe.sel_off + TOPK as u32 <= batch.arena_stride
+                && batch.arena_base as usize + batch.arena_stride as usize <= start
+                && end <= self.act.len()
         );
         let args = super::abi::MoeBatchArgs {
             sum_off: dest,
@@ -489,12 +497,11 @@ impl Device {
             },
             index,
             true,
-            0..batch.token_count as usize * batch.arena_stride as usize,
+            0..end,
         )?;
         let mut ids = [0f32; 256 * TOPK];
-        let start = dest as usize;
         self.stream
-            .memcpy_dtoh(&self.act.slice(start..start + count), &mut ids[..count])?;
+            .memcpy_dtoh(&self.act.slice(start..end), &mut ids[..count])?;
         let wanted = ids[..count].iter().fold(0u128, |mask, &id| {
             let expert = id as usize;
             assert!(expert < NEXP && id == expert as f32);

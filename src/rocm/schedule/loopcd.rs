@@ -53,7 +53,7 @@ impl Step<'_> {
         let [_, _, mid] = blocks else {
             panic!("unexpected pass-end bank: {blocks:?}")
         };
-        let stride = self.ar.total;
+        let stride = self.ar.stride;
         let args = HiddenArgs {
             offsets: [Arena::vec(*mid), Arena::vec(cur)],
             reference,
@@ -65,7 +65,7 @@ impl Step<'_> {
             &args,
             (E.div_ceil(256), 2, rows),
             256,
-            0..rows * stride as usize,
+            self.ar.rows(0..rows),
             0,
         )
     }

@@ -123,11 +123,9 @@ impl Engine {
         let arena = Arena::new(
             if prefill.is_fast() { 8 } else { MAX_SPLIT },
             model.output.rows as usize,
+            prefill_width,
+            guidance,
         );
-        let arena = match guidance {
-            Guidance::Off => arena,
-            Guidance::Hidden => arena.with_loopcd(),
-        };
         let cache = Geometry::new(&model, max_ctx, layout);
         let device = Device::new(
             &model,
@@ -312,11 +310,7 @@ impl Engine {
     }
 
     fn logits(&self) -> Result<Vec<f32>> {
-        let start = self.arena.logits as usize;
-        Ok(self
-            .device
-            .stream
-            .clone_dtoh(&self.device.act.slice(start..start + self.model.n_vocab))?)
+        self.device.read_logits(self.arena, self.model.n_vocab)
     }
 }
 

@@ -533,8 +533,12 @@ mod tests {
     #[test]
     fn reversed_fast_rows_fit_the_opened_bridge_and_native_arena() {
         let count = PrefillPolicy::Fast.width();
-        for arena in [Arena::new(8, 200_064), Arena::new(8, 200_064).with_loopcd()] {
-            let stride = arena.total as usize;
+        for guidance in [
+            crate::guidance::Guidance::Off,
+            crate::guidance::Guidance::Hidden,
+        ] {
+            let arena = Arena::new(8, 200_064, count, guidance);
+            let stride = arena.stride as usize;
             let oldest = (count - 1) * stride;
             let rows = ExpertRows {
                 x: oldest + arena.finc as usize,

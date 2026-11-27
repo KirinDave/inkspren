@@ -1,5 +1,5 @@
 use super::abi::*;
-use super::arena::{Arena, VecAlloc, N_VEC};
+use super::arena::{Arena, VecAlloc, ARGMAX_PARTS, N_VEC};
 use super::cache::Geometry;
 use super::decode_graph::GraphBuilder;
 use super::device::{DecodeBindings, Device};
@@ -78,7 +78,7 @@ impl<'a> Step<'a> {
     ) -> Result<()> {
         use super::cache::pager::TILE_ROWS;
         use super::paged_attention::{windows, HistoryTile, MultiArgs, PagedArgs, SPLITS};
-        let stride = self.ar.total as usize;
+        let stride = self.ar.stride as usize;
         let (act, arena_stride) = self.act_rows(remaining);
         let arena_base = u32::try_from((remaining - 1) * stride)?;
         let weight = self.weight;
@@ -354,13 +354,12 @@ impl<'a> Step<'a> {
         } else {
             // Physical rows run in reverse chronological order. All prep stages
             // are token-local and can index the span from its low address.
-            (0..tokens * self.ar.total as usize, self.ar.total)
+            (self.ar.rows(0..tokens), self.ar.stride)
         }
     }
 
     fn act_range(&self) -> Range<usize> {
-        let stride = self.ar.total as usize;
-        self.arena_index * stride..(self.arena_index + 1) * stride
+        self.ar.rows(self.arena_index..self.arena_index + 1)
     }
 
     fn output(
@@ -370,33 +369,51 @@ impl<'a> Step<'a> {
         blocks: &mut Vec<usize>,
         argmax: bool,
     ) -> Result<()> {
+        debug_assert_eq!(self.arena_index, 0);
+        blocks.push(cur);
+        self.project_head(0, blocks)?;
+        if argmax {
+            let ar = self.ar;
+            let act = 0..ar.allocation_words();
+            let am = ArgmaxArgs {
+                logits_off: ar.logits,
+                n: self.model.n_vocab as u32,
+                part_off: ar.amax,
+                nparts: ARGMAX_PARTS as u32,
+                out_index: pos as u32 + 1,
+                ..Default::default()
+            };
+            self.go_in("k_argmax1", &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
+            self.go_in("k_argmax2", &am, (1, 1, 1), 32, act, 0)?;
+        }
+        Ok(())
+    }
+
+    // A selected row supplies the head input, but the logits always go to the
+    // shared tail. A caller inspecting several rows must read each result first.
+    fn project_head(&mut self, row: usize, states: &[usize]) -> Result<()> {
+        debug_assert!(self.recording.is_none());
         let model = self.model;
         let ar = self.ar;
+        let input = ar.rows(row..row + 1);
+        debug_assert!(input.end <= ar.logits as usize);
         self.weight = OUTPUT_SET;
         self.device.bind(model, OUTPUT_SET)?;
-        blocks.push(cur);
         let job = self.mix_job(
-            blocks,
+            states,
             model.output_res_query as i32,
             1,
             &[ar.fout],
             &[model.output_norm as i32],
         );
-        self.mix(&[job])?;
-        self.mv(&[Self::seg(&model.output, ar.fout, ar.logits)])?;
-        if argmax {
-            let am = ArgmaxArgs {
-                logits_off: ar.logits,
-                n: model.n_vocab as u32,
-                part_off: ar.amax,
-                nparts: 128,
-                out_index: pos as u32 + 1,
-                ..Default::default()
-            };
-            self.go("k_argmax1", &am, (128, 1, 1), 1024)?;
-            self.go("k_argmax2", &am, (1, 1, 1), 32)?;
-        }
-        Ok(())
+        let fout = input.start as u32 + ar.fout;
+        self.mix_in("k_mix", &[job], 1, input)?;
+        self.mv_in(
+            &[Self::seg(&model.output, fout, ar.logits)],
+            1,
+            0..ar.allocation_words(),
+            0,
+        )
     }
 
     fn go<T: Argument>(
@@ -517,6 +534,16 @@ impl<'a> Step<'a> {
 
     fn mv_rows(&mut self, segs: &[Seg], tokens: usize) -> Result<()> {
         let (arenas, tstride) = self.act_rows(tokens);
+        self.mv_in(segs, tokens, arenas, tstride)
+    }
+
+    fn mv_in(
+        &mut self,
+        segs: &[Seg],
+        tokens: usize,
+        arenas: Range<usize>,
+        tstride: u32,
+    ) -> Result<()> {
         let (args, blocks) = self.mv_args(segs, tstride, 8);
         // Q5_K cooperatively decodes one row block per wave into 4 KiB of LDS.
         let shared = if segs.iter().any(|s| s.wtype == T_Q5_K) {
@@ -534,21 +561,27 @@ impl<'a> Step<'a> {
         )
     }
 
-    fn mix(&mut self, jobs: &[MixJob]) -> Result<()> {
-        self.mix_rows(jobs, 1)
-    }
-
     fn mix_rows(&mut self, jobs: &[MixJob], tokens: usize) -> Result<()> {
         self.mix_rows_with("k_mix", jobs, tokens)
     }
 
     fn mix_rows_with(&mut self, kernel: &str, jobs: &[MixJob], tokens: usize) -> Result<()> {
+        self.mix_in(kernel, jobs, tokens, self.act_rows(tokens).0)
+    }
+
+    fn mix_in(
+        &mut self,
+        kernel: &str,
+        jobs: &[MixJob],
+        tokens: usize,
+        arenas: Range<usize>,
+    ) -> Result<()> {
         self.go_packed(
             kernel,
             &ArgPack::new(jobs),
             (jobs.len(), tokens, 1),
             768,
-            self.act_rows(tokens).0,
+            arenas,
             0,
         )
     }
@@ -1461,7 +1494,7 @@ impl<'a> Step<'a> {
             return self.iq3_experts(routed);
         }
         let count = routed.len();
-        let stride = self.ar.total;
+        let stride = self.ar.stride;
         let mut args = MoeBatchArgs {
             moe: routed[0],
             arena_base: (count as u32 - 1) * stride,
@@ -1511,7 +1544,7 @@ impl<'a> Step<'a> {
             unreachable!("IQ3 dispatch requires IQ3 operands")
         };
         let count = routed.len();
-        let stride = self.ar.total as usize;
+        let stride = self.ar.stride as usize;
         let first_arena = if count == 1 { self.arena_index } else { count - 1 };
         let oldest = first_arena * stride;
         let first = routed[0];
@@ -1551,7 +1584,7 @@ impl<'a> Step<'a> {
             } else {
                 0
             },
-            arena_stride: self.ar.total,
+            arena_stride: self.ar.stride,
             token_count: count as u32,
             sum_off: self.ar.part,
         };
@@ -1573,7 +1606,7 @@ impl<'a> Step<'a> {
             args,
             (E / 32, 1, 1),
             32,
-            0..args.token_count as usize * self.ar.total as usize,
+            self.ar.rows(0..args.token_count as usize),
             0,
         )
     }
