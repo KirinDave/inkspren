@@ -134,6 +134,37 @@ impl Geometry {
         self.cap[1]
     }
 
+    #[cfg(feature = "serve")]
+    pub(super) fn initial_sequence(&self, extent: usize) -> Self {
+        Self {
+            cap: [extent.min(EXT), MIN_CAP],
+            count: self.count,
+            slots: self.slots,
+            #[cfg(test)]
+            growth: Vec::new(),
+            #[cfg(test)]
+            growth_d2d: 0,
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    pub(super) fn sequence_charge(&self, required: usize, max_ctx: usize) -> usize {
+        let capacity = (required + required / 16)
+            .next_multiple_of(MIN_CAP)
+            .min(max_ctx);
+        let dense = self
+            .elements(Self::capacities(capacity.max(MIN_CAP)))
+            .iter()
+            .sum::<usize>()
+            * size_of::<u16>();
+        // Token growth can double once. Reserve one partially filled tile per
+        // full-attention visit, plus the two persistently pinned stages and commit buffer.
+        dense
+            + (2 * capacity + 2) * size_of::<i32>()
+            + self.count[1] * pager::TILE_BYTES
+            + 3 * pager::TILE_BYTES
+    }
+
     pub fn allocation(&self) -> [usize; 2] {
         self.elements(self.cap)
     }

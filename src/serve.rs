@@ -1,23 +1,31 @@
 //! Loopback-only Messages API for `inkling-2-mini`, with JSON or SSE responses.
 //! Supports text and automatic client tools. No tool execution, images, or beta options.
-//! Limits: 256 KiB JSON body, 1–4096 requested tokens, one request in flight, no queue.
+//! Limits: 256 KiB JSON body, 1–4096 requested tokens and bounded admission/output queues.
 //! Native clients on this machine are trusted; browser requests are not supported.
 //! Local requests can reuse exact canonical prompt prefixes.
 
+use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Request as HttpRequest, State};
 use axum::http::{header::HOST, uri::Authority, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use futures_util::{
+    future::{select, Either},
+    Stream,
+};
 use serde_json::{json, Map, Value};
+use std::future::IntoFuture;
 use std::io;
 use std::net::Ipv4Addr;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 
 pub(crate) mod cache_control;
 pub(crate) mod parking;
@@ -83,11 +91,47 @@ pub(crate) enum Failure {
     Cancelled,
 }
 
-type Outcome = Result<Reply, Failure>;
+pub(crate) type Outcome = Result<Reply, Failure>;
+
+fn bounded_reply(mut reply: Reply, bytes: usize, streaming: bool) -> Outcome {
+    struct Budget(usize);
+    impl io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .ok_or(io::ErrorKind::WriteZero)?;
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut budget = Budget(bytes);
+    let within = (streaming || serde_json::to_writer(&mut budget, &reply.text).is_ok())
+        && reply.tool_calls().iter().all(|call| {
+            serde_json::to_writer(&mut budget, &call.name).is_ok()
+                && serde_json::to_writer(&mut budget, &call.input).is_ok()
+        });
+    if !within {
+        return Err(Failure::Internal(
+            "Messages reply exceeds configured output budget".into(),
+        ));
+    }
+    if streaming {
+        drop(std::mem::take(&mut reply.text));
+    }
+    Ok(reply)
+}
+
+pub(crate) use stream::OutputReady;
 
 pub(crate) struct Output {
     reply: oneshot::Sender<Outcome>,
     stream: Option<stream::Producer>,
+    output_bytes: usize,
+    serial: bool,
 }
 
 impl Output {
@@ -102,8 +146,15 @@ impl Output {
 
     /// Emit visible UTF-8 text. False means stop, including in JSON mode.
     pub(crate) fn delta(&mut self, text: &str) -> bool {
-        !self.cancelled()
-            && (text.is_empty() || self.stream.as_mut().is_none_or(|stream| stream.delta(text)))
+        if self.cancelled() {
+            return false;
+        }
+        if text.is_empty() {
+            return true;
+        }
+        self.stream
+            .as_mut()
+            .is_none_or(|stream| stream.delta(text) && (!self.serial || stream.drain_serial()))
     }
 
     pub(crate) fn cancelled(&self) -> bool {
@@ -114,7 +165,19 @@ impl Output {
                 .is_some_and(stream::Producer::cancelled)
     }
 
+    pub(crate) fn ready(&mut self, now: Instant) -> OutputReady {
+        if self.cancelled() {
+            OutputReady::Cancelled
+        } else {
+            self.stream
+                .as_mut()
+                .map_or(OutputReady::Ready, |stream| stream.ready(now))
+        }
+    }
+
     fn finish(self, outcome: Outcome) {
+        let outcome = outcome
+            .and_then(|reply| bounded_reply(reply, self.output_bytes, self.stream.is_some()));
         if let Some(stream) = self.stream {
             stream.finish(self.reply, outcome);
         } else {
@@ -123,27 +186,69 @@ impl Output {
     }
 }
 
-struct Job {
+#[derive(Clone, Copy)]
+pub(crate) struct QueueLimits {
+    admitted: usize,
+    output_bytes: usize,
+}
+
+impl QueueLimits {
+    pub(crate) fn new(admitted: usize, output_bytes: usize) -> crate::Result<Self> {
+        if !(1..=Semaphore::MAX_PERMITS).contains(&admitted) {
+            return Err(
+                "Messages admitted request limit must be positive and fit the queue".into(),
+            );
+        }
+        if !(2..=u32::MAX.min(Semaphore::MAX_PERMITS as u32) as usize).contains(&output_bytes) {
+            return Err(
+                "Messages output buffer must be at least two bytes and fit the queue".into(),
+            );
+        }
+        Ok(Self {
+            admitted,
+            output_bytes,
+        })
+    }
+}
+
+pub(crate) struct Job {
     request: Request,
     output: Output,
-    permit: OwnedSemaphorePermit,
+    completion: Completion,
+}
+
+pub(crate) struct Completion {
+    request_id: String,
+    _permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl Completion {
+    pub(crate) fn request_id(&self) -> &str {
+        &self.request_id
+    }
+
+    pub(crate) fn finish(self, output: Output, outcome: Outcome) {
+        output.finish(outcome);
+    }
 }
 
 impl Job {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.output.cancelled()
+    }
+
+    pub(crate) fn start_parts(self) -> (Request, Output, Completion) {
+        (self.request, self.output, self.completion)
+    }
+
     fn execute(self, infer: &mut impl FnMut(Request, &mut Output) -> Outcome) {
-        let Self {
-            request,
-            mut output,
-            permit,
-        } = self;
+        let (request, mut output, completion) = self.start_parts();
         let outcome = if output.cancelled() {
             Err(Failure::Cancelled)
         } else {
             infer(request, &mut output)
         };
-        // Keep the slot through inference cleanup even if the response has gone away.
-        drop(permit);
-        output.finish(outcome);
+        completion.finish(output, outcome);
     }
 }
 
@@ -151,22 +256,52 @@ impl Job {
 struct App {
     jobs: mpsc::Sender<Job>,
     admission: Arc<Semaphore>,
+    wake: Arc<Notify>,
+    output_bytes: usize,
 }
 
-pub(crate) fn run<T>(
+pub(crate) struct Worker {
+    jobs: mpsc::Receiver<Job>,
+    wake: Arc<Notify>,
+    wait: tokio::runtime::Runtime,
+}
+
+impl Worker {
+    pub(crate) fn try_recv(&mut self) -> Result<Job, mpsc::error::TryRecvError> {
+        self.jobs.try_recv()
+    }
+
+    /// Wait only when no sequence is runnable. A notification survives a race
+    /// with the scheduler's last readiness check; timer wakes are absolute.
+    pub(crate) fn wait(&self, deadline: Option<Instant>) {
+        self.wait.block_on(async {
+            match deadline {
+                Some(deadline) => {
+                    let _ = tokio::time::timeout_at(deadline.into(), self.wake.notified()).await;
+                }
+                None => self.wake.notified().await,
+            }
+        });
+    }
+}
+
+pub(crate) fn run_worker(
     port: u16,
-    mut state: T,
-    mut infer: impl FnMut(&mut T, Request, &mut Output) -> Outcome,
-    mut idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
+    limits: QueueLimits,
+    drive: impl FnOnce(Worker) -> crate::Result<()>,
 ) -> crate::Result<()> {
-    let (sender, mut receiver) = mpsc::channel(1);
+    let (sender, jobs) = mpsc::channel(limits.admitted);
+    let wake = Arc::new(Notify::new());
+    let http_wake = wake.clone();
+    let (shutdown, stopped) = oneshot::channel::<()>();
     let wait = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()?;
-    let http =
-        thread::Builder::new()
-            .name("inkling-http".into())
-            .spawn(move || -> io::Result<()> {
+    let http = thread::Builder::new()
+        .name("inkling-http".into())
+        .spawn(move || {
+            let exit_wake = http_wake.clone();
+            let result = (|| -> io::Result<()> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
@@ -174,40 +309,64 @@ pub(crate) fn run<T>(
                     let listener =
                         tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
                     let addr = listener.local_addr()?;
-                    let app = router(sender);
+                    let app = router_with_limits(sender, limits, http_wake.clone());
                     eprintln!("[inkling] Messages ready at http://{addr}/v1/messages");
-                    axum::serve(listener, app).await
-                })
-            })?;
-
-    loop {
-        use mpsc::error::TryRecvError;
-        let job = match receiver.try_recv() {
-            Ok(job) => Some(job),
-            Err(TryRecvError::Disconnected) => break,
-            Err(TryRecvError::Empty) => match idle(&mut state)? {
-                Some(deadline) => {
-                    let result = wait.block_on(async {
-                        tokio::time::timeout_at(deadline.into(), receiver.recv()).await
-                    });
-                    match result {
-                        Ok(job) => job,
-                        Err(_) => continue,
+                    let serve = axum::serve(listener, app).into_future();
+                    match select(pin!(serve), stopped).await {
+                        Either::Left((result, _)) => result,
+                        Either::Right(_) => Ok(()),
                     }
-                }
-                None => receiver.blocking_recv(),
-            },
-        };
-        let Some(job) = job else {
-            break;
-        };
-        job.execute(&mut |request, output| infer(&mut state, request, output));
-    }
-    http.join().map_err(|_| "Messages HTTP thread panicked")??;
-    Ok(())
+                })
+            })();
+            exit_wake.notify_one();
+            result
+        })?;
+    let result = drive(Worker { jobs, wake, wait });
+    let _ = shutdown.send(());
+    let http_result = http.join().map_err(|_| "Messages HTTP thread panicked")?;
+    result?;
+    Ok(http_result?)
 }
 
+pub(crate) fn run<T>(
+    port: u16,
+    state: T,
+    infer: impl FnMut(&mut T, Request, &mut Output) -> Outcome,
+    idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
+) -> crate::Result<()> {
+    run_serial(port, QueueLimits::new(1, 64 * 1024)?, state, infer, idle)
+}
+
+pub(crate) fn run_serial<T>(
+    port: u16,
+    limits: QueueLimits,
+    mut state: T,
+    mut infer: impl FnMut(&mut T, Request, &mut Output) -> Outcome,
+    mut idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
+) -> crate::Result<()> {
+    run_worker(port, limits, |mut worker| loop {
+        use mpsc::error::TryRecvError;
+        match worker.try_recv() {
+            Ok(mut job) => {
+                job.output.serial = true;
+                job.execute(&mut |request, output| infer(&mut state, request, output));
+            }
+            Err(TryRecvError::Disconnected) => return Ok(()),
+            Err(TryRecvError::Empty) => worker.wait(idle(&mut state)?),
+        }
+    })
+}
+
+#[cfg(test)]
 fn router(jobs: mpsc::Sender<Job>) -> Router {
+    router_with_limits(
+        jobs,
+        QueueLimits::new(1, 64 * 1024).unwrap(),
+        Arc::new(Notify::new()),
+    )
+}
+
+fn router_with_limits(jobs: mpsc::Sender<Job>, limits: QueueLimits, wake: Arc<Notify>) -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
         .method_not_allowed_fallback(|| async {
@@ -224,8 +383,48 @@ fn router(jobs: mpsc::Sender<Job>) -> Router {
         .layer(middleware::from_fn(native_loopback_only))
         .with_state(App {
             jobs,
-            admission: Arc::new(Semaphore::new(1)),
+            admission: Arc::new(Semaphore::new(limits.admitted)),
+            wake,
+            output_bytes: limits.output_bytes,
         })
+}
+
+/// Dropped after the response's receivers; the worker can then observe cancellation.
+struct ClientLease {
+    _permit: Arc<OwnedSemaphorePermit>,
+    wake: Arc<Notify>,
+}
+
+impl Drop for ClientLease {
+    fn drop(&mut self) {
+        self.wake.notify_one();
+    }
+}
+
+struct AdmittedBody {
+    body: BodyDataStream,
+    lease: Option<ClientLease>,
+}
+
+impl Stream for AdmittedBody {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let item = Pin::new(&mut self.body).poll_next(cx);
+        if item.is_ready() && matches!(item, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+            self.lease.take();
+        }
+        item
+    }
+}
+
+fn admitted_response(response: Response, lease: ClientLease) -> Response {
+    response.map(|body| {
+        Body::from_stream(AdmittedBody {
+            body: body.into_data_stream(),
+            lease: Some(lease),
+        })
+    })
 }
 
 fn is_loopback_host(authority: &Authority) -> bool {
@@ -263,13 +462,17 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
     // Borrow the conversation scope before the body; a request without one is cold.
     let prefix_access = PrefixAccess::from_headers(req.headers());
     // Admit before consuming the body so concurrent requests cannot queue or buffer large inputs.
-    let permit = app.admission.try_acquire_owned().map_err(|_| {
+    let permit = Arc::new(app.admission.try_acquire_owned().map_err(|_| {
         ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
-            "inference slot is busy",
+            "inference queue is full",
         )
-    })?;
+    })?);
+    let lease = ClientLease {
+        _permit: permit.clone(),
+        wake: app.wake.clone(),
+    };
     let Json(body) = tokio::time::timeout(BODY_TIMEOUT, Json::<Value>::from_request(req, &()))
         .await
         .map_err(|_| {
@@ -289,9 +492,11 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
         })?;
     let (request, streaming) = decode_request(&body, prefix_access)?;
     let tools_enabled = !request.tools.is_empty();
+    let suffix = id_suffix();
+    let request_id = format!("req_{suffix}");
     let (reply, completion) = oneshot::channel();
     let (stream, response) = if streaming {
-        let (producer, consumer) = stream::channel();
+        let (producer, consumer) = stream::channel(app.output_bytes, app.wake.clone());
         (Some(producer), Some(consumer))
     } else {
         (None, None)
@@ -299,16 +504,29 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
     app.jobs
         .try_send(Job {
             request,
-            output: Output { reply, stream },
-            permit,
+            output: Output {
+                reply,
+                stream,
+                output_bytes: app.output_bytes,
+                serial: false,
+            },
+            completion: Completion {
+                request_id: request_id.clone(),
+                _permit: permit,
+            },
         })
         .map_err(|_| ApiError::unavailable())?;
+    app.wake.notify_one();
 
-    if let Some(response) = response {
-        return response.into_response(completion, tools_enabled).await;
-    }
-    let reply = completion.await.map_err(|_| ApiError::unavailable())??;
-    Ok(message_response(reply))
+    let response = if let Some(response) = response {
+        response
+            .into_response(completion, tools_enabled, suffix)
+            .await?
+    } else {
+        let reply = completion.await.map_err(|_| ApiError::unavailable())??;
+        message_response(reply, &suffix, &request_id)
+    };
+    Ok(admitted_response(response, lease))
 }
 
 fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request, bool), ApiError> {
@@ -512,8 +730,7 @@ fn with_request_id(mut response: Response, request_id: &str) -> Response {
     response
 }
 
-fn message_response(reply: Reply) -> Response {
-    let suffix = id_suffix();
+fn message_response(reply: Reply, suffix: &str, request_id: &str) -> Response {
     let calls = reply.tool_calls();
     let mut content = Vec::new();
     if !reply.text.is_empty() || calls.is_empty() {
@@ -524,13 +741,13 @@ fn message_response(reply: Reply) -> Response {
         calls
             .iter()
             .enumerate()
-            .map(|(index, call)| tool_block(&suffix, first_tool + index, &call.name, &call.input)),
+            .map(|(index, call)| tool_block(suffix, first_tool + index, &call.name, &call.input)),
     );
     json_response(
         StatusCode::OK,
-        &format!("req_{suffix}"),
+        request_id,
         message(
-            &suffix,
+            suffix,
             Value::Array(content),
             Some(reply.stop_reason()),
             reply.input_tokens,
@@ -952,6 +1169,7 @@ mod tests {
         let cold = within(answer).await.unwrap().unwrap();
         assert_eq!(cold.status(), StatusCode::OK);
         let cold_json = header_names(&cold);
+        drop(cold);
 
         let answer = tokio::spawn(app.clone().oneshot(stream_request()));
         let job = within(worker.recv()).await.unwrap();
@@ -977,6 +1195,7 @@ mod tests {
         job.execute(&mut |_, _| Ok(reply("warm")));
         let warm = within(answer).await.unwrap().unwrap();
         assert_eq!(header_names(&warm), cold_json);
+        drop(warm);
 
         // The same pair is the same scope, and streaming responses are unchanged too.
         let answer = tokio::spawn(app.clone().oneshot(scope_request(
@@ -992,6 +1211,7 @@ mod tests {
         });
         let streamed = within(answer).await.unwrap().unwrap();
         assert_eq!(header_names(&streamed), cold_sse);
+        drop(streamed);
 
         // A different conversation is a different scope.
         let answer = tokio::spawn(app.clone().oneshot(scope_request(
@@ -1574,6 +1794,169 @@ mod tests {
             json_body(response).await["content"],
             json!([{"type": "text", "text": "next"}])
         );
+    }
+
+    #[tokio::test]
+    async fn admitted_requests_include_unread_json_and_cancelled_queued_jobs() {
+        let (sender, mut worker) = mpsc::channel(3);
+        let app = router_with_limits(
+            sender,
+            QueueLimits::new(3, 4096).unwrap(),
+            Arc::new(Notify::new()),
+        );
+        let a = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
+        let first = within(worker.recv()).await.unwrap();
+        let b = tokio::spawn(app.clone().oneshot(stream_request()));
+        let dropped = within(worker.recv()).await.unwrap();
+        let c = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
+        let third = within(worker.recv()).await.unwrap();
+        assert_error(
+            within(app.clone().oneshot(stream_request())).await.unwrap(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+        )
+        .await;
+        b.abort();
+        assert!(within(b).await.unwrap_err().is_cancelled());
+        assert!(dropped.cancelled());
+        dropped.execute(&mut |_, _| panic!("disconnected queued job touched inference"));
+        let (request, output, completion) = first.start_parts();
+        assert_eq!(request.max_tokens, 12);
+        let request_id = completion.request_id().to_owned();
+        completion.finish(output, Ok(reply("first")));
+        let pending = within(a).await.unwrap().unwrap();
+        assert_eq!(pending.headers()["request-id"], request_id);
+        let d = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
+        let fourth = within(worker.recv()).await.unwrap();
+        assert_error(
+            within(app.oneshot(stream_request())).await.unwrap(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+        )
+        .await;
+        assert_eq!(json_body(pending).await["content"][0]["text"], "first");
+        third.execute(&mut |_, _| Ok(reply("third")));
+        fourth.execute(&mut |_, _| Ok(reply("fourth")));
+        assert_eq!(
+            json_body(within(c).await.unwrap().unwrap()).await["content"][0]["text"],
+            "third"
+        );
+        assert_eq!(
+            json_body(within(d).await.unwrap().unwrap()).await["content"][0]["text"],
+            "fourth"
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_yields_to_an_unrelated_stream_and_timeout_releases_admission() {
+        let (sender, mut worker) = mpsc::channel(2);
+        let app = router_with_limits(
+            sender,
+            QueueLimits::new(2, 24).unwrap(),
+            Arc::new(Notify::new()),
+        );
+        let a = tokio::spawn(app.clone().oneshot(stream_request()));
+        let (_, mut stalled, permit) = within(worker.recv()).await.unwrap().start_parts();
+        assert!(stalled.start(50));
+        let mut unread = sse_body(within(a).await.unwrap().unwrap());
+        assert!(stalled.delta("unread1234"));
+        assert!(stalled.delta("pending"));
+        let OutputReady::Blocked(deadline) = stalled.ready(Instant::now()) else {
+            panic!("stream must be parked")
+        };
+        let b = tokio::spawn(app.clone().oneshot(stream_request()));
+        within(worker.recv())
+            .await
+            .unwrap()
+            .execute(&mut |_, output| {
+                assert!(output.start(56));
+                assert!(output.delta("other"));
+                Ok(reply("other"))
+            });
+        let mut other = sse_body(within(b).await.unwrap().unwrap());
+        next_event(&mut other, "message_start").await;
+        next_event(&mut other, "content_block_start").await;
+        assert_eq!(
+            next_event(&mut other, "content_block_delta").await["delta"]["text"],
+            "other"
+        );
+        next_event(&mut other, "content_block_stop").await;
+        next_event(&mut other, "message_delta").await;
+        next_event(&mut other, "message_stop").await;
+        assert!(within(other.next()).await.is_none());
+        assert_eq!(stalled.ready(deadline), OutputReady::Cancelled);
+        permit.finish(stalled, Err(Failure::Cancelled));
+        next_event(&mut unread, "message_start").await;
+        next_event(&mut unread, "content_block_start").await;
+        assert_eq!(
+            next_event(&mut unread, "content_block_delta").await["delta"]["text"],
+            "unread1234"
+        );
+        next_event(&mut unread, "error").await;
+        assert!(within(unread.next()).await.is_none());
+        let (c, d) = (
+            tokio::spawn(app.clone().oneshot(post_request(valid_body()))),
+            tokio::spawn(app.oneshot(post_request(valid_body()))),
+        );
+        for _ in 0..2 {
+            within(worker.recv())
+                .await
+                .unwrap()
+                .execute(&mut |_, _| Ok(reply("next")));
+        }
+        assert!(within(c).await.unwrap().unwrap().status().is_success());
+        assert!(within(d).await.unwrap().unwrap().status().is_success());
+    }
+
+    #[tokio::test]
+    async fn held_delta_survives_successful_finalization_in_order() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router_with_limits(
+            sender,
+            QueueLimits::new(1, 20).unwrap(),
+            Arc::new(Notify::new()),
+        );
+        let response = tokio::spawn(app.oneshot(stream_request()));
+        within(worker.recv())
+            .await
+            .unwrap()
+            .execute(&mut |_, output| {
+                assert!(output.start(56));
+                assert!(output.delta("123456789"));
+                assert!(output.delta("XYZ"));
+                Ok(reply("123456789XYZ"))
+            });
+        let mut body = sse_body(within(response).await.unwrap().unwrap());
+        next_event(&mut body, "message_start").await;
+        next_event(&mut body, "content_block_start").await;
+        assert_eq!(
+            next_event(&mut body, "content_block_delta").await["delta"]["text"],
+            "123456789"
+        );
+        assert_eq!(
+            next_event(&mut body, "content_block_delta").await["delta"]["text"],
+            "XYZ"
+        );
+        next_event(&mut body, "content_block_stop").await;
+        next_event(&mut body, "message_delta").await;
+        next_event(&mut body, "message_stop").await;
+        assert!(within(body.next()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn worker_shutdown_releases_queued_permits_and_waiters() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let a = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
+        let job = within(worker.recv()).await.unwrap();
+        drop(job);
+        drop(worker);
+        for response in [
+            within(a).await.unwrap().unwrap(),
+            within(app.oneshot(stream_request())).await.unwrap(),
+        ] {
+            assert_error(response, StatusCode::SERVICE_UNAVAILABLE, "api_error").await;
+        }
     }
 }
 

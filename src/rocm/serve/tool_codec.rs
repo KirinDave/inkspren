@@ -2,7 +2,7 @@ use super::{Protocol, VisibleText};
 use crate::serve::tools::{Call, Tool};
 use crate::serve::Failure;
 use serde_json::Value;
-use std::fmt::Write;
+use std::{borrow::Cow, fmt::Write};
 
 pub(super) fn declarations(tools: &[Tool], mut tool_end: impl FnMut(usize, usize)) -> String {
     let mut json = String::from("[");
@@ -110,7 +110,7 @@ enum Frame {
 }
 
 pub(super) struct Decoder<'a> {
-    tools: &'a [Tool],
+    tools: Cow<'a, [Tool]>,
     frame: Frame,
     visible: VisibleText,
     calls: Vec<Call>,
@@ -118,6 +118,14 @@ pub(super) struct Decoder<'a> {
 
 impl<'a> Decoder<'a> {
     pub(super) fn new(tools: &'a [Tool]) -> Self {
+        Self::with_tools(Cow::Borrowed(tools))
+    }
+
+    pub(super) fn owned(tools: Vec<Tool>) -> Decoder<'static> {
+        Decoder::with_tools(Cow::Owned(tools))
+    }
+
+    fn with_tools(tools: Cow<'a, [Tool]>) -> Self {
         Self {
             tools,
             frame: Frame::default(),

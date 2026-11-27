@@ -1,0 +1,535 @@
+use super::{
+    check_budget, encode_request, prefix, quantum, tool_codec, Failure, Opts, Protocol, Result,
+    Sampler, Tokenizer,
+};
+use crate::rocm::concurrent_state::{ActiveBudget, Capacity, Live};
+use crate::rocm::Engine;
+use crate::serve::prefix::PrefixAccess;
+use crate::serve::{Completion, Job, Output, OutputReady, QueueLimits, Worker};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc::error::TryRecvError;
+
+struct Waiting {
+    output: Output,
+    completion: Completion,
+    queued_at: Instant,
+    access: PrefixAccess,
+    decoder: tool_codec::Decoder<'static>,
+    tokens: Vec<u32>,
+    bounds: Vec<prefix::Bound>,
+    max_tokens: usize,
+    charge: usize,
+}
+
+impl Waiting {
+    fn start(
+        job: Job,
+        engine: &Engine,
+        opts: &Opts,
+        tk: &Tokenizer,
+        protocol: &Protocol,
+        effort: &str,
+    ) -> Option<Self> {
+        let queued_at = Instant::now();
+        let (request, output, completion) = job.start_parts();
+        if output.cancelled() {
+            completion.finish(output, Err(Failure::Cancelled));
+            return None;
+        }
+        let prepare = || {
+            let (tokens, bounds) = encode_request(protocol, tk, &request, effort)?;
+            check_budget(tokens.len(), request.max_tokens, opts.n, engine.position_limit())?;
+            Ok((tokens, bounds))
+        };
+        let (tokens, bounds) = match prepare() {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                completion.finish(output, Err(error));
+                return None;
+            }
+        };
+        let charge = engine.sequence_charge(tokens.len() + request.max_tokens);
+        Some(Self {
+            output,
+            completion,
+            queued_at,
+            access: request.prefix_access,
+            decoder: tool_codec::Decoder::owned(request.tools),
+            tokens,
+            bounds,
+            max_tokens: request.max_tokens,
+            charge,
+        })
+    }
+
+    fn admit(mut self, engine: &Engine, opts: &Opts, cache: &mut prefix::Cache) -> Option<Active> {
+        if !self.output.start(self.tokens.len()) {
+            self.completion.finish(self.output, Err(Failure::Cancelled));
+            return None;
+        }
+        let state = match engine.new_live(self.tokens.len() + self.max_tokens) {
+            Ok(state) => state,
+            Err(error) => {
+                self.completion
+                    .finish(self.output, Err(quantum::internal(error)));
+                return None;
+            }
+        };
+        let access = std::mem::take(&mut self.access);
+        let claim = prefix::claim(cache, access, &self.tokens, &self.bounds, engine);
+        let sampler = Sampler::new(
+            opts.temp,
+            opts.top_k,
+            opts.top_p,
+            engine.model.softcap,
+            opts.seed,
+        );
+        Some(Active {
+            waiting: self,
+            claim,
+            sampler,
+            live: state,
+            phase: Phase::Setup,
+            blocked: false,
+            token_digest: 0xcbf29ce484222325,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Setup,
+    Prefill { capture: Option<prefix::Capture> },
+    Capture(prefix::Capture),
+    Decode,
+}
+
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Setup => "setup",
+            Self::Prefill { .. } => "prefill",
+            Self::Capture(_) => "capture",
+            Self::Decode => "decode",
+        }
+    }
+}
+
+struct Active {
+    waiting: Waiting,
+    claim: Option<prefix::RequestClaim>,
+    sampler: Sampler,
+    live: Live,
+    phase: Phase,
+    blocked: bool,
+    token_digest: u64,
+}
+
+impl Active {
+    fn request(&self) -> &str {
+        self.waiting.completion.request_id()
+    }
+
+    fn step(
+        &mut self,
+        engine: &mut Engine,
+        cache: &mut prefix::Cache,
+        tk: &Tokenizer,
+        protocol: &Protocol,
+        active: usize,
+    ) -> std::result::Result<bool, Failure> {
+        let Waiting {
+            tokens,
+            bounds,
+            output,
+            max_tokens,
+            decoder,
+            completion,
+            ..
+        } = &mut self.waiting;
+        let cancel = || output.cancelled();
+        match self.phase {
+            Phase::Setup => {
+                let plan = engine
+                    .with_live(&mut self.live, tk.eos, |session| {
+                        prefix::prepare_claim(
+                            session,
+                            cache,
+                            self.claim.as_mut(),
+                            tokens,
+                            bounds,
+                            &cancel,
+                        )
+                    })
+                    .map_err(quantum::internal)?
+                    .ok_or(Failure::Cancelled)?;
+                if let Some(claim) = &self.claim {
+                    eprintln!("[concurrency] event=cache-read request={} active={active} revision={} claim_revision={} reused={}",
+                        completion.request_id(), claim.source_revision().unwrap_or(0), claim.revision(), plan.reused);
+                }
+                self.phase = Phase::Prefill {
+                    capture: plan.capture,
+                };
+            }
+            Phase::Prefill { capture } => {
+                let capture_at = capture.map(|plan| plan.at);
+                engine.with_live(&mut self.live, tk.eos, |session| {
+                    quantum::prefill(session, tokens, capture_at, &mut self.sampler, &cancel)
+                })?;
+                if self.live.pos == tokens.len() {
+                    self.phase = Phase::Decode;
+                } else if let Some(plan) = capture.filter(|plan| plan.at == self.live.pos) {
+                    self.phase = Phase::Capture(plan);
+                }
+            }
+            Phase::Capture(capture) => {
+                engine
+                    .with_live(&mut self.live, tk.eos, |session| {
+                        prefix::capture_claim(
+                            session,
+                            cache,
+                            self.claim.as_mut().unwrap(),
+                            tokens,
+                            capture,
+                            &cancel,
+                        )
+                    })
+                    .map_err(quantum::internal)?;
+                if cancel() {
+                    return Err(Failure::Cancelled);
+                }
+                self.phase = Phase::Prefill { capture: None };
+            }
+            Phase::Decode => {
+                return engine.with_live(&mut self.live, tk.eos, |session| {
+                    quantum::decode(session, *max_tokens, &mut self.sampler, |token| {
+                        self.token_digest =
+                            (self.token_digest ^ u64::from(token)).wrapping_mul(0x100000001b3);
+                        if output.cancelled() {
+                            return Err(Failure::Cancelled);
+                        }
+                        if token == tk.eos {
+                            return Ok(());
+                        }
+                        decoder
+                            .push(
+                                protocol,
+                                token,
+                                tk.is_special(token),
+                                || tk.decode_bytes(token),
+                                |text| output.delta(text),
+                            )?
+                            .then_some(())
+                            .ok_or(Failure::Cancelled)
+                    })
+                });
+            }
+        }
+        Ok(false)
+    }
+
+    fn finish(
+        self,
+        protocol: &Protocol,
+        cache: &mut prefix::Cache,
+        now: Duration,
+        active: usize,
+        charged: usize,
+        result: std::result::Result<(), Failure>,
+    ) {
+        let Self {
+            waiting,
+            claim,
+            live,
+            token_digest,
+            ..
+        } = self;
+        let Waiting {
+            mut output,
+            completion,
+            decoder,
+            ..
+        } = waiting;
+        let result = result.and_then(|()| {
+            if output.cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            let reply =
+                protocol.reply(decoder, live.stats, live.pending, |text| output.delta(text))?;
+            if output.cancelled() {
+                return Err(Failure::Cancelled);
+            }
+            Ok(reply)
+        });
+        if let Some(claim) = claim {
+            let revision = claim.revision();
+            let published = result.is_ok() && claim.complete(cache, now);
+            let event = if published { "cache-put" } else { "cache-skip" };
+            eprintln!(
+                "[concurrency] event={event} request={} active={active} revision={revision}",
+                completion.request_id()
+            );
+        }
+        let outcome = match &result {
+            Ok(_) => "complete",
+            Err(Failure::Cancelled) => "cancelled",
+            Err(_) => "error",
+        };
+        let pos = live.pos;
+        drop(live);
+        eprintln!("[concurrency] event=retire request={} active={active} outcome={outcome} pos={pos} total_charge_bytes={charged} token_digest={token_digest:016x}", completion.request_id());
+        completion.finish(output, result);
+    }
+}
+
+struct Scheduler<'a> {
+    engine: &'a mut Engine,
+    opts: &'a Opts,
+    tk: &'a Tokenizer,
+    protocol: &'a Protocol,
+    effort: &'a str,
+    cache: prefix::Cache,
+    budget: ActiveBudget,
+    device_cap: Option<usize>,
+    origin: Instant,
+    requests: VecDeque<Active>,
+    waiting: Option<Waiting>,
+}
+
+impl Scheduler<'_> {
+    fn admit(&mut self, worker: &mut Worker) -> (bool, bool) {
+        if self.waiting.is_none() {
+            match worker.try_recv() {
+                Ok(job) => {
+                    self.waiting = Waiting::start(
+                        job,
+                        self.engine,
+                        self.opts,
+                        self.tk,
+                        self.protocol,
+                        self.effort,
+                    )
+                }
+                Err(TryRecvError::Empty) => return (false, false),
+                Err(TryRecvError::Disconnected) => return (false, true),
+            }
+        }
+        let Some(waiting) = self.waiting.take() else {
+            return (true, false);
+        };
+        if waiting.output.cancelled() {
+            waiting
+                .completion
+                .finish(waiting.output, Err(Failure::Cancelled));
+            return (true, false);
+        }
+        let device_minimum = self
+            .engine
+            .live_device_minimum(waiting.tokens.len() + waiting.max_tokens);
+        let device_used: usize = self
+            .requests
+            .iter()
+            .map(|request| request.live.bytes().0)
+            .sum();
+        let capacity = match self.budget.check(waiting.charge) {
+            Capacity::Available => match self.device_cap {
+                Some(cap) if device_minimum > cap => Capacity::TooLarge,
+                Some(cap) if device_minimum > cap.saturating_sub(device_used) => Capacity::Wait,
+                _ => Capacity::Available,
+            },
+            other => other,
+        };
+        match capacity {
+            Capacity::Available => {
+                if let Some(request) = waiting.admit(self.engine, self.opts, &mut self.cache) {
+                    let charge = request.waiting.charge;
+                    self.budget.acquire(charge);
+                    eprintln!("[concurrency] event=admit request={} active={} charge_bytes={charge} total_charge_bytes={} queued_us={}",
+                        request.request(), self.budget.active, self.budget.bytes, request.waiting.queued_at.elapsed().as_micros());
+                    self.requests.push_back(request);
+                }
+                (true, false)
+            }
+            Capacity::TooLarge => {
+                waiting.completion.finish(
+                    waiting.output,
+                    Err(Failure::Invalid(
+                        "request exceeds the configured live KV budget".into(),
+                    )),
+                );
+                (true, false)
+            }
+            Capacity::Wait => {
+                self.waiting = Some(waiting);
+                (false, false)
+            }
+        }
+    }
+
+    fn advance(&mut self) -> Result<(bool, Option<Instant>)> {
+        let mut wake = None;
+        for _ in 0..self.requests.len() {
+            let mut request = self.requests.pop_front().unwrap();
+            let started = Instant::now();
+            let mut terminal = Ok(());
+            match request.waiting.output.ready(started) {
+                OutputReady::Cancelled => terminal = Err(Failure::Cancelled),
+                OutputReady::Blocked(deadline) => {
+                    if !request.blocked {
+                        request.blocked = true;
+                        eprintln!(
+                            "[concurrency] event=blocked request={} active={}",
+                            request.request(),
+                            self.budget.active
+                        );
+                    }
+                    wake = Some(wake.map_or(deadline, |old: Instant| old.min(deadline)));
+                    self.requests.push_back(request);
+                    continue;
+                }
+                OutputReady::Ready => {
+                    request.blocked = false;
+                    let phase = request.phase.label();
+                    let before = request.live.pos;
+                    let other_device: usize =
+                        self.requests.iter().map(|other| other.live.bytes().0).sum();
+                    self.engine
+                        .device
+                        .set_live_device_capacity(self.device_cap, other_device);
+                    let step = request.step(
+                        self.engine,
+                        &mut self.cache,
+                        self.tk,
+                        self.protocol,
+                        self.budget.active,
+                    );
+                    self.engine.device.set_live_device_capacity(None, 0);
+                    let (device, host) = request.live.bytes();
+                    let (total_device, total_host) = self
+                        .requests
+                        .iter()
+                        .map(|p| p.live.bytes())
+                        .fold((device, host), |(a, b), (c, d)| (a + c, b + d));
+                    let path = if request.live.pager.is_some() {
+                        "paged"
+                    } else {
+                        "dense"
+                    };
+                    let (
+                        encoding,
+                        page_origin,
+                        gpu_pages,
+                        ram_pages,
+                        disk_pages,
+                        gpu_page_bytes,
+                        ram_page_bytes,
+                        disk_page_bytes,
+                        populated_rows,
+                        h2d_bytes,
+                        d2h_bytes,
+                        packed_pages,
+                    ) = request.live.pager.as_ref().map_or(
+                        ("fp16", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                        |pager| {
+                            let (gpu, ram, disk, rows) = pager.serving_memory();
+                            let packed = pager.total_packed_pages();
+                            (
+                                if packed > 0 { "v8" } else { "fp16" },
+                                pager.resident_rows,
+                                pager.traffic.gpu_pages,
+                                pager.traffic.ram_pages,
+                                pager.traffic.disk_pages,
+                                gpu,
+                                ram,
+                                disk,
+                                rows,
+                                pager.traffic.h2d,
+                                pager.traffic.d2h,
+                                packed,
+                            )
+                        },
+                    );
+                    let (parked_ram, parked_disk) =
+                        (self.cache.ram_bytes(), self.cache.disk_bytes());
+                    eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk}",
+                        request.request(), self.budget.active, request.live.pos, started.elapsed().as_micros(), self.origin.elapsed().as_micros(), usize::from(phase == "decode" && request.live.pos > before));
+                    match step {
+                        Ok(false) => {
+                            self.requests.push_back(request);
+                            return Ok((true, wake));
+                        }
+                        Ok(true) => {}
+                        Err(error) => terminal = Err(error),
+                    }
+                }
+            }
+            // No live owner can retire while queued kernels still name its allocations.
+            self.engine.device.stream.synchronize()?;
+            if matches!(&terminal, Err(Failure::Internal(_))) {
+                // Native expert failure status belongs to the one shared scratch owner.
+                self.engine.device.reset()?;
+            }
+            self.budget.release(request.waiting.charge);
+            request.finish(
+                self.protocol,
+                &mut self.cache,
+                self.origin.elapsed(),
+                self.budget.active,
+                self.budget.bytes,
+                terminal,
+            );
+            return Ok((true, wake));
+        }
+        Ok((false, wake))
+    }
+
+    fn drive(&mut self, mut worker: Worker) -> Result<()> {
+        loop {
+            prefix::maintain(&mut self.cache, self.origin.elapsed());
+            let (admitted, closed) = self.admit(&mut worker);
+            let (advanced, blocked_until) = self.advance()?;
+            if closed && self.requests.is_empty() {
+                return Ok(());
+            }
+            if !admitted && !advanced {
+                let maintenance =
+                    prefix::next_deadline(&self.cache).and_then(|t| self.origin.checked_add(t));
+                worker.wait(blocked_until.into_iter().chain(maintenance).min());
+            }
+        }
+    }
+}
+
+pub(super) fn run(
+    opts: &Opts,
+    tk: &Tokenizer,
+    protocol: &Protocol,
+    effort: &str,
+    engine: &mut Engine,
+) -> Result<()> {
+    let cfg = &opts.concurrency;
+    let limits = QueueLimits::new(cfg.admitted_requests, cfg.output_buffer_kib * 1024)?;
+    let bytes = cfg.active_kv_mib * 1024 * 1024;
+    let device_cap = cfg.active_device_kv_mib.map(|mib| mib * 1024 * 1024);
+    engine.device.enter_sequence_mode()?;
+    engine.cache.release_dense(&mut engine.device)?;
+    let (_, resident, staging, embedding) = engine.device.weight_report();
+    eprintln!("[concurrency] event=start weight_owners=1 weight_bytes={resident} weight_staging_bytes={staging} embedding_bytes={embedding} max_active={} kv_budget_bytes={bytes} device_kv_cap_bytes={}", cfg.active_requests, device_cap.unwrap_or(0));
+    let mut scheduler = Scheduler {
+        engine,
+        opts,
+        tk,
+        protocol,
+        effort,
+        cache: prefix::cache(opts.parking.limits()?),
+        budget: ActiveBudget::new(cfg.active_requests, bytes),
+        device_cap,
+        origin: Instant::now(),
+        requests: VecDeque::new(),
+        waiting: None,
+    };
+    crate::serve::run_worker(opts.port, limits, |worker| scheduler.drive(worker))
+}

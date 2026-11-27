@@ -5,8 +5,10 @@ use crate::serve::tools::Turn;
 use crate::serve::{Failure, Reply, Request};
 use crate::{effort_str, Opts, Result, Tokenizer};
 
+mod concurrent;
 mod parking;
 mod prefix;
+mod quantum;
 mod tool_codec;
 
 struct Protocol {
@@ -305,6 +307,29 @@ impl VisibleText {
     }
 }
 
+fn encode_request(
+    protocol: &Protocol,
+    tk: &Tokenizer,
+    request: &Request,
+    effort: &str,
+) -> std::result::Result<(Vec<u32>, Vec<prefix::Bound>), Failure> {
+    protocol.prompt_with_marks(
+        &request,
+        &effort,
+        |text| {
+            // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
+            let tokens = tk.encode(text, true);
+            if tokens.iter().any(|&id| tk.is_special(id)) {
+                return Err(Failure::Invalid(
+                    "text contains a reserved model token".into(),
+                ));
+            }
+            Ok(tokens)
+        },
+        |text, ids, end| token_prefix(text, ids, end, |id| tk.decode_bytes(id)),
+    )
+}
+
 fn check_budget(
     input: usize,
     output: usize,
@@ -327,6 +352,9 @@ fn check_budget(
 pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> Result<()> {
     let protocol = Protocol::load(tk)?;
     let effort = effort_str(&options.effort);
+    if options.concurrency.active_requests > 1 {
+        return concurrent::run(options, tk, &protocol, &effort, session.engine);
+    }
     let internal = |err: Box<dyn std::error::Error>| Failure::Internal(err.to_string());
     let origin = std::time::Instant::now();
     let cache = prefix::cache(options.parking.limits()?);
@@ -337,21 +365,7 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
         (&mut *session, cache, device_idle),
         |state, request, output| {
             let (session, cache, device_idle) = state;
-            let (tokens, bounds) = protocol.prompt_with_marks(
-                &request,
-                &effort,
-                |text| {
-                    // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
-                    let tokens = tk.encode(text, true);
-                    if tokens.iter().any(|&id| tk.is_special(id)) {
-                        return Err(Failure::Invalid(
-                            "text contains a reserved model token".into(),
-                        ));
-                    }
-                    Ok(tokens)
-                },
-                |text, ids, end| token_prefix(text, ids, end, |id| tk.decode_bytes(id)),
-            )?;
+            let (tokens, bounds) = encode_request(&protocol, tk, &request, &effort)?;
             check_budget(
                 tokens.len(),
                 request.max_tokens,

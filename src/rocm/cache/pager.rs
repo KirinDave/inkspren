@@ -171,7 +171,6 @@ impl Pager {
         rows
     }
 
-    #[cfg(feature = "serve")]
     pub fn allocated_workspace(&self) -> (usize, usize) {
         let tables = self
             .visits
@@ -190,9 +189,30 @@ impl Pager {
         }
     }
 
-    #[cfg(feature = "serve")]
     pub(in crate::rocm) fn allocated_device_bytes(&self) -> usize {
         self.allocated_workspace().0 + self.device_payload()
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::rocm) fn serving_memory(&self) -> (usize, usize, usize, usize) {
+        let mut ram = 0;
+        let mut disk = 0;
+        let mut rows = 0;
+        for visit in self.visits.iter().flatten() {
+            ram += visit.ram.retained_ram_bytes();
+            disk += visit.disk.as_ref().map_or(0, PageBacking::len_bytes) as usize;
+            rows += visit.rows;
+        }
+        (self.device_payload(), ram, disk, rows)
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::rocm) fn total_packed_pages(&self) -> usize {
+        self.visits
+            .iter()
+            .flatten()
+            .map(|visit| visit.packed_pages)
+            .sum()
     }
 
     fn visit(&self, slot: usize) -> &Visit {
@@ -279,6 +299,18 @@ impl Pager {
         self.traffic.gpu_pages * TILE_BYTES - self.v8.savings()
     }
 
+    fn page_allocation_reserve(&self, slot: usize) -> Result<usize> {
+        let visit = self.visit(slot);
+        let required = visit.device_pages + 1;
+        let table_bytes = if visit.table.as_ref().is_some_and(|t| t.len() >= required) {
+            0
+        } else {
+            // Allow the full replacement while the old table is still live.
+            table_capacity(required)? * size_of::<u64>()
+        };
+        Ok(table_bytes + 2 * TILE_BYTES)
+    }
+
     fn try_device_page(
         &self,
         device: &Device,
@@ -290,7 +322,8 @@ impl Pager {
             return Ok(None);
         }
         let bytes = words * size_of::<u16>();
-        let headroom = device.cache_headroom(2 * TILE_BYTES)?;
+        let reserve = self.page_allocation_reserve(slot)?;
+        let headroom = device.pager_headroom(self.allocated_device_bytes(), reserve)?;
         if self
             .device_page_cap
             .is_some_and(|cap| cap.saturating_sub(self.device_payload()) < bytes)

@@ -56,7 +56,10 @@ impl Pager {
     fn promote_spare(&mut self, device: &Device) -> Result<(usize, PromotionStop)> {
         let mut promoted = 0;
         while let Some(candidate) = self.next_promotion() {
-            let headroom = device.cache_headroom(2 * TILE_BYTES)?;
+            let headroom = device.pager_headroom(
+                self.allocated_device_bytes(),
+                self.page_allocation_reserve(candidate.0)?,
+            )?;
             if headroom.gpu_pages(NonZeroUsize::new(TILE_BYTES).unwrap(), 1) == 0 {
                 return Ok((promoted, PromotionStop::Headroom));
             }

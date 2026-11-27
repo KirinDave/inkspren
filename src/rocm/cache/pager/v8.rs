@@ -64,9 +64,15 @@ impl Pager {
         let Some(index) = self.oldest_sealable(slot) else {
             return Ok(false);
         };
-        // Keep the same reserve used to admit a normal page, including both
-        // mandatory staging buffers. There is at most one extra owner here.
-        if device.cache_headroom(2 * TILE_BYTES)?.available() < V8_BYTES {
+        // Encoding replaces an existing table entry; only staging needs a reserve.
+        if device
+            .pager_headroom(
+                self.allocated_device_bytes(),
+                2 * TILE_BYTES,
+            )?
+            .available()
+            < V8_BYTES
+        {
             return Ok(false);
         }
         let Some(mut packed) = DevicePage::allocate_words(

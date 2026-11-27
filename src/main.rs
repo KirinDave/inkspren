@@ -56,11 +56,22 @@ options:
   --port PORT       serve on 127.0.0.1 (default 8899; 0 selects a free port)
   --raw             do not apply the chat template; print special tokens";
 
+#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+struct ConcurrencyOptions {
+    active_requests: usize,
+    active_kv_mib: usize,
+    active_device_kv_mib: Option<usize>,
+    admitted_requests: usize,
+    output_buffer_kib: usize,
+}
+
 struct Opts {
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     port: u16,
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     parking: serve::parking::Options,
+    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+    concurrency: ConcurrencyOptions,
     kv8: bool, kv_disk: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     kv_v8_on_spill: bool,
@@ -94,7 +105,12 @@ fn print_usage(command: &str) {
   --parking-device-after S release idle device KV after S seconds (default 60; 0 disables)
   --parking-disk DIR     opt in to anonymous temporary checkpoints in DIR
   --parking-disk-mib N   total temporary checkpoint budget (default 2048)
-  --parking-disk-after S demote after S seconds idle, or under RAM pressure (default 900)");
+  --parking-disk-after S demote after S seconds idle, or under RAM pressure (default 900)
+  --active-requests N    experimental concurrent live requests (default 1: legacy path)
+  --active-kv-mib N      aggregate charged KV/state budget (default 2048)
+  --active-device-kv-mib N cap aggregate live device KV/state (default: device headroom)
+  --admitted-requests N total active and waiting HTTP requests in concurrent mode (default 8)
+  --output-buffer-kib N per-response queued text bytes in concurrent mode (default 64)");
     }
     if supports_private_chat(command) {
         println!("  --local-slots            up to four private RAM-backed chats with independent sampling");
@@ -112,6 +128,8 @@ fn parse() -> (String, Opts) {
         port: 8899,
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         parking: Default::default(),
+        #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+        concurrency: ConcurrencyOptions { active_requests: 1, active_kv_mib: 2048, active_device_kv_mib: None, admitted_requests: 8, output_buffer_kib: 64 },
         reuse_prefix_tokens: None,
         local_slots: false,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
@@ -185,6 +203,27 @@ fn parse() -> (String, Opts) {
                     _ => unreachable!(),
                 }
             }
+            #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+            "--active-device-kv-mib" if cmd == "serve" => {
+                o.concurrency.active_device_kv_mib = Some(v().parse().ok().filter(|n| (1..=1_048_576).contains(n)).unwrap_or_else(|| {
+                    eprintln!("{a} expects a nonzero capacity in MiB");
+                    std::process::exit(2);
+                }));
+            }
+            #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+            "--active-requests" | "--active-kv-mib" | "--admitted-requests" | "--output-buffer-kib" if cmd == "serve" => {
+                let (target, maximum) = match a.as_str() {
+                    "--active-requests" => (&mut o.concurrency.active_requests, 64),
+                    "--active-kv-mib" => (&mut o.concurrency.active_kv_mib, 1_048_576),
+                    "--admitted-requests" => (&mut o.concurrency.admitted_requests, 256),
+                    "--output-buffer-kib" => (&mut o.concurrency.output_buffer_kib, 1024),
+                    _ => unreachable!(),
+                };
+                *target = v().parse().ok().filter(|n| (1..=maximum).contains(n)).unwrap_or_else(|| {
+                    eprintln!("{a} expects a value from 1 to {maximum}");
+                    std::process::exit(2);
+                });
+            }
             "--local-slots" => {
                 if !supports_private_chat(&cmd) {
                     eprintln!("--local-slots is only supported by ROCm chat");
@@ -229,6 +268,11 @@ fn parse() -> (String, Opts) {
             }
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
         }
+    }
+    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+    if o.concurrency.active_requests > o.concurrency.admitted_requests {
+        eprintln!("--active-requests cannot exceed --admitted-requests");
+        std::process::exit(2);
     }
     if o.local_slots && o.reuse_prefix_tokens.is_some() {
         eprintln!("--local-slots cannot be combined with --reuse-prefix-tokens");

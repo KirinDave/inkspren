@@ -114,17 +114,19 @@ pub(super) fn turn<'a>(
     };
     let mode = engine.guidance();
     let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
-    Some(cache.turn(hint.clone(), hint_bytes, |saved_hint, meta| {
-        let compatible = mode == meta.mode
-            && meta.tokens.len() <= cap
-            && engine.checkpoint_compatible(&meta.shape);
-        match_score(
-            &meta.tokens,
-            tokens,
-            compatible,
-            hint.is_some() && hint == *saved_hint,
-        )
-    }))
+    Some(
+        cache.turn_distinct(hint.clone(), hint_bytes, |saved_hint, meta| {
+            let compatible = mode == meta.mode
+                && meta.tokens.len() <= cap
+                && engine.checkpoint_compatible(&meta.shape);
+            match_score(
+                &meta.tokens,
+                tokens,
+                compatible,
+                hint.is_some() && hint == *saved_hint,
+            )
+        }),
+    )
 }
 
 pub(super) fn match_score(
@@ -234,33 +236,163 @@ fn restore(
     let Some((meta, snapshot)) = turn.checkpoint() else {
         return Ok(Some((Outcome::Miss, 0, 0, 0)));
     };
+    let (read, status) = read_snapshot(session, meta, snapshot, cancelled)?;
+    match status {
+        Restored::Ready => turn.used(),
+        Restored::Unreadable => turn.discard(),
+        _ => {}
+    }
+    Ok(read)
+}
+
+type Readout = Option<(Outcome, usize, u64, usize)>;
+
+fn read_snapshot(
+    session: &mut Session<'_>,
+    meta: &Metadata,
+    snapshot: &Residence<Checkpoint>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(Readout, Restored)> {
     let (source, outcome, bytes) = match snapshot {
         Residence::Ram(state) => (Restore::Ram(state), Outcome::Ram, state.bytes() as u64),
         Residence::Disk(file) => (Restore::Disk(file), Outcome::Disk, file.len_bytes()),
     };
-    match session
+    let restored = session
         .engine
-        .restore_checkpoint(&meta.shape, source, cancelled)?
-    {
-        Restored::Ready => {
-            let prefix = (
-                outcome,
-                meta.tokens.len(),
-                bytes + size_of_val(meta.tokens.as_ref()) as u64,
-                meta.shape.dense.pos - meta.shape.dense.dense_rows,
-            );
-            turn.used();
-            Ok(Some(prefix))
-        }
-        Restored::NoRoom | Restored::Incompatible => Ok(Some((Outcome::ShapeMismatch, 0, 0, 0))),
+        .restore_checkpoint(&meta.shape, source, cancelled)?;
+    let read = match restored {
+        Restored::Ready => Some((
+            outcome,
+            meta.tokens.len(),
+            bytes + size_of_val(meta.tokens.as_ref()) as u64,
+            meta.shape.dense.pos - meta.shape.dense.dense_rows,
+        )),
+        Restored::NoRoom | Restored::Incompatible => Some((Outcome::ShapeMismatch, 0, 0, 0)),
         Restored::Unreadable => {
-            // The device may have received part of a disposable image.
+            // The device may have received only part of the image.
             session.engine.reset()?;
-            turn.discard();
-            Ok(Some((Outcome::Unreadable, 0, 0, 0)))
+            Some((Outcome::Unreadable, 0, 0, 0))
         }
-        Restored::Cancelled => Ok(None),
+        Restored::Cancelled => None,
+    };
+    Ok((read, restored))
+}
+
+pub(super) type RequestClaim = super::parking::Claim<Option<PrefixScope>, Metadata, Checkpoint>;
+
+pub(super) struct PlannedPrefix {
+    pub reused: usize,
+    pub capture: Option<Capture>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Capture {
+    pub at: usize,
+    ttl: Option<crate::serve::cache_control::Ttl>,
+}
+
+pub(super) fn prepare_claim(
+    session: &mut Session<'_>,
+    parking: &Cache,
+    mut claim: Option<&mut RequestClaim>,
+    tokens: &[u32],
+    bounds: &[Bound],
+    cancelled: &impl Fn() -> bool,
+) -> Result<Option<PlannedPrefix>> {
+    if cancelled() {
+        return Ok(None);
     }
+    let mut reused = 0;
+    if let Some(claim) = claim.as_deref_mut() {
+        if let Some((meta, snapshot)) = claim.checkpoint() {
+            let (read, status) = read_snapshot(session, meta, snapshot, cancelled)?;
+            let Some((_, n, _, _)) = read else {
+                return Ok(None);
+            };
+            match status {
+                Restored::Ready => claim.used(),
+                Restored::Unreadable => claim.discard(),
+                _ => {}
+            }
+            reused = n;
+        }
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    session.engine.reserve(tokens.len())?;
+    let capture = claim.and_then(|claim| {
+        let (end, ttl) = capture_boundary(
+            tokens.len(),
+            bounds,
+            session.engine.prefill_width,
+            claim.payload_budget(parking),
+            |pos| session.engine.checkpoint_size(pos),
+        );
+        (end > reused).then_some(Capture { at: end, ttl })
+    });
+    session.pos = reused;
+    Ok(Some(PlannedPrefix { reused, capture }))
+}
+
+pub(super) fn capture_claim(
+    session: &mut Session<'_>,
+    parking: &mut Cache,
+    claim: &mut RequestClaim,
+    tokens: &[u32],
+    capture: Capture,
+    cancelled: &impl Fn() -> bool,
+) -> Result<bool> {
+    let end = capture.at;
+    let token_bytes = size_of_val(&tokens[..end]) as u64;
+    let payload = session.engine.checkpoint_size(end) as u64;
+    let mode = session.engine.guidance();
+    claim.capture(parking, token_bytes, payload, || -> Result<_> {
+        let Some((shape, state)) = session.engine.capture_checkpoint(end, cancelled)? else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Metadata {
+                tokens: tokens[..end].into(),
+                mode,
+                shape,
+                ttl: capture.ttl,
+            },
+            state,
+        )))
+    })
+}
+
+pub(super) fn claim(
+    cache: &mut Cache,
+    access: PrefixAccess,
+    tokens: &[u32],
+    bounds: &[Bound],
+    engine: &Engine,
+) -> Option<RequestClaim> {
+    let hint = match access {
+        PrefixAccess::Headerless => None,
+        PrefixAccess::Scoped(hint) => Some(hint),
+        PrefixAccess::Cold => return None,
+    };
+    let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
+    let mode = engine.guidance();
+    let cap = bounds.last().map_or(tokens.len(), |b| b.tokens);
+    let score = |saved_hint: &Option<PrefixScope>, meta: &Metadata| {
+        match_score(
+            &meta.tokens,
+            tokens,
+            mode == meta.mode
+                && meta.tokens.len() <= cap
+                && engine.checkpoint_compatible(&meta.shape),
+            hint.is_some() && hint == *saved_hint,
+        )
+    };
+    Some(if hint.is_some() {
+        cache.claim_by(hint.clone(), hint_bytes, score)
+    } else {
+        cache.claim_distinct(None, hint_bytes, score)
+    })
 }
 
 #[cfg(test)]

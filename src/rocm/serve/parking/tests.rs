@@ -45,22 +45,8 @@ fn cache(
     })
 }
 
-fn turn<'a>(
-    cache: &'a mut Parking<&'static str, u32, Words>,
-    key: &'static str,
-) -> Turn<'a, &'static str, u32, Words> {
-    cache.turn(key, 0, |hint, _| (*hint == key).then_some(()))
-}
-
-fn revisit(cache: &mut Parking<&'static str, u32, Words>, key: &'static str, at: u64) {
-    let mut selected = turn(cache, key);
-    assert!(selected.checkpoint().is_some());
-    selected.used();
-    selected.complete(secs(at));
-}
-
 fn save(cache: &mut Parking<&'static str, u32, Words>, key: &'static str, words: &[u16], at: u64) {
-    let mut turn = turn(cache, key);
+    let mut turn = cache.turn(key, 0);
     assert!(turn
         .capture(4, size_of_val(words) as u64, || Ok::<_, io::Error>(Some((
             123,
@@ -81,7 +67,7 @@ fn virtual_a_b_a_uses_only_own_exact_payload_and_a_completed_turn_refreshes_age(
     p.maintain(secs(11));
     assert_eq!((p.ram_bytes(), p.disk_bytes()), (12, 6));
     assert_eq!(p.next_deadline(), Some(secs(16)));
-    let a = turn(&mut p, "A");
+    let a = p.turn("A", 0);
     let (meta, backing) = a.checkpoint().unwrap();
     assert_eq!(*meta, 123);
     let mut bits = [0; 3];
@@ -89,8 +75,8 @@ fn virtual_a_b_a_uses_only_own_exact_payload_and_a_completed_turn_refreshes_age(
     assert_eq!(bits, [0x8000, 0x7d01, 0xffff]);
     drop(a); // cancelled: A is still oldest when a session must be evicted
     save(&mut p, "C", &[1], 11);
-    assert!(turn(&mut p, "A").checkpoint().is_none());
-    revisit(&mut p, "B", 12);
+    assert!(p.turn("A", 0).checkpoint().is_none());
+    p.turn("B", 0).complete(secs(12));
     assert_eq!(p.next_deadline(), Some(secs(21)));
     p.maintain(secs(21));
     assert_eq!(p.next_deadline(), Some(secs(22)));
@@ -103,20 +89,20 @@ fn ram_pressure_demotes_oldest_and_disk_never_sacrifices_newer_for_older() {
     save(&mut p, "A", &[11; 4], 0);
     save(&mut p, "B", &[22; 4], 0);
     assert_eq!(
-        p.entries.iter().map(|v| v.hint).collect::<Vec<_>>(),
+        p.entries.iter().map(|v| v.key).collect::<Vec<_>>(),
         ["A", "B"]
     );
     assert_eq!((p.ram_bytes(), p.disk_bytes()), (16, 8));
     save(&mut p, "C", &[33; 4], 0);
-    assert!(turn(&mut p, "A").checkpoint().is_none());
+    assert!(p.turn("A", 0).checkpoint().is_none());
     assert_eq!(
-        p.entries.iter().map(|v| v.hint).collect::<Vec<_>>(),
+        p.entries.iter().map(|v| v.key).collect::<Vec<_>>(),
         ["B", "C"]
     );
-    revisit(&mut p, "B", 1); // revisit disk B without allocating another host copy
+    p.turn("B", 0).complete(secs(1)); // revisit disk B without allocating another host copy
     p.maintain(secs(10)); // C is older than B and cannot evict it from disk
-    assert!(turn(&mut p, "C").checkpoint().is_none());
-    let b = turn(&mut p, "B");
+    assert!(p.turn("C", 0).checkpoint().is_none());
+    let b = p.turn("B", 0);
     let mut words = [0; 4];
     disk(b.checkpoint().unwrap().1).read(0, &mut words).unwrap();
     assert_eq!(words, [22; 4]);
@@ -125,7 +111,7 @@ fn ram_pressure_demotes_oldest_and_disk_never_sacrifices_newer_for_older() {
 #[test]
 fn partial_capture_cancellation_and_unusable_paths_do_not_publish_state() {
     let mut p = cache(8, 1, None);
-    let mut a = turn(&mut p, "A");
+    let mut a = p.turn("A", 0);
     assert!(!a
         .capture(4, 6, || -> io::Result<Option<(u32, Words)>> {
             panic!("must reject before allocation")
@@ -141,7 +127,7 @@ fn partial_capture_cancellation_and_unusable_paths_do_not_publish_state() {
         .capture(4, 4, || Ok::<_, io::Error>(Some((123, Words(vec![1, 2])))))
         .unwrap());
     drop(a);
-    assert!(turn(&mut p, "A").checkpoint().is_none());
+    assert!(p.turn("A", 0).checkpoint().is_none());
     assert_eq!(p.ram_bytes(), 0);
     assert_eq!(p.next_deadline(), None);
     p.limits.disk = Some(Disk {
@@ -151,7 +137,7 @@ fn partial_capture_cancellation_and_unusable_paths_do_not_publish_state() {
     });
     save(&mut p, "A", &[3], 0);
     p.maintain(secs(10));
-    assert!(turn(&mut p, "A").checkpoint().is_none());
+    assert!(p.turn("A", 0).checkpoint().is_none());
     assert_eq!(p.next_deadline(), None);
 }
 
@@ -177,7 +163,7 @@ fn demotion_writes_exact_chunks_to_an_unlinked_private_inode() {
     let own: Vec<_> = list.iter().filter(|m| !before.contains(m)).collect();
     assert_eq!(own.len(), 1);
     assert_eq!(own[0].2, 0o600);
-    let a = turn(&mut p, "A");
+    let a = p.turn("A", 0);
     let mut result = vec![0; words.len()];
     disk(a.checkpoint().unwrap().1)
         .read(0, &mut result)
@@ -192,7 +178,7 @@ fn demotion_writes_exact_chunks_to_an_unlinked_private_inode() {
 fn cancelled_or_failed_replacement_preserves_authoritative_entry_and_budget() {
     let mut p = cache(20, 1, None);
     save(&mut p, "A", &[9; 4], 1);
-    let mut a = turn(&mut p, "A");
+    let mut a = p.turn("A", 0);
     assert_eq!(a.payload_budget(), 8);
     assert!(!a
         .capture(4, 6, || -> io::Result<_> {
@@ -208,14 +194,14 @@ fn cancelled_or_failed_replacement_preserves_authoritative_entry_and_budget() {
         .unwrap());
     assert_eq!(*a.checkpoint().unwrap().0, 123);
     drop(a);
-    let mut a = turn(&mut p, "A");
+    let mut a = p.turn("A", 0);
     assert_eq!(*a.checkpoint().unwrap().0, 123);
     assert!(a
         .capture(4, 4, || Ok::<_, io::Error>(Some((456, Words(vec![5, 6])))))
         .unwrap());
     a.complete(secs(2));
     assert_eq!(p.ram_bytes(), 8);
-    assert_eq!(*turn(&mut p, "A").checkpoint().unwrap().0, 456);
+    assert_eq!(*p.turn("A", 0).checkpoint().unwrap().0, 456);
 }
 
 #[test]
@@ -224,13 +210,226 @@ fn cancelled_capture_cannot_indirectly_evict_its_parked_disk_entry() {
     save(&mut p, "A", &[11; 4], 0);
     p.maintain(secs(10));
     save(&mut p, "B", &[22; 4], 10);
-    let mut a = turn(&mut p, "A");
+    let mut a = p.turn("A", 0);
     assert!(!a.capture(4, 16, || Ok::<_, io::Error>(None)).unwrap());
     drop(a);
-    let a = turn(&mut p, "A");
+    let a = p.turn("A", 0);
     let mut words = [0; 4];
     disk(a.checkpoint().unwrap().1).read(0, &mut words).unwrap();
     assert_eq!(words, [11; 4]);
+}
+
+fn candidate(
+    parking: &mut Parking<&'static str, u32, Words>,
+    claim: &mut Claim<&'static str, u32, Words>,
+    tag: u32,
+    words: &[u16],
+) -> bool {
+    claim
+        .capture(parking, 4, size_of_val(words) as u64, || {
+            Ok::<_, io::Error>(Some((tag, Words(words.to_vec()))))
+        })
+        .unwrap()
+}
+
+#[test]
+fn claims_share_immutable_source_without_doubling_charge() {
+    let mut p = cache(36, 2, Some(64));
+    save(&mut p, "A", &[9; 4], 1);
+    let mut older = p.claim("A", 0);
+    let mut newer = p.claim("A", 0);
+    assert!(older.revision() < newer.revision());
+    assert_eq!(older.source_revision(), newer.source_revision());
+    assert_eq!(p.ram_bytes(), 12);
+    assert_eq!(p.next_deadline(), None);
+    assert!(candidate(&mut p, &mut older, 1, &[11; 4]));
+    assert!(candidate(&mut p, &mut newer, 2, &[22; 4]));
+    assert_eq!(p.ram_bytes(), 36);
+    assert!(newer.complete(&mut p, secs(3)));
+    assert_eq!(*older.checkpoint().unwrap().0, 123);
+    assert_eq!(p.ram_bytes(), 36);
+    assert!(!older.complete(&mut p, secs(4)));
+    assert_eq!(p.ram_bytes(), 12);
+    assert_eq!(*p.claim("A", 0).checkpoint().unwrap().0, 2);
+}
+
+#[test]
+fn eviction_of_newer_publication_does_not_open_fence_to_older_candidate() {
+    let mut p = cache(36, 1, None);
+    let mut old = p.claim("A", 0);
+    let mut new = p.claim("A", 0);
+    assert!(candidate(&mut p, &mut old, 1, &[1]));
+    assert!(candidate(&mut p, &mut new, 2, &[2]));
+    assert!(new.complete(&mut p, secs(1)));
+    save(&mut p, "B", &[3], 2);
+    assert!(p.claim("A", 0).checkpoint().is_none());
+    assert!(!old.complete(&mut p, secs(3)));
+    assert!(p.claim("A", 0).checkpoint().is_none());
+    assert_eq!(p.ram_bytes(), 6);
+}
+
+#[test]
+fn lookup_identity_is_not_the_destination_and_pinned_disk_stays_charged() {
+    let mut p = cache(36, 2, Some(8));
+    save(&mut p, "A", &[9; 4], 1);
+    p.maintain(secs(11));
+    let detached = p.claim_by("new-dest", 0, |key, meta| (*key == "A").then_some(*meta));
+    let mut writer = p.claim_by("new-dest", 0, |_, meta| Some(*meta));
+    assert_eq!(detached.source_revision(), writer.source_revision());
+    assert!(candidate(&mut p, &mut writer, 456, &[5, 6]));
+    assert!(writer.complete(&mut p, secs(12)));
+    assert_eq!(*p.claim("A", 0).checkpoint().unwrap().0, 123);
+    assert_eq!(*p.claim("new-dest", 0).checkpoint().unwrap().0, 456);
+    assert_eq!(p.disk_bytes(), 8);
+    let mut invalidator = p.claim("A", 0);
+    invalidator.discard();
+    assert!(!invalidator.complete(&mut p, secs(13)));
+    assert!(p.claim("A", 0).checkpoint().is_none());
+    assert_eq!(
+        p.disk_bytes(),
+        8,
+        "retired image is still live in its claimant"
+    );
+    drop(detached);
+    assert_eq!(p.disk_bytes(), 0);
+}
+
+#[test]
+fn under_pressure_capture_declines_rather_than_evict_pinned_request() {
+    let mut p = cache(20, 1, None);
+    save(&mut p, "running", &[9; 4], 1);
+    let busy = p.claim("running", 0);
+    let mut unrelated = p.claim("other", 0);
+    assert_eq!(unrelated.payload_budget(&p), 8);
+    assert!(!candidate(&mut p, &mut unrelated, 20, &[1, 2, 3]));
+    assert!(candidate(&mut p, &mut unrelated, 20, &[1, 2]));
+    assert!(
+        !unrelated.complete(&mut p, secs(2)),
+        "session cap cannot evict pinned source"
+    );
+    assert_eq!(p.ram_bytes(), 12);
+    assert!(busy.checkpoint().is_some());
+}
+
+#[test]
+fn distinct_turn_keeps_same_hint_images_and_can_read_by_content_under_other_hint() {
+    let mut p = cache(64, 3, None);
+    for tag in [1, 2] {
+        let mut turn = p.turn_distinct("hint-a", 0, |_, _: &u32| None::<usize>);
+        assert!(turn
+            .capture(4, 2, || Ok::<_, io::Error>(Some((
+                tag,
+                Words(vec![tag as u16])
+            ))))
+            .unwrap());
+        turn.complete(secs(tag as u64));
+    }
+    let score_one = |_: &&str, tag: &u32| (*tag == 1).then_some(1);
+    let mut b = p.claim_distinct("hint-b", 0, score_one);
+    assert_eq!(*b.checkpoint().unwrap().0, 1);
+    b.used();
+    assert!(candidate(&mut p, &mut b, 3, &[3]));
+    assert!(b.complete(&mut p, secs(3)));
+    assert_eq!(
+        p.entries
+            .iter()
+            .map(|e| (e.key, e.image.metadata))
+            .collect::<Vec<_>>(),
+        [("hint-a", 2), ("hint-a", 1), ("hint-b", 3)]
+    );
+    assert_eq!(
+        *p.claim_distinct("no-hint", 0, score_one)
+            .checkpoint()
+            .unwrap()
+            .0,
+        1
+    );
+}
+
+#[test]
+fn distinct_recency_requires_restoration_and_a_completed_response() {
+    let mut p = cache(64, 2, Some(64));
+    save(&mut p, "source", &[1], 1);
+    let choose = |_: &&str, _: &u32| Some(());
+    assert!(!p
+        .claim_distinct("other", 0, choose)
+        .complete(&mut p, secs(2)));
+    let mut cancelled = p.claim_distinct("other", 0, choose);
+    cancelled.used();
+    drop(cancelled);
+    assert_eq!(p.next_deadline(), Some(secs(11)));
+    let mut restored = p.turn_distinct("other", 0, choose);
+    restored.used();
+    restored.complete(secs(4));
+    assert_eq!(p.next_deadline(), Some(secs(14)));
+}
+
+#[test]
+fn distinct_pinned_reader_does_not_change_scoped_fence_or_block_its_own_serial_retirement() {
+    let mut p = cache(64, 1, None);
+    let mut a = p.claim_distinct("same-hint", 0, |_, _: &u32| None::<usize>);
+    assert!(candidate(&mut p, &mut a, 1, &[1]));
+    assert!(a.complete(&mut p, secs(1)));
+    let mut b = p.claim_distinct("same-hint", 0, |_, _: &u32| Some(()));
+    b.used();
+    assert!(candidate(&mut p, &mut b, 2, &[2]));
+    assert!(
+        b.complete(&mut p, secs(2)),
+        "own pin may release when the request completes"
+    );
+    assert_eq!(p.entries[0].image.metadata, 2);
+}
+
+#[test]
+fn expired_selected_entry_remains_charged_only_to_existing_claim() {
+    let mut p = cache(64, 2, None);
+    save(&mut p, "A", &[11, 12], 5);
+    let ttl = |_: &u32| Some(secs(300));
+    let match_a = |key: &&str, _: &u32| (*key == "A").then_some(());
+    let mut leased = p.claim_distinct("fork", 0, match_a);
+    let charge = p.ram_bytes();
+    assert_eq!(p.next_expiry(ttl), Some(secs(305)));
+    p.expire(secs(305), ttl);
+    assert_eq!(p.next_expiry(ttl), None);
+    assert!(p.claim_distinct("new", 0, match_a).checkpoint().is_none());
+    assert_eq!(p.ram_bytes(), charge);
+    assert!(leased.checkpoint().is_some());
+    leased.used();
+    assert!(!leased.complete(&mut p, secs(310)));
+    assert!(p.claim_distinct("new", 0, match_a).checkpoint().is_none());
+    assert_eq!(p.ram_bytes(), 0);
+}
+
+#[test]
+fn expiry_refresh_requires_successful_reuse() {
+    let mut p = cache(64, 3, Some(128));
+    save(&mut p, "A", &[11, 12], 5);
+    save(&mut p, "B", &[13, 14], 10);
+    let ttl = |_: &u32| Some(secs(300));
+    let match_key = |wanted| move |key: &&str, _: &u32| (*key == wanted).then_some(());
+    let mut failed = p.turn_distinct("A", 0, match_key("A"));
+    failed.used();
+    drop(failed);
+    p.turn_distinct("A", 0, match_key("A")).complete(secs(250));
+    let mut used = p.turn_distinct("B", 0, match_key("B"));
+    used.used();
+    used.complete(secs(200));
+    assert_eq!(p.next_expiry(ttl), Some(secs(305)));
+    p.expire(secs(305), ttl);
+    assert!(p
+        .turn_distinct("A", 0, match_key("A"))
+        .checkpoint()
+        .is_none());
+    assert!(p
+        .turn_distinct("B", 0, match_key("B"))
+        .checkpoint()
+        .is_some());
+    assert_eq!(p.next_expiry(ttl), Some(secs(500)));
+    p.expire(secs(500), ttl);
+    assert!(p
+        .turn_distinct("B", 0, match_key("B"))
+        .checkpoint()
+        .is_none());
 }
 
 #[test]
@@ -249,7 +448,7 @@ fn content_selects_longest_complete_checkpoint_across_scopes() {
         (b, &[1, 2, 3]),
         (None, &[1, 2, 4]),
     ] {
-        let mut turn = cache.turn(hint, 0, |_, _: &(&[u32], Option<&str>)| None::<()>);
+        let mut turn = cache.turn_distinct(hint, 0, |_, _: &(&[u32], Option<&str>)| None::<()>);
         assert!(turn
             .capture(size_of_val(tokens) as u64, 2, || Ok::<_, io::Error>(Some(
                 ((tokens, hint), Words(vec![0]))
@@ -258,7 +457,7 @@ fn content_selects_longest_complete_checkpoint_across_scopes() {
         turn.complete(secs(1));
     }
     let mut score = |hint: Option<&'static str>, tokens: &[u32]| {
-        let candidates = cache.turn(hint, 0, |saved_hint, (saved, _)| {
+        let candidates = cache.turn_distinct(hint, 0, |saved_hint, (saved, _)| {
             match_score(saved, tokens, true, hint.is_some() && hint == *saved_hint)
         });
         candidates.checkpoint().map(|(meta, _)| *meta)
@@ -279,7 +478,7 @@ fn cancelled_foreign_capture_preserves_source_and_does_not_publish_candidate() {
     save(&mut p, "A", &[11; 4], 0);
     p.maintain(secs(10));
     save(&mut p, "B", &[22; 4], 10);
-    let mut foreign = p.turn("C", 0, |hint, _| (*hint == "A").then_some(()));
+    let mut foreign = p.turn_distinct("C", 0, |hint, _| (*hint == "A").then_some(()));
     foreign.used();
     assert!(foreign
         .capture(4, 16, || Ok::<_, io::Error>(Some((
@@ -288,31 +487,13 @@ fn cancelled_foreign_capture_preserves_source_and_does_not_publish_candidate() {
         ))))
         .unwrap());
     drop(foreign);
-    assert!(turn(&mut p, "C").checkpoint().is_none());
-    let source = turn(&mut p, "A");
+    assert!(p
+        .turn_distinct("C", 0, |hint, _| (*hint == "C").then_some(()))
+        .checkpoint()
+        .is_none());
+    let source = p.turn_distinct("A", 0, |hint, _| (*hint == "A").then_some(()));
     let (meta, backing) = source.checkpoint().unwrap();
     let mut words = [0; 4];
     disk(backing).read(0, &mut words).unwrap();
     assert_eq!((*meta, words), (123, [11; 4]));
-}
-
-#[test]
-fn expiry_refresh_requires_successful_reuse() {
-    let mut p = cache(64, 3, Some(128));
-    save(&mut p, "A", &[11, 12], 5);
-    save(&mut p, "B", &[13, 14], 10);
-    let ttl = |_: &u32| Some(secs(300));
-    let mut failed = turn(&mut p, "A");
-    failed.used();
-    drop(failed);
-    let hit_not_used = turn(&mut p, "A");
-    hit_not_used.complete(secs(250));
-    revisit(&mut p, "B", 200);
-    assert_eq!(p.next_expiry(ttl), Some(secs(305)));
-    p.expire(secs(305), ttl);
-    assert!(turn(&mut p, "A").checkpoint().is_none());
-    assert!(turn(&mut p, "B").checkpoint().is_some());
-    assert_eq!(p.next_expiry(ttl), Some(secs(500)));
-    p.expire(secs(500), ttl);
-    assert!(turn(&mut p, "B").checkpoint().is_none());
 }

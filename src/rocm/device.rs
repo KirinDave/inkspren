@@ -468,6 +468,60 @@ pub(super) struct Device {
     pub(super) full: DenseKv,
     cs: HipSlice<f32>,
     pub toks: HipSlice<i32>,
+    #[cfg(feature = "serve")]
+    live_device_capacity: Option<(usize, usize)>,
+}
+
+#[cfg(feature = "serve")]
+pub(super) struct SequenceBuffers {
+    swa: DenseKv,
+    full: DenseKv,
+    cs: HipSlice<f32>,
+    toks: HipSlice<i32>,
+}
+
+#[cfg(feature = "serve")]
+impl SequenceBuffers {
+    pub(super) fn bytes(&self) -> usize {
+        (self.swa.buffer().len() + self.full.buffer().len()) * size_of::<u16>()
+            + self.cs.len() * size_of::<f32>()
+            + self.toks.len() * size_of::<i32>()
+    }
+}
+
+#[cfg(feature = "serve")]
+impl Device {
+    pub(super) fn new_sequence(&self, kv: [usize; 2], tokens: usize) -> Result<SequenceBuffers> {
+        Ok(SequenceBuffers {
+            swa: DenseKv::allocate(&self.stream, kv[0])?.ok_or("allocate sequence SWA KV")?,
+            full: DenseKv::allocate(&self.stream, kv[1])?.ok_or("allocate sequence full KV")?,
+            cs: self.stream.alloc_zeros(self.cs.len())?,
+            toks: self.stream.alloc_zeros(tokens)?,
+        })
+    }
+
+    pub(super) fn enter_sequence_mode(&mut self) -> Result<()> {
+        self.stream.synchronize()?;
+        self.decode_graphs = None;
+        self.release_hot_pairs()?;
+        Ok(())
+    }
+
+    pub(super) fn set_live_device_capacity(&mut self, cap: Option<usize>, others: usize) {
+        self.live_device_capacity = cap.map(|cap| (cap, others));
+    }
+
+    pub(super) fn sequence_fixed_bytes(&self, tokens: usize) -> usize {
+        self.cs.num_bytes() + tokens * size_of::<i32>()
+    }
+
+    pub(super) fn swap_sequence(&mut self, buffers: &mut SequenceBuffers) {
+        assert!(self.decode_graphs.is_none() && self.wide.is_none());
+        std::mem::swap(&mut self.swa, &mut buffers.swa);
+        std::mem::swap(&mut self.full, &mut buffers.full);
+        std::mem::swap(&mut self.cs, &mut buffers.cs);
+        std::mem::swap(&mut self.toks, &mut buffers.toks);
+    }
 }
 
 impl Device {
@@ -637,6 +691,8 @@ impl Device {
                     .ok_or("initial full KV allocation failed")?,
                 cs: stream.alloc_zeros(cs)?,
                 toks: stream.alloc_zeros(token_capacity)?,
+                #[cfg(feature = "serve")]
+                live_device_capacity: None,
                 stream: Arc::clone(&stream),
                 ctx,
                 sysfs,
@@ -1042,12 +1098,38 @@ impl Device {
     }
 
     pub(super) fn cache_headroom(&self, reserve: usize) -> Result<super::cache::Headroom> {
+        self.pager_headroom(0, reserve)
+    }
+
+    pub(super) fn pager_headroom(
+        &self,
+        _pager_bytes: usize,
+        reserve: usize,
+    ) -> Result<super::cache::Headroom> {
         let (hip_free, pci_free) = device_free(&self.ctx, &self.sysfs)?;
-        Ok(super::cache::Headroom {
+        let physical = super::cache::Headroom {
             hip_free,
             pci_free,
             reserve_bytes: DRIVER_HEADROOM + reserve,
-        })
+        };
+        #[cfg(feature = "serve")]
+        if let Some((cap, others)) = self.live_device_capacity {
+            let committed = others
+                + self.swa.buffer().num_bytes()
+                + self.full.buffer().num_bytes()
+                + self.cs.num_bytes()
+                + self.toks.num_bytes()
+                + _pager_bytes;
+            let available = physical
+                .available()
+                .min(cap.saturating_sub(committed + reserve));
+            return Ok(super::cache::Headroom {
+                hip_free: available,
+                pci_free: available,
+                reserve_bytes: 0,
+            });
+        }
+        Ok(physical)
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -1184,7 +1266,7 @@ impl Device {
         }
     }
 
-    #[cfg(all(test, feature = "serve"))]
+    #[cfg(feature = "serve")]
     pub(super) fn weight_report(&self) -> (Vec<usize>, usize, usize, usize) {
         let (sets, stage) = match &self.weights {
             WeightStorage::Q4(w) => (&w.resident, w.staging.len()),

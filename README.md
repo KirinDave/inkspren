@@ -80,7 +80,7 @@ nix develop --command cargo build --release --locked --features serve
 ./target/release/inkling serve -m /path/to/model.gguf
 ```
 
-The server accepts one request at a time at `127.0.0.1:8899`:
+The server listens at `127.0.0.1:8899` and accepts one request at a time by default:
 
 ```sh
 curl http://127.0.0.1:8899/v1/messages -H 'content-type: application/json' \
@@ -128,6 +128,17 @@ loses all checkpoints. Checkpoints preserve packed V8 pages when present; if
 restore cannot place them, the server prefills again. `--parking-device-after`
 sets the shared GPU KV idle timeout (default 60 seconds; zero keeps the allocations). Model
 weights stay loaded.
+
+For experimental interleaving, start `serve` with `--active-requests 3`. This
+shares one model across live requests; it does not batch their decode. Long
+prompts use smaller prefill chunks in this mode, which can slow a lone request.
+
+- `--active-kv-mib` limits the combined live-state budget (default 2048 MiB).
+  `--active-device-kv-mib` can additionally cap live device state; without it,
+  device placement uses available VRAM. Active histories can spill separately
+  from the completed checkpoint store.
+- `--admitted-requests` limits active plus waiting requests (default 8).
+  `--output-buffer-kib` caps queued text per response (default 64 KiB).
 
 ## Metal
 
