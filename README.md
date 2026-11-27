@@ -59,8 +59,10 @@ To start *different* prompts from the same fixed prefix, use
 `--reuse-prefix-tokens N`, then enter `/reuse` before the next prompt. Choose a
 multiple of 16 and leave room for a suffix. `/reset` discards the checkpoint.
 
-Named chats currently require `--local-slots --greedy`. Use `/slot NAME` to
-create or switch, `/slots` to list, and `/drop NAME` to delete a parked chat.
+Use `--local-slots` for named chats. `/slot NAME` creates or switches chats,
+`/slots` lists them, and `/drop NAME` deletes a parked chat. Each slot keeps its
+own sampling state. `/reset` clears only the active slot and restarts its RNG
+from the configured seed.
 Up to four slots share a 2 GiB RAM budget. A switch that cannot save the
 current chat leaves it active. Slots and fixed-prefix mode are mutually exclusive.
 
