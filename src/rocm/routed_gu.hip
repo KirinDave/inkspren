@@ -423,59 +423,85 @@ extern "C" __global__ __launch_bounds__(256) void k_wmma_group_tail(const float 
     group<true, true>(arena, rows, n, perm, tiles, counts, sparse_capacity, first_live);
 }
 
+// Each logical tile owns distinct original-slot outputs. Keep blockIdx.x
+// unchanged and visit logical Y indices with no atomics or readback.
+template <bool Bounded, typename Run>
+__device__ __forceinline__ void launch_tiles(uint32_t count, Run run) {
+    if constexpr (Bounded) {
+        for (uint32_t y = blockIdx.y; y < count; y += gridDim.y) run(y);
+    } else {
+        if (blockIdx.y < count) run(blockIdx.y);
+    }
+}
+
 #define GU(format, mode, indirect) \
     extern "C" __global__ __launch_bounds__(128) void k_routed_gu_##format##_##mode( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
         const float *arena, float *act, Rows rows, float beta, float lbeta, float inv_beta, float inv_lbeta) { \
         gate_up<Format::format, indirect>(stack, addresses, scales, arena, act, rows, beta, lbeta, inv_beta, inv_lbeta); \
-    } \
-    extern "C" __global__ __launch_bounds__(128) void k_grouped_gu_##format##_##mode( \
+    }
+#define GROUPED_GU(format, mode, indirect, suffix, bounded) \
+    extern "C" __global__ __launch_bounds__(128) void k_grouped_gu_##format##_##mode##suffix( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
         const float *arena, float *act, Rows rows, float beta, float lbeta, float inv_beta, float inv_lbeta, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *count) { \
-        if (blockIdx.y >= *count) return; \
-        const Tile tile = tiles[blockIdx.y]; \
-        if (tile.count == 1) grouped_gu<1, Format::format, indirect>(stack, addresses, scales, arena, act, rows, perm, tile, beta, lbeta, inv_beta, inv_lbeta); \
-        else grouped_gu<tile_width, Format::format, indirect>(stack, addresses, scales, arena, act, rows, perm, tile, beta, lbeta, inv_beta, inv_lbeta); \
+        launch_tiles<bounded>(*count, [=](uint32_t y) { \
+            const Tile tile = tiles[y]; \
+            if (tile.count == 1) grouped_gu<1, Format::format, indirect>(stack, addresses, scales, arena, act, rows, perm, tile, beta, lbeta, inv_beta, inv_lbeta); \
+            else grouped_gu<tile_width, Format::format, indirect>(stack, addresses, scales, arena, act, rows, perm, tile, beta, lbeta, inv_beta, inv_lbeta); \
+        }); \
     }
-#define GU_FORMAT(format) GU(format, direct, false) GU(format, indirect, true)
+#define GU_FORMAT(format) \
+    GU(format, direct, false) GU(format, indirect, true) \
+    GROUPED_GU(format, direct, false, , false) GROUPED_GU(format, indirect, true, , false) \
+    GROUPED_GU(format, direct, false, _bounded, true) GROUPED_GU(format, indirect, true, _bounded, true)
 GU_FORMAT(iq2_xxs)
 GU_FORMAT(iq2_xs)
 GU_FORMAT(iq2_s)
 GU_FORMAT(iq3_xxs)
 #undef GU_FORMAT
+#undef GROUPED_GU
 #undef GU
 
 #define DOWN(format, mode, indirect) \
     extern "C" __global__ __launch_bounds__(128) void k_routed_down_##format##_##mode( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *arena, const float *act, float *out, Rows rows) { \
         down<Down::format, indirect>(stack, addresses, arena, act, out, rows); \
-    } \
-    extern "C" __global__ __launch_bounds__(128) void k_grouped_down_##format##_##mode( \
+    }
+#define GROUPED_DOWN(format, mode, indirect, suffix, bounded) \
+    extern "C" __global__ __launch_bounds__(128) void k_grouped_down_##format##_##mode##suffix( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *act, float *out, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *count) { \
-        if (blockIdx.y >= *count) return; \
-        const Tile tile = tiles[blockIdx.y]; \
-        if (tile.count == 1) grouped_down<1, Down::format, indirect>(stack, addresses, act, out, perm, tile); \
-        else grouped_down<tile_width, Down::format, indirect>(stack, addresses, act, out, perm, tile); \
+        launch_tiles<bounded>(*count, [=](uint32_t y) { \
+            const Tile tile = tiles[y]; \
+            if (tile.count == 1) grouped_down<1, Down::format, indirect>(stack, addresses, act, out, perm, tile); \
+            else grouped_down<tile_width, Down::format, indirect>(stack, addresses, act, out, perm, tile); \
+        }); \
     }
-DOWN(nvfp4, direct, false)
-DOWN(nvfp4, indirect, true)
-DOWN(iq4_nl, direct, false)
-DOWN(iq4_nl, indirect, true)
+#define DOWN_FORMAT(format) \
+    DOWN(format, direct, false) DOWN(format, indirect, true) \
+    GROUPED_DOWN(format, direct, false, , false) GROUPED_DOWN(format, indirect, true, , false) \
+    GROUPED_DOWN(format, direct, false, _bounded, true) GROUPED_DOWN(format, indirect, true, _bounded, true)
+DOWN_FORMAT(nvfp4)
+DOWN_FORMAT(iq4_nl)
+#undef DOWN_FORMAT
+#undef GROUPED_DOWN
 #undef DOWN
 
 
-#define MATRIX_GU(format, mode, indirect) \
-    extern "C" __global__ __launch_bounds__(128) void k_wmma_gu_##format##_##mode( \
+#define MATRIX_GU(format, mode, indirect, suffix, bounded) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_gu_##format##_##mode##suffix( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
         const float *arena, float *act, Rows rows, float beta, float lbeta, float inv_beta, float inv_lbeta, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity) { \
-        if (blockIdx.y >= counts[1]) return; \
-        tensor_gu<Format::format, indirect>(stack, addresses, scales, arena, act, rows, perm, \
-            tiles[sparse_capacity + blockIdx.y], beta, lbeta, inv_beta, inv_lbeta); \
+        launch_tiles<bounded>(counts[1], [=](uint32_t y) { \
+            tensor_gu<Format::format, indirect>(stack, addresses, scales, arena, act, rows, perm, \
+                tiles[sparse_capacity + y], beta, lbeta, inv_beta, inv_lbeta); \
+        }); \
     }
-#define MATRIX_GU_FORMAT(format) MATRIX_GU(format, direct, false) MATRIX_GU(format, indirect, true)
+#define MATRIX_GU_FORMAT(format) \
+    MATRIX_GU(format, direct, false, , false) MATRIX_GU(format, indirect, true, , false) \
+    MATRIX_GU(format, direct, false, _bounded, true) MATRIX_GU(format, indirect, true, _bounded, true)
 MATRIX_GU_FORMAT(iq2_xxs)
 MATRIX_GU_FORMAT(iq2_xs)
 MATRIX_GU_FORMAT(iq2_s)
@@ -483,17 +509,20 @@ MATRIX_GU_FORMAT(iq3_xxs)
 #undef MATRIX_GU_FORMAT
 #undef MATRIX_GU
 
-#define MATRIX_DOWN(format, mode, indirect) \
-    extern "C" __global__ __launch_bounds__(128) void k_wmma_down_##format##_##mode( \
+#define MATRIX_DOWN(format, mode, indirect, suffix, bounded) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_down_##format##_##mode##suffix( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *act, float *out, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity) { \
-        if (blockIdx.y >= counts[1]) return; \
-        tensor_down<Down::format, indirect>(stack, addresses, act, out, perm, tiles[sparse_capacity + blockIdx.y]); \
+        launch_tiles<bounded>(counts[1], [=](uint32_t y) { \
+            tensor_down<Down::format, indirect>(stack, addresses, act, out, perm, tiles[sparse_capacity + y]); \
+        }); \
     }
-MATRIX_DOWN(nvfp4, direct, false)
-MATRIX_DOWN(nvfp4, indirect, true)
-MATRIX_DOWN(iq4_nl, direct, false)
-MATRIX_DOWN(iq4_nl, indirect, true)
+#define MATRIX_DOWN_FORMAT(format) \
+    MATRIX_DOWN(format, direct, false, , false) MATRIX_DOWN(format, indirect, true, , false) \
+    MATRIX_DOWN(format, direct, false, _bounded, true) MATRIX_DOWN(format, indirect, true, _bounded, true)
+MATRIX_DOWN_FORMAT(nvfp4)
+MATRIX_DOWN_FORMAT(iq4_nl)
+#undef MATRIX_DOWN_FORMAT
 #undef MATRIX_DOWN
 
 namespace {

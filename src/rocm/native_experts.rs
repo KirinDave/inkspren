@@ -1,5 +1,6 @@
 use super::iq3_bridge::{stack_span, ExpertRows, PostOffsets};
 use super::model::{Iq3Experts, E, FF, TOPK};
+use super::prefill::FAST_PREFILL_WIDTH;
 use super::Result;
 use rocmrc::hiprtc::Hsaco;
 use rocmrc::{DevicePtr, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg};
@@ -36,6 +37,8 @@ fn max_tiles(assignments: usize) -> usize {
 }
 
 const MATRIX_MIN: usize = 8;
+const SPARSE_GRID_Y: u32 = 32;
+const MATRIX_GRID_Y: u32 = 128;
 
 fn matrix_tile_bound(original: u32, live: u32) -> u32 {
     // Each nonempty tile needs one surviving assignment, but consumed at
@@ -61,6 +64,12 @@ impl MatrixProjection {
 struct Matrix {
     group: HipFunction,
     group_tail: HipFunction,
+    gu: [MatrixProjection; 4],
+    down: [MatrixProjection; 2],
+    sparse: Option<SparseProjection>,
+}
+
+struct SparseProjection {
     gu: [MatrixProjection; 4],
     down: [MatrixProjection; 2],
 }
@@ -116,22 +125,42 @@ impl NativeExperts {
             })
         };
         let matrix = if capacity >= MATRIX_MIN {
-            let projection = |name: &str| -> Result<MatrixProjection> {
+            let bounded = capacity == FAST_PREFILL_WIDTH;
+            let suffix = if bounded { "_bounded" } else { "" };
+            let projection = |family: &str, name: &str| -> Result<MatrixProjection> {
                 Ok(MatrixProjection {
-                    direct: module.load_function(&format!("k_wmma_{name}_direct"))?,
-                    indirect: module.load_function(&format!("k_wmma_{name}_indirect"))?,
+                    direct: module.load_function(&format!("k_{family}_{name}_direct{suffix}"))?,
+                    indirect: module
+                        .load_function(&format!("k_{family}_{name}_indirect{suffix}"))?,
                 })
+            };
+            let gu = |family| -> Result<_> {
+                Ok([
+                    projection(family, "gu_iq2_xxs")?,
+                    projection(family, "gu_iq2_xs")?,
+                    projection(family, "gu_iq2_s")?,
+                    projection(family, "gu_iq3_xxs")?,
+                ])
+            };
+            let down = |family| -> Result<_> {
+                Ok([
+                    projection(family, "down_nvfp4")?,
+                    projection(family, "down_iq4_nl")?,
+                ])
             };
             Some(Matrix {
                 group: module.load_function("k_wmma_group")?,
                 group_tail: module.load_function("k_wmma_group_tail")?,
-                gu: [
-                    projection("gu_iq2_xxs")?,
-                    projection("gu_iq2_xs")?,
-                    projection("gu_iq2_s")?,
-                    projection("gu_iq3_xxs")?,
-                ],
-                down: [projection("down_nvfp4")?, projection("down_iq4_nl")?],
+                gu: gu("wmma")?,
+                down: down("wmma")?,
+                sparse: bounded
+                    .then(|| -> Result<_> {
+                        Ok(SparseProjection {
+                            gu: gu("grouped")?,
+                            down: down("grouped")?,
+                        })
+                    })
+                    .transpose()?,
             })
         } else {
             None
@@ -285,7 +314,15 @@ impl NativeExperts {
             max_tiles((assignments - first_assignment) as usize).min(super::model::NEXP * 2),
         )?;
         let matrix_max = matrix_tile_bound(assignments, assignments - first_assignment);
-        let proj_y = if matrix.is_some() {
+        let sparse = matrix.and_then(|m| m.sparse.as_ref());
+        let matrix_y = if sparse.is_some() {
+            matrix_max.min(MATRIX_GRID_Y)
+        } else {
+            matrix_max
+        };
+        let proj_y = if sparse.is_some() {
+            sparse_capacity.min(SPARSE_GRID_Y)
+        } else if matrix.is_some() {
             sparse_capacity
         } else {
             proj_y
@@ -319,7 +356,11 @@ impl NativeExperts {
                     shared_mem_bytes: 0,
                 })?;
             }
-            let mut call = stream.launch_builder(self.gu[gi].kernel(grouped, indirect));
+            let gu = sparse.map_or_else(
+                || self.gu[gi].kernel(grouped, indirect),
+                |p| p.gu[gi].kernel(indirect),
+            );
+            let mut call = stream.launch_builder(gu);
             call.arg(&gu_ptr)
                 .arg(&table)
                 .arg(&gscale)
@@ -354,10 +395,14 @@ impl NativeExperts {
                     .arg(&self.tiles)
                     .arg(&self.tile_count)
                     .arg(&sparse_capacity)
-                    .launch(grid((FF / 64) as u32, matrix_max, 1))?;
+                    .launch(grid((FF / 64) as u32, matrix_y, 1))?;
             }
 
-            let mut call = stream.launch_builder(self.down[di].kernel(grouped, indirect));
+            let down = sparse.map_or_else(
+                || self.down[di].kernel(grouped, indirect),
+                |p| p.down[di].kernel(indirect),
+            );
+            let mut call = stream.launch_builder(down);
             call.arg(&down_ptr).arg(&table);
             if !grouped {
                 call.arg(&*arena);
@@ -382,7 +427,7 @@ impl NativeExperts {
                     .arg(&self.tiles)
                     .arg(&self.tile_count)
                     .arg(&sparse_capacity)
-                    .launch(grid((E / 64) as u32, matrix_max, 1))?;
+                    .launch(grid((E / 64) as u32, matrix_y, 1))?;
             }
             let kernel = if post.is_some() {
                 &self.reduce_post
