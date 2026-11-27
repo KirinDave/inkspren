@@ -52,10 +52,6 @@ __device__ __forceinline__ float gu_dot(const uint8_t *weight, const float *x, u
     return sums[0];
 }
 
-__device__ __forceinline__ bool valid_route(float id) {
-    return id >= 0 && id < experts && truncf(id) == id;
-}
-
 struct Rows {
     uint32_t x;
     uint32_t routes;
@@ -782,26 +778,10 @@ MATRIX_DOWN_FORMAT(iq4_nl)
 
 namespace {
 
-struct PostOffsets {
-    uint32_t history, convw, residual, out;
-};
-static_assert(sizeof(PostOffsets) == 16);
-
 __device__ __forceinline__ float routed_sum(const float *scales, const float *values,
                                           const float *routes, uint32_t *failed) {
-    float sum = 0.0f;
-    bool valid = true;
-    #pragma unroll
-    for (uint32_t s = 0; s < slots; ++s) {
-        const float id = routes[s];
-        valid &= valid_route(id);
-        for (uint32_t p = 0; p < s; ++p) valid &= id != routes[p];
-        if (!valid) continue;
-        const float d = values[s * width];
-        const float weighted = (scales ? d * scales[uint32_t(id)] : d) * routes[slots + s];
-        sum = s == 0 ? weighted : sum + weighted;
-    }
-    valid &= isfinite(sum);
+    float sum;
+    const bool valid = routed_fold<width>(scales, values, routes, sum);
     if (__ballot(!valid) && (threadIdx.x & 31) == 0) atomicOr(failed, 1u);
     return valid ? sum : invalid_number();
 }

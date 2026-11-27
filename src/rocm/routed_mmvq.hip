@@ -94,10 +94,6 @@ __device__ __forceinline__ float contribution(const uint8_t *block, const Q8_1 &
     return (d * q8_d(q)) * float(adjusted);
 }
 
-__device__ __forceinline__ bool valid(float id) {
-    return id >= 0 && id < experts && truncf(id) == id;
-}
-
 template <Format F>
 __device__ __forceinline__ void gate_up(const uint8_t *stack, const ExpertAddress *addresses,
     const float *scales, const float *routes, const Q8_1 *q, float *act,
@@ -107,7 +103,7 @@ __device__ __forceinline__ void gate_up(const uint8_t *stack, const ExpertAddres
     const uint32_t slot = blockIdx.y;
     const float id = routes[slot];
     float value = invalid();
-    if (valid(id)) {
+    if (valid_route(id)) {
         const auto expert = uint32_t(id);
         const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[expert].gu)
                                      : stack + expert * expert_bytes<F>;
@@ -188,26 +184,58 @@ __device__ __forceinline__ float down_group(const uint8_t *w, const Q8_1 &q, uin
 }
 
 template <Down F>
-__device__ __forceinline__ void project_down(const uint8_t *stack, const ExpertAddress *addresses,
-    const float *routes, const Q8_1 *q, float *out) {
-    const uint32_t lane = threadIdx.x % 32;
-    const uint32_t row = blockIdx.x * waves + threadIdx.x / 32;
-    const uint32_t slot = blockIdx.y;
-    const float id = routes[slot];
-    float sum = invalid();
-    if (valid(id)) {
+__device__ __forceinline__ float down_wave(const uint8_t *stack, const ExpertAddress *addresses,
+    float id, const Q8_1 *x, uint32_t row, uint32_t lane) {
+    if (valid_route(id)) {
         const auto expert = uint32_t(id);
         const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[expert].down)
                                      : stack + expert * width * down_row_bytes<F>;
         if (base) {
             const uint8_t *w = base + row * down_row_bytes<F>;
-            const auto *x = q + slot * (hidden / 32);
-            sum = down_group<F>(w, x[lane], lane);
+            float sum = down_group<F>(w, x[lane], lane);
             if (lane < hidden / 32 - 32) sum += down_group<F>(w, x[lane + 32], lane + 32);
-            sum = simd_sum(sum);
+            return simd_sum(sum);
         }
     }
+    return invalid();
+}
+
+template <Down F>
+__device__ __forceinline__ void project_down(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *routes, const Q8_1 *q, float *out) {
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t row = blockIdx.x * waves + threadIdx.x / 32;
+    const uint32_t slot = blockIdx.y;
+    const float sum = down_wave<F>(stack, addresses, routes[slot],
+                                  q + slot * (hidden / 32), row, lane);
     if (lane == 0) out[slot * width + row] = sum;
+}
+
+template <Down F>
+__device__ __forceinline__ void project_down_post(const uint8_t *stack,
+    const ExpertAddress *addresses, const float *scales, float *arena, uint32_t routes_off,
+    uint32_t sum_off, const Q8_1 *q, uint32_t *failed, const uint8_t *pb, float *cs,
+    PostOffsets post) {
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t slot = threadIdx.x / 32;
+    const uint32_t row = blockIdx.x;
+    const float *routes = arena + routes_off;
+    __shared__ float values[slots];
+    const float raw = down_wave<F>(stack, addresses, routes[slot],
+                                  q + slot * (hidden / 32), row, lane);
+    if (lane == 0) values[slot] = raw;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float sum;
+        if (!routed_fold<1>(scales, values, routes, sum)) {
+            atomicOr(failed, 1u);
+            sum = invalid();
+        }
+        arena[sum_off + row] = sum;
+        moe_post_channel(cs + post.history + 3 * row,
+                         reinterpret_cast<const float *>(pb + post.convw) + 4 * row,
+                         arena[post.residual + row], arena + post.out + row, sum);
+    }
 }
 } // namespace
 
@@ -225,3 +253,15 @@ extern "C" __global__ __launch_bounds__(128) void k_mmvq_down_##F( \
 
 DOWN(iq4_nl)
 DOWN(nvfp4)
+
+#define DOWN_POST(F) \
+extern "C" __global__ __launch_bounds__(256) void k_mmvq_down_post_##F( \
+    const uint8_t *stack, const ExpertAddress *table, const float *scales, float *arena, \
+    uint32_t routes, uint32_t sum, const Q8_1 *q, uint32_t *failed, const uint8_t *pb, \
+    float *cs, PostOffsets post) { \
+    project_down_post<Down::F>(stack, table, scales, arena, routes, sum, q, failed, pb, cs, post); \
+}
+
+DOWN_POST(iq4_nl)
+DOWN_POST(nvfp4)
+#undef DOWN_POST

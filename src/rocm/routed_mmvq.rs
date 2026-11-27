@@ -1,3 +1,4 @@
+use super::iq3_bridge::PostOffsets;
 use super::model::{E, FF, TOPK};
 use super::Result;
 use rocmrc::hiprtc::Hsaco;
@@ -12,6 +13,7 @@ pub(super) struct RoutedMmvq {
     quantize_situ: HipFunction,
     gu: [HipFunction; 4],
     down: [HipFunction; 2],
+    down_post: [HipFunction; 2],
     // GU finishes reading before down replaces the groups on the same stream.
     scratch: HipSlice<u32>,
     stream: Arc<HipStream>,
@@ -42,6 +44,10 @@ impl RoutedMmvq {
                 load("k_mmvq_gu_iq3_xxs")?,
             ],
             down: [load("k_mmvq_down_nvfp4")?, load("k_mmvq_down_iq4_nl")?],
+            down_post: [
+                load("k_mmvq_down_post_nvfp4")?,
+                load("k_mmvq_down_post_iq4_nl")?,
+            ],
             scratch: stream.alloc_zeros(TOPK * FF / GROUP_COLS * GROUP_WORDS)?,
             stream: stream.clone(),
         })
@@ -98,14 +104,9 @@ impl RoutedMmvq {
         act: &HipSlice<f32>,
         out: &mut HipSlice<f32>,
     ) -> Result<()> {
-        let stream = &self.stream;
+        self.quantize_down(act)?;
         unsafe {
-            stream
-                .launch_builder(&self.quantize_situ)
-                .arg(act)
-                .arg(&mut self.scratch)
-                .launch(grid((FF / GROUP_COLS).div_ceil(16), TOPK))?;
-            stream
+            self.stream
                 .launch_builder(&self.down[format])
                 .arg(&weights.stack)
                 .arg(&weights.table)
@@ -114,6 +115,55 @@ impl RoutedMmvq {
                 .arg(&self.scratch)
                 .arg(out)
                 .launch(grid(E / 4, TOPK))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn down_post(
+        &mut self,
+        format: usize,
+        weights: MmvqWeights,
+        arena: &mut HipSlice<f32>,
+        routes: u32,
+        sum: u32,
+        act: &HipSlice<f32>,
+        failed: &mut HipSlice<u32>,
+        pb: &HipSlice<u8>,
+        cs: &mut HipSlice<f32>,
+        post: PostOffsets,
+    ) -> Result<()> {
+        self.quantize_down(act)?;
+        unsafe {
+            self.stream
+                .launch_builder(&self.down_post[format])
+                .arg(&weights.stack)
+                .arg(&weights.table)
+                .arg(&weights.scale)
+                .arg(arena)
+                .arg(&routes)
+                .arg(&sum)
+                .arg(&self.scratch)
+                .arg(failed)
+                .arg(pb)
+                .arg(cs)
+                .arg(&post)
+                .launch(LaunchConfig {
+                    grid_dim: (E as u32, 1, 1),
+                    block_dim: (TOPK as u32 * 32, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+
+    fn quantize_down(&mut self, act: &HipSlice<f32>) -> Result<()> {
+        unsafe {
+            self.stream
+                .launch_builder(&self.quantize_situ)
+                .arg(act)
+                .arg(&mut self.scratch)
+                .launch(grid((FF / GROUP_COLS).div_ceil(16), TOPK))?;
         }
         Ok(())
     }

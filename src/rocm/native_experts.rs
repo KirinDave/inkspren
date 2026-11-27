@@ -730,6 +730,24 @@ impl NativeExperts {
                 .as_mut()
                 .filter(|(_, full)| generation && !grouped && *full)
             {
+                if let Some((cs, offsets)) = post {
+                    return mmvq.down_post(
+                        di,
+                        MmvqWeights {
+                            stack: down_ptr,
+                            table,
+                            scale: dscale,
+                        },
+                        arena,
+                        row.routes,
+                        row.y,
+                        act_buf,
+                        &mut self.failed,
+                        pb,
+                        cs,
+                        offsets,
+                    );
+                }
                 mmvq.down(
                     di,
                     MmvqWeights {
