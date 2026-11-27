@@ -267,10 +267,9 @@ impl<'a> Step<'a> {
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 self.loopcd_before(visit, positions.len(), blocks, cur)?;
                 if group_ffn_prep {
-                    let trim = self.final_tail_start(visit, &positions, first_readout);
                     let out = self.grouped_ffn_visit(
                         positions.clone(),
-                        trim,
+                        first_readout,
                         visit,
                         cur,
                         blocks,
@@ -320,7 +319,7 @@ impl<'a> Step<'a> {
                 }
                 let out = issue(self, last, blocks, &mut va)?;
                 if grouped {
-                    self.grouped_experts(&routed)?;
+                    self.grouped_experts(&routed, routed.len())?;
                     routed.clear();
                 }
                 self.loopcd_after(visit, positions.len(), blocks, out)?;
@@ -344,7 +343,7 @@ impl<'a> Step<'a> {
     fn grouped_ffn_visit(
         &mut self,
         positions: Range<usize>,
-        query_start: usize,
+        first_readout: Option<usize>,
         visit: Visit,
         cur: usize,
         blocks: &mut Vec<usize>,
@@ -355,7 +354,11 @@ impl<'a> Step<'a> {
     ) -> Result<usize> {
         self.bind_attention(visit.layer)?;
         let xin = self.attention_prep(cur, blocks, msg, positions.len())?;
+        let query_start = self.final_tail_start(visit, &positions, first_readout);
         let tokens = positions.end - query_start;
+        let post_rows = self
+            .native_final_post_rows(visit, &positions, first_readout)
+            .unwrap_or(tokens);
         self.attention_projections(positions.len(), tokens, visit, xin)?;
         let mid =
             self.attention_output_chunk(positions, query_start, visit, cur, blocks, va, pinned)?;
@@ -364,7 +367,7 @@ impl<'a> Step<'a> {
         let (out, moe) = self.route_args(visit, blocks, mid, x_off, va, pinned);
         self.router_topk(&moe, tokens)?;
         routed.resize(tokens, moe);
-        self.grouped_experts(routed)?;
+        self.grouped_experts(routed, post_rows)?;
         routed.clear();
         Ok(out)
     }
@@ -1549,7 +1552,7 @@ impl<'a> Step<'a> {
     fn experts(&mut self, moe: &MoeArgs) -> Result<()> {
         #[cfg(feature = "rocm-iq3")]
         if self.model.is_iq3() {
-            return self.iq3_experts(std::slice::from_ref(moe));
+            return self.iq3_experts(std::slice::from_ref(moe), 1);
         }
         let route = self.act_range().start + moe.sel_off as usize;
         self.device
@@ -1558,12 +1561,13 @@ impl<'a> Step<'a> {
         self.go("k_moe_down", moe, (E / 4, 1, 1), 64)
     }
 
-    fn grouped_experts(&mut self, routed: &[MoeArgs]) -> Result<()> {
+    fn grouped_experts(&mut self, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
         #[cfg(feature = "rocm-iq3")]
         if self.model.is_iq3() {
-            return self.iq3_experts(routed);
+            return self.iq3_experts(routed, post_rows);
         }
         let count = routed.len();
+        debug_assert_eq!(post_rows, count);
         let stride = self.ar.stride;
         let mut args = MoeBatchArgs {
             moe: routed[0],
@@ -1609,7 +1613,7 @@ impl<'a> Step<'a> {
     }
 
     #[cfg(feature = "rocm-iq3")]
-    fn iq3_experts(&mut self, routed: &[MoeArgs]) -> Result<()> {
+    fn iq3_experts(&mut self, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
         let RuntimeExperts::Iq3(experts) = &self.model.layers[self.weight].experts else {
             unreachable!("IQ3 dispatch requires IQ3 operands")
         };
@@ -1654,12 +1658,12 @@ impl<'a> Step<'a> {
         let mut args = MoeBatchArgs {
             moe: first,
             arena_base: if count > 1 && self.prefill.is_fast() {
-                oldest as u32
+                (post_rows as u32 - 1) * self.ar.stride
             } else {
                 0
             },
             arena_stride: self.ar.stride,
-            token_count: count as u32,
+            token_count: post_rows as u32,
             sum_off: self.ar.part,
         };
         if count > 1 && self.prefill.is_fast() {

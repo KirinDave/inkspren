@@ -847,6 +847,14 @@ impl Device {
         Ok(())
     }
 
+    pub(super) fn uses_native_iq3_prefill(&self) -> bool {
+        #[cfg(feature = "rocm-iq3")]
+        if let WeightStorage::Iq3 { backend, .. } = &self.weights {
+            return backend.mode().uses_native(false, 1);
+        }
+        false
+    }
+
     #[cfg(feature = "rocm-iq3")]
     pub(super) fn has_fused_reference_post(&self, generation: bool, rows: usize) -> bool {
         matches!(&self.weights, WeightStorage::Iq3 { backend, .. }
