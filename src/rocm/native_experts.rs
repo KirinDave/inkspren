@@ -111,6 +111,11 @@ struct Q8Gu {
     projection: [MatrixProjection; 4],
 }
 
+struct PairGu {
+    group: HipFunction,
+    projection: [MatrixProjection; 4],
+}
+
 struct Q8Down {
     quantize: HipFunction,
     projection: [MatrixProjection; 2],
@@ -124,6 +129,7 @@ struct Matrix {
     sparse: Option<SparseProjection>,
     q8_gu: Option<Q8Gu>,
     q8_down: Option<Q8Down>,
+    pair: Option<PairGu>,
 }
 
 struct SparseProjection {
@@ -163,8 +169,13 @@ impl WideExpertScratch {
     pub(super) fn bytes(capacity: usize) -> usize {
         let slots = capacity * TOPK;
         let q8_words = capacity * DOWN_Q8_ROW_WORDS;
-        (slots + (max_tiles(slots) + slots / MATRIX_MIN) * 3 + 2 + slots * (FF + E) + q8_words)
-            * size_of::<u32>()
+        (slots + Self::tile_words(slots) + 3 + slots * (FF + E) + q8_words) * size_of::<u32>()
+    }
+
+    fn tile_words(slots: usize) -> usize {
+        let matrix = slots / MATRIX_MIN;
+        // The GU queue stores at most one u32 per original N16 descriptor.
+        (max_tiles(slots) + matrix) * 3 + matrix
     }
 
     pub(super) fn allocate(stream: &Arc<HipStream>, capacity: usize) -> Result<Option<Self>> {
@@ -188,8 +199,8 @@ impl WideExpertScratch {
         Ok(Some(Self {
             capacity,
             assignments: alloc!(slots),
-            tiles: alloc!((max_tiles(slots) + slots / MATRIX_MIN) * 3),
-            tile_count: alloc!(2),
+            tiles: alloc!(Self::tile_words(slots)),
+            tile_count: alloc!(3),
             act: alloc!(slots * FF),
             projected: alloc!(slots * E),
             q8: alloc!(capacity * DOWN_Q8_ROW_WORDS),
@@ -267,12 +278,36 @@ impl NativeExperts {
                     projection(family, "down_iq4_nl")?,
                 ])
             };
+            let q8_gu_formats =
+                q8_gu_formats(std::env::var_os("INK_IQ3_Q8_GU").as_deref(), fast_defaults);
+            let pair = (bounded && q8_gu_formats == Some(true))
+                .then(|| -> Result<_> {
+                    let projection = |name| -> Result<_> {
+                        Ok(MatrixProjection {
+                            direct: module
+                                .load_function(&format!("k_wmma_q8_gu_{name}_direct_pair"))?,
+                            indirect: module
+                                .load_function(&format!("k_wmma_q8_gu_{name}_indirect_pair"))?,
+                        })
+                    };
+                    Ok(PairGu {
+                        group: module.load_function("k_wmma_group_pair")?,
+                        projection: [
+                            projection("iq2_xxs")?,
+                            projection("iq2_xs")?,
+                            projection("iq2_s")?,
+                            projection("iq3_xxs")?,
+                        ],
+                    })
+                })
+                .transpose()?;
             Some(Matrix {
+                pair,
                 group: module.load_function("k_wmma_group")?,
                 group_tail: module.load_function("k_wmma_group_tail")?,
                 gu: gu("wmma")?,
                 down: down("wmma")?,
-                q8_gu: q8_gu_formats(std::env::var_os("INK_IQ3_Q8_GU").as_deref(), fast_defaults)
+                q8_gu: q8_gu_formats
                     .map(|all_formats| -> Result<_> {
                         Ok(Q8Gu {
                             all_formats,
@@ -498,6 +533,9 @@ impl NativeExperts {
             .and_then(|m| m.q8_gu.as_ref())
             .filter(|q| q.all_formats || gi == 3);
         let q8_down = matrix.and_then(|m| m.q8_down.as_ref());
+        let pair = matrix
+            .and_then(|m| m.pair.as_ref())
+            .filter(|_| leased && post_rows >= 32);
         if (q8.is_some() || q8_down.is_some()) && wide_q8.is_none() && self.q8_scratch.is_none() {
             // GU and down issue in order on this stream; down reuses the same backing.
             let words = if q8_down.is_some() {
@@ -548,6 +586,7 @@ impl NativeExperts {
                         &m.group_tail
                     }
                 });
+                let plan = pair.map_or(plan, |pair| &pair.group);
                 let mut call = stream.launch_builder(plan);
                 call.arg(&*arena)
                     .arg(&row)
@@ -557,7 +596,10 @@ impl NativeExperts {
                     .arg(&mut *count_buf);
                 if matrix.is_some() {
                     call.arg(&sparse_capacity);
-                    if first != 0 {
+                    if pair.is_some() {
+                        call.arg(&matrix_max);
+                    }
+                    if pair.is_some() || first != 0 {
                         call.arg(&first_assignment);
                     }
                 }
@@ -618,7 +660,8 @@ impl NativeExperts {
                         .arg(&*count_buf)
                         .arg(&mut *scratch)
                         .launch(grid(Q8_GROUPS.div_ceil(16) as u32, post_rows as u32, 1))?;
-                    let mut call = stream.launch_builder(q8.projection[gi].kernel(indirect));
+                    let projection = pair.map_or(&q8.projection[gi], |pair| &pair.projection[gi]);
+                    let mut call = stream.launch_builder(projection.kernel(indirect));
                     call.arg(&gu_ptr)
                         .arg(&table)
                         .arg(&gscale)
@@ -643,8 +686,11 @@ impl NativeExperts {
                     .arg(&*assignments_buf)
                     .arg(&*tiles_buf)
                     .arg(&*count_buf)
-                    .arg(&sparse_capacity)
-                    .launch(grid((FF / 64) as u32, gu_matrix_y, 1))?;
+                    .arg(&sparse_capacity);
+                if pair.is_some() {
+                    call.arg(&matrix_max);
+                }
+                call.launch(grid((FF / 64) as u32, gu_matrix_y, 1))?;
             }
 
             if let Some((mmvq, _)) = self

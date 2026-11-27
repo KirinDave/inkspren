@@ -343,10 +343,12 @@ __device__ __forceinline__ void tensor_down(const uint8_t *stack, const ExpertAd
 
 // One direct B1 launch, otherwise a device counting sort. The permutation stores
 // original flat assignments (token * 8 + slot), so no reduction order changes.
-template <bool Tensor, bool Tail = false>
+template <bool Tensor, bool Tail = false, bool Pair = false>
 __device__ __forceinline__ void group(const float *arena, Rows rows,
     uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *tile_count, uint32_t sparse_capacity,
-    uint32_t first_live = 0) {
+    uint32_t first_live = 0, uint32_t matrix_capacity = 0) {
+    static_assert(!Pair || Tensor);
+    __shared__ uint32_t pair_begin[Pair ? experts : 1];
     __shared__ uint32_t counts[experts], live[Tensor && Tail ? experts : 1];
     __shared__ uint32_t begin[experts], fill[experts], tile_begin[experts], tensor_begin[experts];
     const uint32_t lane = threadIdx.x;
@@ -364,7 +366,7 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
     }
     __syncthreads();
     if (lane == 0) {
-        uint32_t assignments = 0, jobs = 0, matrix_jobs = 0;
+        uint32_t assignments = 0, jobs = 0, matrix_jobs = 0, gu_jobs = 0;
         for (uint32_t e = 0; e < experts; ++e) {
             begin[e] = assignments;
             tile_begin[e] = jobs;
@@ -374,14 +376,21 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
             if constexpr (Tensor) {
                 // Every assignment for a busy expert uses the same precision, regardless
                 // of which lanes win the atomics. Matrix kernels mask the padded lanes.
-                if (counts[e] >= tensor_min) matrix_jobs += (count + tensor_width - 1) / tensor_width;
-                else jobs += (count + tile_width - 1) / tile_width;
+                if (counts[e] >= tensor_min) {
+                    const uint32_t matrix_tiles = (count + tensor_width - 1) / tensor_width;
+                    matrix_jobs += matrix_tiles;
+                    if constexpr (Pair) {
+                        pair_begin[e] = gu_jobs;
+                        gu_jobs += matrix_tiles - count / (2 * tensor_width);
+                    }
+                } else jobs += (count + tile_width - 1) / tile_width;
             } else {
                 jobs += (count + tile_width - 1) / tile_width;
             }
         }
         tile_count[0] = jobs;
         if constexpr (Tensor) tile_count[1] = matrix_jobs;
+        if constexpr (Pair) tile_count[2] = gu_jobs;
     }
     __syncthreads();
     for (uint32_t a = first_live + lane; a < n; a += blockDim.x) {
@@ -400,6 +409,18 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
                 const uint32_t n = min(tensor_width, count - used);
                 tiles[sparse_capacity + tensor_begin[lane] + j++] = {lane, begin[lane] + used, n};
                 used += n;
+            }
+        }
+        if constexpr (Pair) {
+            if (counts[lane] >= tensor_min) {
+                // Preserve the original N16 queue for down. The GU-only queue names
+                // one descriptor or two consecutive, full descriptors of this expert.
+                auto *gu = reinterpret_cast<uint32_t *>(tiles + sparse_capacity + matrix_capacity);
+                uint32_t j = 0, tile = tensor_begin[lane];
+                for (; j < count / (2 * tensor_width); ++j, tile += 2)
+                    gu[pair_begin[lane] + j] = (tile << 1) | 1;
+                for (; tile < tensor_begin[lane] + (count + tensor_width - 1) / tensor_width; ++j, ++tile)
+                    gu[pair_begin[lane] + j] = tile << 1;
             }
         }
         for (uint32_t i = used; i < count; i += tile_width) {
@@ -421,6 +442,15 @@ extern "C" __global__ __launch_bounds__(256) void k_wmma_group_tail(const float 
     uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *counts, uint32_t sparse_capacity,
     uint32_t first_live) {
     group<true, true>(arena, rows, n, perm, tiles, counts, sparse_capacity, first_live);
+}
+
+extern "C" __global__ __launch_bounds__(256) void k_wmma_group_pair(const float *arena, Rows rows,
+    uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *counts, uint32_t sparse_capacity,
+    uint32_t matrix_capacity, uint32_t first_live) {
+    if (first_live == 0)
+        group<true, false, true>(arena, rows, n, perm, tiles, counts, sparse_capacity, 0, matrix_capacity);
+    else
+        group<true, true, true>(arena, rows, n, perm, tiles, counts, sparse_capacity, first_live, matrix_capacity);
 }
 
 // Each logical tile owns distinct original-slot outputs. Keep blockIdx.x
@@ -594,6 +624,83 @@ __device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertA
             ? situ(gate[i], up[i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
     }
 }
+template <Format F, bool Indirect>
+__device__ __forceinline__ void tensor_gu_q8_pair(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
+    Tile tile, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta,
+    Q8Group (&staged)[2][groups_per_block][tensor_width]) {
+    constexpr bool iq3 = F == Format::iq3_xxs;
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t token = lane % tensor_width;
+    const uint32_t half = lane / tensor_width;
+    const uint32_t frag = half * 8;
+    const uint32_t output = (blockIdx.x * waves + threadIdx.x / 32) * tensor_width;
+    const auto *base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<F>);
+    const uint32_t a0 = perm[tile.first + token];
+    const uint32_t a1 = perm[tile.first + tensor_width + token];
+    F32x8 gate[2]{}, up[2]{};
+    if (base) {
+        const auto *w = base + (output + token) * row_bytes<F>;
+        const uint32_t load_token = threadIdx.x % tensor_width;
+        const uint32_t load_group = threadIdx.x / tensor_width;
+        static_assert(groups_per_block * tensor_width == 128);
+        const uint32_t load0 = perm[tile.first + load_token] / slots - first;
+        const uint32_t load1 = perm[tile.first + tensor_width + load_token] / slots - first;
+        for (uint32_t b = 0; b < width / block_cols; ++b) {
+            staged[0][load_group][load_token] = quant[load0 * q8_groups + b * groups_per_block + load_group];
+            staged[1][load_group][load_token] = quant[load1 * q8_groups + b * groups_per_block + load_group];
+            __syncthreads();
+            const auto *wg = w + b * block_bytes<F>;
+            const auto *wu = wg + hidden * row_bytes<F>;
+            const float dg = __half2float(__ushort_as_half(uint16_t(le16(wg))));
+            const float du = __half2float(__ushort_as_half(uint16_t(le16(wu))));
+            for (uint32_t g = 0; g < groups_per_block; ++g) {
+                const uint32_t mg = iq3 ? le32(wg + 66 + 4 * g) : 0;
+                const uint32_t mu = iq3 ? le32(wu + 66 + 4 * g) : 0;
+                const Q8Group &x0 = staged[0][g][token];
+                const Q8Group &x1 = staged[1][g][token];
+                constexpr uint32_t steps = iq2_q8_scale_cols<F> == 16 && !iq3 ? 1 : 2;
+                #pragma unroll
+                for (uint32_t first_step = 0; first_step < 2; first_step += steps) {
+                    I32x8 ng[2]{}, nu[2]{};
+                    #pragma unroll
+                    for (uint32_t step = first_step; step < first_step + steps; ++step) {
+                        const uint32_t octet = half + 2 * step;
+                        const auto wg_i8 = quant_words<F>(wg, g, octet, mg);
+                        const auto wu_i8 = quant_words<F>(wu, g, octet, mu);
+                        const auto v0 = q8_words(x0, octet);
+                        const auto v1 = q8_words(x1, octet);
+                        ng[0] = integer_wmma(wg_i8, v0, ng[0]);
+                        ng[1] = integer_wmma(wg_i8, v1, ng[1]);
+                        nu[0] = integer_wmma(wu_i8, v0, nu[0]);
+                        nu[1] = integer_wmma(wu_i8, v1, nu[1]);
+                    }
+                    const uint32_t octet = g * 4 + 2 * first_step;
+                    const float sg = scale<F>(dg, iq3 ? 1 + 2 * (mg >> 28) : unpack<F>(wg, octet).twice_scale);
+                    const float su = scale<F>(du, iq3 ? 1 + 2 * (mu >> 28) : unpack<F>(wu, octet).twice_scale);
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        const float gscale = __shfl(sg, frag + i, 32);
+                        const float uscale = __shfl(su, frag + i, 32);
+                        gate[0][i] = fmaf(gscale * x0.d, float(ng[0][i]), gate[0][i]);
+                        gate[1][i] = fmaf(gscale * x1.d, float(ng[1][i]), gate[1][i]);
+                        up[0][i] = fmaf(uscale * x0.d, float(nu[0][i]), up[0][i]);
+                        up[1][i] = fmaf(uscale * x1.d, float(nu[1][i]), up[1][i]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const float scale = scales ? scales[tile.expert] : 1.0f;
+    #pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+        act[a0 * hidden + output + frag + i] = base
+            ? situ(gate[0][i], up[0][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+        act[a1 * hidden + output + frag + i] = base
+            ? situ(gate[1][i], up[1][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+    }
+}
 } // namespace
 
 extern "C" __global__ __launch_bounds__(128) void k_route_quantize_q8(
@@ -628,6 +735,33 @@ MATRIX_Q8_FORMAT(iq2_s)
 MATRIX_Q8_FORMAT(iq3_xxs)
 #undef MATRIX_Q8_FORMAT
 #undef MATRIX_Q8
+
+#define MATRIX_Q8_PAIR(format, mode, indirect) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_q8_gu_##format##_##mode##_pair( \
+        const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
+        const Q8Group *quant, float *act, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity, uint32_t matrix_capacity) { \
+        __shared__ Q8Group staged[2][groups_per_block][tensor_width]; \
+        const auto *m = tiles + sparse_capacity; \
+        const auto *gu = reinterpret_cast<const uint32_t *>(m + matrix_capacity); \
+        launch_tiles<true>(counts[2], [&](uint32_t y) { \
+            const uint32_t job = gu[y]; \
+            if (job & 1) \
+                tensor_gu_q8_pair<Format::format, indirect>(stack, addresses, scales, quant, act, perm, m[job >> 1], \
+                    first, beta, lbeta, inv_beta, inv_lbeta, staged); \
+            else \
+                tensor_gu_q8<Format::format, indirect>(stack, addresses, scales, quant, act, perm, m[job >> 1], \
+                    first, beta, lbeta, inv_beta, inv_lbeta, staged[0]); \
+        }); \
+    }
+#define MATRIX_Q8_PAIR_FORMAT(format) \
+    MATRIX_Q8_PAIR(format, direct, false) MATRIX_Q8_PAIR(format, indirect, true)
+MATRIX_Q8_PAIR_FORMAT(iq2_xxs)
+MATRIX_Q8_PAIR_FORMAT(iq2_xs)
+MATRIX_Q8_PAIR_FORMAT(iq2_s)
+MATRIX_Q8_PAIR_FORMAT(iq3_xxs)
+#undef MATRIX_Q8_PAIR_FORMAT
+#undef MATRIX_Q8_PAIR
 
 #define MATRIX_DOWN(format, mode, indirect, suffix, bounded) \
     extern "C" __global__ __launch_bounds__(128) void k_wmma_down_##format##_##mode##suffix( \
