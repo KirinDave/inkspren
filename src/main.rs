@@ -62,6 +62,7 @@ struct Opts {
     parking: serve::parking::Options,
     kv8: bool, kv_disk: bool,
     reuse_prefix_tokens: Option<usize>,
+    local_slots: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     guidance: guidance::Guidance,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
@@ -70,7 +71,7 @@ struct Opts {
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
 }
 
-fn supports_chat_prefix(command: &str) -> bool {
+fn supports_private_chat(command: &str) -> bool {
     cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")) && command == "chat"
 }
 
@@ -92,7 +93,8 @@ fn print_usage(command: &str) {
   --parking-disk-mib N   total temporary checkpoint budget (default 2048)
   --parking-disk-after S demote after S seconds idle, or under RAM pressure (default 900)");
     }
-    if supports_chat_prefix(command) {
+    if supports_private_chat(command) {
+        println!("  --local-slots            up to four private RAM-backed chats (requires --greedy)");
         println!("  --reuse-prefix-tokens N  keep N tokens' state across /reuse (positive multiple of 16, less than context length)");
     }
 }
@@ -108,6 +110,7 @@ fn parse() -> (String, Opts) {
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         parking: Default::default(),
         reuse_prefix_tokens: None,
+        local_slots: false,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         guidance: guidance::Guidance::Off,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
@@ -174,8 +177,15 @@ fn parse() -> (String, Opts) {
                     _ => unreachable!(),
                 }
             }
+            "--local-slots" => {
+                if !supports_private_chat(&cmd) {
+                    eprintln!("--local-slots is only supported by ROCm chat");
+                    std::process::exit(2);
+                }
+                o.local_slots = true;
+            }
             "--reuse-prefix-tokens" => {
-                if !supports_chat_prefix(&cmd) {
+                if !supports_private_chat(&cmd) {
                     eprintln!("--reuse-prefix-tokens is only supported by ROCm chat");
                     std::process::exit(2);
                 }
@@ -207,6 +217,10 @@ fn parse() -> (String, Opts) {
             }
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
         }
+    }
+    if o.local_slots && (o.temp != 0.0 || o.reuse_prefix_tokens.is_some()) {
+        eprintln!("--local-slots needs --greedy and cannot be combined with --reuse-prefix-tokens");
+        std::process::exit(2);
     }
     if o.reuse_prefix_tokens.is_some_and(|n| n >= o.ctx) {
         eprintln!("--reuse-prefix-tokens must be less than the context length ({})", o.ctx);

@@ -44,6 +44,13 @@ To reuse a fixed prefix in ROCm chat, add `--reuse-prefix-tokens 1024`. Enter
 prefix length must be a multiple of 16 and leave room for a suffix. `/reset`
 discards the checkpoint.
 
+For up to four private conversations in one local chat, add `--local-slots
+--greedy`. Use `/slot NAME` to create or switch, `/slots` to list, and
+`/drop NAME` to delete a parked conversation. `/reset` clears only the active
+conversation. Slots live in RAM until exit and cannot be combined with
+`--reuse-prefix-tokens`. A switch leaves everything in place if the active
+context is paged or saving it would exceed 2 GiB.
+
 ### Messages API
 
 ```sh

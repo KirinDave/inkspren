@@ -8,6 +8,7 @@ mod device;
 mod embedding;
 #[cfg(feature = "rocm-iq3")]
 mod iq3_bridge;
+mod local_slots;
 mod model;
 mod paged_attention;
 mod prefill;
@@ -668,7 +669,7 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         _ => SessionKind::Command,
     };
     let profile = Profile::select(cmd, options.rocm_profile);
-    if cmd == "chat" && options.reuse_prefix_tokens.is_none() {
+    if cmd == "chat" && options.reuse_prefix_tokens.is_none() && !options.local_slots {
         return ordinary_chat(options, device, profile);
     }
     let mut engine = Engine::load_with_prefill(
@@ -686,6 +687,10 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     }
     let tk = Tokenizer::load(&engine.model.g);
     let mut session = fresh_session(&mut engine, tk.eos);
+    if options.local_slots {
+        let mut slots = local_slots::LocalSlots::new(session);
+        return cli_runtime::command(cmd, options, &tk, &mut slots);
+    }
     if cmd == "chat" {
         if let Some(tokens) = options.reuse_prefix_tokens {
             let mut chat = private_chat::PrivateChat::new(session, tokens)?;

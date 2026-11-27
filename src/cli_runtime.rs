@@ -32,6 +32,10 @@ pub(crate) trait InferenceSession {
     fn rewind_prefix(&mut self) -> Result<()> {
         self.reset()
     }
+    /// Handle a private chat command before the shared loop tries to tokenize it.
+    fn chat_command(&mut self, _line: &str) -> Result<bool> {
+        Ok(false)
+    }
     /// tokens that still fit in the context
     fn ctx_left(&self) -> usize;
     /// tokens whose K/V is in the cache, i.e. the position of the next token
@@ -131,9 +135,13 @@ pub(crate) fn chat<S: InferenceSession>(
     } else {
         ""
     };
-    eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.{reuse_help}{reload_help}",
+    let slots_help = if o.local_slots {
+        " /slot NAME to switch, /slots to list, /drop NAME to remove a parked conversation."
+    } else {
+        ""
+    };
+    eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.{reuse_help}{reload_help}{slots_help}",
               o.effort, if sampler.greedy() { "greedy".to_string() } else { format!("temp {}", o.temp) });
-    let mut is_first_turn = true;
     loop {
         print!("\n\x1b[1m> \x1b[0m");
         out.flush().ok();
@@ -143,7 +151,6 @@ pub(crate) fn chat<S: InferenceSession>(
         }
         if reuse_enabled && matches!(line.as_str(), "/reuse" | "/reuse\n" | "/reuse\r\n") {
             s.rewind_prefix()?;
-            is_first_turn = true;
             eprintln!("[context cleared; prefix checkpoint retained if present]");
             continue;
         }
@@ -156,11 +163,13 @@ pub(crate) fn chat<S: InferenceSession>(
         }
         if line.trim() == "/reset" {
             s.reset()?;
-            is_first_turn = true;
             eprintln!("[context cleared]");
             continue;
         }
-        let text = if is_first_turn {
+        if s.chat_command(line)? {
+            continue;
+        }
+        let text = if s.position() == 0 {
             first_turn(o, line)
         } else {
             format!("<|message_user|><|content_text|>{line}<|end_message|>")
@@ -172,7 +181,6 @@ pub(crate) fn chat<S: InferenceSession>(
             continue;
         }
         let first = s.prefill(&toks)?;
-        is_first_turn = false;
         let mut r = Renderer::new(!o.hide_thinking, o.raw);
         let max = o.n.min(s.ctx_left().saturating_sub(4));
         s.generate(first, max, &mut sampler, |t| {
