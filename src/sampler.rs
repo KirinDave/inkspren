@@ -1,25 +1,38 @@
 //! CPU sampler over the GPU logits: softcap -> top-k -> temperature -> top-p -> draw.
 
+#[derive(Clone, Copy)]
+pub(crate) struct SamplerRng(u64);
+
+impl SamplerRng {
+    pub(crate) fn seeded(seed: u64) -> Self {
+        Self(seed ^ 0x9E37_79B9_7F4A_7C15)
+    }
+}
+
 pub struct Sampler {
     pub temp: f32,
     pub top_k: usize,
     pub top_p: f32,
     pub softcap: f32,
-    state: u64,
+    state: SamplerRng,
     cand: Vec<(f32, u32)>,
 }
 
 impl Sampler {
     pub fn new(temp: f32, top_k: usize, top_p: f32, softcap: f32, seed: u64) -> Sampler {
-        Sampler { temp, top_k: top_k.max(1), top_p, softcap, state: seed ^ 0x9E37_79B9_7F4A_7C15, cand: Vec::with_capacity(256) }
+        Sampler { temp, top_k: top_k.max(1), top_p, softcap, state: SamplerRng::seeded(seed), cand: Vec::with_capacity(256) }
     }
 
     pub fn greedy(&self) -> bool { self.temp <= 0.0 }
 
+    pub(crate) fn rng(&self) -> SamplerRng { self.state }
+
+    pub(crate) fn set_rng(&mut self, state: SamplerRng) { self.state = state; }
+
     fn next_f32(&mut self) -> f32 {
         // splitmix64
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
+        self.state.0 = self.state.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;

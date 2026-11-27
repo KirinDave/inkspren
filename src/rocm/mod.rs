@@ -821,7 +821,7 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     let tk = Tokenizer::load(&engine.model.g);
     let mut session = fresh_session(&mut engine, tk.eos);
     if options.local_slots {
-        let mut slots = local_slots::LocalSlots::new(session);
+        let mut slots = local_slots::LocalSlots::new(session, options.seed);
         return cli_runtime::command(cmd, options, &tk, &mut slots);
     }
     if cmd == "chat" {

@@ -96,7 +96,7 @@ fn print_usage(command: &str) {
   --parking-disk-after S demote after S seconds idle, or under RAM pressure (default 900)");
     }
     if supports_private_chat(command) {
-        println!("  --local-slots            up to four private RAM-backed chats (requires --greedy)");
+        println!("  --local-slots            up to four private RAM-backed chats with independent sampling");
         println!("  --reuse-prefix-tokens N  keep N tokens' state across /reuse (positive multiple of 16, less than context length)");
     }
 }
@@ -226,8 +226,8 @@ fn parse() -> (String, Opts) {
             _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
         }
     }
-    if o.local_slots && (o.temp != 0.0 || o.reuse_prefix_tokens.is_some()) {
-        eprintln!("--local-slots needs --greedy and cannot be combined with --reuse-prefix-tokens");
+    if o.local_slots && o.reuse_prefix_tokens.is_some() {
+        eprintln!("--local-slots cannot be combined with --reuse-prefix-tokens");
         std::process::exit(2);
     }
     if o.reuse_prefix_tokens.is_some_and(|n| n >= o.ctx) {
