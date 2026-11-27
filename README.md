@@ -19,9 +19,12 @@ Start a conversation with a Q4_K_M model:
 ```
 
 Chat keeps context between turns; `/reset` starts over. For a single prompt,
-use `run -p "your question"` or `run -f prompt.txt`. Use `-c` to set the context
-window (default 16,384), `-n` to limit new tokens, and `--effort low` for a
-shorter reasoning pass. `inkling --help` lists the other options.
+use `run -p "your question"` or `run -f prompt.txt`. By default there is no
+configured context cap: token and KV storage grow with use. Set `-c N` to cap
+input and generated tokens together, or `-n N` to limit new tokens only.
+The GGUF context length describes the model, not a guarantee of recall beyond
+that range. Available storage and backend indexing still limit what fits.
+Use `--effort low` for a shorter reasoning pass.
 
 ## Linux (ROCm)
 
