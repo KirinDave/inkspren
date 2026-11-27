@@ -10,6 +10,7 @@ mod embedding;
 mod expert_spill;
 #[cfg(feature = "rocm-iq3")]
 mod iq3_bridge;
+mod local_chat;
 mod local_slots;
 mod model;
 #[cfg(feature = "rocm-iq3")]
@@ -19,6 +20,7 @@ mod paged_attention;
 mod paged_prefix;
 mod prefill;
 mod private_chat;
+mod prompt_prefix;
 mod reload;
 #[cfg(feature = "rocm-iq3")]
 mod routed_mmvq;
@@ -858,9 +860,10 @@ fn ordinary_chat(options: &Opts, ordinal: usize, profile: Profile) -> Result<()>
         report_policy(&engine);
         let tk = Tokenizer::load(&engine.model.g);
         let allow_reload = !engine.model.is_iq3();
-        let mut session = fresh_session(&mut engine, tk.eos);
-        if cli_runtime::chat(options, &tk, &mut session, allow_reload)?
-            == cli_runtime::ChatExit::Done
+        let session = fresh_session(&mut engine, tk.eos);
+        let mut chat = local_chat::LocalChat::new(session);
+        eprintln!("[inkling] /new starts a chat keeping input checkpoints; /reset forgets them");
+        if cli_runtime::chat(options, &tk, &mut chat, allow_reload)? == cli_runtime::ChatExit::Done
         {
             return Ok(());
         }

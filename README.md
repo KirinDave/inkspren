@@ -52,8 +52,12 @@ inkling run -m /path/to/model.gguf --kv-v8-on-spill -f prompt.txt
 ### Local chat
 
 For follow-up questions, just keep typing in `chat`: it retains the preceding
-turns without any reuse flag or `--greedy`. `/reset` starts a fresh conversation.
-In ordinary Q4 chat, `/reload` also reopens the model.
+turns without any reuse flag or `--greedy`. In ordinary ROCm chat, `/new` starts
+a fresh conversation but can reuse a saved input prefix when the next prompt
+starts with the same long input. It does not carry over generated history.
+At most two checkpoints share 512 MiB in the process. `/reset` forgets both
+the conversation and checkpoints. In ordinary Q4 chat, `/reload` also reopens
+the model.
 
 To start *different* prompts from the same fixed prefix, use
 `--reuse-prefix-tokens N`, then enter `/reuse` before the next prompt. Choose a

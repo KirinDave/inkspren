@@ -4,6 +4,7 @@ use crate::serve::parking::Limits;
 use crate::serve::prefix::{PrefixAccess, PrefixScope};
 use std::time::{Duration, Instant};
 
+use super::super::prompt_prefix::{boundary, strict_match};
 use super::super::{
     cache::backing::PageBacking,
     paged_prefix::{Checkpoint, CheckpointShape, Restore, Restored},
@@ -15,8 +16,6 @@ pub(super) struct Bound {
     pub tokens: usize,
     pub ttl: crate::serve::cache_control::Ttl,
 }
-
-const MIN_PREFIX: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Outcome {
@@ -54,32 +53,6 @@ impl Payload for Checkpoint {
     }
     fn write_disk(&self, out: &mut PageBacking) -> std::io::Result<()> {
         self.write_parked(out)
-    }
-}
-
-fn boundary(
-    tokens: usize,
-    width: usize,
-    budget: u64,
-    state_bytes: impl Fn(usize) -> usize,
-) -> usize {
-    // Search only complete native chunks and never consume the final prompt token.
-    let mut high = tokens.saturating_sub(1) / width;
-    let mut low = 0;
-    while low < high {
-        let mid = (low + high).div_ceil(2);
-        let pos = mid * width;
-        if (state_bytes(pos) as u64 + (pos * size_of::<u32>()) as u64) <= budget {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    let pos = low * width;
-    if pos >= MIN_PREFIX {
-        pos
-    } else {
-        0
     }
 }
 
@@ -160,8 +133,7 @@ pub(super) fn match_score(
     compatible: bool,
     exact_hint: bool,
 ) -> Option<(usize, bool)> {
-    (compatible && saved.len() < tokens.len() && tokens.starts_with(saved))
-        .then_some((saved.len(), exact_hint))
+    (compatible && strict_match(saved, tokens)).then_some((saved.len(), exact_hint))
 }
 
 pub(super) fn prefill(
