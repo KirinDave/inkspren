@@ -30,24 +30,18 @@
 //  * Q4_K scale ushorts stay 2-byte aligned (GGUF tensor bases are 32-byte aligned, block strides
 //    even), so the ushort casts of the reference remain. Q8_0 / Q5_0 payload quads sit at 2-mod-4
 //    offsets inside their 34/22-byte blocks and are read as bytes.
-#include "decode_common.h"
-#ifdef INK_ROCM_IQ3
-#include "ggml-cuda/dequantize.cuh"
-#else
-constexpr int QK8_0 = 32, QK_K = 256;
-#endif
+#include "dense_dequant.h"
 
 namespace {
 
 using ink_quant::block_q4_K;
+using ink_quant::block_q5_0;
+using ink_quant::block_q5_K;
 using ink_quant::block_q6_K;
 using ink_quant::block_q8_0;
-using ink_quant::block_q5_0;
-
-using ink_quant::block_q4_K;
-using ink_quant::block_q6_K;
-using ink_quant::block_q8_0;
-using ink_quant::block_q5_0;
+using ink_quant::load_q8_pair;
+using ink_quant::QK8_0;
+using ink_quant::QK_K;
 
 // quantized row dot products against x in device memory. NR rows, row pointers w[r]. all 32 lanes
 // participate; leaves per-lane partial sums in sumf[r] (caller simd_sums).
@@ -129,14 +123,11 @@ __device__ void dot_q6k(const uchar *const *w, int nb, const float *x, uint lane
 template <int NR>
 __device__ void dot_q5k(const uchar *const *w, int nb, const float *x, uint lane,
                         float *tile, float *sumf) {
-    // Each lane owns the eight tile entries written by two pinned 64-thread decoder lanes.
-    // The tile is private to the wave; no lane reads or writes another lane's entries.
     const uint i = 64 * (lane / 8) + 4 * (lane % 8);
     for (int ib = 0; ib < nb; ++ib) {
         const float *v = x + ib * QK_K + i;
         for (int row = 0; row < NR; ++row) {
-            dequantize_q5_K(w[row], ib, tile, 2 * lane);
-            dequantize_q5_K(w[row], ib, tile, 2 * lane + 1);
+            ink_quant::load_q5k_lane(reinterpret_cast<const block_q5_K *>(w[row])[ib], lane, tile);
             for (int j = 0; j < 4; ++j) {
                 sumf[row] += v[j] * tile[i + j];
                 sumf[row] += v[j + 32] * tile[i + j + 32];
@@ -147,24 +138,13 @@ __device__ void dot_q5k(const uchar *const *w, int nb, const float *x, uint lane
 
 #endif
 
-__device__ __forceinline__ void load_q8_pair(const uchar *w, uint block, uint i, float2 &out) {
-#ifdef INK_ROCM_IQ3
-    dequantize_q8_0(w, block, i, out);
-#else
-    const auto &b = reinterpret_cast<const block_q8_0 *>(w)[block];
-    const float d = __half2float(b.d);
-    out = make_float2(b.qs[i] * d, b.qs[i + 1] * d);
-#endif
-}
-
 template <int NR>
 __device__ void dot_q8_0(const uchar *const *w, int nb, const float *x, uint lane, float *sumf) {
     const int pair = lane % 16;
     for (int ib = lane / 16; ib < nb; ib += 2) {
         const float2 v = *(const float2 *) (x + ib * QK8_0 + 2 * pair);
         for (int row = 0; row < NR; ++row) {
-            float2 q;
-            load_q8_pair(w[row], ib, 2 * pair, q);
+            const float2 q = load_q8_pair(w[row], ib, 2 * pair);
             sumf[row] += v.x * q.x + v.y * q.y;
         }
     }
@@ -325,7 +305,7 @@ __device__ __forceinline__ void mv_q8_tile(const Seg &s, uint row0, uint stride,
     float sum[RHS][MV_NR] = {};
     for (int ib = lane / 16; ib < int(s.K / QK8_0); ib += 2) {
         float2 q[MV_NR];
-        for (int r = 0; r < MV_NR; ++r) load_q8_pair(w[r], ib, 2 * pair, q[r]);
+        for (int r = 0; r < MV_NR; ++r) q[r] = load_q8_pair(w[r], ib, 2 * pair);
         const float *x = A + s.in_off + ib * QK8_0 + 2 * pair;
         #pragma unroll
         for (int t = 0; t < RHS; ++t) {
@@ -414,8 +394,7 @@ __device__ __forceinline__ void q5k_rhs(const uchar *w, int nb, const float *x, 
                                        uint lane, float *tile, float (&acc)[RHS]) {
     const uint i = 64 * (lane / 8) + 4 * (lane % 8);
     for (int ib = 0; ib < nb; ++ib) {
-        dequantize_q5_K(w, ib, tile, 2 * lane);
-        dequantize_q5_K(w, ib, tile, 2 * lane + 1);
+        ink_quant::load_q5k_lane(reinterpret_cast<const block_q5_K *>(w)[ib], lane, tile);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const float lo = tile[i + j], hi = tile[i + j + 32];

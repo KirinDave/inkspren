@@ -27,11 +27,16 @@ __device__ __forceinline__ float rms_weighted(float x, float gain, float w) {
 constexpr float QK_CLIP = 22.627416610717773f, REL_CLIP = 8.0f;
 
 namespace ink_quant {
+constexpr int QK8_0 = 32, QK_K = 256;
+
 struct block_q4_K { half d, dmin; uchar scales[12], qs[128]; };
+struct block_q5_K { half d, dmin; uchar scales[12], qh[32], qs[128]; };
 struct block_q6_K { uchar ql[128], qh[64]; int8_t scales[16]; half d; };
 struct block_q8_0 { half d; int8_t qs[32]; };
 struct block_q5_0 { half d; uchar qh[4], qs[16]; };
 static_assert(sizeof(block_q4_K) == 144 && sizeof(block_q6_K) == 210);
+static_assert(sizeof(block_q5_K) == 176 && offsetof(block_q5_K, scales) == 4
+              && offsetof(block_q5_K, qh) == 16 && offsetof(block_q5_K, qs) == 48);
 static_assert(sizeof(block_q8_0) == 34 && sizeof(block_q5_0) == 22);
 } // namespace ink_quant
 

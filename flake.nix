@@ -22,7 +22,6 @@
         iq3 = pkgs.mkShell {
           packages = with pkgs.rocmPackages; [pkgs.cargo pkgs.rustc hipcc clr hipblas hipblas-common rocblas];
           ROCM_PATH = "${pkgs.rocmPackages.clr}";
-          INK_IQ3_ROCM_INCLUDES = lib.makeSearchPath "include" (with pkgs.rocmPackages; [hipblas hipblas-common rocblas]);
           INK_IQ3_RUNTIME_LIBS = lib.makeLibraryPath [pkgs.stdenv.cc.cc pkgs.rocmPackages.clr];
         };
       });

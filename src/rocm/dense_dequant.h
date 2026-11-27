@@ -1,0 +1,40 @@
+#pragma once
+
+#include "decode_common.h"
+
+namespace ink_quant {
+
+__device__ __forceinline__ float2 load_q8_pair(const uchar *w, uint block, uint i) {
+    const auto &b = reinterpret_cast<const block_q8_0 *>(w)[block];
+    const float d = __half2float(b.d);
+    return make_float2(b.qs[i] * d, b.qs[i + 1] * d);
+}
+
+// Q5_K scale/min layout and decode derived from llama.cpp/ggml at
+// 8a97fa98ab1a454709bbf5ac979661feaeadec40; see docs/ggml-license.txt.
+struct ScaleMin { float scale, min; };
+
+__device__ __forceinline__ ScaleMin q5k_scale_min(const block_q5_K &b, uint group) {
+    const uchar *s = b.scales;
+    const uint scale = group < 4 ? s[group] & 63u : (s[group + 4] & 15u) | (s[group - 4] >> 6u) << 4u;
+    const uint min = group < 4 ? s[group + 4] & 63u : (s[group + 4] >> 4u) | (s[group] >> 6u) << 4u;
+    return {__half2float(b.d) * scale, __half2float(b.dmin) * min};
+}
+
+// A wave32 lane owns four consecutive columns in each of two adjacent groups.
+__device__ __forceinline__ void load_q5k_lane(const block_q5_K &b, uint lane, float *tile) {
+    const uint group = 2 * (lane / 8), col = 4 * (lane % 8);
+    const auto lo = q5k_scale_min(b, group), hi = q5k_scale_min(b, group + 1);
+    float *out = tile + 32 * group + col;
+    const uchar *packed = b.qs + 16 * group + col;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        const uint extra = b.qh[col + j] >> group;
+        const uint q0 = (packed[j] & 15u) | ((extra & 1u) << 4u);
+        const uint q1 = (packed[j] >> 4u) | ((extra & 2u) << 3u);
+        out[j] = lo.scale * q0 - lo.min;
+        out[j + 32] = hi.scale * q1 - hi.min;
+    }
+}
+
+} // namespace ink_quant

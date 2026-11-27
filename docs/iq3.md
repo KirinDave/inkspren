@@ -2,7 +2,8 @@
 
 Build with `rocm-iq3` for `run`, `chat`, `bench`, and `check` on `gfx1201`.
 Use `rocm-iq3,serve` to enable the loopback Messages API. The Q4 build does
-not need the IQ3 companion.
+not need the IQ3 companion. Dense projections use native GGUF decoding for
+Q5_K and Q8_0; see the [GGML notice](ggml-license.txt).
 
 These sources and libraries are supplied locally, not included in a fresh clone. From the repository root:
 
