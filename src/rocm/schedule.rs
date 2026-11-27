@@ -1512,7 +1512,8 @@ impl<'a> Step<'a> {
         };
         let count = routed.len();
         let stride = self.ar.total as usize;
-        let oldest = (count - 1) * stride;
+        let first_arena = if count == 1 { self.arena_index } else { count - 1 };
+        let oldest = first_arena * stride;
         let first = routed[0];
         let post = controller::iq3_bundle(self.prefill, self.generation, count, true).then_some(
             PostOffsets {
@@ -1522,7 +1523,7 @@ impl<'a> Step<'a> {
                 out: first.out_off as usize,
             },
         );
-        // The last token is arena zero. All arenas use the same visit's vector layout.
+        // A group ends in arena zero; a singleton stays on its active row.
         debug_assert!(routed
             .iter()
             .all(|m| m.x_off == first.x_off && m.sel_off == first.sel_off));
@@ -1559,7 +1560,7 @@ impl<'a> Step<'a> {
         }
         args.token_count = 1;
         for (index, &moe) in routed.iter().enumerate() {
-            self.arena_index = count - 1 - index;
+            self.arena_index = first_arena - index;
             args.moe = moe;
             self.go("k_moe_post_batch", &args, (E / 128, 1, 1), 128)?;
         }
