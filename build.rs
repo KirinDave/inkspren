@@ -12,6 +12,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/rocm/dense_dequant.h");
     println!("cargo:rerun-if-changed=src/rocm/controller_common.h");
     println!("cargo:rerun-if-changed=src/rocm/paged_attention.h");
+    println!("cargo:rerun-if-changed=src/rocm/paged_v8.h");
     println!("cargo:rerun-if-changed=src/rocm/attention.hip");
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");

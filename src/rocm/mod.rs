@@ -78,6 +78,7 @@ struct PagerPolicy {
     contiguous_cap: Option<usize>,
     page_device_cap: Option<usize>,
     contiguous_only: bool,
+    v8_on_spill: bool,
 }
 
 impl Engine {
@@ -215,13 +216,17 @@ impl Engine {
         }
         assert!(start <= self.cache.capacities_now()[1]);
         self.cache.reserve_swa(end, &mut self.device)?;
-        self.pager = Some(self.start_pager(start)?);
+        let mut pager = self.start_pager(start)?;
+        if self.pager_policy.v8_on_spill {
+            pager.enable_v8();
+        }
+        self.pager = Some(pager);
         Ok(())
     }
 
     fn start_pager(&mut self, start: usize) -> Result<cache::pager::Pager> {
         self.device.release_hot_pairs()?;
-        self.device.load_paged()?;
+        self.device.load_paged(self.pager_policy.v8_on_spill)?;
         let pager = cache::pager::Pager::new(
             &self.device,
             start,
@@ -783,7 +788,7 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         _ => return Err(format!("command {cmd:?} is not available on the ROCm backend").into()),
     }
     if options.kv8 || options.kv_disk {
-        return Err("ROCm currently supports only the exact FP16 K/V cache".into());
+        return Err("--kv8 and --kv-disk are Metal-only options".into());
     }
     let device = std::env::var("INK_ROCM_DEVICE")
         .ok()
@@ -808,6 +813,7 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         profile,
         reload::Placement::Untracked,
     )?;
+    engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
     report_policy(&engine);
     if cmd == "check" {
         return check(&mut engine, &options.reference);
@@ -848,6 +854,7 @@ fn ordinary_chat(options: &Opts, ordinal: usize, profile: Profile) -> Result<()>
         if previous.take().is_some() {
             eprintln!("[model reloaded; context cleared]");
         }
+        engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
         report_policy(&engine);
         let tk = Tokenizer::load(&engine.model.g);
         let allow_reload = !engine.model.is_iq3();

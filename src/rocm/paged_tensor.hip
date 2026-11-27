@@ -1,4 +1,5 @@
 #include "paged_attention.h"
+#include "paged_v8.h"
 
 namespace {
 constexpr uint QTile = 16, KTile = 64, Wave = 32, Waves = 4, Fragment = 8;
@@ -74,7 +75,7 @@ __device__ __forceinline__ float relative(const float *r, const float *basis, ui
 }
 } // namespace
 
-template<bool Current, bool Value>
+template<bool Current, bool Value, bool Packed>
 __device__ __forceinline__ F16x8 page_fragment(const PagedArgs &a,
     float *act, const half *kv, uint group, uint key, uint frag) {
     if constexpr (Current) {
@@ -83,6 +84,16 @@ __device__ __forceinline__ F16x8 page_fragment(const PagedArgs &a,
         F16x8 value;
 #pragma unroll
         for (uint i = 0; i < Fragment; ++i) value[i] = static_cast<_Float16>(src[i]);
+        return value;
+    } else if constexpr (Packed) {
+        const uchar *row = v8_row(kv, key - a.tile.start);
+        const uint channel = group * HD + frag * Fragment;
+        if constexpr (!Value) return *reinterpret_cast<const F16x8 *>(reinterpret_cast<const half *>(row) + channel);
+        const float scale = v8_scale(row, group);
+        const auto *code = reinterpret_cast<const signed char *>(row + 2 * V8_PLANE) + channel;
+        F16x8 value;
+#pragma unroll
+        for (uint i = 0; i < Fragment; ++i) value[i] = static_cast<_Float16>(code[i] * scale);
         return value;
     } else {
         const size_t word = a.tile.word(key, group, Value);
@@ -93,7 +104,7 @@ __device__ __forceinline__ F16x8 page_fragment(const PagedArgs &a,
 // Each CTA owns a full causal key traversal for 16 rows of one Q head. In the gfx12
 // layout the B column stays fixed across a C lane's eight registers. Use Q as B in
 // K·Q^T, then P^T as B in V^T·P^T, so each lane's output registers share a query.
-template<bool Current>
+template<bool Current, bool Packed = false>
 __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
     const uchar *PB, float *A, const half *KV, TensorLds &lds, float *diagonal_prob) {
     const auto &a = chunk.attn;
@@ -139,7 +150,7 @@ __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
         for (uint i = 0; i < HD / 16; ++i) {
             F16x8 k{};
             if (k_input < end) {
-                k = page_fragment<Current, false>(chunk, A, KV, cache_head, k_input, i * 2 + half_frag);
+                k = page_fragment<Current, false, Packed>(chunk, A, KV, cache_head, k_input, i * 2 + half_frag);
             }
             score = matrix(k, qk[i], score);
         }
@@ -160,7 +171,7 @@ __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
         for (uint i = threadIdx.x; i < KTile * Blocks; i += Waves * Wave) {
             const uint key = kb + i / Blocks;
             F16x8 v{};
-            if (key < end) v = page_fragment<Current, true>(chunk, A, KV, cache_head, key, i % Blocks);
+            if (key < end) v = page_fragment<Current, true, Packed>(chunk, A, KV, cache_head, key, i % Blocks);
             lds.value[i / Blocks][i % Blocks] = v;
         }
         __syncthreads();
@@ -241,6 +252,12 @@ INK_KERNEL(k_paged_tensor_history) {
     __shared__ float diagonal[QTile];
     paged_tensor<false>(arg<PagedArgs>(packed_args), PB, A, KV, lds, diagonal);
 }
+INK_KERNEL(k_paged_tensor_history_v8) {
+    __shared__ TensorLds lds;
+    __shared__ float diagonal[QTile];
+    paged_tensor<false, true>(arg<PagedArgs>(packed_args), PB, A, KV, lds, diagonal);
+}
+
 INK_KERNEL(k_paged_tensor_current) {
     __shared__ TensorLds lds;
     __shared__ float diagonal[QTile];

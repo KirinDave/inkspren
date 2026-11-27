@@ -141,11 +141,12 @@ impl<'a> Step<'a> {
                 base.v_base as usize,
                 head_stride,
             );
+            let v8 = pager.has_v8_pages(slot);
             for (first, count) in windows(origin.div_ceil(TILE_ROWS) + page_index) {
                 let multi = MultiArgs::new(args, origin, prefix, first, count, 0);
                 let (table, scratch) = pager.window(slot);
                 self.device
-                    .paged_window(&multi, count, act.clone(), table, scratch)?;
+                    .paged_window(&multi, count, act.clone(), table, scratch, v8)?;
             }
             start = (origin + page_index * TILE_ROWS).min(pos);
         } else {
@@ -169,10 +170,15 @@ impl<'a> Step<'a> {
             }
         }
         for i in page_index..pager.page_count(slot) {
-            let (page, n) = pager.page(self.device, slot, i, i % 2)?;
+            let (page, n, packed) = pager.page(self.device, slot, i, i % 2)?;
+            let reader = match (packed, tensor) {
+                (true, true) => "k_paged_tensor_history_v8",
+                (true, false) => "k_paged_attn_history_v8",
+                (false, _) => history,
+            };
             issue(
                 self.device,
-                history,
+                reader,
                 &args.history(HistoryTile::packed(start, n), start == 0),
                 grid,
                 Some(page),

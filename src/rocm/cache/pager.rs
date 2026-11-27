@@ -4,12 +4,15 @@ use crate::rocm::device::Device;
 use crate::rocm::model::{HD, NKV, N_SLOT};
 use crate::rocm::Result;
 use rocmrc::{HipSlice, PinnedHostSlice};
-use std::{io, num::NonZeroUsize, ops::Range, path::PathBuf};
+use std::{io, ops::Range, path::PathBuf};
 
 #[cfg(feature = "serve")]
 mod checkpoint;
 #[cfg(feature = "rocm-iq3")]
 mod promotion;
+mod v8;
+#[cfg(feature = "serve")]
+pub(in crate::rocm) use v8::V8_WORDS;
 
 pub(in crate::rocm) const TILE_ROWS: usize = 1024;
 pub(in crate::rocm) const ROW_WORDS: usize = 2 * NKV * HD;
@@ -38,6 +41,7 @@ struct Page {
 
 enum Storage {
     Device(DevicePage),
+    V8(DevicePage),
     Ram(u64),
     Disk(u64),
 }
@@ -46,6 +50,7 @@ struct Visit {
     pages: Vec<Page>,
     rows: usize,
     device_pages: usize,
+    packed_pages: usize,
     table: Option<HipSlice<u64>>,
     ram: PageBacking,
     disk: Option<PageBacking>,
@@ -88,6 +93,7 @@ pub(in crate::rocm) struct Pager {
     device_closed: bool,
     disk_dir: Option<PathBuf>,
     device_page_cap: Option<usize>,
+    v8: v8::Packing,
 }
 
 impl Pager {
@@ -109,6 +115,7 @@ impl Pager {
                 pages: Vec::new(),
                 rows: 0,
                 device_pages: 0,
+                packed_pages: 0,
                 table: None,
                 ram: PageBacking::ram(max_bytes),
                 disk: None,
@@ -126,6 +133,7 @@ impl Pager {
             device_closed: false,
             disk_dir: None,
             device_page_cap,
+            v8: v8::Packing::default(),
         })
     }
 
@@ -155,7 +163,7 @@ impl Pager {
         let mut rows = [0; 3];
         for p in &self.visit(slot).pages {
             rows[match p.storage {
-                Storage::Device(_) => 0,
+                Storage::Device(_) | Storage::V8(_) => 0,
                 Storage::Ram(_) => 1,
                 Storage::Disk(_) => 2,
             }] += p.rows;
@@ -184,13 +192,7 @@ impl Pager {
 
     #[cfg(feature = "serve")]
     pub(in crate::rocm) fn allocated_device_bytes(&self) -> usize {
-        self.allocated_workspace().0
-            + self
-                .visits
-                .iter()
-                .flatten()
-                .map(|visit| visit.device_pages * TILE_BYTES)
-                .sum::<usize>()
+        self.allocated_workspace().0 + self.device_payload()
     }
 
     fn visit(&self, slot: usize) -> &Visit {
@@ -223,13 +225,14 @@ impl Pager {
         slot: usize,
         index: usize,
         stage: usize,
-    ) -> Result<(&mut HipSlice<u16>, usize)> {
+    ) -> Result<(&mut HipSlice<u16>, usize, bool)> {
         let visit = self.visits[slot]
             .as_mut()
             .expect("paged full-attention visit");
         let page = &mut visit.pages[index];
         let (on_disk, offset) = match &mut page.storage {
-            Storage::Device(d) => return Ok((d.buffer_mut(), page.rows)),
+            Storage::Device(d) => return Ok((d.buffer_mut(), page.rows, false)),
+            Storage::V8(d) => return Ok((d.buffer_mut(), page.rows, true)),
             Storage::Ram(offset) => (false, *offset),
             Storage::Disk(offset) => (true, *offset),
         };
@@ -253,7 +256,7 @@ impl Pager {
         dst[words..].fill(0);
         device.stream.memcpy_htod(host, &mut io.device[stage])?;
         self.traffic.h2d += TILE_BYTES as u64;
-        Ok((&mut io.device[stage], page.rows))
+        Ok((&mut io.device[stage], page.rows, false))
     }
 
     fn table_entries(&self) -> usize {
@@ -261,31 +264,76 @@ impl Pager {
         rows.div_ceil(TILE_ROWS)
     }
 
+    fn device_payload(&self) -> usize {
+        self.traffic.gpu_pages * TILE_BYTES - self.v8.savings()
+    }
+
+    fn try_device_page(
+        &self,
+        device: &Device,
+        slot: usize,
+        words: usize,
+    ) -> Result<Option<DevicePage>> {
+        let visit = self.visit(slot);
+        if visit.pages.len() != visit.device_pages {
+            return Ok(None);
+        }
+        let bytes = words * size_of::<u16>();
+        let headroom = device.cache_headroom(2 * TILE_BYTES)?;
+        if self
+            .device_page_cap
+            .is_some_and(|cap| cap.saturating_sub(self.device_payload()) < bytes)
+            || headroom.available() < bytes
+        {
+            return Ok(None);
+        }
+        if words == TILE_WORDS {
+            Ok(DevicePage::allocate(
+                &device.stream,
+                #[cfg(test)]
+                false,
+            )?)
+        } else {
+            Ok(DevicePage::allocate_words(
+                &device.stream,
+                words,
+                #[cfg(test)]
+                false,
+            )?)
+        }
+    }
+
+    fn publish_new_page(
+        &mut self,
+        device: &Device,
+        slot: usize,
+        page: &DevicePage,
+        packed: bool,
+    ) -> Result<()> {
+        let entries = self.table_entries();
+        let visit = self.visits[slot].as_mut().unwrap();
+        if visit.table.is_none() {
+            visit.table = Some(device.stream.alloc_zeros(entries)?);
+        }
+        device.publish_page_encoding(
+            page.buffer(),
+            visit.table.as_mut().unwrap(),
+            visit.device_pages,
+            packed,
+        )?;
+        self.traffic.gpu_pages += 1;
+        Ok(())
+    }
+
     fn allocate_page(&mut self, device: &Device, slot: usize) -> Result<Storage> {
         if !self.device_closed {
-            let fits_cap = self
-                .device_page_cap
-                .is_none_or(|limit| self.traffic.gpu_pages < limit / TILE_BYTES);
-            let headroom = device.cache_headroom(2 * TILE_BYTES)?;
-            if fits_cap && headroom.gpu_pages(NonZeroUsize::new(TILE_BYTES).unwrap(), 1) > 0 {
-                let entries = self.table_entries();
-                let visit = self.visits[slot].as_mut().unwrap();
-                if visit.table.is_none() {
-                    visit.table = Some(device.stream.alloc_zeros(entries)?);
-                }
-                if let Some(page) = DevicePage::allocate(
-                    &device.stream,
-                    #[cfg(test)]
-                    false,
-                )? {
-                    device.publish_page(
-                        page.buffer(),
-                        visit.table.as_mut().unwrap(),
-                        visit.device_pages,
-                    )?;
-                    self.traffic.gpu_pages += 1;
-                    return Ok(Storage::Device(page));
-                }
+            let mut page = self.try_device_page(device, slot, TILE_WORDS)?;
+            if page.is_none() && self.v8.enabled && !self.v8.active && self.activate_v8(device)? {
+                page = self.try_device_page(device, slot, TILE_WORDS)?;
+            }
+            if let Some(page) = page {
+                self.publish_new_page(device, slot, &page, false)?;
+                return Ok(Storage::Device(page));
             }
             self.device_closed = true;
         }
@@ -327,6 +375,7 @@ impl Pager {
                 let visit = self.visits[slot].as_mut().unwrap();
                 match storage {
                     Storage::Device(_) => visit.device_pages += 1,
+                    Storage::V8(_) => unreachable!("appends require FP16"),
                     Storage::Ram(_) => self.traffic.ram_pages += 1,
                     Storage::Disk(_) => self.traffic.disk_pages += 1,
                 }
@@ -334,7 +383,9 @@ impl Pager {
                 {
                     let event = (positions.start, self.resident_rows + visit.rows, slot);
                     match storage {
-                        Storage::Device(_) => self.traffic.first_device.get_or_insert(event),
+                        Storage::Device(_) | Storage::V8(_) => {
+                            self.traffic.first_device.get_or_insert(event)
+                        }
                         _ => self.traffic.first_host.get_or_insert(event),
                     };
                 }
@@ -404,12 +455,15 @@ impl Pager {
                             disk.append(host)?;
                             self.traffic.disk_written += row_offset(count)?;
                         }
-                        Storage::Device(_) => unreachable!(),
+                        Storage::Device(_) | Storage::V8(_) => unreachable!("appends require FP16"),
                     }
                 }
             }
             page.rows += count;
             visit.rows += count;
+            if self.v8.active && page.rows == TILE_ROWS {
+                self.seal_oldest(device, slot)?;
+            }
             copied += count;
         }
         Ok(())

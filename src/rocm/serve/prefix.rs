@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 
 use super::super::{
     cache::backing::PageBacking,
-    device::PrefixShape,
-    paged_prefix::{Checkpoint, Restore, Restored},
+    paged_prefix::{Checkpoint, CheckpointShape, Restore, Restored},
     Result, Session,
 };
 
@@ -43,7 +42,7 @@ impl Outcome {
 pub(super) struct Metadata {
     tokens: Box<[u32]>,
     mode: Guidance,
-    shape: PrefixShape,
+    shape: CheckpointShape,
 }
 
 impl Payload for Checkpoint {
@@ -142,7 +141,7 @@ pub(super) fn prefill(
                 else {
                     return Ok(None);
                 };
-                snapshot_page_rows = shape.pos - shape.dense_rows;
+                snapshot_page_rows = shape.dense.pos - shape.dense.dense_rows;
                 let metadata = Metadata {
                     tokens: tokens[..end].into(),
                     mode,
@@ -199,7 +198,7 @@ fn restore(
             outcome,
             meta.tokens.len(),
             bytes + size_of_val(meta.tokens.as_ref()) as u64,
-            meta.shape.pos - meta.shape.dense_rows,
+            meta.shape.dense.pos - meta.shape.dense.dense_rows,
         ))),
         Restored::NoRoom => Ok(Some((Outcome::ShapeMismatch, 0, 0, 0))),
         Restored::Incompatible => {

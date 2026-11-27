@@ -1,5 +1,6 @@
 use super::*;
 use rocmrc::hip::result;
+use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PromotionStop {
@@ -24,7 +25,7 @@ impl Visit {
 impl Pager {
     fn remaining_device_pages(&self) -> usize {
         self.device_page_cap.map_or(usize::MAX, |bytes| {
-            (bytes / TILE_BYTES).saturating_sub(self.traffic.gpu_pages)
+            bytes.saturating_sub(self.device_payload()) / TILE_BYTES
         })
     }
 

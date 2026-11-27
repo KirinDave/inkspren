@@ -1,6 +1,40 @@
 use super::*;
 
 impl Pager {
+    pub(in crate::rocm) fn packed_pages(&self, slot: usize) -> usize {
+        self.visit(slot).packed_pages
+    }
+
+    pub(in crate::rocm) fn import_v8(
+        &mut self,
+        device: &Device,
+        slot: usize,
+        start: usize,
+        words: &[u16],
+    ) -> Result<bool> {
+        self.check_start(slot, start)?;
+        assert_eq!(words.len(), V8_WORDS);
+        let visit = self.visit(slot);
+        assert_eq!(visit.packed_pages, visit.pages.len());
+        let Some(mut page) = self.try_device_page(device, slot, V8_WORDS)? else {
+            return Ok(false);
+        };
+        device.stream.memcpy_htod(words, page.buffer_mut())?;
+        device.stream.synchronize()?;
+        self.publish_new_page(device, slot, &page, true)?;
+        let visit = self.visits[slot].as_mut().unwrap();
+        visit.pages.push(Page {
+            rows: TILE_ROWS,
+            storage: Storage::V8(page),
+        });
+        visit.rows += TILE_ROWS;
+        visit.device_pages += 1;
+        visit.packed_pages += 1;
+        self.v8.pages += 1;
+        self.traffic.h2d += size_of_val(words) as u64;
+        Ok(true)
+    }
+
     /// Copy precisely the requested chronological tail for this visit. No
     /// staging of RAM/disk pages to the device and no padded rows in the snapshot.
     pub(in crate::rocm) fn export_rows(
@@ -23,6 +57,13 @@ impl Pager {
                     device
                         .stream
                         .memcpy_dtoh(&buffer.buffer().slice(..words.len()), words)?;
+                    device.stream.synchronize()?;
+                }
+                Storage::V8(page) => {
+                    assert_eq!(words.len(), TILE_WORDS);
+                    device
+                        .stream
+                        .memcpy_dtoh(page.buffer(), &mut words[..V8_WORDS])?;
                     device.stream.synchronize()?;
                 }
                 Storage::Ram(offset) => visit.ram.read(*offset, words)?,

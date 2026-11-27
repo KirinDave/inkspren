@@ -45,6 +45,16 @@ prefill. Set `INK_Q4_INTEGER_GU=0` to compare the original floating-point
 projection without changing the profile. Sparse experts and single-token
 decode keep their existing kernels.
 
+`run`, `chat`, and `serve` accept `--kv-v8-on-spill`. The default is exact FP16.
+With the flag, the pager can compress older sealed GPU values to lossy int8
+when the next page would spill. Dense KV, keys, SWA, and recent/current pages
+keep their original format. If a safe conversion cannot make room, pages
+spill as usual. Private `/reuse` chat stays dense.
+
+```sh
+inkling run -m /path/to/model.gguf --kv-v8-on-spill -f prompt.txt
+```
+
 In ordinary local Q4 `chat`, enter `/reload` to reopen the model and clear
 the conversation.
 
@@ -86,8 +96,9 @@ Use one scheme per request. IDs must be 1–128 ASCII bytes with no spaces,
 control characters, or commas. OpenCode aliases may accompany its canonical
 header if they agree; other session or request headers do not enable reuse.
 Missing, invalid, or ambiguous IDs and incompatible prefixes use fresh prefill.
-Input token usage still counts the full prompt. Checkpoints can include paged
-FP16 rows, but long prompts may reuse only the portion that fits.
+Input token usage still counts the full prompt. Checkpoints preserve packed V8 bytes, when
+present. If those pages no longer fit on the GPU, the server prefills again.
+Long prompts may reuse only the portion that fits.
 
 The server retains up to eight checkpoints in a shared 512 MiB host budget.
 Use `--parking-sessions` or `--parking-ram-mib` to change those limits (zero

@@ -1203,7 +1203,7 @@ impl Device {
         (ids, resident, stage, self.embedding.tile().len())
     }
 
-    pub(super) fn load_paged(&mut self) -> Result<()> {
+    pub(super) fn load_paged(&mut self, v8: bool) -> Result<()> {
         if self.functions.contains_key("k_paged_kv_prepare") {
             return Ok(());
         }
@@ -1230,22 +1230,77 @@ impl Device {
         for name in ["k_paged_tensor_history", "k_paged_tensor_current"] {
             self.functions.insert(name, tensor.load_function(name)?);
         }
+        if v8 {
+            for name in [
+                "k_paged_attn_history_v8",
+                "k_paged_attn_pages_v8",
+                "k_paged_seal_v8",
+                "k_paged_publish_v8",
+                "k_paged_tensor_history_v8",
+            ] {
+                let owner = if name == "k_paged_tensor_history_v8" {
+                    &tensor
+                } else {
+                    &module
+                };
+                self.functions.insert(name, owner.load_function(name)?);
+            }
+        }
         Ok(())
     }
 
+    pub(super) fn pack_v8_page(
+        &self,
+        src: &HipSlice<u16>,
+        dst: &mut HipSlice<u16>,
+        table: &mut HipSlice<u64>,
+        index: usize,
+    ) -> Result<()> {
+        use super::cache::pager::TILE_ROWS;
+        use super::model::{HD, NKV};
+        let mut pack = self
+            .stream
+            .launch_builder(&self.functions["k_paged_seal_v8"]);
+        let index = u32::try_from(index)?;
+        assert!((index as usize) < table.len());
+        pack.arg(src).arg(&mut *dst);
+        unsafe {
+            pack.launch(LaunchConfig {
+                grid_dim: (TILE_ROWS as u32, NKV as u32, 1),
+                block_dim: (HD as u32, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        self.publish_page_encoding(dst, table, index as usize, true)
+    }
+
+    #[cfg(feature = "rocm-iq3")]
     pub(super) fn publish_page(
         &self,
         page: &HipSlice<u16>,
         table: &mut HipSlice<u64>,
         index: usize,
     ) -> Result<()> {
+        self.publish_page_encoding(page, table, index, false)
+    }
+
+    pub(super) fn publish_page_encoding(
+        &self,
+        page: &HipSlice<u16>,
+        table: &mut HipSlice<u64>,
+        index: usize,
+        packed: bool,
+    ) -> Result<()> {
         let index = u32::try_from(index)?;
         assert!((index as usize) < table.len());
-        let mut call = self
-            .stream
-            .launch_builder(&self.functions["k_paged_publish"]);
+        let name = if packed {
+            "k_paged_publish_v8"
+        } else {
+            "k_paged_publish"
+        };
+        let mut call = self.stream.launch_builder(&self.functions[name]);
         call.arg(page).arg(table).arg(&index);
-        // The slot is in bounds and the pager retains the page through every table reader.
+        // The pager retains the page through every table reader.
         unsafe {
             call.launch(LaunchConfig {
                 grid_dim: (1, 1, 1),
@@ -1263,6 +1318,7 @@ impl Device {
         act_range: std::ops::Range<usize>,
         table: &HipSlice<u64>,
         scratch: &mut HipSlice<f32>,
+        v8: bool,
     ) -> Result<()> {
         use super::model::NKV;
         use super::paged_attention::{FOLD_GROUPS, SPLITS, STATE_WORDS, WINDOW_PAGES};
@@ -1274,9 +1330,12 @@ impl Device {
             block_dim: (128, 1, 1),
             shared_mem_bytes: 0,
         };
-        let mut read = self
-            .stream
-            .launch_builder(&self.functions["k_paged_attn_pages"]);
+        let reader = if v8 {
+            "k_paged_attn_pages_v8"
+        } else {
+            "k_paged_attn_pages"
+        };
+        let mut read = self.stream.launch_builder(&self.functions[reader]);
         read.arg(&self.pb)
             .arg(&mut act)
             .arg(self.full.buffer())
@@ -1296,7 +1355,7 @@ impl Device {
             merge.launch(config((FOLD_GROUPS as u32, 1, 1)))?;
         }
         #[cfg(all(test, feature = "serve"))]
-        for name in ["k_paged_attn_pages", "k_paged_attn_merge"] {
+        for name in [reader, "k_paged_attn_merge"] {
             *self.paged_calls.entry(name.into()).or_default() += 1;
         }
         Ok(())

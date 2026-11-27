@@ -1,4 +1,5 @@
 #include "paged_attention.h"
+#include "paged_v8.h"
 
 namespace {
 // HIP has no half4; two half2s give the same 8-byte load
@@ -96,7 +97,7 @@ struct AttentionLds {
     float4 os[4][3][32];
 };
 
-template<bool Current>
+template<bool Current, bool Packed>
 __device__ __forceinline__ float4 load_history(
     const PagedArgs &chunk, float *act, const half *kv, uint g, uint pos, uint d, bool value
 ) {
@@ -106,12 +107,19 @@ __device__ __forceinline__ float4 load_history(
         const auto v = *reinterpret_cast<const float4 *>(src);
         return make_float4(__half2float(__float2half_rn(v.x)), __half2float(__float2half_rn(v.y)),
                            __half2float(__float2half_rn(v.z)), __half2float(__float2half_rn(v.w)));
+    } else if constexpr (Packed) {
+        const uchar *row = v8_row(kv, pos - chunk.tile.start);
+        const uint c = g * HD + d;
+        if (!value) return to_f4(*reinterpret_cast<const hv4 *>(reinterpret_cast<const half *>(row) + c));
+        const auto *q = reinterpret_cast<const signed char *>(row + 2 * V8_PLANE) + c;
+        const float scale = v8_scale(row, g);
+        return make_float4(q[0] * scale, q[1] * scale, q[2] * scale, q[3] * scale);
     } else {
         return to_f4(*reinterpret_cast<const hv4 *>(kv + chunk.tile.word(pos, g, value) + d));
     }
 }
 
-template<bool Current, bool PageOutput = false>
+template<bool Current, bool PageOutput = false, bool Packed = false>
 __device__ __forceinline__ void attn_partial(
     const PagedArgs &chunk, const uchar *PB, float *act, const half *kv, uint row, uint sp,
     uint g, AttentionLds &lds, float *page_output = nullptr
@@ -192,7 +200,7 @@ __device__ __forceinline__ void attn_partial(
         } else {
             for (int c = 0; c < 8; c++) {
                 const uint offset = pp * 32 + c * 4;
-                const float4 kf = load_history<Current>(chunk, act, kv, g, p, offset, false);
+                const float4 kf = load_history<Current, Packed>(chunk, act, kv, g, p, offset, false);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         }
@@ -221,7 +229,7 @@ __device__ __forceinline__ void attn_partial(
             const uint pq = first + jq;
             const float4 v = (Current && pq == pos)
                 ? *reinterpret_cast<const float4 *>(&vc[lane * 4])
-                : load_history<Current>(chunk, act, kv, g, pq, lane * 4, true);
+                : load_history<Current, Packed>(chunk, act, kv, g, pq, lane * 4, true);
             for (int h = 0; h < 3; h++) o[h] = fma4(o[h], simd_shuffle(pr[h], (int) (ks * 4)), v);
         }
     }
@@ -292,6 +300,11 @@ INK_KERNEL(k_paged_attn_history) {
     attn_partial<false>(arg<PagedArgs>(packed_args), PB, A, KV, blockIdx.x, blockIdx.y, blockIdx.z, lds);
 }
 
+INK_KERNEL(k_paged_attn_history_v8) {
+    __shared__ AttentionLds lds;
+    attn_partial<false, false, true>(arg<PagedArgs>(packed_args), PB, A, KV, blockIdx.x, blockIdx.y, blockIdx.z, lds);
+}
+
 INK_KERNEL(k_paged_attn_current) {
     __shared__ AttentionLds lds;
     attn_partial<true>(arg<PagedArgs>(packed_args), PB, A, KV, blockIdx.x, blockIdx.y, blockIdx.z, lds);
@@ -314,11 +327,42 @@ INK_KERNEL(k_paged_kv_pack) {
     out[width + c] = __float2half_rn(row[chunk.attn.v_off + c]);
 }
 
+extern "C" __global__ void k_paged_seal_v8(const half *source, uchar *target) {
+    const uint g = blockIdx.y, lane = threadIdx.x, c = g * HD + lane;
+    const half *row = source + size_t(blockIdx.x) * 2 * V8_PLANE;
+    uchar *out = target + size_t(blockIdx.x) * V8_ROW_BYTES;
+    const float x = __half2float(row[V8_PLANE + c]);
+    reinterpret_cast<half *>(out)[c] = row[c];
+    __shared__ float maxabs[HD];
+    maxabs[lane] = fabsf(x);
+    __syncthreads();
+    for (uint stride = HD / 2; stride > 0; stride /= 2) {
+        if (lane < stride) maxabs[lane] = fmaxf(maxabs[lane], maxabs[lane + stride]);
+        __syncthreads();
+    }
+    if (lane == 0) {
+        const float m = maxabs[0];
+        half scale = __float2half_rn(m / 127.0f);
+        if (__half2float(scale) * 127.0f < m) scale = __ushort_as_half(__half_as_ushort(scale) + 1);
+        reinterpret_cast<half *>(out + 3 * V8_PLANE)[g] = scale;
+        maxabs[0] = __half2float(scale);
+    }
+    __syncthreads();
+    const float scale = maxabs[0];
+    reinterpret_cast<signed char *>(out + 2 * V8_PLANE)[c] =
+        static_cast<signed char>(scale > 0.0f ? __float2int_rn(x / scale) : 0);
+}
+
+extern "C" __global__ void k_paged_publish_v8(const half *page, uint64_t *table, uint index) {
+    table[index] = reinterpret_cast<uint64_t>(page) | uint64_t(1);
+}
+
 extern "C" __global__ void k_paged_publish(const half *page, uint64_t *table, uint index) {
     table[index] = reinterpret_cast<uint64_t>(page);
 }
 
-extern "C" __global__ __launch_bounds__(128) void k_paged_attn_pages(
+template <bool V8>
+__device__ __forceinline__ void paged_pages(
     const uchar *pb, float *act, const half *prefix, [[maybe_unused]] float *cs,
     const uint64_t *table, float *scratch, ArgPack packed_args
 ) {
@@ -328,6 +372,7 @@ extern "C" __global__ __launch_bounds__(128) void k_paged_attn_pages(
     const uint prefix_rows = params.prefix.rows;
     const uint prefix_pages = prefix_rows / PAGED_ROWS + (prefix_rows % PAGED_ROWS != 0);
     const half *kv;
+    bool packed = false;
     if (logical < prefix_pages) {
         const uint start = logical * PAGED_ROWS;
         chunk.tile = params.prefix;
@@ -341,11 +386,32 @@ extern "C" __global__ __launch_bounds__(128) void k_paged_attn_pages(
         const uint start = prefix_rows + overflow * PAGED_ROWS;
         chunk.tile = {start, min(PAGED_ROWS, chunk.attn.pos - start), {0, 0},
                       {NKV * HD, 0}, 2 * NKV * HD, {HD, 0}};
-        kv = reinterpret_cast<const half *>(table[size_t(params.table_offset) + overflow]);
+        auto ptr = table[size_t(params.table_offset) + overflow];
+        if constexpr (V8) { packed = ptr & 1; ptr &= ~uint64_t(1); }
+        kv = reinterpret_cast<const half *>(ptr);
     }
     __shared__ AttentionLds lds;
-    attn_partial<false, true>(chunk, pb, act, kv, 0, blockIdx.y, blockIdx.z, lds,
+    if (packed) {
+        attn_partial<false, true, true>(chunk, pb, act, kv, 0, blockIdx.y, blockIdx.z, lds,
+                                      scratch + i * PAGED_STATE_WORDS);
+    } else {
+        attn_partial<false, true>(chunk, pb, act, kv, 0, blockIdx.y, blockIdx.z, lds,
                              scratch + i * PAGED_STATE_WORDS);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(128) void k_paged_attn_pages(
+    const uchar *pb, float *act, const half *prefix, float *cs,
+    const uint64_t *table, float *scratch, ArgPack packed_args
+) {
+    paged_pages<false>(pb, act, prefix, cs, table, scratch, packed_args);
+}
+
+extern "C" __global__ __launch_bounds__(128) void k_paged_attn_pages_v8(
+    const uchar *pb, float *act, const half *prefix, float *cs,
+    const uint64_t *table, float *scratch, ArgPack packed_args
+) {
+    paged_pages<true>(pb, act, prefix, cs, table, scratch, packed_args);
 }
 
 extern "C" __global__ __launch_bounds__(128) void k_paged_attn_merge(

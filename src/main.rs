@@ -61,6 +61,8 @@ struct Opts {
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     parking: serve::parking::Options,
     kv8: bool, kv_disk: bool,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    kv_v8_on_spill: bool,
     reuse_prefix_tokens: Option<usize>,
     local_slots: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
@@ -79,7 +81,7 @@ fn print_usage(command: &str) {
     println!("{USAGE}");
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     {
-        println!("  --loopcd hidden|off  ROCm run/chat/serve guidance (default: hidden, alpha=0.30)");
+        println!("  --loopcd hidden|off  ROCm run/chat/serve guidance (default: hidden, alpha=0.30)\n  --kv-v8-on-spill     ROCm run/chat/serve: allow lossy V8 on old GPU pages before spill");
         if rocm::Profile::selectable(command) || matches!(command, "help" | "--help" | "-h") {
             println!("  --profile fast|reference  ROCm inference profile (default: fast)");
         }
@@ -115,6 +117,8 @@ fn parse() -> (String, Opts) {
         guidance: guidance::Guidance::Off,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         rocm_profile: None,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        kv_v8_on_spill: false,
         kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
@@ -197,6 +201,10 @@ fn parse() -> (String, Opts) {
                     eprintln!("--reuse-prefix-tokens expects a positive multiple of 16");
                     std::process::exit(2);
                 }));
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+            "--kv-v8-on-spill" if matches!(cmd.as_str(), "run" | "chat" | "serve") => {
+                o.kv_v8_on_spill = true;
             }
             "--kv8" => o.kv8 = true,
             "--kv-disk" => o.kv_disk = true,

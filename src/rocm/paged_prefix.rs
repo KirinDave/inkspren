@@ -1,15 +1,19 @@
 use super::cache::{
     backing::PageBacking,
-    pager::{ROW_WORDS, TILE_ROWS},
+    pager::{ROW_WORDS, TILE_ROWS, V8_WORDS},
 };
 use super::device::{PrefixShape, PrefixState};
 use super::model::N_SLOT;
 use super::{Engine, Result};
 use std::{io, ops::Range};
 
-/// Host-only checkpoint. The dense stride is recreated from the target
-/// allocation; `shape.dense_rows` preserves the logical pager origin.
-/// The packed tail is ordered by full-attention visit, then logical row.
+pub(super) struct CheckpointShape {
+    pub(super) dense: PrefixShape,
+    packed_pages: [u32; N_SLOT],
+}
+
+/// Host-only checkpoint. Tail tiles retain logical FP16-sized offsets. Packed
+/// tiles store their original bytes in the front of the tile, with unused padding.
 pub(super) struct Checkpoint {
     dense: PrefixState,
     pages: Box<[u16]>,
@@ -56,7 +60,7 @@ impl Engine {
         &self,
         pos: usize,
         cancelled: &impl Fn() -> bool,
-    ) -> Result<Option<(PrefixShape, Checkpoint)>> {
+    ) -> Result<Option<(CheckpointShape, Checkpoint)>> {
         let mut shape = self.device.prefix_shape(&self.cache, pos);
         if let Some(pager) = &self.pager {
             shape.dense_rows = pager.resident_rows;
@@ -64,8 +68,10 @@ impl Engine {
         let rows = shape.pos - shape.dense_rows;
         let visits = (0..N_SLOT).filter(|&s| self.cache.is_full(s));
         let mut pages = vec![0; tail_range(visits.clone().count(), rows).start].into_boxed_slice();
+        let mut packed_pages = [0; N_SLOT];
         if let Some(pager) = &self.pager {
             for (visit, slot) in visits.enumerate() {
+                packed_pages[slot] = pager.packed_pages(slot) as u32;
                 pager.check_start(slot, pos)?;
                 if !pager.export_rows(
                     &self.device,
@@ -84,16 +90,26 @@ impl Engine {
         if cancelled() {
             return Ok(None);
         }
-        Ok(Some((shape, Checkpoint { dense, pages })))
+        Ok(Some((
+            CheckpointShape {
+                dense: shape,
+                packed_pages,
+            },
+            Checkpoint { dense, pages },
+        )))
     }
 
     pub(super) fn restore_checkpoint(
         &mut self,
-        shape: &PrefixShape,
+        checkpoint: &CheckpointShape,
         source: Restore<'_>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Restored> {
         assert!(self.pager.is_none());
+        let shape = &checkpoint.dense;
+        if !self.pager_policy.v8_on_spill && checkpoint.packed_pages.iter().any(|&n| n != 0) {
+            return Ok(Restored::Incompatible);
+        }
         let rows = shape.pos - shape.dense_rows;
         // Restore a dense image even if the request's total extent won't fit.
         // For a page-bearing image reserve only the original logical origin;
@@ -145,11 +161,16 @@ impl Engine {
         };
         for (visit, slot) in (0..N_SLOT).filter(|&s| self.cache.is_full(s)).enumerate() {
             let words = tail_range(visit, rows);
-            for offset in (0..rows).step_by(TILE_ROWS) {
+            for (index, offset) in (0..rows).step_by(TILE_ROWS).enumerate() {
                 if cancelled() {
                     return Ok(Restored::Cancelled);
                 }
-                let count = (rows - offset).min(TILE_ROWS) * ROW_WORDS;
+                let packed = index < checkpoint.packed_pages[slot] as usize;
+                let count = if packed {
+                    V8_WORDS
+                } else {
+                    (rows - offset).min(TILE_ROWS) * ROW_WORDS
+                };
                 let start = words.start + offset * ROW_WORDS;
                 let tile = match source {
                     Restore::Ram(state) => &state.pages[start..start + count],
@@ -164,9 +185,21 @@ impl Engine {
                         scratch
                     }
                 };
-                pager.import_rows(&self.device, slot, shape.dense_rows + offset, tile)?;
+                let position = shape.dense_rows + offset;
+                if packed {
+                    if !pager.import_v8(&self.device, slot, position, tile)? {
+                        drop(pager);
+                        self.reset()?;
+                        return Ok(Restored::NoRoom);
+                    }
+                } else {
+                    pager.import_rows(&self.device, slot, position, tile)?;
+                }
             }
             pager.check_start(slot, shape.pos)?;
+        }
+        if self.pager_policy.v8_on_spill {
+            pager.enable_v8();
         }
         self.pager = Some(pager);
         Ok(Restored::Ready)
