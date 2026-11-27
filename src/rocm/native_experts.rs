@@ -37,6 +37,12 @@ fn max_tiles(assignments: usize) -> usize {
 
 const MATRIX_MIN: usize = 8;
 
+fn matrix_tile_bound(original: u32, live: u32) -> u32 {
+    // Each nonempty tile needs one surviving assignment, but consumed at
+    // least MATRIX_MIN assignments in the original full group budget.
+    (original / MATRIX_MIN as u32).min(live)
+}
+
 struct MatrixProjection {
     direct: HipFunction,
     indirect: HipFunction,
@@ -54,6 +60,7 @@ impl MatrixProjection {
 
 struct Matrix {
     group: HipFunction,
+    group_tail: HipFunction,
     gu: [MatrixProjection; 4],
     down: [MatrixProjection; 2],
 }
@@ -117,6 +124,7 @@ impl NativeExperts {
             };
             Some(Matrix {
                 group: module.load_function("k_wmma_group")?,
+                group_tail: module.load_function("k_wmma_group_tail")?,
                 gu: [
                     projection("gu_iq2_xxs")?,
                     projection("gu_iq2_xs")?,
@@ -187,10 +195,12 @@ impl NativeExperts {
         linear_beta: f32,
         addresses: Option<&HipSlice<ExpertAddress>>,
         post: Option<(&mut HipSlice<f32>, PostOffsets)>,
+        post_rows: usize,
     ) -> Result<()> {
         use super::model::GateUpProjection::*;
         let stream = &self.stream;
         rows.validate(arena.len(), self.capacity)?;
+        debug_assert!((1..=rows.tokens).contains(&post_rows));
         let (gu, down, gi, di, gscale, dscale) = match *experts {
             Iq3Experts::Scaled {
                 gu,
@@ -263,9 +273,18 @@ impl NativeExperts {
             .matrix
             .as_ref()
             .filter(|_| grouped && rows.tokens >= MATRIX_MIN);
-        let sparse_capacity =
-            u32::try_from(max_tiles(assignments as usize).min(super::model::NEXP * 2))?;
-        let matrix_max = assignments / MATRIX_MIN as u32;
+        // The vector-only path and singleton stay unchanged. Busy-expert
+        // eligibility uses the full group even for just one live assignment.
+        let first = if matrix.is_some() {
+            rows.tokens - post_rows
+        } else {
+            0
+        };
+        let first_assignment = u32::try_from(first * TOPK)?;
+        let sparse_capacity = u32::try_from(
+            max_tiles((assignments - first_assignment) as usize).min(super::model::NEXP * 2),
+        )?;
+        let matrix_max = matrix_tile_bound(assignments, assignments - first_assignment);
         let proj_y = if matrix.is_some() {
             sparse_capacity
         } else {
@@ -274,7 +293,13 @@ impl NativeExperts {
         // All scratch belongs to this stream. Each valid reduction operand is published in its original slot.
         unsafe {
             if grouped {
-                let plan = matrix.map_or(&self.route_group, |m| &m.group);
+                let plan = matrix.map_or(&self.route_group, |m| {
+                    if first == 0 {
+                        &m.group
+                    } else {
+                        &m.group_tail
+                    }
+                });
                 let mut call = stream.launch_builder(plan);
                 call.arg(&*arena)
                     .arg(&row)
@@ -284,6 +309,9 @@ impl NativeExperts {
                     .arg(&mut self.tile_count);
                 if matrix.is_some() {
                     call.arg(&sparse_capacity);
+                    if first != 0 {
+                        call.arg(&first_assignment);
+                    }
                 }
                 call.launch(LaunchConfig {
                     grid_dim: (1, 1, 1),
@@ -362,17 +390,35 @@ impl NativeExperts {
                 &self.reduce
             };
             let mut call = stream.launch_builder(kernel);
-            call.arg(&dscale)
-                .arg(&self.projected)
-                .arg(arena)
-                .arg(&mut self.failed)
-                .arg(&row);
-            if let Some((cs, ref offsets)) = post {
-                debug_assert_eq!(tokens, 1);
-                call.arg(pb).arg(cs).arg(offsets);
-                call.launch(grid((E / 128) as u32, 1, 1))?;
-            } else {
+            call.arg(&dscale);
+            if first == 0 {
+                call.arg(&self.projected)
+                    .arg(arena)
+                    .arg(&mut self.failed)
+                    .arg(&row);
+                if let Some((cs, ref offsets)) = post {
+                    debug_assert_eq!(tokens, 1);
+                    call.arg(pb).arg(cs).arg(offsets);
+                }
                 call.launch(grid((E / 128) as u32, tokens, 1))?;
+            } else {
+                debug_assert!(post.is_none());
+                // Keep original flat GU/down slots; rebase only the reduction view.
+                let delta = first as i64 * i64::from(row.stride);
+                let live = Rows {
+                    x: (i64::from(row.x) + delta) as u32,
+                    routes: (i64::from(row.routes) + delta) as u32,
+                    y: (i64::from(row.y) + delta) as u32,
+                    stride: row.stride,
+                };
+                let projected = self
+                    .projected
+                    .slice(first * TOPK * E..rows.tokens * TOPK * E);
+                call.arg(&projected)
+                    .arg(arena)
+                    .arg(&mut self.failed)
+                    .arg(&live)
+                    .launch(grid((E / 128) as u32, post_rows as u32, 1))?;
             }
         }
         Ok(())
@@ -505,6 +551,7 @@ mod tests {
                     },
                     None,
                     false,
+                    1,
                 )?;
             }
             e.device.check_experts()?;
@@ -536,6 +583,7 @@ mod tests {
                 },
                 None,
                 false,
+                batch,
             )?;
             e.device.check_experts()?;
             let grouped = read(&e)?;
@@ -604,7 +652,7 @@ mod tests {
             let mut packed = vec![0; set.size()];
             set.pack(&model.g, &mut packed);
             let weights = stream.clone_htod(&packed)?;
-            let mut run = |reverse: bool| -> Result<_> {
+            let mut run = |reverse: bool, live: usize| -> Result<_> {
                 let mut act = stream.clone_htod(&arena)?;
                 let first = if reverse { (BATCH - 1) * STRIDE } else { 0 };
                 let stride = if reverse {
@@ -631,11 +679,23 @@ mod tests {
                         model.situ_lbeta,
                         None,
                         None,
+                        live,
                     )?;
                 }
                 native.check()?;
                 let permutation = stream.clone_dtoh(&native.assignments)?;
-                let hot = &permutation[permutation.len() - BATCH..];
+                let hot = &permutation[live * TOPK - live..live * TOPK];
+                if live == 1 {
+                    let counts = stream.clone_dtoh(&native.tile_count)?;
+                    let tiles = stream.clone_dtoh(&native.tiles)?;
+                    let base = max_tiles(TOPK).min(super::super::model::NEXP * 2);
+                    let busy = tiles[base * 3..(base + counts[1] as usize) * 3]
+                        .chunks_exact(3)
+                        .find(|tile| tile[0] == 127)
+                        .expect("busy expert must remain WMMA with one live assignment");
+                    assert_eq!(busy[2], 1);
+                    assert_eq!(permutation[busy[1] as usize] as usize / TOPK, BATCH - 1);
+                }
                 // Permutations use logical token/slot. Map both back to physical rows.
                 let hot: Vec<_> = hot
                     .iter()
@@ -650,16 +710,27 @@ mod tests {
                 let raw = stream.clone_dtoh(&act)?;
                 let output: Vec<_> = raw
                     .chunks_exact(STRIDE)
-                    .flat_map(|row| &row[Y..])
-                    .map(|value| {
-                        assert!(value.is_finite());
-                        value.to_bits()
+                    .enumerate()
+                    .flat_map(|(physical, row)| {
+                        let token = if reverse {
+                            BATCH - 1 - physical
+                        } else {
+                            physical
+                        };
+                        let kept = token >= BATCH - live;
+                        row[Y..].iter().map(move |value| {
+                            assert_eq!(value.is_finite(), kept);
+                            value.to_bits()
+                        })
                     })
                     .collect();
                 Ok((hot, output))
             };
-            let (forward_bin, forward_output) = run(false)?;
-            let (reverse_bin, reverse_output) = run(true)?;
+            let (forward_bin, forward_output) = run(false, BATCH)?;
+            let (reverse_bin, reverse_output) = run(true, BATCH)?;
+            let (last_bin, last_output) = run(true, 1)?;
+            assert_eq!(last_bin, vec![0]);
+            assert_eq!(&last_output[..E], &reverse_output[..E]);
             // The half-padded tile must receive different operands, not merely different
             // ordering among the same rows in its first full tile.
             let tail = |bin: &[usize]| {

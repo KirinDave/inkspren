@@ -343,16 +343,24 @@ __device__ __forceinline__ void tensor_down(const uint8_t *stack, const ExpertAd
 
 // One direct B1 launch, otherwise a device counting sort. The permutation stores
 // original flat assignments (token * 8 + slot), so no reduction order changes.
-template <bool Tensor>
+template <bool Tensor, bool Tail = false>
 __device__ __forceinline__ void group(const float *arena, Rows rows,
-    uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *tile_count, uint32_t sparse_capacity) {
-    __shared__ uint32_t counts[experts], begin[experts], fill[experts], tile_begin[experts], tensor_begin[experts];
+    uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *tile_count, uint32_t sparse_capacity,
+    uint32_t first_live = 0) {
+    __shared__ uint32_t counts[experts], live[Tensor && Tail ? experts : 1];
+    __shared__ uint32_t begin[experts], fill[experts], tile_begin[experts], tensor_begin[experts];
     const uint32_t lane = threadIdx.x;
-    if (lane < experts) { counts[lane] = 0; fill[lane] = 0; }
+    if (lane < experts) {
+        counts[lane] = 0; fill[lane] = 0;
+        if constexpr (Tail) live[lane] = 0;
+    }
     __syncthreads();
     for (uint32_t a = lane; a < n; a += blockDim.x) {
         const float id = arena[rows.routes + int64_t(a / slots) * rows.stride + a % slots];
-        if (valid_route(id)) atomicAdd(counts + uint32_t(id), 1u);
+        if (valid_route(id)) {
+            atomicAdd(counts + uint32_t(id), 1u);
+            if constexpr (Tail) if (a >= first_live) atomicAdd(live + uint32_t(id), 1u);
+        }
     }
     __syncthreads();
     if (lane == 0) {
@@ -361,12 +369,12 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
             begin[e] = assignments;
             tile_begin[e] = jobs;
             tensor_begin[e] = matrix_jobs;
-            const uint32_t count = counts[e];
+            const uint32_t count = Tail ? live[e] : counts[e];
             assignments += count;
             if constexpr (Tensor) {
                 // Every assignment for a busy expert uses the same precision, regardless
                 // of which lanes win the atomics. Matrix kernels mask the padded lanes.
-                if (count >= tensor_min) matrix_jobs += (count + tensor_width - 1) / tensor_width;
+                if (counts[e] >= tensor_min) matrix_jobs += (count + tensor_width - 1) / tensor_width;
                 else jobs += (count + tile_width - 1) / tile_width;
             } else {
                 jobs += (count + tile_width - 1) / tile_width;
@@ -376,7 +384,7 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
         if constexpr (Tensor) tile_count[1] = matrix_jobs;
     }
     __syncthreads();
-    for (uint32_t a = lane; a < n; a += blockDim.x) {
+    for (uint32_t a = first_live + lane; a < n; a += blockDim.x) {
         const float id = arena[rows.routes + int64_t(a / slots) * rows.stride + a % slots];
         if (valid_route(id)) {
             const auto e = uint32_t(id);
@@ -384,17 +392,18 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
         }
     }
     if (lane < experts) {
+        const uint32_t count = Tail ? live[lane] : counts[lane];
         uint32_t used = 0;
         if constexpr (Tensor) {
             uint32_t j = 0;
-            while (counts[lane] >= tensor_min && used < counts[lane]) {
-                const uint32_t n = min(tensor_width, counts[lane] - used);
+            while (counts[lane] >= tensor_min && used < count) {
+                const uint32_t n = min(tensor_width, count - used);
                 tiles[sparse_capacity + tensor_begin[lane] + j++] = {lane, begin[lane] + used, n};
                 used += n;
             }
         }
-        for (uint32_t i = used; i < counts[lane]; i += tile_width) {
-            tiles[tile_begin[lane] + (i - used) / tile_width] = {lane, begin[lane] + i, min(tile_width, counts[lane] - i)};
+        for (uint32_t i = used; i < count; i += tile_width) {
+            tiles[tile_begin[lane] + (i - used) / tile_width] = {lane, begin[lane] + i, min(tile_width, count - i)};
         }
     }
 }
@@ -406,6 +415,12 @@ extern "C" __global__ __launch_bounds__(256) void k_routed_group(const float *ar
 extern "C" __global__ __launch_bounds__(256) void k_wmma_group(const float *arena, Rows rows,
     uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *counts, uint32_t sparse_capacity) {
     group<true>(arena, rows, n, perm, tiles, counts, sparse_capacity);
+}
+
+extern "C" __global__ __launch_bounds__(256) void k_wmma_group_tail(const float *arena, Rows rows,
+    uint32_t n, uint32_t *perm, Tile *tiles, uint32_t *counts, uint32_t sparse_capacity,
+    uint32_t first_live) {
+    group<true, true>(arena, rows, n, perm, tiles, counts, sparse_capacity, first_live);
 }
 
 #define GU(format, mode, indirect) \
