@@ -40,7 +40,7 @@ pub(crate) trait InferenceSession {
     fn ctx_left(&self) -> usize;
     /// tokens whose K/V is in the cache, i.e. the position of the next token
     fn position(&self) -> usize;
-    fn max_ctx(&self) -> usize;
+    fn context_cap(&self) -> Option<usize>;
     /// final-logit softcap of the model, for the sampler
     fn softcap(&self) -> f32;
     /// Working memory for a prompt of `tokens` tokens, mapped before the clock starts.
@@ -176,7 +176,7 @@ pub(crate) fn chat<S: InferenceSession>(
         };
         let before = s.stats();
         let toks = tk.encode(&text, true);
-        if s.ctx_left() < toks.len() + 64 {
+        if s.ctx_left().saturating_sub(64) < toks.len() {
             eprintln!("[context full: /reset]");
             continue;
         }
@@ -193,9 +193,9 @@ pub(crate) fn chat<S: InferenceSession>(
             st.prompt_tokens - before.prompt_tokens,
             st.gen_tokens - before.gen_tokens,
         );
-        eprintln!("\n\x1b[2m[{pt} prompt tok @ {:.0} tok/s · {gt} tok @ {:.1} tok/s · context {}/{} · {}]\x1b[0m",
-                  rate(pt, st.prompt_time - before.prompt_time), rate(gt, st.gen_time - before.gen_time),
-                  s.position(), s.max_ctx(), s.memory_note(false));
+        let ctx = context_usage(s.position(), s.context_cap());
+        eprintln!("\n\x1b[2m[{pt} prompt tok @ {:.0} tok/s · {gt} tok @ {:.1} tok/s · {ctx} · {}]\x1b[0m",
+                  rate(pt, st.prompt_time - before.prompt_time), rate(gt, st.gen_time - before.gen_time), s.memory_note(false));
     }
     Ok(ChatExit::Done)
 }
@@ -236,4 +236,11 @@ fn prompt_text(o: &Opts) -> String {
 
 fn rate(tokens: usize, time: Duration) -> f64 {
     tokens as f64 / time.as_secs_f64()
+}
+
+fn context_usage(occupied: usize, cap: Option<usize>) -> String {
+    match cap {
+        Some(cap) => format!("context {occupied}/{cap}"),
+        None => format!("context {occupied} tokens (no configured cap)"),
+    }
 }

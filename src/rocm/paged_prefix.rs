@@ -129,8 +129,7 @@ impl Engine {
             return Ok(Restored::NoRoom);
         }
         self.cache.reserve_swa(shape.pos, &mut self.device)?;
-        self.device
-            .reserve_tokens(shape.pos + 1, self.max_ctx + 1)?;
+        self.reserve_token_tape(shape.pos)?;
         if !self.device.prefix_shape_fits(&self.cache, shape) {
             return Ok(Restored::Incompatible);
         }

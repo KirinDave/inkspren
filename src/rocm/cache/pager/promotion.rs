@@ -80,7 +80,6 @@ impl Pager {
         (slot, index, offset): (usize, usize, u64),
         mut dst: DevicePage,
     ) -> Result<()> {
-        let entries = self.table_entries();
         let visit = self.visits[slot].as_mut().unwrap();
         let host = &mut self
             .staging
@@ -90,9 +89,7 @@ impl Pager {
         visit.ram.read(offset, host.as_mut_slice()?)?;
         let stream = &device.stream;
         let transfer = (|| -> Result<()> {
-            if visit.table.is_none() {
-                visit.table = Some(stream.alloc_zeros(entries)?);
-            }
+            Self::ensure_table(visit, device, index)?;
             stream.memcpy_htod(host, dst.buffer_mut())?;
             device.publish_page(dst.buffer(), visit.table.as_mut().unwrap(), index)
         })();

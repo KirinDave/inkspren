@@ -154,8 +154,8 @@ impl InferenceSession for LocalChat<'_> {
     fn position(&self) -> usize {
         self.session.position()
     }
-    fn max_ctx(&self) -> usize {
-        self.session.max_ctx()
+    fn context_cap(&self) -> Option<usize> {
+        self.session.context_cap()
     }
     fn softcap(&self) -> f32 {
         self.session.softcap()

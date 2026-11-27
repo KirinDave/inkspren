@@ -1018,16 +1018,15 @@ impl Device {
     }
 
     pub(super) fn reserve_tokens(&mut self, required: usize, limit: usize) -> Result<()> {
-        if required > limit {
-            return Err("token buffer request exceeds context".into());
-        }
-        if required <= self.toks.len() {
+        let cap = crate::context::grow_tape(self.toks.len(), required, limit)
+            .ok_or("token buffer request exceeds context")?;
+        if cap == self.toks.len() {
             return Ok(());
         }
-        let cap = required.max(self.toks.len() * 2).min(limit);
+        let bytes = cap.checked_mul(size_of::<i32>()).ok_or("token tape byte size overflow")?;
         if self.hot_pair_bytes() != 0 {
             let live = self.cache_headroom(0)?;
-            if live.hip_free.min(live.pci_free) < cap * size_of::<i32>() {
+            if live.hip_free.min(live.pci_free) < bytes {
                 self.release_hot_pairs()?;
             }
         }

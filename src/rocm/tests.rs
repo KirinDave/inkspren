@@ -262,7 +262,7 @@ fn profile_keeps_layout_separate_from_chunk_width() {
             };
             if Profile::selectable(command) {
                 assert_eq!(
-                    kind.plan(ctx, Profile::select(command, None)),
+                    kind.plan(Some(ctx), Profile::select(command, None)),
                     (layout, PrefillPolicy::Fast)
                 );
             }
@@ -271,7 +271,7 @@ fn profile_keeps_layout_separate_from_chunk_width() {
             } else {
                 PrefillPolicy::Reference
             };
-            assert_eq!(kind.plan(ctx, Profile::Reference), (layout, reference));
+            assert_eq!(kind.plan(Some(ctx), Profile::Reference), (layout, reference));
         }
     }
 }

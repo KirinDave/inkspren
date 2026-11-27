@@ -356,7 +356,7 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
                 tokens.len(),
                 request.max_tokens,
                 options.n,
-                session.max_ctx(),
+                session.engine.position_limit(),
             )?;
             if !output.start(tokens.len()) {
                 return Err(Failure::Cancelled);

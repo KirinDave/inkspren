@@ -93,7 +93,7 @@ impl<'a> PrivateChat<'a> {
     pub(super) fn new(session: Session<'a>, prefix_tokens: usize) -> Result<Self> {
         if prefix_tokens == 0
             || !prefix_tokens.is_multiple_of(BASE_PREFILL_WIDTH)
-            || prefix_tokens >= session.max_ctx()
+            || prefix_tokens >= session.engine.position_limit()
         {
             return Err(
                 "prefix reuse requires a positive multiple of 16 below the context limit".into(),
@@ -204,8 +204,8 @@ impl InferenceSession for PrivateChat<'_> {
         self.session.position()
     }
 
-    fn max_ctx(&self) -> usize {
-        self.session.max_ctx()
+    fn context_cap(&self) -> Option<usize> {
+        self.session.context_cap()
     }
 
     fn softcap(&self) -> f32 {

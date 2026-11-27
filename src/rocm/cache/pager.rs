@@ -259,9 +259,20 @@ impl Pager {
         Ok((&mut io.device[stage], page.rows, false))
     }
 
-    fn table_entries(&self) -> usize {
-        let rows = (self.max_bytes / (ROW_WORDS * size_of::<u16>()) as u64) as usize;
-        rows.div_ceil(TILE_ROWS)
+    fn ensure_table(visit: &mut Visit, device: &Device, index: usize) -> Result<()> {
+        let required = index.checked_add(1).ok_or("page table index overflow")?;
+        let old = visit.table.as_ref();
+        if old.is_some_and(|table| table.len() >= required) {
+            return Ok(());
+        }
+        let mut table = device.stream.alloc_zeros(table_capacity(required)?)?;
+        if let Some(old) = old {
+            // All table readers and publishers are on this stream. The tracked
+            // allocation keeps the source alive until the copy retires.
+            device.stream.memcpy_dtod(old, &mut table.slice_mut(..old.len()))?;
+        }
+        visit.table = Some(table);
+        Ok(())
     }
 
     fn device_payload(&self) -> usize {
@@ -310,11 +321,9 @@ impl Pager {
         page: &DevicePage,
         packed: bool,
     ) -> Result<()> {
-        let entries = self.table_entries();
         let visit = self.visits[slot].as_mut().unwrap();
-        if visit.table.is_none() {
-            visit.table = Some(device.stream.alloc_zeros(entries)?);
-        }
+        let index = visit.device_pages;
+        Self::ensure_table(visit, device, index)?;
         device.publish_page_encoding(
             page.buffer(),
             visit.table.as_mut().unwrap(),
@@ -509,4 +518,17 @@ fn spill_directory() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
         .unwrap_or_else(std::env::temp_dir)
         .join("erisinky")
+}
+
+fn table_capacity(required: usize) -> Result<usize> {
+    Ok(required.checked_next_power_of_two().ok_or("page table capacity overflow")?)
+}
+
+#[cfg(test)]
+#[test]
+fn pointer_table_tracks_page_count() {
+    for (required, cap) in [(1, 1), (2, 2), (3, 4), (1024, 1024), (1025, 2048), (1075, 2048)] {
+        assert_eq!(table_capacity(required).unwrap(), cap);
+    }
+    assert!(table_capacity(usize::MAX).is_err());
 }

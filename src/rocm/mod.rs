@@ -48,6 +48,36 @@ use std::time::Instant;
 
 const BASE_PREFILL_WIDTH: usize = 16;
 
+// Keep positional device arithmetic, including short lookahead, inside signed 32-bit range.
+const MAX_POSITION_ROWS: usize = i32::MAX as usize - 4096;
+
+fn validate_context_cap(cap: Option<usize>) -> Result<Option<usize>> {
+    if cap.is_some_and(|n| !(64..=MAX_POSITION_ROWS).contains(&n)) {
+        return Err(format!("ROCm --ctx must be between 64 and {MAX_POSITION_ROWS} tokens").into());
+    }
+    Ok(cap)
+}
+
+fn position_limit(cap: Option<usize>) -> usize {
+    cap.unwrap_or(MAX_POSITION_ROWS)
+}
+
+#[cfg(test)]
+#[test]
+fn context_policy_does_not_use_advertised_training_context() {
+    let unconfigured = validate_context_cap(None).unwrap();
+    let cap = validate_context_cap(Some(65)).unwrap();
+    let long_span = validate_context_cap(Some(1_099_999)).unwrap();
+    assert_eq!(cap, Some(65));
+    assert_eq!(long_span, Some(1_099_999));
+    for tokens in [1_048_575, 1_048_576, 1_048_577, 1_099_999] {
+        assert!(tokens <= position_limit(unconfigured));
+    }
+    assert!(position_limit(long_span) < 1_100_000);
+    assert!(validate_context_cap(Some(63)).is_err());
+    assert!(validate_context_cap(Some(usize::MAX)).is_err());
+}
+
 #[derive(Clone, Copy)]
 enum SessionKind {
     Command,
@@ -56,8 +86,8 @@ enum SessionKind {
 }
 
 impl SessionKind {
-    fn plan(self, max_ctx: usize, profile: Profile) -> (Layout, PrefillPolicy) {
-        let layout = Layout::select(max_ctx, matches!(self, Self::PrivateChat));
+    fn plan(self, context_cap: Option<usize>, profile: Profile) -> (Layout, PrefillPolicy) {
+        let layout = Layout::select(context_cap, matches!(self, Self::PrivateChat));
         let reference_wide = matches!((self, layout), (Self::Command, Layout::Exact64k));
         (layout, profile.resolve(reference_wide))
     }
@@ -70,7 +100,7 @@ struct Engine {
     cache: Geometry,
     pager: Option<cache::pager::Pager>,
     pager_policy: PagerPolicy,
-    max_ctx: usize,
+    context_cap: Option<usize>,
     prefill_width: usize,
     prefill: PrefillPolicy,
 }
@@ -105,7 +135,7 @@ impl Engine {
 
     fn load_with_prefill(
         path: &str,
-        max_ctx: usize,
+        context_cap: impl Into<Option<usize>>,
         ordinal: usize,
         kind: SessionKind,
         guidance: Guidance,
@@ -113,19 +143,9 @@ impl Engine {
         placement: reload::Placement<'_>,
     ) -> Result<Self> {
         let started = Instant::now();
+        let context_cap = validate_context_cap(context_cap.into())?;
         let model = RuntimeModel::load_runtime(path)?;
-        let declared = match model.g.kv.get("inkling2_loop.context_length") {
-            Some(crate::gguf::Value::U(n)) => usize::try_from(*n)?,
-            Some(crate::gguf::Value::I(n)) if *n > 0 => usize::try_from(*n)?,
-            _ => return Err("missing or invalid GGUF inkling2_loop.context_length".into()),
-        };
-        if !(64..=declared.min(u32::MAX as usize - 8)).contains(&max_ctx) {
-            return Err(format!(
-                "ROCm context must be between 64 and {declared} tokens (GGUF limit)"
-            )
-            .into());
-        }
-        let (layout, prefill) = kind.plan(max_ctx, profile);
+        let (_, prefill) = kind.plan(context_cap, profile);
         let prefill_width = prefill.width();
         let arena = Arena::new(
             if prefill.is_fast() { 8 } else { MAX_SPLIT },
@@ -133,7 +153,7 @@ impl Engine {
             prefill_width,
             guidance,
         );
-        let cache = Geometry::new(&model, max_ctx, layout);
+        let cache = Geometry::new(&model);
         let device = Device::new(
             &model,
             ordinal,
@@ -157,7 +177,7 @@ impl Engine {
             cache,
             pager: None,
             pager_policy: PagerPolicy::default(),
-            max_ctx,
+            context_cap,
             prefill_width,
             prefill,
         })
@@ -176,14 +196,26 @@ impl Engine {
         cache::pager::Pager::device_workspace_bytes(width)
     }
 
-    fn reserve(&mut self, n: usize) -> Result<()> {
-        if n > self.max_ctx {
-            return Err(format!("context full ({} tokens)", self.max_ctx).into());
+    fn position_limit(&self) -> usize {
+        position_limit(self.context_cap)
+    }
+
+    fn check_position(&self, n: usize) -> Result<()> {
+        if n > self.position_limit() {
+            return Err(match self.context_cap {
+                Some(cap) => format!("context full ({cap} tokens)"),
+                None => format!("ROCm position encoding limit ({MAX_POSITION_ROWS} tokens)"),
+            }.into());
         }
+        Ok(())
+    }
+
+    fn reserve(&mut self, n: usize) -> Result<()> {
+        self.check_position(n)?;
         if self.pager.is_none() {
             let _ = self.cache.reserve_dense(
                 n,
-                self.max_ctx,
+                self.position_limit(),
                 &mut self.device,
                 self.pager_policy.contiguous_cap,
                 Self::pager_workspace(self.prefill_width),
@@ -198,15 +230,13 @@ impl Engine {
     }
 
     fn prepare_range(&mut self, start: usize, end: usize) -> Result<()> {
-        if end > self.max_ctx {
-            return Err("FP16 cache step exceeds context".into());
-        }
+        self.check_position(end)?;
         if self.pager.is_some() {
             return self.cache.reserve_swa(end, &mut self.device);
         }
         if self.cache.reserve_dense(
             end,
-            self.max_ctx,
+            self.position_limit(),
             &mut self.device,
             self.pager_policy.contiguous_cap,
             Self::pager_workspace(self.prefill_width),
@@ -232,7 +262,7 @@ impl Engine {
         let pager = cache::pager::Pager::new(
             &self.device,
             start,
-            self.max_ctx,
+            self.position_limit(),
             self.prefill_width,
             |slot| self.cache.is_full(slot),
             self.pager_policy.page_device_cap,
@@ -283,15 +313,17 @@ impl Engine {
         let end = pos
             .checked_add(tokens.len())
             .ok_or("token positions overflow")?;
-        if end > self.max_ctx {
-            return Err("tokens exceed context".into());
-        }
-        self.device.reserve_tokens(end + 1, self.max_ctx + 1)?;
+        self.reserve_token_tape(end)?;
         let signed: Vec<_> = tokens.iter().map(|&token| token as i32).collect();
         self.device
             .stream
             .memcpy_htod(&signed, &mut self.device.toks.slice_mut(pos..end))?;
         Ok(())
+    }
+
+    fn reserve_token_tape(&mut self, occupied: usize) -> Result<()> {
+        self.check_position(occupied)?;
+        self.device.reserve_tokens(occupied + 1, self.position_limit() + 1)
     }
 
     fn step(&mut self, pos: usize, token: u32, logits: bool, argmax: bool) -> Result<()> {
@@ -306,8 +338,9 @@ impl Engine {
         argmax: bool,
         generation: bool,
     ) -> Result<()> {
-        self.device.reserve_tokens(pos + 2, self.max_ctx + 1)?;
-        self.prepare_range(pos, pos + 1)?;
+        let end = pos.checked_add(1).ok_or("token position overflow")?;
+        self.reserve_token_tape(end)?;
+        self.prepare_range(pos, end)?;
         let arena = self
             .device
             .prefill_geometry(self.arena, self.prefill_width)
@@ -414,7 +447,7 @@ impl Engine {
         cancelled: Option<&impl Fn() -> bool>,
         mut readout: Option<LogitReadout<'_>>,
     ) -> Result<bool> {
-        let end = pos + tokens.len();
+        let end = pos.checked_add(tokens.len()).ok_or("token position overflow")?;
         self.set_tokens(pos, tokens)?;
         let (arena, width) = self.device.prefill_geometry(self.arena, self.prefill_width);
         let checkpoint = cancelled
@@ -489,6 +522,9 @@ impl Session<'_> {
         sampler: &mut Sampler,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<()> {
+        if max == 0 || self.pos >= self.engine.position_limit() {
+            return Ok(());
+        }
         let greedy = sampler.greedy();
         let mut token = if greedy {
             first
@@ -546,7 +582,7 @@ impl Session<'_> {
         if input.is_empty() {
             return Err("empty prompt".into());
         }
-        let end = self.pos + input.len();
+        let end = self.pos.checked_add(input.len()).ok_or("token position overflow")?;
         self.engine.reserve(end)?;
         if !self
             .engine
@@ -595,19 +631,19 @@ impl InferenceSession for Session<'_> {
         Ok(())
     }
     fn ctx_left(&self) -> usize {
-        self.max_ctx().saturating_sub(self.pos + 1)
+        self.engine.position_limit().saturating_sub(self.pos + 1)
     }
     fn position(&self) -> usize {
         self.pos
     }
-    fn max_ctx(&self) -> usize {
-        self.engine.max_ctx
+    fn context_cap(&self) -> Option<usize> {
+        self.engine.context_cap
     }
     fn softcap(&self) -> f32 {
         self.engine.model.softcap
     }
     fn prepare(&mut self, tokens: usize) -> Result<()> {
-        self.engine.reserve(self.pos.saturating_add(tokens))
+        self.engine.reserve(self.pos.checked_add(tokens).ok_or("token position overflow")?)
     }
 
     fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
@@ -883,6 +919,13 @@ fn fresh_session(engine: &mut Engine, eos: u32) -> Session<'_> {
 }
 
 fn report_policy(engine: &Engine) {
+    let [swa, full] = engine.cache.capacities_now();
+    let tape = engine.device.toks.len();
+    let cap = match engine.context_cap {
+        Some(cap) => format!("configured context cap {cap} tokens"),
+        None => "no configured context cap".into(),
+    };
+    eprintln!("[inkling] {cap}; initial KV rows SWA={swa}, full={full}; token tape {tape} entries");
     eprintln!(
         "[inkling] native prefill: {} B{}",
         engine.prefill.label(),

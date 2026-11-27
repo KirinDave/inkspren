@@ -1,4 +1,5 @@
 mod cli_runtime;
+mod context;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod engine;
 mod gguf;
@@ -42,7 +43,7 @@ options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
   -p, --prompt TEXT prompt text (run/bench)      -f FILE  read the prompt from a file
   -n N              max new tokens (default 2048, bench 128)
-  -c, --ctx N       context length (default 16384)
+  -c, --ctx N       logical context cap (default: no configured cap)
   --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (default high)
   --system TEXT     system prompt
   --temp T          temperature (default 1.0; 0 = greedy)
@@ -69,7 +70,7 @@ struct Opts {
     guidance: guidance::Guidance,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     rocm_profile: Option<rocm::Profile>,
-    model: String, prompt: String, n: usize, ctx: usize, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
+    model: String, prompt: String, n: usize, ctx: Option<usize>, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
 }
 
@@ -119,7 +120,7 @@ fn parse() -> (String, Opts) {
         rocm_profile: None,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         kv_v8_on_spill: false,
-        kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: 16384,
+        kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
     while let Some(a) = args.next() {
@@ -134,7 +135,10 @@ fn parse() -> (String, Opts) {
             "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
             "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
             "-c" | "--ctx" => {
-                o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64;
+                o.ctx = Some(v().parse::<usize>().ok().filter(|&n| n >= 64).unwrap_or_else(|| {
+                    eprintln!("--ctx must be an integer of at least 64 tokens");
+                    std::process::exit(2);
+                }));
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
             "--profile" => {
@@ -230,9 +234,11 @@ fn parse() -> (String, Opts) {
         eprintln!("--local-slots cannot be combined with --reuse-prefix-tokens");
         std::process::exit(2);
     }
-    if o.reuse_prefix_tokens.is_some_and(|n| n >= o.ctx) {
-        eprintln!("--reuse-prefix-tokens must be less than the context length ({})", o.ctx);
-        std::process::exit(2);
+    if let (Some(prefix), Some(cap)) = (o.reuse_prefix_tokens, o.ctx) {
+        if prefix >= cap {
+            eprintln!("--reuse-prefix-tokens must be less than the context cap ({cap})");
+            std::process::exit(2);
+        }
     }
     let _selected = guidance::select(
         guidance,

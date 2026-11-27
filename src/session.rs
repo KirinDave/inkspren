@@ -29,7 +29,7 @@ impl<'a> Session<'a> {
         Session { eng, tk, n_past: 0, pending: None, stats: Stats::default() }
     }
 
-    pub fn ctx_left(&self) -> usize { self.eng.max_ctx.saturating_sub(self.n_past + 1) }
+    pub fn ctx_left(&self) -> usize { self.eng.position_limit().saturating_sub(self.n_past + 1) }
 
     /// Feed `toks` (preceded by any pending sampled token) through the model in prefill chunks.
     /// Returns the greedy next token (argmax of the last position); logits stay available in the engine.
@@ -37,12 +37,12 @@ impl<'a> Session<'a> {
         let mut all: Vec<u32> = self.pending.take().into_iter().collect();
         all.extend_from_slice(toks);
         assert!(!all.is_empty());
-        assert!(self.n_past + all.len() < self.eng.max_ctx, "context full ({} tokens)", self.eng.max_ctx);
+        let end = self.n_past.checked_add(all.len()).expect("token positions overflow");
+        assert!(end <= self.eng.position_limit(), "context full ({} tokens)", self.eng.position_limit());
         let t0 = Instant::now();
         self.eng.tier_leave(self.n_past);       // (--kv-disk) a prefill attends through the whole cache in memory
         self.eng.set_tokens(self.n_past, &all);
-        let end = self.n_past + all.len();
-        self.eng.reserve(end + 1, true);
+        self.eng.reserve(end, true);
         self.eng.ensure_batch(all.len().min(self.eng.chunk));
         self.stats.peak_scratch = self.stats.peak_scratch.max(self.eng.mem().1);
         let mut p0 = self.n_past;
@@ -72,6 +72,7 @@ impl<'a> Session<'a> {
         let eng = self.eng;
         let eos = self.tk.eos;
         eng.release_batch();      // the prefill arena is not needed while generating
+        if max == 0 || self.n_past >= eng.position_limit() { return 0; }
         let mut tok = if sampler.greedy() { first } else { sampler.sample(eng.logits()) };
         let mut n = 1usize;
         let mut stop = tok == eos || !on_token(tok) || n >= max || self.ctx_left() < 2;

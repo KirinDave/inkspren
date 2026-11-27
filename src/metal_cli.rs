@@ -14,7 +14,6 @@ fn kv_note(eng: &Engine, n: usize) -> String {
 
 fn check(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
-    eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference)).unwrap().lines().map(|l| l.trim().parse().unwrap()).collect();
     let raw = std::fs::read(format!("{}.logits", o.reference)).unwrap();
     let nv = eng.n_vocab;
@@ -26,6 +25,9 @@ fn check(o: &Opts) {
     eng.set_tokens(0, &toks);
     // --pf N: prefill the first N tokens as one batch, then decode the rest one by one
     let pf: usize = std::env::var("INK_PF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    assert!(pf <= toks.len(), "prefill prefix exceeds the reference token tape");
+    eng.reserve(toks.len(), false);
+    if pf != 0 { eng.ensure_batch(pf.min(eng.chunk)); }
     let mut agree = 0;
     let mut worst = 0f32;
     let kv_disk = engine::KV_DISK.load(std::sync::atomic::Ordering::Relaxed);
@@ -86,11 +88,11 @@ fn stats(name: &str, v: &[f32]) {
 
 fn debug(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
-    eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let tk = Tokenizer::load(&eng.g);
     let toks = tk.encode(&o.prompt, true);
     eng.reset();
     eng.set_tokens(0, &toks);
+    eng.reserve(toks.len(), false);
     for pos in 0..toks.len() {
         eng.stop.set(if pos + 1 == toks.len() { o.stop } else { usize::MAX });
         let cb = eng.gpu.cmd();
@@ -117,12 +119,13 @@ fn debug(o: &Opts) {
 
 fn prof(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
-    eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     eng.reset();
     let vary = std::env::var("INK_VARY").is_ok();
-    let toks: Vec<u32> = (0..o.ctx.min(4096)).map(|i| if vary { ((i as u64 * 2654435761u64) % 150000) as u32 + 1000 } else { 1000 }).collect();
+    let pos = o.n.min(eng.position_limit() - 64);
+    let end = pos + if vary { 15 } else { 1 };
+    let toks: Vec<u32> = (0..end).map(|i| if vary { ((i as u64 * 2654435761u64) % 150000) as u32 + 1000 } else { 1000 }).collect();
+    eng.reserve(end, false);
     eng.set_tokens(0, &toks);
-    let pos = o.n.min(o.ctx - 64);   // profile at this context position
     let time = |skip: u32, reps: usize| -> f64 {
         eng.skip.set(skip);
         let mut ts = Vec::new();
@@ -146,9 +149,12 @@ fn prof(o: &Opts) {
 
 fn prof_pf(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
-    eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     eng.reset();
-    eng.set_tokens(0, &(0..8192).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
+    let t = eng.chunk.min(eng.position_limit());
+    let p0 = o.n.min(eng.position_limit() - t);
+    eng.reserve(p0 + t, false);
+    eng.ensure_batch(t);
+    eng.set_tokens(0, &(0..p0+t).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
     if o.prompt.len() > 500 {
         let tk = Tokenizer::load(&eng.g);
         let pt = tk.encode(&first_turn(o, &o.prompt), true);
@@ -156,8 +162,6 @@ fn prof_pf(o: &Opts) {
         eng.set_tokens(0, &pt);
     }
     eng.tail.set(false);      // profile full layers (the MoE classes re-use the routing of the last layer)
-    let t = eng.chunk;
-    let p0 = o.n.min(o.ctx - t);
     // fill the cache up to p0 so attention sees a realistic context
     let mut q = 0;
     while q < p0 { let n = (p0 - q).min(t); let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, q, n, false, false); cb.commit(); cb.waitUntilCompleted(); q += n; }
@@ -191,7 +195,6 @@ fn prof_pf(o: &Opts) {
 /// dev: greedy-generate and log tokens + per-layer expert routing of every step (for speculation analysis)
 fn routes(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
-    eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     let tk = Tokenizer::load(&eng.g);
     let text = if o.raw { o.prompt.clone() } else { first_turn(o, &o.prompt) };
     let prompt = tk.encode(&text, true);
@@ -199,8 +202,9 @@ fn routes(o: &Opts) {
     let mut tok = sess.prefill(&prompt);
     let mut out = String::new();
     for t in &prompt { out += &format!("P {t}\n"); }
-    for _ in 0..o.n {
+    for _ in 0..o.n.min(sess.ctx_left()) {
         let pos = sess.n_past;
+        eng.reserve(pos + 1, false);
         eng.set_tokens(pos, &[tok]);
         let cb = eng.gpu.cmd();
         eng.encode_step(&cb, pos, true, true);
@@ -217,10 +221,11 @@ fn routes(o: &Opts) {
 /// dev: cost of a batched pass of T tokens vs one decode step
 fn vcost(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
-    eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
     eng.reset();
-    eng.set_tokens(0, &(0..4096).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
-    let pos = 300usize;
+    let pos = 300.min(eng.position_limit() - 16);
+    eng.reserve(pos + 16, false);
+    eng.ensure_batch(16);
+    eng.set_tokens(0, &(0..pos+16).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
     let time = |f: &dyn Fn(&crate::metal::CmdBuf)| -> f64 {
         let mut ts = Vec::new();
         for _ in 0..12 { let cb = eng.gpu.cmd(); f(&cb); cb.commit(); cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }
@@ -259,13 +264,14 @@ fn diagnostics(cmd: &str, o: &Opts) {
         "kmoepf" => {
             // MoE GEMM kernels alone, on the real routing of the prompt's last layer
             let eng = Engine::load(&o.model, o.ctx);
-            eng.reserve(o.ctx, false); eng.ensure_batch(eng.chunk);      // dev tool: everything pre-allocated
             eng.tail.set(false);
             let tk = Tokenizer::load(&eng.g);
             let pt = tk.encode(&first_turn(&o, &o.prompt), true);
             let t = pt.len().min(eng.chunk);
             eng.reset();
-            eng.set_tokens(0, &pt);
+            eng.reserve(t, false);
+            eng.ensure_batch(t);
+            eng.set_tokens(0, &pt[..t]);
             let cb = eng.gpu.cmd(); eng.encode_prefill(&cb, 0, t, false, false); cb.commit(); cb.waitUntilCompleted();
             let tl = eng.moe_tiles();
             let (gu, dn) = eng.kbench_moe_pf(t);
@@ -464,7 +470,7 @@ impl InferenceSession for Session<'_> {
     }
     fn ctx_left(&self) -> usize { Session::ctx_left(self) }
     fn position(&self) -> usize { self.n_past }
-    fn max_ctx(&self) -> usize { self.eng.max_ctx }
+    fn context_cap(&self) -> Option<usize> { self.eng.context_cap }
     fn softcap(&self) -> f32 { self.eng.softcap }
     fn prepare(&mut self, tokens: usize) -> crate::Result<()> { self.eng.prepare(tokens, tokens); Ok(()) }
     fn prefill(&mut self, toks: &[u32]) -> crate::Result<u32> { Ok(Session::prefill(self, toks)) }
@@ -496,7 +502,11 @@ pub(crate) fn command(cmd: &str, o: &Opts) -> crate::Result<()> {
     if matches!(cmd, "run" | "chat" | "bench") {
         let eng = Engine::load(&o.model, o.ctx);
         if cmd == "bench" { if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); } }
-        if cmd == "run" && std::env::var("INK_KV_PREALLOC").is_ok() { eng.reserve(o.ctx, false); }     // dev: no cache growth (to compare against)
+        if cmd == "run" && std::env::var_os("INK_KV_PREALLOC").is_some() {
+            let cap = o.ctx.ok_or("INK_KV_PREALLOC requires an explicit --ctx")?;
+            if cap > eng.position_limit() { return Err("explicit preallocation exceeds Metal KV limit".into()); }
+            eng.reserve(cap, false);
+        }
         let tk = Tokenizer::load(&eng.g);
         let mut sess = Session::new(&eng, &tk);
         return crate::cli_runtime::command(cmd, o, &tk, &mut sess);

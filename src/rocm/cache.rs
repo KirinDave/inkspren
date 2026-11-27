@@ -25,8 +25,8 @@ pub(super) enum Layout {
 }
 
 impl Layout {
-    pub fn select(max_ctx: usize, private_prefix: bool) -> Self {
-        if max_ctx == EXACT_CTX && !private_prefix {
+    pub fn select(context_cap: Option<usize>, private_prefix: bool) -> Self {
+        if context_cap == Some(EXACT_CTX) && !private_prefix {
             Self::Exact64k
         } else {
             Self::Elastic
@@ -67,11 +67,11 @@ pub(super) struct Geometry {
 }
 
 impl Geometry {
-    pub fn new(model: &RuntimeModel, max_ctx: usize, layout: Layout) -> Self {
-        Self::for_layers(max_ctx, layout, |layer| model.layers[layer].swa)
+    pub fn new(model: &RuntimeModel) -> Self {
+        Self::for_layers(|layer| model.layers[layer].swa)
     }
 
-    fn for_layers(max_ctx: usize, _layout: Layout, mut is_swa: impl FnMut(usize) -> bool) -> Self {
+    fn for_layers(mut is_swa: impl FnMut(usize) -> bool) -> Self {
         let mut count = [0, 0];
         let slots = std::array::from_fn(|slot| {
             let kind = usize::from(!is_swa(physical_layer(slot)));
@@ -80,7 +80,7 @@ impl Geometry {
             (kind, index)
         });
         Self {
-            cap: [max_ctx.min(MIN_CAP); 2],
+            cap: [MIN_CAP; 2],
             #[cfg(all(test, feature = "serve"))]
             growth: Vec::new(),
             #[cfg(all(test, feature = "serve"))]
@@ -157,8 +157,10 @@ impl Geometry {
         if self.cap[1] >= required && self.cap[0] >= required.min(EXT) {
             return Ok(true);
         }
-        let preferred = (required + required / 16)
-            .next_multiple_of(MIN_CAP)
+        let preferred = required
+            .checked_add(required / 16)
+            .and_then(|n| n.checked_next_multiple_of(MIN_CAP))
+            .ok_or("KV capacity overflow")?
             .min(max_ctx);
         let cap_rows = cap.map_or(max_ctx, |bytes| {
             bytes / (self.count[1] * pager::ROW_WORDS * size_of::<u16>())
@@ -323,31 +325,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_ordinary_64k_sessions_use_the_fixed_layout() {
-        assert_eq!(Layout::select(EXACT_CTX, false), Layout::Exact64k);
-        assert_eq!(Layout::select(EXACT_CTX, true), Layout::Elastic);
+    fn only_explicit_ordinary_64k_selects_the_reference_wide_layout() {
+        assert_eq!(Layout::select(None, false), Layout::Elastic);
+        assert_eq!(Layout::select(Some(EXACT_CTX), false), Layout::Exact64k);
+        assert_eq!(Layout::select(Some(EXACT_CTX), true), Layout::Elastic);
         for ctx in [MIN_CAP, EXT, EXACT_CTX - 1, EXACT_CTX + 1, 131_072] {
-            assert_eq!(Layout::select(ctx, false), Layout::Elastic);
+            assert_eq!(Layout::select(Some(ctx), false), Layout::Elastic);
         }
     }
 
     #[test]
     fn prompt_ceiling_and_profile_do_not_preallocate_full_history() {
-        for max_ctx in [64, 65_536, 1_048_576] {
-            for layout in [Layout::Elastic, Layout::Exact64k] {
-                let g = Geometry::for_layers(max_ctx, layout, |layer| layer % 2 == 0);
-                assert_eq!(g.capacities_now(), [64, 64]);
-                assert_eq!(
-                    g.allocation(),
-                    [g.count[0], g.count[1]].map(|n| n * HEAD_ROWS * HD * 64)
-                );
-            }
-        }
+        let g = Geometry::for_layers(|layer| layer % 2 == 0);
+        assert_eq!(g.capacities_now(), [64, 64]);
+        assert_eq!(
+            g.allocation(),
+            [g.count[0], g.count[1]].map(|n| n * HEAD_ROWS * HD * 64)
+        );
     }
 
     #[test]
     fn compact_prefix_restrides_grown_full_heads_without_rotating_wrapped_swa() {
-        let mut cache = Geometry::for_layers(16_384, Layout::Elastic, |layer| layer % 2 == 0);
+        let mut cache = Geometry::for_layers(|layer| layer % 2 == 0);
         let pos = EXT + 512;
         assert!(!cache.has_prefix_room(pos));
         cache.cap = [EXT, 1_600];
@@ -379,7 +378,7 @@ mod tests {
 
     #[test]
     fn unwrapped_swa_packs_only_written_rows_at_either_pitch() {
-        let mut cache = Geometry::for_layers(4_096, Layout::Elastic, |layer| layer % 2 == 0);
+        let mut cache = Geometry::for_layers(|layer| layer % 2 == 0);
         let pos = 512;
         cache.cap = [576, 576];
         assert!(cache.has_prefix_room(pos));

@@ -340,7 +340,7 @@ impl VecAlloc {
 pub struct Engine {
     pub g: Gguf,
     pub gpu: Gpu,
-    w: Buf, pub pb: Buf, cs: Buf, pub toks: Buf, ctr: Buf,
+    w: Buf, pub pb: Buf, cs: Buf, toks: RefCell<Buf>, ctr: Buf,
     /// activations: the small decode arena, followed by the batch (prefill) arena while a prefill needs one
     act: std::cell::RefCell<Buf>,
     /// K/V cache (fp16). Sliding-window layers keep exactly their window (a ring of EXT keys per slot), full-attention
@@ -361,15 +361,17 @@ pub struct Engine {
     pub tail: std::cell::Cell<bool>,
     pub skip: std::cell::Cell<u32>,
     pub stop: std::cell::Cell<usize>, done: std::cell::Cell<usize>, pub last_out: std::cell::Cell<usize>, pub last_mid: std::cell::Cell<usize>,
-    pub max_ctx: usize,
+    pub context_cap: Option<usize>,
+    position_limit: usize,
     pub n_vocab: usize,
     eps: f32, log_alpha: f32, log_floor: f32, situ_beta: f32, situ_lbeta: f32, wscale: f32, pub softcap: f32,
 }
 
 impl Engine {
-    pub fn load(path: &str, max_ctx: usize) -> Engine { Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed)) }
+    pub fn load(path: &str, context_cap: impl Into<Option<usize>>) -> Engine { Engine::load_with(path, context_cap.into(), KV8.load(std::sync::atomic::Ordering::Relaxed)) }
     /// `kv8`: keep the K/V cache as 8-bit integers with a per-vector scale (half the memory, not exact) instead of fp16
-    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+    fn load_with(path: &str, context_cap: Option<usize>, kv8: bool) -> Engine {
+        assert!(context_cap.is_none_or(|cap| cap >= KV_CAP0));
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
@@ -459,9 +461,9 @@ impl Engine {
 
         let max_split = MAX_SPLIT;
         let ar = Arena::new(max_split, n_vocab_pad);
-        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096).min(max_ctx);
-        assert!(chunk % 32 == 0 && chunk <= 4096);
-        assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
+        let chunk: usize = std::env::var("INK_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(4096);
+        assert!(chunk > 0 && chunk % 32 == 0 && chunk <= 4096);
+        let chunk = context_cap.map_or(chunk, |cap| chunk.min(cap / 32 * 32));
         // the batch arena is allocated when a prefill needs it and released when generation starts
         let act = gpu.buffer(ar.total as usize * 4);
         // K/V cache layout: per slot [K: NKV x cap x HD][V: NKV x cap x HD] halfs, sliding-window and full slots in separate
@@ -472,12 +474,17 @@ impl Engine {
             let phys = crate::traversal::physical_layer(s);
             if layers[phys].swa { slot_kind.push((true, n_swa)); n_swa += 1; } else { slot_kind.push((false, n_full)); n_full += 1; }
         }
-        assert!(n_full * 2 * NKV * max_ctx * HD < u32::MAX as usize, "KV cache too large for 32-bit offsets");
-        let cap0 = KV_CAP0.min(max_ctx);
+        // Metal's contiguous K/V kernels still address each buffer in u32 elements.
+        let buffer_limit = gpu.max_buffer_bytes();
+        let words_per_row = n_full * 2 * NKV * HD;
+        let dense_limit = crate::context::dense_row_limit(words_per_row, kvb, buffer_limit);
+        assert!(dense_limit >= KV_CAP0, "Metal device cannot address the initial KV buffer");
+        let position_limit = context_cap.map_or(dense_limit, |cap| cap.min(dense_limit));
+        let cap0 = KV_CAP0;
         let kv_swa = gpu.buffer(n_swa * 2 * NKV * cap0 * HD * kvb);
         let kv_full = gpu.buffer(n_full * 2 * NKV * cap0 * HD * kvb);
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
-        let toks = gpu.buffer((max_ctx + 8) * 4);
+        let toks = RefCell::new(gpu.buffer((KV_CAP0 + 1) * size_of::<i32>()));
         let ctr = gpu.buffer(4096 * 4);
         eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
@@ -510,7 +517,7 @@ impl Engine {
             tail: std::cell::Cell::new(std::env::var("INK_NO_TAIL").is_err()),
             skip: Default::default(), stop: std::cell::Cell::new(usize::MAX), done: std::cell::Cell::new(0),
             last_out: Default::default(), last_mid: Default::default(),
-            max_ctx, n_vocab,
+            context_cap, position_limit, n_vocab,
         };
         let mut eng = eng;
         eng.ensure_batch(64);
@@ -536,17 +543,21 @@ impl Engine {
     pub fn kv_capacity(&self) -> usize { if self.swa_cap.get() >= EXT { self.full_cap.get() } else { self.swa_cap.get().min(self.full_cap.get()) } }
     /// first position a generation loop must call `gen_reserve` for (with an idle GPU) before it may run that step
     pub fn gen_capacity(&self) -> usize {
-        match &self.tier { Some(t) if t.on.get() => t.next.get(), Some(t) => self.kv_capacity().min(t.min_n), None => self.kv_capacity() }
+        let kv = match &self.tier { Some(t) if t.on.get() => t.next.get(), Some(t) => self.kv_capacity().min(t.min_n), None => self.kv_capacity() };
+        kv.min(self.toks.borrow().length() / size_of::<i32>() - 1)
     }
     /// bytes of K/V cache held in memory (with the disk tier: the hot rings and the read staging)
     pub fn kv_bytes(&self) -> usize {
         self.kv_swa.borrow().length() + self.kv_full.borrow().length() + self.tier.as_ref().map_or(0, |t| if t.on.get() { t.stg.borrow().length() } else { 0 })
     }
+    pub fn position_limit(&self) -> usize { self.position_limit }
+
     /// Make room for `n` positions in the K/V cache (no-op if they fit). Nothing may be in flight on the GPU.
     /// Sliding-window layers keep one window (their ring is linear until the context reaches it, so it can grow like the
     /// full-attention rows); `headroom` adds slack for the tokens about to be generated so growth stays rare.
     pub fn reserve(&self, n: usize, headroom: bool) {
-        assert!(n <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        assert!(n <= self.position_limit, "context full or Metal KV limit ({} tokens)", self.position_limit);
+        self.reserve_tokens(n + 1);
         let grow = |buf: &std::cell::RefCell<Buf>, capc: &std::cell::Cell<usize>, need: usize, limit: usize, nslots: usize| {
             let old = capc.get();
             if need <= old { return; }
@@ -566,7 +577,7 @@ impl Engine {
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
-        grow(&self.kv_full, &self.full_cap, n, self.max_ctx, N_SLOT - n_swa);
+        grow(&self.kv_full, &self.full_cap, n, self.position_limit, N_SLOT - n_swa);
     }
     /// Allocate (or enlarge) the batch arena for a prefill of `t` tokens. Nothing may be in flight on the GPU.
     pub fn ensure_batch(&self, t: usize) {
@@ -580,7 +591,7 @@ impl Engine {
     /// The first use of a new buffer costs ~20 ms per GiB; a caller that knows its prompt before it starts the clock
     /// (one-shot runs: while the model loads) pays that here instead of inside the prefill.
     pub fn prepare(&self, n: usize, t: usize) {
-        self.reserve(n + 1, true);
+        self.reserve(n, true);
         self.ensure_batch(t.min(self.chunk));
         let cb = self.gpu.cmd();
         let e = Enc::new(&cb);
@@ -643,7 +654,7 @@ impl Engine {
     }
     fn tier_foff(&self, kind: usize, i: usize, p: usize) -> u64 {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
-        ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.max_ctx + p }) * REC) as u64
+        ((if kind == 0 { i * EXT + p % EXT } else { n_swa * EXT + i * self.position_limit + p }) * REC) as u64
     }
     fn split_target() -> usize { std::env::var("INK_SPLITS").ok().and_then(|v| v.parse().ok()).unwrap_or(8usize) }
     /// keys per split of a decode attention over `nk` keys (the same division with and without the disk tier, so both sum
@@ -761,7 +772,7 @@ impl Engine {
             let (buf, capc, nsl) = self.kind_bufs(kind);
             let (h, lo) = (capc.get(), t.lo[kind].get());
             let first = if kind == 0 { n.saturating_sub(EXT) } else { 0 };
-            let cap = if kind == 0 { (n.min(EXT).div_ceil(64) * 64).clamp(KV_CAP0, EXT) } else { (n.div_ceil(64) * 64).clamp(KV_CAP0, self.max_ctx) };
+            let cap = if kind == 0 { (n.min(EXT).div_ceil(64) * 64).clamp(KV_CAP0, EXT) } else { (n.div_ceil(64) * 64).clamp(KV_CAP0, self.position_limit) };
             let idx_new = |p: usize| if kind == 0 { p % cap } else { p };
             let nb = self.gpu.buffer(nsl * 2 * NKV * cap * HD * 2);
             let (src, dst) = (buf.borrow().contents().as_ptr() as *const u8, nb.contents().as_ptr() as *mut u8);
@@ -804,6 +815,8 @@ impl Engine {
     }
     /// Make room for the step at `pos` (positions 0..pos are cached). Nothing may be in flight on the GPU.
     pub fn gen_reserve(&self, pos: usize) {
+        assert!(pos < self.position_limit);
+        self.reserve_tokens(pos + 2);
         let Some(t) = &self.tier else { self.reserve(pos + 1, true); return };
         if !t.on.get() { self.tier_enter(pos); }
         if !t.on.get() { self.reserve(pos + 1, true); return; }
@@ -1135,8 +1148,24 @@ impl Engine {
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
     }
 
+    // Callers are idle here, including the two-step greedy pipeline before growth.
+    fn reserve_tokens(&self, required: usize) {
+        let mut old = self.toks.borrow_mut();
+        let current = old.length() / size_of::<i32>();
+        let cap = crate::context::grow_tape(current, required, self.position_limit + 1)
+            .expect("token positions exceed Metal limit");
+        if cap == current { return; }
+        let next = self.gpu.buffer(cap * size_of::<i32>());
+        unsafe { std::ptr::copy_nonoverlapping(old.contents().as_ptr().cast::<u8>(), next.contents().as_ptr().cast::<u8>(), old.length()); }
+        *old = next;
+    }
+
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
-        let p = self.toks.contents().as_ptr() as *mut i32;
+        let end = start.checked_add(toks.len()).expect("token positions overflow");
+        assert!(end <= self.position_limit, "token positions exceed Metal limit");
+        self.reserve_tokens(end + 1);
+        let buf = self.toks.borrow();
+        let p = buf.contents().as_ptr() as *mut i32;
         for (i, &t) in toks.iter().enumerate() { unsafe { *p.add(start + i) = t as i32; } }
     }
     pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
@@ -1200,7 +1229,7 @@ impl Engine {
         }
         true
     }
-    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.contents().as_ptr() as *const i32).add(i) as u32 } }
+    pub fn token_at(&self, i: usize) -> u32 { unsafe { *(self.toks.borrow().contents().as_ptr() as *const i32).add(i) as u32 } }
     pub fn logits(&self) -> &[f32] {
         unsafe { std::slice::from_raw_parts((self.act.borrow().contents().as_ptr() as *const f32).add(self.ar.logits as usize), self.n_vocab) }
     }
@@ -1529,7 +1558,7 @@ impl Engine {
     }
 
     fn bind(&self, e: &Enc) {
-        e.buf(&self.w, 0, 0); e.buf(&self.pb, 0, 1); e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks, 0, 6);
+        e.buf(&self.w, 0, 0); e.buf(&self.pb, 0, 1); e.buf(&self.act.borrow(), 0, 2); e.buf(&self.kv_swa.borrow(), 0, 3); e.buf(&self.cs, 0, 4); e.buf(&self.toks.borrow(), 0, 6);
         e.buf(&self.ctr, 0, 7);
     }
 
