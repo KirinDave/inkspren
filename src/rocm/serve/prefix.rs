@@ -1,24 +1,22 @@
 use super::parking::{Parking, Payload, Residence, Turn};
 use crate::guidance::Guidance;
 use crate::serve::parking::Limits;
-use crate::serve::prefix::PrefixScope;
+use crate::serve::prefix::{PrefixAccess, PrefixScope};
 use std::time::{Duration, Instant};
 
 use super::super::{
     cache::backing::PageBacking,
     paged_prefix::{Checkpoint, CheckpointShape, Restore, Restored},
-    Result, Session,
+    Engine, Result, Session,
 };
 
 const MIN_PREFIX: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Outcome {
-    Anonymous,
-    Empty,
-    TokenMismatch,
+    Disabled,
+    Miss,
     ShapeMismatch,
-    ModeMismatch,
     Ram,
     Disk,
     Unreadable,
@@ -27,11 +25,9 @@ enum Outcome {
 impl Outcome {
     fn label(self) -> &'static str {
         match self {
-            Self::Anonymous => "anonymous",
-            Self::Empty => "empty",
-            Self::TokenMismatch => "token_mismatch",
+            Self::Disabled => "disabled",
+            Self::Miss => "miss",
             Self::ShapeMismatch => "shape_mismatch",
-            Self::ModeMismatch => "mode_mismatch",
             Self::Ram => "ram",
             Self::Disk => "disk",
             Self::Unreadable => "unreadable",
@@ -80,15 +76,50 @@ fn boundary(
     }
 }
 
-pub(super) type Cache = Parking<PrefixScope, Metadata, Checkpoint>;
+pub(super) type Cache = Parking<Option<PrefixScope>, Metadata, Checkpoint>;
+type Lease<'a> = Turn<'a, Option<PrefixScope>, Metadata, Checkpoint>;
 
 pub(super) fn cache(limits: Limits) -> Cache {
     Parking::new(limits)
 }
 
+pub(super) fn turn<'a>(
+    cache: &'a mut Cache,
+    access: PrefixAccess,
+    tokens: &[u32],
+    engine: &Engine,
+) -> Option<Lease<'a>> {
+    let hint = match access {
+        PrefixAccess::Headerless => None,
+        PrefixAccess::Scoped(hint) => Some(hint),
+        PrefixAccess::Cold => return None,
+    };
+    let mode = engine.guidance();
+    let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
+    Some(cache.turn(hint.clone(), hint_bytes, |saved_hint, meta| {
+        let compatible = mode == meta.mode && engine.checkpoint_compatible(&meta.shape);
+        match_score(
+            &meta.tokens,
+            tokens,
+            compatible,
+            hint.is_some() && hint == *saved_hint,
+        )
+    }))
+}
+
+pub(super) fn match_score(
+    saved: &[u32],
+    tokens: &[u32],
+    compatible: bool,
+    exact_hint: bool,
+) -> Option<(usize, bool)> {
+    (compatible && saved.len() < tokens.len() && tokens.starts_with(saved))
+        .then_some((saved.len(), exact_hint))
+}
+
 pub(super) fn prefill(
     session: &mut Session<'_>,
-    mut turn: Option<&mut Turn<'_, PrefixScope, Metadata, Checkpoint>>,
+    mut turn: Option<&mut Lease<'_>>,
     tokens: &[u32],
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<u32>> {
@@ -101,8 +132,8 @@ pub(super) fn prefill(
     let mode = session.engine.guidance();
     let time = Instant::now();
     let Some((outcome, reused, mut bytes, restored_page_rows)) = (match turn.as_deref_mut() {
-        None => Some((Outcome::Anonymous, 0, 0, 0)),
-        Some(turn) => restore(session, turn, tokens, mode, &cancelled)?,
+        None => Some((Outcome::Disabled, 0, 0, 0)),
+        Some(turn) => restore(session, turn, &cancelled)?,
     }) else {
         return Ok(None);
     };
@@ -175,17 +206,12 @@ pub(super) fn prefill(
 
 fn restore(
     session: &mut Session<'_>,
-    turn: &mut Turn<'_, PrefixScope, Metadata, Checkpoint>,
-    tokens: &[u32],
-    mode: Guidance,
+    turn: &mut Lease<'_>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<(Outcome, usize, u64, usize)>> {
     let Some((meta, snapshot)) = turn.checkpoint() else {
-        return Ok(Some((Outcome::Empty, 0, 0, 0)));
+        return Ok(Some((Outcome::Miss, 0, 0, 0)));
     };
-    if let Some(miss) = incompatible(&meta.tokens, meta.mode, tokens, mode) {
-        return Ok(Some((miss, 0, 0, 0)));
-    }
     let (source, outcome, bytes) = match snapshot {
         Residence::Ram(state) => (Restore::Ram(state), Outcome::Ram, state.bytes() as u64),
         Residence::Disk(file) => (Restore::Disk(file), Outcome::Disk, file.len_bytes()),
@@ -194,17 +220,17 @@ fn restore(
         .engine
         .restore_checkpoint(&meta.shape, source, cancelled)?
     {
-        Restored::Ready => Ok(Some((
-            outcome,
-            meta.tokens.len(),
-            bytes + size_of_val(meta.tokens.as_ref()) as u64,
-            meta.shape.dense.pos - meta.shape.dense.dense_rows,
-        ))),
-        Restored::NoRoom => Ok(Some((Outcome::ShapeMismatch, 0, 0, 0))),
-        Restored::Incompatible => {
-            turn.discard();
-            Ok(Some((Outcome::ShapeMismatch, 0, 0, 0)))
+        Restored::Ready => {
+            let prefix = (
+                outcome,
+                meta.tokens.len(),
+                bytes + size_of_val(meta.tokens.as_ref()) as u64,
+                meta.shape.dense.pos - meta.shape.dense.dense_rows,
+            );
+            turn.used();
+            Ok(Some(prefix))
         }
+        Restored::NoRoom | Restored::Incompatible => Ok(Some((Outcome::ShapeMismatch, 0, 0, 0))),
         Restored::Unreadable => {
             // The device may have received part of a disposable image.
             session.engine.reset()?;
@@ -215,42 +241,21 @@ fn restore(
     }
 }
 
-fn incompatible(
-    saved: &[u32],
-    saved_mode: Guidance,
-    tokens: &[u32],
-    mode: Guidance,
-) -> Option<Outcome> {
-    if mode != saved_mode {
-        Some(Outcome::ModeMismatch)
-    } else if tokens.len() <= saved.len() || !tokens.starts_with(saved) {
-        Some(Outcome::TokenMismatch)
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_hit_requires_strict_canonical_extension_and_matching_mode() {
+    fn a_hit_requires_strict_canonical_extension_and_compatibility() {
         let saved = [1, 127, 13];
-        let mode = Guidance::Hidden;
-        assert!(matches!(
-            incompatible(&saved, mode, &[1, 127, 13, 6], Guidance::Off),
-            Some(Outcome::ModeMismatch)
-        ));
-        assert!(matches!(
-            incompatible(&saved, mode, &saved, mode),
-            Some(Outcome::TokenMismatch)
-        ));
-        assert!(matches!(
-            incompatible(&saved, mode, &[1, 127, 14, 6], mode),
-            Some(Outcome::TokenMismatch)
-        ));
-        assert!(incompatible(&saved, mode, &[1, 127, 13, 6], mode).is_none());
+        assert_eq!(match_score(&saved, &[1, 127, 13, 6], false, true), None);
+        assert_eq!(match_score(&saved, &saved, true, true), None);
+        assert_eq!(match_score(&saved, &[1, 127, 14, 6], true, true), None);
+        assert_eq!(match_score(&saved, &[0, 1, 127, 13, 6], true, true), None);
+        assert_eq!(
+            match_score(&saved, &[1, 127, 13, 6], true, false),
+            Some((3, false))
+        );
     }
 
     #[test]

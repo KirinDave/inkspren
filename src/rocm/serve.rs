@@ -206,7 +206,7 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     crate::serve::run(
         options.port,
         (&mut *session, cache, device_idle),
-        |state, mut request, output| {
+        |state, request, output| {
             let (session, cache, device_idle) = state;
             let tokens = protocol.prompt(&request, &effort, |text| {
                 // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
@@ -230,10 +230,8 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
             let result = (|| {
                 // Always reset before reuse, including after an interrupted prefill or decode.
                 session.reset().map_err(internal)?;
-                let mut parked = request.prefix_scope.take().map(|scope| {
-                    let bytes = scope.bytes();
-                    cache.turn(scope, bytes)
-                });
+                let mut parked =
+                    prefix::turn(cache, request.prefix_access, &tokens, session.engine);
                 let first =
                     prefix::prefill(session, parked.as_mut(), &tokens, || output.cancelled())
                         .map_err(internal)?
@@ -373,7 +371,7 @@ mod tests {
     #[test]
     fn text_only_template_preserves_completed_assistant_turns() {
         let request = Request {
-            prefix_scope: None,
+            prefix_access: Default::default(),
             system: Some(" stance ".into()),
             messages: vec![
                 Turn::User("first".into()),
@@ -422,7 +420,7 @@ mod tests {
             input: json!({}),
         };
         let request = Request {
-            prefix_scope: None,
+            prefix_access: Default::default(),
             system: Some("rules".into()),
             messages: vec![
                 Turn::User("ask".into()),
@@ -501,7 +499,7 @@ mod tests {
 
         let marker = "<|content_model_end_sampling|>";
         let request = Request {
-            prefix_scope: None,
+            prefix_access: Default::default(),
             system: None,
             messages: vec![Turn::Assistant {
                 text: String::new(),

@@ -1,4 +1,4 @@
-//! Explicit conversation scopes for Messages prefix reuse.
+//! Optional conversation hints for exact Messages prefix reuse.
 
 use axum::http::header::HeaderMap;
 use std::fmt;
@@ -9,6 +9,45 @@ pub(crate) const CLAUDE_CODE_SESSION: &str = "x-claude-code-session-id";
 pub(crate) const SESSION_HEADER: &str = "x-polytoken-session";
 pub(crate) const CONVERSATION_HEADER: &str = "x-polytoken-conversation";
 const MAX_VALUE_LEN: usize = 128;
+const OPENCODE_ALIASES: [&str; 3] = ["x-opencode-session", "x-session-affinity", "x-session-id"];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PrefixAccess {
+    #[default]
+    Headerless,
+    Scoped(PrefixScope),
+    Cold,
+}
+
+impl PrefixAccess {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
+        if let Some(scope) = PrefixScope::from_headers(headers) {
+            Self::Scoped(scope)
+        } else if [
+            CONVERSATION_ID,
+            CLAUDE_CODE_SESSION,
+            OPENCODE_SESSION,
+            SESSION_HEADER,
+            CONVERSATION_HEADER,
+        ]
+        .into_iter()
+        .chain(OPENCODE_ALIASES)
+        .any(|name| headers.contains_key(name))
+        {
+            Self::Cold
+        } else {
+            Self::Headerless
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scope(&self) -> Option<&PrefixScope> {
+        match self {
+            Self::Scoped(scope) => Some(scope),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum PrefixScope {
@@ -47,7 +86,7 @@ impl PrefixScope {
             (false, true, false, false) => {
                 let id = single_value(headers, OPENCODE_SESSION)?;
                 // OpenCode also sends one of these alias sets, depending on the provider.
-                for alias in ["x-opencode-session", "x-session-affinity", "x-session-id"] {
+                for alias in OPENCODE_ALIASES {
                     if headers.contains_key(alias) && single_value(headers, alias) != Some(id) {
                         return None;
                     }

@@ -87,18 +87,18 @@ curl http://127.0.0.1:8899/v1/messages -H 'content-type: application/json' \
 Set `"stream": true` for server-sent events. For tool use, the client runs
 the requested tool and returns a `tool_result` with its `tool_use_id`.
 
-Send the full conversation history with every request. For exact prefix reuse,
-send a stable `X-Conversation-ID` (for example, a UUID per conversation). On
-compatible Messages requests, `X-OpenCode-Session-Id`,
-`X-Claude-Code-Session-Id`, and the `X-Polytoken-Session` /
-`X-Polytoken-Conversation` pair also work. Each scheme has its own namespace.
-Use one scheme per request. IDs must be 1–128 ASCII bytes with no spaces,
-control characters, or commas. OpenCode aliases may accompany its canonical
-header if they agree; other session or request headers do not enable reuse.
-Missing, invalid, or ambiguous IDs and incompatible prefixes use fresh prefill.
-Input token usage still counts the full prompt. Checkpoints preserve packed V8 bytes, when
-present. If those pages no longer fit on the GPU, the server prefills again.
-Long prompts may reuse only the portion that fits.
+Send the full conversation history with each request. The loopback worker reuses
+its longest compatible checkpoint only if every saved token matches the start
+of the request, including tools, system instructions, and message framing. It
+still processes a suffix and generates a new response. Input usage counts the
+full prompt. Abbreviated or unrelated histories prefill from scratch.
+
+Reuse is shared across trusted local clients. No session header is required;
+`X-Conversation-ID`, `X-OpenCode-Session-Id`, `X-Claude-Code-Session-Id`, or the
+`X-Polytoken-Session` / `X-Polytoken-Conversation` pair only breaks ties between
+matching checkpoints, not isolates clients. Use one scheme with 1–128 ASCII
+bytes per ID (no spaces, controls, or commas). Malformed or ambiguous recognised
+IDs bypass reuse. Do not expose this worker as a cache shared by untrusted users.
 
 The server retains up to eight checkpoints in a shared 512 MiB host budget.
 Use `--parking-sessions` or `--parking-ram-mib` to change those limits (zero
@@ -106,7 +106,8 @@ turns reuse off). `--parking-disk DIR` allows anonymous temporary checkpoints
 on a filesystem that supports `O_TMPFILE`, under RAM pressure or after
 `--parking-disk-after` seconds without a completed turn (default 900).
 `--parking-disk-mib` caps that tier (default 2048 MiB). Closing the server
-loses all checkpoints. `--parking-device-after` sets the separate shared GPU
+loses all checkpoints. Checkpoints preserve packed V8 pages when present; if
+restore cannot place them, the server prefills again. `--parking-device-after` sets the separate shared GPU
 KV idle timeout (default 60 seconds; zero keeps the allocations). Model
 weights stay loaded.
 

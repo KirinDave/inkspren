@@ -99,6 +99,16 @@ impl Engine {
         )))
     }
 
+    pub(super) fn checkpoint_compatible(&self, checkpoint: &CheckpointShape) -> bool {
+        let policy = self.pager_policy;
+        let shape = &checkpoint.dense;
+        (!policy.contiguous_only || shape.pos == shape.dense_rows)
+            && policy
+                .contiguous_cap
+                .is_none_or(|cap| shape.dense_rows <= cap)
+            && (policy.v8_on_spill || checkpoint.packed_pages.iter().all(|&n| n == 0))
+    }
+
     pub(super) fn restore_checkpoint(
         &mut self,
         checkpoint: &CheckpointShape,
@@ -107,7 +117,7 @@ impl Engine {
     ) -> Result<Restored> {
         assert!(self.pager.is_none());
         let shape = &checkpoint.dense;
-        if !self.pager_policy.v8_on_spill && checkpoint.packed_pages.iter().any(|&n| n != 0) {
+        if !self.checkpoint_compatible(checkpoint) {
             return Ok(Restored::Incompatible);
         }
         let rows = shape.pos - shape.dense_rows;
@@ -115,9 +125,7 @@ impl Engine {
         // For a page-bearing image reserve only the original logical origin;
         // normal pager placement owns all history after that boundary.
         self.reserve(shape.dense_rows)?;
-        if shape.dense_rows > self.cache.full_cap()
-            || (rows != 0 && self.pager_policy.contiguous_only)
-        {
+        if shape.dense_rows > self.cache.full_cap() {
             return Ok(Restored::NoRoom);
         }
         self.cache.reserve_swa(shape.pos, &mut self.device)?;

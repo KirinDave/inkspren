@@ -2,7 +2,7 @@
 //! Supports text and automatic client tools. No tool execution, images, or beta options.
 //! Limits: 256 KiB JSON body, 1–4096 requested tokens, one request in flight, no queue.
 //! Native clients on this machine are trusted; browser requests are not supported.
-//! Requests can name a conversation scope for exact prefix reuse.
+//! Local requests can reuse exact canonical prompt prefixes.
 
 use axum::extract::{DefaultBodyLimit, FromRequest, Request as HttpRequest, State};
 use axum::http::{header::HOST, uri::Authority, HeaderValue, StatusCode};
@@ -24,7 +24,9 @@ pub(crate) mod prefix;
 mod stream;
 pub(crate) mod tools;
 
-pub(crate) use prefix::PrefixScope;
+pub(crate) use prefix::PrefixAccess;
+#[cfg(test)]
+use prefix::PrefixScope;
 
 use tools::{Call, Tool, Turn};
 
@@ -40,8 +42,7 @@ pub(crate) struct Request {
     pub messages: Vec<Turn>,
     pub tools: Vec<Tool>,
     pub max_tokens: usize,
-    /// Conversation scope for prefix reuse; `None` when the request is cold.
-    pub prefix_scope: Option<PrefixScope>,
+    pub prefix_access: PrefixAccess,
 }
 
 pub(crate) struct Reply {
@@ -258,7 +259,7 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
         ));
     }
     // Borrow the conversation scope before the body; a request without one is cold.
-    let prefix_scope = PrefixScope::from_headers(req.headers());
+    let prefix_access = PrefixAccess::from_headers(req.headers());
     // Admit before consuming the body so concurrent requests cannot queue or buffer large inputs.
     let permit = app.admission.try_acquire_owned().map_err(|_| {
         ApiError::new(
@@ -284,7 +285,7 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
             };
             ApiError::new(err.status(), kind, err.body_text())
         })?;
-    let (request, streaming) = decode_request(&body, prefix_scope)?;
+    let (request, streaming) = decode_request(&body, prefix_access)?;
     let tools_enabled = !request.tools.is_empty();
     let (reply, completion) = oneshot::channel();
     let (stream, response) = if streaming {
@@ -308,10 +309,7 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
     Ok(message_response(reply))
 }
 
-fn decode_request(
-    body: &Value,
-    prefix_scope: Option<PrefixScope>,
-) -> Result<(Request, bool), ApiError> {
+fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request, bool), ApiError> {
     let obj = object(body, "request body")?;
     check_fields(
         obj,
@@ -358,7 +356,7 @@ fn decode_request(
             messages,
             tools,
             max_tokens: max_tokens as usize,
-            prefix_scope,
+            prefix_access,
         },
         streaming,
     ))
@@ -929,10 +927,10 @@ mod tests {
     async fn polytoken_headers_name_a_conversation_scope() {
         let (sender, mut worker) = mpsc::channel(1);
         let app = router(sender);
-        // Without both headers the request is cold, and the response says nothing about scopes.
+        // Headerless requests are eligible without a scope; the response says nothing about reuse.
         let answer = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
         let job = within(worker.recv()).await.unwrap();
-        assert!(job.request.prefix_scope.is_none());
+        assert_eq!(job.request.prefix_access, PrefixAccess::Headerless);
         job.execute(&mut |_, _| Ok(reply("plain")));
         let cold = within(answer).await.unwrap().unwrap();
         assert_eq!(cold.status(), StatusCode::OK);
@@ -955,8 +953,9 @@ mod tests {
         let job = within(worker.recv()).await.unwrap();
         let scope = job
             .request
-            .prefix_scope
-            .clone()
+            .prefix_access
+            .scope()
+            .cloned()
             .expect("conversation scope");
         job.execute(&mut |_, _| Ok(reply("warm")));
         let warm = within(answer).await.unwrap().unwrap();
@@ -969,7 +968,7 @@ mod tests {
             "c-1",
         )));
         let job = within(worker.recv()).await.unwrap();
-        assert_eq!(job.request.prefix_scope.as_ref(), Some(&scope));
+        assert_eq!(job.request.prefix_access.scope(), Some(&scope));
         job.execute(&mut |_, output| {
             assert!(output.start(56));
             Ok(reply("streamed"))
@@ -984,7 +983,7 @@ mod tests {
             "c-2",
         )));
         let job = within(worker.recv()).await.unwrap();
-        assert_ne!(job.request.prefix_scope.as_ref(), Some(&scope));
+        assert_ne!(job.request.prefix_access.scope(), Some(&scope));
         job.execute(&mut |_, _| Ok(reply("other")));
         within(answer).await.unwrap().unwrap();
     }
@@ -1003,8 +1002,9 @@ mod tests {
             let job = within(worker.recv()).await.unwrap();
             scopes.push(
                 job.request
-                    .prefix_scope
-                    .clone()
+                    .prefix_access
+                    .scope()
+                    .cloned()
                     .expect("explicit conversation ID"),
             );
             job.execute(&mut |_, _| Ok(reply("ok")));
@@ -1065,7 +1065,7 @@ mod tests {
             };
             let answer = tokio::spawn(app.clone().oneshot(scope_headers(request, values)));
             let job = within(worker.recv()).await.unwrap();
-            scopes.push(job.request.prefix_scope.clone().expect("scope"));
+            scopes.push(job.request.prefix_access.scope().cloned().expect("scope"));
             job.execute(&mut |_, output| {
                 if stream {
                     assert!(output.start(56));
@@ -1089,13 +1089,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_request_without_an_unambiguous_scope_is_cold() {
+    async fn ambiguous_or_invalid_known_identity_is_cold() {
         let (sender, mut worker) = mpsc::channel(1);
         let app = router(sender);
         let too_long = "x".repeat(129);
         let same = b"same-id".as_slice();
         let mut cold = vec![
-            vec![],
             vec![
                 ("x-session-id", same),
                 ("x-session-affinity", same),
@@ -1189,7 +1188,11 @@ mod tests {
             let request = scope_headers(post_request(valid_body()), &values);
             let answer = tokio::spawn(app.clone().oneshot(request));
             let job = within(worker.recv()).await.unwrap();
-            assert!(job.request.prefix_scope.is_none(), "accepted {values:?}");
+            assert_eq!(
+                job.request.prefix_access,
+                PrefixAccess::Cold,
+                "accepted {values:?}"
+            );
             job.execute(&mut |_, _| Ok(reply("cold")));
             // A missing or ambiguous scope is cold, never a request error.
             let response = within(answer).await.unwrap().unwrap();
@@ -1214,7 +1217,7 @@ mod tests {
             messages: Vec::new(),
             tools: Vec::new(),
             max_tokens: 1,
-            prefix_scope: Some(scope),
+            prefix_access: PrefixAccess::Scoped(scope),
         };
         let debug = format!("{request:?}");
         assert!(debug.contains("PrefixScope(<opaque>)"), "{debug}");
