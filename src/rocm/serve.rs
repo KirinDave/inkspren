@@ -47,66 +47,171 @@ impl Protocol {
     }
 
     // The model supplies its own role and content headers at generation time.
-    fn prompt(
+    fn prompt_with_marks(
         &self,
         request: &Request,
         effort: &str,
         mut encode_text: impl FnMut(&str) -> std::result::Result<Vec<u32>, Failure>,
-    ) -> std::result::Result<Vec<u32>, Failure> {
+        mut measure: impl FnMut(&str, &[u32], usize) -> usize,
+    ) -> std::result::Result<(Vec<u32>, Vec<prefix::Bound>), Failure> {
+        use crate::serve::cache_control::Site;
         let mut tokens = Vec::new();
+        let mut bounds: Vec<_> = request
+            .cache_marks
+            .iter()
+            .filter(|mark| mark.site == Site::NoContent)
+            .map(|mark| prefix::Bound {
+                tokens: 0,
+                ttl: mark.ttl,
+            })
+            .collect();
+        let mut tool_ends = Vec::new();
+        let declarations = (!request.tools.is_empty()).then(|| {
+            tool_codec::declarations(&request.tools, |i, end| {
+                if request.cache_marks.iter().any(|m| m.site == Site::Tool(i)) {
+                    tool_ends.push((i, end));
+                }
+            })
+        });
         let mut message = |tokens: &mut Vec<u32>,
+                           bounds: &mut Vec<prefix::Bound>,
                            role,
                            name: Option<&str>,
                            kind,
-                           content: &str|
+                           content: &str,
+                           site: Option<Site>|
          -> std::result::Result<(), Failure> {
             tokens.push(role);
             if let Some(name) = name {
                 tokens.extend(encode_text(name)?);
             }
             tokens.push(kind);
-            tokens.extend(encode_text(content)?);
+            let encoded = encode_text(content)?;
+            for mark in &request.cache_marks {
+                let end = match (mark.site, site, kind) {
+                    (Site::Tool(i), None, k) if k == self.xml => {
+                        tool_ends.iter().find(|(j, _)| *j == i).map(|(_, end)| *end)
+                    }
+                    (Site::Call(..), Some(site), _) if site == mark.site => Some(content.len()),
+                    (s, Some(site), _) if s == site => Some(mark.end),
+                    _ => None,
+                };
+                if let Some(end) = end {
+                    bounds.push(prefix::Bound {
+                        tokens: tokens.len() + measure(content, &encoded, end),
+                        ttl: mark.ttl,
+                    });
+                }
+            }
+            tokens.extend(encoded);
             tokens.push(self.end_message);
             Ok(())
         };
-        if !request.tools.is_empty() {
+        if let Some(text) = &declarations {
             message(
                 &mut tokens,
+                &mut bounds,
                 self.system,
                 Some("tool_declare"),
                 self.xml,
-                &tool_codec::declarations(&request.tools),
+                text,
+                None,
             )?;
         }
         if let Some(system) = &request.system {
-            message(&mut tokens, self.system, None, self.text, system)?;
+            message(
+                &mut tokens,
+                &mut bounds,
+                self.system,
+                None,
+                self.text,
+                system,
+                Some(Site::System),
+            )?;
         }
         let effort_message = format!("Thinking effort level: {effort}");
-        message(&mut tokens, self.system, None, self.text, &effort_message)?;
-        for turn in &request.messages {
+        message(
+            &mut tokens,
+            &mut bounds,
+            self.system,
+            None,
+            self.text,
+            &effort_message,
+            None,
+        )?;
+        for (i, turn) in request.messages.iter().enumerate() {
+            let site = Some(Site::Text(i));
             match turn {
-                Turn::User(text) => message(&mut tokens, self.user, None, self.text, text)?,
+                Turn::User(text) => message(
+                    &mut tokens,
+                    &mut bounds,
+                    self.user,
+                    None,
+                    self.text,
+                    text,
+                    site,
+                )?,
                 Turn::Assistant { text, calls } => {
                     if !text.is_empty() || calls.is_empty() {
-                        message(&mut tokens, self.model, None, self.text, text)?;
-                    }
-                    for call in calls {
                         message(
                             &mut tokens,
+                            &mut bounds,
+                            self.model,
+                            None,
+                            self.text,
+                            text,
+                            site,
+                        )?;
+                    } else {
+                        for mark in request
+                            .cache_marks
+                            .iter()
+                            .filter(|mark| Some(mark.site) == site)
+                        {
+                            bounds.push(prefix::Bound {
+                                tokens: tokens.len(),
+                                ttl: mark.ttl,
+                            });
+                        }
+                    }
+                    for (j, call) in calls.iter().enumerate() {
+                        message(
+                            &mut tokens,
+                            &mut bounds,
                             self.model,
                             Some(&call.name),
                             self.invoke,
                             &tool_codec::invocation(call),
+                            Some(Site::Call(i, j)),
                         )?;
                     }
                     tokens.push(self.eos);
                 }
                 Turn::Result { name, text } => {
-                    message(&mut tokens, self.tool, Some(name), self.text, text)?;
+                    message(
+                        &mut tokens,
+                        &mut bounds,
+                        self.tool,
+                        Some(name),
+                        self.text,
+                        text,
+                        site,
+                    )?;
                 }
             }
         }
-        Ok(tokens)
+        Ok((tokens, bounds))
+    }
+
+    #[cfg(test)]
+    fn prompt(
+        &self,
+        request: &Request,
+        effort: &str,
+        encode_text: impl FnMut(&str) -> std::result::Result<Vec<u32>, Failure>,
+    ) -> std::result::Result<Vec<u32>, Failure> {
+        self.prompt_with_marks(request, effort, encode_text, |_, _, _| unreachable!())
+            .map(|(tokens, _)| tokens)
     }
 
     fn reply(
@@ -126,6 +231,30 @@ impl Protocol {
             capped,
         })
     }
+}
+
+// Only complete tokens in the canonical encoding may lie before the mark.
+fn token_prefix(
+    text: &str,
+    ids: &[u32],
+    limit: usize,
+    mut decode: impl FnMut(u32) -> Vec<u8>,
+) -> usize {
+    if limit == text.len() {
+        return ids.len();
+    }
+    let mut remaining = &text.as_bytes()[..limit];
+    ids.iter()
+        .take_while(|&&id| {
+            let bytes = decode(id);
+            if let Some(rest) = remaining.strip_prefix(bytes.as_slice()) {
+                remaining = rest;
+                true
+            } else {
+                false
+            }
+        })
+        .count()
 }
 
 #[derive(Default)]
@@ -208,16 +337,21 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
         (&mut *session, cache, device_idle),
         |state, request, output| {
             let (session, cache, device_idle) = state;
-            let tokens = protocol.prompt(&request, &effort, |text| {
-                // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
-                let tokens = tk.encode(text, true);
-                if tokens.iter().any(|&id| tk.is_special(id)) {
-                    return Err(Failure::Invalid(
-                        "text contains a reserved model token".into(),
-                    ));
-                }
-                Ok(tokens)
-            })?;
+            let (tokens, bounds) = protocol.prompt_with_marks(
+                &request,
+                &effort,
+                |text| {
+                    // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
+                    let tokens = tk.encode(text, true);
+                    if tokens.iter().any(|&id| tk.is_special(id)) {
+                        return Err(Failure::Invalid(
+                            "text contains a reserved model token".into(),
+                        ));
+                    }
+                    Ok(tokens)
+                },
+                |text, ids, end| token_prefix(text, ids, end, |id| tk.decode_bytes(id)),
+            )?;
             check_budget(
                 tokens.len(),
                 request.max_tokens,
@@ -230,12 +364,19 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
             let result = (|| {
                 // Always reset before reuse, including after an interrupted prefill or decode.
                 session.reset().map_err(internal)?;
-                let mut parked =
-                    prefix::turn(cache, request.prefix_access, &tokens, session.engine);
-                let first =
-                    prefix::prefill(session, parked.as_mut(), &tokens, || output.cancelled())
-                        .map_err(internal)?
-                        .ok_or(Failure::Cancelled)?;
+                let mut parked = prefix::turn(
+                    cache,
+                    request.prefix_access,
+                    &tokens,
+                    &bounds,
+                    session.engine,
+                    origin.elapsed(),
+                );
+                let first = prefix::prefill(session, parked.as_mut(), &tokens, &bounds, || {
+                    output.cancelled()
+                })
+                .map_err(internal)?
+                .ok_or(Failure::Cancelled)?;
                 let mut sampler = Sampler::new(
                     options.temp,
                     options.top_k,
@@ -289,9 +430,8 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
             if device_idle.take_due(now) {
                 session.engine.release_idle_kv()?;
             }
-            cache.maintain(now);
-            Ok(cache
-                .next_deadline()
+            prefix::maintain(cache, now);
+            Ok(prefix::next_deadline(cache)
                 .into_iter()
                 .chain(device_idle.deadline)
                 .min()
@@ -372,6 +512,7 @@ mod tests {
     fn text_only_template_preserves_completed_assistant_turns() {
         let request = Request {
             prefix_access: Default::default(),
+            cache_marks: Vec::new(),
             system: Some(" stance ".into()),
             messages: vec![
                 Turn::User("first".into()),
@@ -421,6 +562,7 @@ mod tests {
         };
         let request = Request {
             prefix_access: Default::default(),
+            cache_marks: Vec::new(),
             system: Some("rules".into()),
             messages: vec![
                 Turn::User("ask".into()),
@@ -500,6 +642,7 @@ mod tests {
         let marker = "<|content_model_end_sampling|>";
         let request = Request {
             prefix_access: Default::default(),
+            cache_marks: Vec::new(),
             system: None,
             messages: vec![Turn::Assistant {
                 text: String::new(),
@@ -636,5 +779,84 @@ mod tests {
         assert!(text.boundary(true, |_| panic!("empty delta")));
         assert!(text.push(|| b"\xc3".to_vec(), |_| panic!("incomplete delta")));
         assert!(!text.boundary(false, |_| false));
+    }
+}
+
+#[cfg(test)]
+mod cache_marker_tests {
+    use super::*;
+    use crate::serve::cache_control::{Mark, Site, Ttl};
+
+    #[test]
+    #[ignore = "requires the canonical Q4 GGUF; tokenizer metadata only, no GPU"]
+    fn merged_block_boundary_with_real_tokenizer() -> Result<()> {
+        let g = crate::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
+        let tk = Tokenizer::load(&g);
+        let a = "A stable prefix. ".repeat(400);
+        let text = format!("{a}hello world");
+        let mark = a.len() + "hel".len();
+        let ids = tk.encode(&text, true);
+        let before = token_prefix(&text, &ids, mark, |id| tk.decode_bytes(id));
+        let bytes: Vec<_> = ids[..before]
+            .iter()
+            .flat_map(|&id| tk.decode_bytes(id))
+            .collect();
+        assert_eq!(bytes, text.as_bytes()[..bytes.len()]);
+        assert!(before > 512 && bytes.len() < mark);
+        let next = tk.decode_bytes(ids[before]);
+        assert!(bytes.len() + next.len() > mark);
+        let changed = format!("{a}hello moon");
+        let changed_ids = tk.encode(&changed, true);
+        assert!(changed_ids.starts_with(&ids[..before]));
+        Ok(())
+    }
+
+    #[test]
+    fn mark_never_includes_a_canonical_token_crossing_the_block_end() {
+        let mut request = Request {
+            prefix_access: Default::default(),
+            cache_marks: vec![Mark {
+                site: Site::Text(0),
+                end: 4,
+                ttl: Ttl::OneHour,
+            }],
+            system: None,
+            tools: vec![],
+            messages: vec![Turn::User("abcde".into())],
+            max_tokens: 1,
+        };
+        let protocol = Protocol {
+            system: 10,
+            user: 11,
+            model: 12,
+            tool: 13,
+            text: 14,
+            thinking: 15,
+            xml: 16,
+            invoke: 17,
+            end_message: 18,
+            eos: 19,
+        };
+        let encode = |text: &str| Ok(if text == "abcde" { vec![1, 2] } else { vec![3] });
+        let (marked, bounds) = protocol
+            .prompt_with_marks(&request, "none", encode, |text, ids, end| {
+                token_prefix(text, ids, end, |id| {
+                    if id == 1 {
+                        b"abc".to_vec()
+                    } else {
+                        b"de".to_vec()
+                    }
+                })
+            })
+            .unwrap_or_else(|_| panic!("render"));
+        request.cache_marks.clear();
+        let plain = protocol
+            .prompt(&request, "none", encode)
+            .unwrap_or_else(|_| panic!("render"));
+        assert_eq!(marked, plain);
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].ttl, Ttl::OneHour);
+        assert_eq!(marked[bounds[0].tokens - 1], 1);
+        assert_eq!(marked[bounds[0].tokens], 2);
     }
 }

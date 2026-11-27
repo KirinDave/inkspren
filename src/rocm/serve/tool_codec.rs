@@ -4,7 +4,7 @@ use crate::serve::Failure;
 use serde_json::Value;
 use std::fmt::Write;
 
-pub(super) fn declarations(tools: &[Tool]) -> String {
+pub(super) fn declarations(tools: &[Tool], mut tool_end: impl FnMut(usize, usize)) -> String {
     let mut json = String::from("[");
     for (i, tool) in tools.iter().enumerate() {
         if i != 0 {
@@ -17,6 +17,7 @@ pub(super) fn declarations(tools: &[Tool]) -> String {
         json.push_str(",\"parameters\":");
         json_value(&mut json, &tool.input_schema);
         json.push_str(",\"type\":\"function\"}");
+        tool_end(i, json.len());
     }
     json.push(']');
     json

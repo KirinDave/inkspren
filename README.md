@@ -100,6 +100,21 @@ matching checkpoints, not isolates clients. Use one scheme with 1–128 ASCII
 bytes per ID (no spaces, controls, or commas). Malformed or ambiguous recognised
 IDs bypass reuse. Do not expose this worker as a cache shared by untrusted users.
 
+Set top-level `"cache_control":{"type":"ephemeral"}` to mark the last supported
+content block, or put `cache_control` on a custom tool, a text block (including
+system and tool-result text), a `tool_use`, or a `tool_result`. Marked parallel
+tool results must be in call order. TTL is `"5m"` (default) or `"1h"`; any `"1h"`
+markers must precede `"5m"`. Use at most four breakpoints, including the
+automatic breakpoint unless it matches the final explicit marker and TTL.
+
+A marker narrows where the worker may save or reuse a prefix. It does not add
+model tokens or identify a session. At most one new checkpoint is saved per
+completed turn, on a whole prefill chunk at or before a marked boundary.
+A token spanning the boundary is excluded. TTL starts on successful save or
+reuse, and a checkpoint can be evicted sooner to meet the shared budget.
+Small or incompatible prefixes may run cold. Unmarked requests retain automatic
+exact-prefix reuse. There is no cloud billing or block-lookback simulation.
+
 The server retains up to eight checkpoints in a shared 512 MiB host budget.
 Use `--parking-sessions` or `--parking-ram-mib` to change those limits (zero
 turns reuse off). `--parking-disk DIR` allows anonymous temporary checkpoints

@@ -2,7 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
-use super::{check_fields, object, text, ApiError};
+use super::{
+    cache_control::{self, Builder, Site},
+    check_fields, object, text, ApiError,
+};
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Tool {
@@ -24,7 +27,10 @@ pub(crate) enum Turn {
     Result { name: String, text: String },
 }
 
-pub(super) fn decode(obj: &Map<String, Value>) -> Result<(Vec<Tool>, Vec<Turn>), ApiError> {
+pub(super) fn decode_tools(
+    obj: &Map<String, Value>,
+    marks: &mut Builder,
+) -> Result<Vec<Tool>, ApiError> {
     if let Some(value) = obj.get("tool_choice") {
         let choice = object(value, "tool_choice")?;
         if choice.get("type").and_then(Value::as_str) != Some("auto") {
@@ -40,7 +46,7 @@ pub(super) fn decode(obj: &Map<String, Value>) -> Result<(Vec<Tool>, Vec<Turn>),
             .ok_or_else(|| ApiError::invalid("tools must be an array"))?
             .iter()
             .enumerate()
-            .map(|(index, tool)| decode_tool(tool, &format!("tools[{index}]")))
+            .map(|(index, tool)| decode_tool(tool, &format!("tools[{index}]"), index, marks))
             .collect::<Result<Vec<_>, _>>()?,
         None => Vec::new(),
     };
@@ -53,20 +59,39 @@ pub(super) fn decode(obj: &Map<String, Value>) -> Result<(Vec<Tool>, Vec<Turn>),
             )));
         }
     }
+    Ok(tools)
+}
+
+pub(super) fn decode_messages(
+    obj: &Map<String, Value>,
+    tools: &[Tool],
+    marks: &mut Builder,
+) -> Result<Vec<Turn>, ApiError> {
+    let declared = tools.iter().map(|tool| tool.name.as_str()).collect();
     let messages = obj
         .get("messages")
         .and_then(Value::as_array)
         .filter(|list| !list.is_empty())
         .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
-    let turns = decode_turns(messages, &declared)?;
-    Ok((tools, turns))
+    decode_turns(messages, &declared, marks)
 }
 
-fn decode_tool(value: &Value, field: &str) -> Result<Tool, ApiError> {
+fn decode_tool(
+    value: &Value,
+    field: &str,
+    index: usize,
+    marks: &mut Builder,
+) -> Result<Tool, ApiError> {
     let tool = object(value, field)?;
     check_fields(
         tool,
-        &["type", "name", "description", "input_schema"],
+        &[
+            "type",
+            "name",
+            "description",
+            "input_schema",
+            "cache_control",
+        ],
         field,
     )?;
     if let Some(kind) = tool.get("type") {
@@ -92,6 +117,7 @@ fn decode_tool(value: &Value, field: &str) -> Result<Tool, ApiError> {
         .ok_or_else(|| {
             ApiError::invalid(format!("{field}.input_schema must describe an object"))
         })?;
+    marks.block(Site::Tool(index), 0, cache_control::ttl(tool, field)?)?;
     Ok(Tool {
         name: name.to_owned(),
         description: description.to_owned(),
@@ -99,7 +125,11 @@ fn decode_tool(value: &Value, field: &str) -> Result<Tool, ApiError> {
     })
 }
 
-fn decode_turns(messages: &[Value], declared: &HashSet<&str>) -> Result<Vec<Turn>, ApiError> {
+fn decode_turns(
+    messages: &[Value],
+    declared: &HashSet<&str>,
+    marks: &mut Builder,
+) -> Result<Vec<Turn>, ApiError> {
     let mut turns = Vec::with_capacity(messages.len());
     let mut seen_ids = HashSet::new();
     let mut pending = HashMap::new();
@@ -110,15 +140,20 @@ fn decode_turns(messages: &[Value], declared: &HashSet<&str>) -> Result<Vec<Turn
         let content = turn.get("content").unwrap_or(&Value::Null);
         let role = turn.get("role").and_then(Value::as_str);
         let field = format!("{field}.content");
+        let turn = turns.len();
         match role {
-            Some("user") if pending.is_empty() => turns.push(Turn::User(text(content, &field)?)),
-            Some("user") => decode_results(content, &field, &mut pending, &mut turns)?,
+            Some("user") if pending.is_empty() => {
+                turns.push(Turn::User(text(content, &field, Site::Text(turn), marks)?))
+            }
+            Some("user") => decode_results(content, &field, &mut pending, &mut turns, marks)?,
             Some("assistant") if pending.is_empty() => turns.push(decode_assistant(
                 content,
                 &field,
                 declared,
                 &mut seen_ids,
                 &mut pending,
+                turn,
+                marks,
             )?),
             Some("assistant") => {
                 return Err(ApiError::invalid(format!(
@@ -146,10 +181,12 @@ fn decode_assistant<'a>(
     declared: &HashSet<&str>,
     seen_ids: &mut HashSet<&'a str>,
     pending: &mut HashMap<&'a str, (usize, &'a str)>,
+    turn: usize,
+    marks: &mut Builder,
 ) -> Result<Turn, ApiError> {
     let Some(blocks) = content.as_array() else {
         return Ok(Turn::Assistant {
-            text: text(content, field)?,
+            text: text(content, field, Site::Text(turn), marks)?,
             calls: Vec::new(),
         });
     };
@@ -160,8 +197,13 @@ fn decode_assistant<'a>(
         let block = object(value, &field)?;
         match string(block, "type", &field)? {
             "text" if calls.is_empty() => {
-                check_fields(block, &["type", "text"], &field)?;
+                check_fields(block, &["type", "text", "cache_control"], &field)?;
                 text.push_str(string(block, "text", &field)?);
+                marks.block(
+                    Site::Text(turn),
+                    text.len(),
+                    cache_control::ttl(block, &field)?,
+                )?;
             }
             "text" => {
                 return Err(ApiError::invalid(format!(
@@ -169,7 +211,11 @@ fn decode_assistant<'a>(
                 )));
             }
             "tool_use" => {
-                check_fields(block, &["type", "name", "input", "id"], &field)?;
+                check_fields(
+                    block,
+                    &["type", "name", "input", "id", "cache_control"],
+                    &field,
+                )?;
                 let id = tool_id(block, "id", &field)?;
                 if !seen_ids.insert(id) {
                     return Err(ApiError::invalid(format!(
@@ -187,6 +233,11 @@ fn decode_assistant<'a>(
                     .filter(|input| input.is_object())
                     .ok_or_else(|| ApiError::invalid(format!("{field}.input must be an object")))?;
                 pending.insert(id, (calls.len(), name));
+                marks.block(
+                    Site::Call(turn, calls.len()),
+                    0,
+                    cache_control::ttl(block, &field)?,
+                )?;
                 calls.push(Call {
                     name: name.to_owned(),
                     input: input.clone(),
@@ -207,12 +258,14 @@ fn decode_results(
     field: &str,
     pending: &mut HashMap<&str, (usize, &str)>,
     turns: &mut Vec<Turn>,
+    marks: &mut Builder,
 ) -> Result<(), ApiError> {
     let blocks = content.as_array().ok_or_else(|| {
         ApiError::invalid(format!("{field} must be an array of tool_result blocks"))
     })?;
     // Once wire IDs are dropped, call order preserves pairing even for same-name calls.
     let mut results = vec![None; pending.len()];
+    let mut reordered = false;
     for (index, value) in blocks.iter().enumerate() {
         let field = format!("{field}[{index}]");
         let block = object(value, &field)?;
@@ -223,7 +276,13 @@ fn decode_results(
         }
         check_fields(
             block,
-            &["type", "tool_use_id", "content", "is_error"],
+            &[
+                "type",
+                "tool_use_id",
+                "content",
+                "is_error",
+                "cache_control",
+            ],
             &field,
         )?;
         match block.get("is_error").map(Value::as_bool) {
@@ -245,22 +304,36 @@ fn decode_results(
                 "{field}: unmatched or duplicate tool result ID {id:?}"
             ))
         })?;
-        let result = block
-            .get("content")
-            .map(|value| text(value, &format!("{field}.content")))
-            .transpose()?
-            .unwrap_or_default();
-        results[call_index] = Some(Turn::Result {
-            name: name.to_owned(),
-            text: result,
-        });
+        reordered |= call_index != index;
+        results[call_index] = Some((block, field, name));
     }
     if !pending.is_empty() {
         return Err(ApiError::invalid(format!(
             "{field}: missing results for the preceding assistant tool calls"
         )));
     }
-    turns.extend(results.into_iter().flatten());
+    let before = marks.explicit_count();
+    for (block, field, name) in results.into_iter().flatten() {
+        let site = Site::Text(turns.len());
+        let result = match block.get("content") {
+            Some(value) => text(value, &format!("{field}.content"), site, marks)?,
+            None => String::new(),
+        };
+        if let Some(ttl) = cache_control::ttl(block, &field)? {
+            marks.block(site, result.len(), Some(ttl))?;
+        } else if block.get("content").is_none() {
+            marks.block(site, 0, None)?;
+        }
+        turns.push(Turn::Result {
+            name: name.to_owned(),
+            text: result,
+        });
+    }
+    if reordered && marks.explicit_count() != before {
+        return Err(ApiError::invalid(
+            "cache_control on parallel tool results requires call order",
+        ));
+    }
     Ok(())
 }
 
@@ -294,12 +367,14 @@ mod tests {
     use serde_json::json;
 
     fn parse(body: Value) -> Result<(Vec<Tool>, Vec<Turn>), ApiError> {
-        decode(body.as_object().unwrap())
+        let mut marks = Builder::default();
+        let tools = decode_tools(body.as_object().unwrap(), &mut marks)?;
+        let turns = decode_messages(body.as_object().unwrap(), &tools, &mut marks)?;
+        Ok((tools, turns))
     }
 
     fn invalid(body: Value) {
-        let error =
-            decode(body.as_object().unwrap()).expect_err(&format!("unexpectedly accepted {body}"));
+        let error = parse(body.clone()).expect_err(&format!("unexpectedly accepted {body}"));
         assert_eq!(error.status, StatusCode::BAD_REQUEST);
     }
 

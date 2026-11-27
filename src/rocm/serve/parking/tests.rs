@@ -295,3 +295,24 @@ fn cancelled_foreign_capture_preserves_source_and_does_not_publish_candidate() {
     disk(backing).read(0, &mut words).unwrap();
     assert_eq!((*meta, words), (123, [11; 4]));
 }
+
+#[test]
+fn expiry_refresh_requires_successful_reuse() {
+    let mut p = cache(64, 3, Some(128));
+    save(&mut p, "A", &[11, 12], 5);
+    save(&mut p, "B", &[13, 14], 10);
+    let ttl = |_: &u32| Some(secs(300));
+    let mut failed = turn(&mut p, "A");
+    failed.used();
+    drop(failed);
+    let hit_not_used = turn(&mut p, "A");
+    hit_not_used.complete(secs(250));
+    revisit(&mut p, "B", 200);
+    assert_eq!(p.next_expiry(ttl), Some(secs(305)));
+    p.expire(secs(305), ttl);
+    assert!(turn(&mut p, "A").checkpoint().is_none());
+    assert!(turn(&mut p, "B").checkpoint().is_some());
+    assert_eq!(p.next_expiry(ttl), Some(secs(500)));
+    p.expire(secs(500), ttl);
+    assert!(turn(&mut p, "B").checkpoint().is_none());
+}

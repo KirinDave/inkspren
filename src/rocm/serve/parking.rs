@@ -86,6 +86,19 @@ impl<K, M, R: Payload> Parking<K, M, R> {
         }
     }
 
+    pub(super) fn next_expiry(&self, ttl: impl Fn(&M) -> Option<Duration>) -> Option<Duration> {
+        self.entries
+            .iter()
+            .filter_map(|entry| Some(entry.completed.saturating_add(ttl(&entry.metadata)?)))
+            .min()
+    }
+
+    pub(super) fn expire(&mut self, now: Duration, ttl: impl Fn(&M) -> Option<Duration>) {
+        self.entries.retain(|entry| {
+            ttl(&entry.metadata).is_none_or(|ttl| now < entry.completed.saturating_add(ttl))
+        });
+    }
+
     /// The worker can sleep until this deadline; no per-scope timers.
     pub(super) fn next_deadline(&self) -> Option<Duration> {
         let disk = self.limits.disk.as_ref()?;

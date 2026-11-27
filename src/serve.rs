@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
+pub(crate) mod cache_control;
 pub(crate) mod parking;
 pub(crate) mod prefix;
 mod stream;
@@ -43,6 +44,7 @@ pub(crate) struct Request {
     pub tools: Vec<Tool>,
     pub max_tokens: usize,
     pub prefix_access: PrefixAccess,
+    pub cache_marks: Vec<cache_control::Mark>,
 }
 
 pub(crate) struct Reply {
@@ -321,6 +323,7 @@ fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request,
             "stream",
             "tools",
             "tool_choice",
+            "cache_control",
         ],
         "request",
     )?;
@@ -348,8 +351,14 @@ fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request,
                 "max_tokens must be an integer from 1 to {MAX_TOKENS}"
             ))
         })?;
-    let system = obj.get("system").map(|v| text(v, "system")).transpose()?;
-    let (tools, messages) = tools::decode(obj)?;
+    let mut marks = cache_control::Builder::default();
+    let tools = tools::decode_tools(obj, &mut marks)?;
+    let system = obj
+        .get("system")
+        .map(|v| text(v, "system", cache_control::Site::System, &mut marks))
+        .transpose()?;
+    let messages = tools::decode_messages(obj, &tools, &mut marks)?;
+    let cache_marks = marks.finish(cache_control::ttl(obj, "request")?)?;
     Ok((
         Request {
             system,
@@ -357,13 +366,20 @@ fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request,
             tools,
             max_tokens: max_tokens as usize,
             prefix_access,
+            cache_marks,
         },
         streaming,
     ))
 }
 
-fn text(value: &Value, field: &str) -> Result<String, ApiError> {
+fn text(
+    value: &Value,
+    field: &str,
+    site: cache_control::Site,
+    marks: &mut cache_control::Builder,
+) -> Result<String, ApiError> {
     if let Some(text) = value.as_str() {
+        marks.block(site, text.len(), None)?;
         return Ok(text.to_owned());
     }
     let blocks = value.as_array().ok_or_else(|| {
@@ -382,13 +398,14 @@ fn text(value: &Value, field: &str) -> Result<String, ApiError> {
             }
             None => return Err(ApiError::invalid(format!("{field}.type must be a string"))),
         }
-        check_fields(block, &["type", "text"], &field)?;
+        check_fields(block, &["type", "text", "cache_control"], &field)?;
         text.push_str(
             block
                 .get("text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| ApiError::invalid(format!("{field}.text must be a string")))?,
         );
+        marks.block(site, text.len(), cache_control::ttl(block, &field)?)?;
     }
     Ok(text)
 }
@@ -1218,6 +1235,7 @@ mod tests {
             tools: Vec::new(),
             max_tokens: 1,
             prefix_access: PrefixAccess::Scoped(scope),
+            cache_marks: Vec::new(),
         };
         let debug = format!("{request:?}");
         assert!(debug.contains("PrefixScope(<opaque>)"), "{debug}");
@@ -1555,6 +1573,126 @@ mod tests {
         assert_eq!(
             json_body(response).await["content"],
             json!([{"type": "text", "text": "next"}])
+        );
+    }
+}
+
+#[cfg(test)]
+mod cache_control_tests {
+    use super::*;
+    use cache_control::{Site, Ttl};
+
+    #[test]
+    fn marks_validate_in_template_order_without_changing_content() {
+        let request = json!({
+            "model": MODEL, "max_tokens": 10, "cache_control": {"type": "ephemeral"},
+            "tools":[{"name":"lookup","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"1h"}}],
+            "system":[{"type":"text","text":"é","cache_control":{"type":"ephemeral"}},{"type":"text","text":"rest"}],
+            "messages":[{"role":"user","content":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral"}},{"type":"text","text":" suffix","cache_control":{"type":"ephemeral"}}]}]
+        });
+        let (marked, _) = decode_request(&request, PrefixAccess::Headerless).unwrap();
+        let sites: Vec<_> = marked
+            .cache_marks
+            .iter()
+            .map(|m| (m.site, m.end, m.ttl))
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                (Site::Tool(0), 0, Ttl::OneHour),
+                (Site::System, 2, Ttl::FiveMinutes),
+                (Site::Text(0), 6, Ttl::FiveMinutes),
+                (Site::Text(0), 13, Ttl::FiveMinutes)
+            ]
+        );
+        let mut plain = request.clone();
+        for x in [
+            "",
+            "/tools/0",
+            "/system/0",
+            "/messages/0/content/0",
+            "/messages/0/content/1",
+        ] {
+            plain
+                .pointer_mut(x)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove("cache_control");
+        }
+        let (plain, _) = decode_request(&plain, PrefixAccess::Headerless).unwrap();
+        assert_eq!(marked.tools, plain.tools);
+        assert_eq!(marked.system, plain.system);
+        assert_eq!(marked.messages, plain.messages);
+        assert!(plain.cache_marks.is_empty());
+        for (path, value) in [
+            ("/cache_control/ttl", json!("1h")),
+            ("/system/0/cache_control/ttl", json!("never")),
+            (
+                "/messages/0/content/1/cache_control/type",
+                json!("persistent"),
+            ),
+        ] {
+            let mut bad = request.clone();
+            let (obj, key) = path.rsplit_once('/').unwrap();
+            bad.pointer_mut(obj).unwrap()[key] = value;
+            assert!(decode_request(&bad, PrefixAccess::Headerless).is_err());
+        }
+        let mut fifth = request;
+        fifth["messages"][0]["content"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"text","text":" tail"}));
+        assert!(decode_request(&fifth, PrefixAccess::Headerless).is_err());
+    }
+
+    #[test]
+    fn explicit_reordered_results_are_rejected_but_original_rendering_is_allowed() {
+        let mut request = json!({
+            "model": MODEL, "max_tokens": 1,
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":"q"},
+                {"role":"assistant","content":[
+                    {"type":"tool_use","id":"a","name":"lookup","input":{}},
+                    {"type":"tool_use","id":"b","name":"lookup","input":{}}]},
+                {"role":"user","content":[
+                    {"type":"tool_result","tool_use_id":"b","content":"second"},
+                    {"type":"tool_result","tool_use_id":"a","content":"first"}]}]
+        });
+        let (plain, _) = decode_request(&request, PrefixAccess::Headerless).unwrap();
+        assert!(matches!(&plain.messages[2], Turn::Result {text,..} if text == "first"));
+        request["messages"][2]["content"][0]["cache_control"] = json!({"type":"ephemeral"});
+        assert!(decode_request(&request, PrefixAccess::Headerless).is_err());
+        request["messages"][2]["content"]
+            .as_array_mut()
+            .unwrap()
+            .swap(0, 1);
+        assert!(decode_request(&request, PrefixAccess::Headerless).is_ok());
+    }
+
+    #[test]
+    fn automatic_last_text_and_explicit_tool_content() {
+        let request = json!({
+            "model": MODEL, "max_tokens": 1, "cache_control": {"type":"ephemeral"},
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":"q"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"lookup1","name":"lookup","input":{},"cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"lookup1","content":[
+                    {"type":"text","text":"one","cache_control":{"type":"ephemeral"}},
+                    {"type":"text","text":"two"}]}]}]
+        });
+        let (decoded, _) = decode_request(&request, PrefixAccess::Headerless).unwrap();
+        assert_eq!(
+            decoded
+                .cache_marks
+                .iter()
+                .map(|m| (m.site, m.end, m.ttl))
+                .collect::<Vec<_>>(),
+            [
+                (Site::Call(1, 0), 0, Ttl::OneHour),
+                (Site::Text(2), 3, Ttl::FiveMinutes),
+                (Site::Text(2), 6, Ttl::FiveMinutes)
+            ]
         );
     }
 }

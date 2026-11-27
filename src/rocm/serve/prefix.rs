@@ -10,6 +10,12 @@ use super::super::{
     Engine, Result, Session,
 };
 
+#[derive(Clone, Copy)]
+pub(super) struct Bound {
+    pub tokens: usize,
+    pub ttl: crate::serve::cache_control::Ttl,
+}
+
 const MIN_PREFIX: usize = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +45,7 @@ pub(super) struct Metadata {
     tokens: Box<[u32]>,
     mode: Guidance,
     shape: CheckpointShape,
+    ttl: Option<crate::serve::cache_control::Ttl>,
 }
 
 impl Payload for Checkpoint {
@@ -83,12 +90,50 @@ pub(super) fn cache(limits: Limits) -> Cache {
     Parking::new(limits)
 }
 
+pub(super) fn maintain(cache: &mut Cache, now: Duration) {
+    cache.expire(now, |m| m.ttl.map(|ttl| ttl.duration()));
+    cache.maintain(now);
+}
+
+pub(super) fn next_deadline(cache: &Cache) -> Option<Duration> {
+    cache
+        .next_deadline()
+        .into_iter()
+        .chain(cache.next_expiry(|m| m.ttl.map(|ttl| ttl.duration())))
+        .min()
+}
+
+fn capture_boundary(
+    tokens: usize,
+    bounds: &[Bound],
+    width: usize,
+    budget: u64,
+    state_bytes: impl Fn(usize) -> usize,
+) -> (usize, Option<crate::serve::cache_control::Ttl>) {
+    if bounds.is_empty() {
+        return (boundary(tokens, width, budget, state_bytes), None);
+    }
+    let mut best = (0, None);
+    for bound in bounds {
+        let cap = bound.tokens.min(tokens.saturating_sub(1));
+        let pos = boundary(cap + 1, width, budget, &state_bytes);
+        if pos > best.0 {
+            best = (pos, Some(bound.ttl));
+        }
+    }
+    best
+}
+
 pub(super) fn turn<'a>(
     cache: &'a mut Cache,
     access: PrefixAccess,
     tokens: &[u32],
+    bounds: &[Bound],
     engine: &Engine,
+    now: Duration,
 ) -> Option<Lease<'a>> {
+    cache.expire(now, |m| m.ttl.map(|ttl| ttl.duration()));
+    let cap = bounds.last().map_or(tokens.len(), |b| b.tokens);
     let hint = match access {
         PrefixAccess::Headerless => None,
         PrefixAccess::Scoped(hint) => Some(hint),
@@ -97,7 +142,9 @@ pub(super) fn turn<'a>(
     let mode = engine.guidance();
     let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
     Some(cache.turn(hint.clone(), hint_bytes, |saved_hint, meta| {
-        let compatible = mode == meta.mode && engine.checkpoint_compatible(&meta.shape);
+        let compatible = mode == meta.mode
+            && meta.tokens.len() <= cap
+            && engine.checkpoint_compatible(&meta.shape);
         match_score(
             &meta.tokens,
             tokens,
@@ -121,6 +168,7 @@ pub(super) fn prefill(
     session: &mut Session<'_>,
     mut turn: Option<&mut Lease<'_>>,
     tokens: &[u32],
+    bounds: &[Bound],
     cancelled: impl Fn() -> bool,
 ) -> Result<Option<u32>> {
     assert!(session.pos == 0 && session.pending.is_none());
@@ -152,8 +200,9 @@ pub(super) fn prefill(
     let mut capture = Duration::ZERO;
     let mut pos = reused;
     if let Some(turn) = turn {
-        let end = boundary(
+        let (end, ttl) = capture_boundary(
             tokens.len(),
+            bounds,
             session.engine.prefill_width,
             turn.payload_budget(),
             |pos| session.engine.checkpoint_size(pos),
@@ -177,6 +226,7 @@ pub(super) fn prefill(
                     tokens: tokens[..end].into(),
                     mode,
                     shape,
+                    ttl,
                 };
                 Ok(Some((metadata, state)))
             })? {
@@ -255,6 +305,50 @@ mod tests {
         assert_eq!(
             match_score(&saved, &[1, 127, 13, 6], true, false),
             Some((3, false))
+        );
+    }
+
+    #[test]
+    fn marked_capture_aligns_down_and_never_overruns_the_last_mark() {
+        use crate::serve::cache_control::Ttl;
+        let bounds = [
+            Bound {
+                tokens: 530,
+                ttl: Ttl::OneHour,
+            },
+            Bound {
+                tokens: 790,
+                ttl: Ttl::FiveMinutes,
+            },
+        ];
+        assert_eq!(
+            capture_boundary(1000, &bounds, 128, 9000, |_| 0),
+            (768, Some(Ttl::FiveMinutes))
+        );
+        assert_eq!(
+            capture_boundary(1000, &bounds, 128, 2400, |_| 0),
+            (512, Some(Ttl::OneHour))
+        );
+        assert_eq!(
+            capture_boundary(790, &bounds, 128, 9000, |_| 0),
+            (768, Some(Ttl::FiveMinutes))
+        );
+        assert_eq!(
+            capture_boundary(1000, &bounds[..1], 128, 9000, |_| 0),
+            (512, Some(Ttl::OneHour))
+        );
+        assert_eq!(
+            capture_boundary(
+                1000,
+                &[Bound {
+                    tokens: 0,
+                    ttl: Ttl::FiveMinutes
+                }],
+                128,
+                9000,
+                |_| 0
+            ),
+            (0, None)
         );
     }
 
