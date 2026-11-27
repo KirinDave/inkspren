@@ -40,6 +40,11 @@ released before generation; cancellable requests keep their existing chunk size.
 profile’s prompt logits against a supplied dump; `bench` remains greedy and
 unguided.
 
+Fast Q4 uses integer gate/up projections for busy experts during grouped
+prefill. Set `INK_Q4_INTEGER_GU=0` to compare the original floating-point
+projection without changing the profile. Sparse experts and single-token
+decode keep their existing kernels.
+
 In ordinary local Q4 `chat`, enter `/reload` to reopen the model and clear
 the conversation.
 

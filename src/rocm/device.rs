@@ -21,7 +21,7 @@ use rocmrc::{
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc};
 
 mod q4_integer;
-use q4_integer::{q4_integer_words, Q4Integer};
+use q4_integer::{q4_integer_enabled, q4_integer_words, Q4Integer};
 
 const GIB: usize = 1 << 30;
 const RESERVE: usize = 2 * GIB;
@@ -546,9 +546,11 @@ impl Device {
                 functions.insert(name, module.load_function(name)?);
             }
         }
-        let q4_integer = (!model.is_iq3()
-            && prefill.is_fast()
-            && std::env::var_os("INK_Q4_INTEGER_GU").as_deref() == Some("1".as_ref()))
+        let q4_integer = q4_integer_enabled(
+            model.is_iq3(),
+            prefill,
+            std::env::var_os("INK_Q4_INTEGER_GU").as_deref(),
+        )
         .then(|| Q4Integer::new(&ctx, &functions["k_q4_route_sparse"], prefill_width))
         .transpose()?;
         let act = arena.allocation_words();

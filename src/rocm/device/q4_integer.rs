@@ -1,13 +1,22 @@
-use std::sync::Arc;
+use std::{ffi::OsStr, sync::Arc};
 
 use super::super::{
     abi::{HotArgs, MoeBatchArgs},
     model::{E, FF, TOPK},
+    prefill::PrefillPolicy,
     Result,
 };
 use rocmrc::{
     hiprtc::Hsaco, HipContext, HipFunction, HipSlice, HipStream, LaunchConfig, PushKernelArg,
 };
+
+pub(super) fn q4_integer_enabled(
+    iq3: bool,
+    prefill: PrefillPolicy,
+    selection: Option<&OsStr>,
+) -> bool {
+    !iq3 && prefill.is_fast() && selection.is_none_or(|value| value == "1")
+}
 
 pub(super) const fn q4_integer_words(width: usize) -> usize {
     // Two counters, two assignment lists, <=width three-word matrix tiles, and
@@ -109,5 +118,24 @@ impl Q4Integer {
 fn busy_tiles_fit_the_width_bound() {
     for assignments in 8usize..=4096 * TOPK {
         assert!(assignments.div_ceil(16) <= assignments / TOPK);
+    }
+}
+
+#[test]
+fn q4_fast_defaults_to_integer_with_explicit_float_comparison() {
+    for iq3 in [true, false] {
+        for prefill in [
+            PrefillPolicy::Fast,
+            PrefillPolicy::Reference,
+            PrefillPolicy::ReferenceWide,
+        ] {
+            let eligible = !iq3 && prefill == PrefillPolicy::Fast;
+            assert_eq!(q4_integer_enabled(iq3, prefill, None), eligible);
+            assert_eq!(
+                q4_integer_enabled(iq3, prefill, Some(OsStr::new("1"))),
+                eligible
+            );
+            assert!(!q4_integer_enabled(iq3, prefill, Some(OsStr::new("0"))));
+        }
     }
 }
