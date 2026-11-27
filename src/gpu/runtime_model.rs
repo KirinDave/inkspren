@@ -22,7 +22,7 @@ impl RuntimeModel {
         self.layers[0].experts.q4().is_none()
     }
 
-    pub(in crate::rocm) fn load_runtime(path: &str) -> Result<Self, Er> {
+    pub(in crate::gpu) fn load_runtime(path: &str) -> Result<Self, Er> {
         let g = Gguf::open(path)?;
         if !matches!(g.opt("blk.0.ffn_gate_up_exps.weight"), Some(t) if t.ty == T_IQ2_XXS) {
             return bind_format(g, RuntimeFormat::Q4);

@@ -255,7 +255,7 @@ fn invalid_call(reason: &str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rocm::serve::tests::{END, EOS, INVOKE, MODEL, PROTOCOL, TEXT, THINKING};
+    use crate::gpu::serve::tests::{END, EOS, INVOKE, MODEL, PROTOCOL, TEXT, THINKING};
     use serde_json::json;
 
     enum Event<'a> {

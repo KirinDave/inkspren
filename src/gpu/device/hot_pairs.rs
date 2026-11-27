@@ -183,19 +183,19 @@ impl Device {
         }
     }
 
-    pub(in crate::rocm) fn begin_hot_turn(&mut self) {
+    pub(in crate::gpu) fn begin_hot_turn(&mut self) {
         if let Some(hot) = self.hot().filter(|hot| hot.bytes == 0) {
             hot.learning.begin();
         }
     }
 
-    pub(in crate::rocm) fn finish_hot_turn(&mut self, eos: bool) {
+    pub(in crate::gpu) fn finish_hot_turn(&mut self, eos: bool) {
         if let Some(hot) = self.hot() {
             hot.learning.finish(eos);
         }
     }
 
-    pub(in crate::rocm) fn install_hot_pairs(
+    pub(in crate::gpu) fn install_hot_pairs(
         &mut self,
         model: &RuntimeModel,
         reserve: usize,
@@ -215,7 +215,7 @@ impl Device {
         self.hot().unwrap().install(model, &stream, spare)
     }
 
-    pub(in crate::rocm) fn hot_pair_bytes(&self) -> usize {
+    pub(in crate::gpu) fn hot_pair_bytes(&self) -> usize {
         match &self.weights {
             WeightStorage::Q4(cache) => cache.hot.as_ref().map_or(0, |hot| hot.bytes),
             #[cfg(feature = "rocm-iq3")]
@@ -223,7 +223,7 @@ impl Device {
         }
     }
 
-    pub(in crate::rocm) fn release_hot_pairs(&mut self) -> Result<()> {
+    pub(in crate::gpu) fn release_hot_pairs(&mut self) -> Result<()> {
         if self.hot_pair_bytes() == 0 {
             return Ok(());
         }

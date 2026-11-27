@@ -53,7 +53,7 @@ fn adopt<T>(
 
 // The HIP slice supplies stream and event tracking, but this owner retires the
 // allocation with hipFree, matching hipMalloc rather than the CLR pool API.
-pub(in crate::rocm) struct DedicatedBuffer<T>(Option<HipSlice<T>>);
+pub(in crate::gpu) struct DedicatedBuffer<T>(Option<HipSlice<T>>);
 pub(super) type DevicePage = DedicatedBuffer<u16>;
 
 impl DevicePage {
@@ -71,7 +71,7 @@ impl DevicePage {
 }
 
 impl<T> DedicatedBuffer<T> {
-    pub(in crate::rocm) fn allocate_words(
+    pub(in crate::gpu) fn allocate_words(
         stream: &Arc<HipStream>,
         words: usize,
         #[cfg(test)] inject: bool,
@@ -109,19 +109,19 @@ impl<T> DedicatedBuffer<T> {
         Ok(Some(Self(Some(buffer))))
     }
 
-    pub(in crate::rocm) fn buffer(&self) -> &HipSlice<T> {
+    pub(in crate::gpu) fn buffer(&self) -> &HipSlice<T> {
         self.0.as_ref().unwrap()
     }
 
-    pub(in crate::rocm) fn buffer_mut(&mut self) -> &mut HipSlice<T> {
+    pub(in crate::gpu) fn buffer_mut(&mut self) -> &mut HipSlice<T> {
         self.0.as_mut().unwrap()
     }
 }
 
-pub(in crate::rocm) struct DenseKv(DevicePage);
+pub(in crate::gpu) struct DenseKv(DevicePage);
 
 impl DenseKv {
-    pub(in crate::rocm) fn allocate(
+    pub(in crate::gpu) fn allocate(
         stream: &Arc<HipStream>,
         words: usize,
     ) -> Result<Option<Self>, HipError> {
@@ -139,11 +139,11 @@ impl DenseKv {
         Ok(Some(dense))
     }
 
-    pub(in crate::rocm) fn buffer(&self) -> &HipSlice<u16> {
+    pub(in crate::gpu) fn buffer(&self) -> &HipSlice<u16> {
         self.0.buffer()
     }
 
-    pub(in crate::rocm) fn buffer_mut(&mut self) -> &mut HipSlice<u16> {
+    pub(in crate::gpu) fn buffer_mut(&mut self) -> &mut HipSlice<u16> {
         self.0.buffer_mut()
     }
 }
@@ -155,7 +155,7 @@ impl Drop for DenseKv {
     }
 }
 
-pub(in crate::rocm) fn fence_for_drop(stream: &HipStream) {
+pub(in crate::gpu) fn fence_for_drop(stream: &HipStream) {
     // Deferred wrapper errors must not skip the actual stream drain.
     if let Err(error) = result::device::set_device(stream.context().ordinal() as i32) {
         eprintln!("bind GPU KV pager for retirement: {error}");
@@ -172,7 +172,7 @@ fn free(raw: u64) {
 }
 
 impl<T> DedicatedBuffer<T> {
-    pub(in crate::rocm) fn retire(mut self) -> Result<(), HipError> {
+    pub(in crate::gpu) fn retire(mut self) -> Result<(), HipError> {
         self.release()
     }
 

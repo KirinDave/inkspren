@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn ragged_and_retained_spans_keep_the_original_tensor_partition() {
-        const SPAN: usize = crate::rocm::prefill::ATTENTION_PREFILL_WIDTH;
+        const SPAN: usize = crate::gpu::prefill::ATTENTION_PREFILL_WIDTH;
         let origin = 7835;
         for rows in 1..=256 {
             let positions = origin..origin + rows;

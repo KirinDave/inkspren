@@ -91,7 +91,7 @@ fn groups_words(g: &[Group]) -> Vec<u32> {
 }
 
 fn tables() -> [Vec<u64>; 4] {
-    let src = include_str!("routed_codebooks.h");
+    let src = include_str!("kernels/routed_codebooks.h");
     ["iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs"].map(|name| {
         let values = src.split_once(&format!("grid_{name}[")).unwrap().1;
         let values = values.split_once('{').unwrap().1.split_once('}').unwrap().0;

@@ -1,11 +1,11 @@
 use super::*;
 
 impl Pager {
-    pub(in crate::rocm) fn packed_pages(&self, slot: usize) -> usize {
+    pub(in crate::gpu) fn packed_pages(&self, slot: usize) -> usize {
         self.visit(slot).packed_pages
     }
 
-    pub(in crate::rocm) fn import_v8(
+    pub(in crate::gpu) fn import_v8(
         &mut self,
         device: &Device,
         slot: usize,
@@ -37,7 +37,7 @@ impl Pager {
 
     /// Copy precisely the requested chronological tail for this visit. No
     /// staging of RAM/disk pages to the device and no padded rows in the snapshot.
-    pub(in crate::rocm) fn export_rows(
+    pub(in crate::gpu) fn export_rows(
         &self,
         device: &Device,
         slot: usize,
@@ -76,7 +76,7 @@ impl Pager {
 
     /// Restore from exact row-interleaved host data. Allocation, page-table
     /// publication, host spill and ragged tail ownership all use normal commit.
-    pub(in crate::rocm) fn import_rows(
+    pub(in crate::gpu) fn import_rows(
         &mut self,
         device: &Device,
         slot: usize,

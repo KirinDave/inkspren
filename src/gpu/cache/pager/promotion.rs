@@ -43,7 +43,7 @@ impl Pager {
             .min_by_key(|&(slot, index, _)| (index, slot))
     }
 
-    pub(in crate::rocm) fn promote_for_decode(&mut self, device: &Device) -> Result<()> {
+    pub(in crate::gpu) fn promote_for_decode(&mut self, device: &Device) -> Result<()> {
         let (count, stop) = self.promote_spare(device)?;
         if count > 0 {
             eprintln!(

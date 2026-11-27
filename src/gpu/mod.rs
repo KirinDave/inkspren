@@ -889,7 +889,7 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         "chat" if options.reuse_prefix_tokens.is_some() => SessionKind::PrivateChat,
         _ => SessionKind::Command,
     };
-    let profile = Profile::select(cmd, options.rocm_profile);
+    let profile = Profile::select(cmd, options.gpu_profile);
     if cmd == "chat" && options.reuse_prefix_tokens.is_none() && !options.local_slots {
         return ordinary_chat(options, device, profile, encoding);
     }

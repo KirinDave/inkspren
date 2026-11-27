@@ -2,8 +2,8 @@ use super::{
     check_budget, encode_request, prefix, quantum, tool_codec, Failure, Opts, Protocol, Result,
     Sampler, Tokenizer,
 };
-use crate::rocm::concurrent_state::{ActiveBudget, Capacity, Live};
-use crate::rocm::Engine;
+use crate::gpu::concurrent_state::{ActiveBudget, Capacity, Live};
+use crate::gpu::Engine;
 use crate::serve::prefix::PrefixAccess;
 use crate::serve::{Completion, Job, Output, OutputReady, QueueLimits, Worker};
 use std::{

@@ -1,12 +1,12 @@
 use super::{Device, Geometry, PrefixPlane, PrefixShape, PrefixState, Result};
-use crate::rocm::cache::backing::PageBacking;
+use crate::gpu::cache::backing::PageBacking;
 use rocmrc::{HipSlice, HipStream};
 use std::{io, ops::Range, sync::Arc};
 
 const CHUNK_WORDS: usize = 512 * 1024;
 
 impl PrefixState {
-    pub(in crate::rocm) fn write_parked(&self, out: &mut PageBacking) -> io::Result<()> {
+    pub(in crate::gpu) fn write_parked(&self, out: &mut PageBacking) -> io::Result<()> {
         out.append(&self.swa)?;
         out.append(&self.full)?;
         out.append(words_of(&self.cs))?;
@@ -19,7 +19,7 @@ impl Device {
     /// `false` is a bad or unreadable checkpoint. The caller resets before cold
     /// prefill, even if some of these disposable buffers have been overwritten.
     /// HIP submission/synchronization errors are not downgraded to cache misses.
-    pub(in crate::rocm) fn restore_parked_prefix(
+    pub(in crate::gpu) fn restore_parked_prefix(
         &mut self,
         cache: &Geometry,
         shape: &PrefixShape,

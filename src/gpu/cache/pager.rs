@@ -1,8 +1,8 @@
 use super::backing::PageBacking;
 use super::device_page::{fence_for_drop, DevicePage};
-use crate::rocm::device::Device;
-use crate::rocm::model::{HD, NKV, N_SLOT};
-use crate::rocm::Result;
+use crate::gpu::device::Device;
+use crate::gpu::model::{HD, NKV, N_SLOT};
+use crate::gpu::Result;
 use rocmrc::{HipSlice, PinnedHostSlice};
 use std::{io, ops::Range, path::PathBuf};
 
@@ -12,15 +12,15 @@ mod checkpoint;
 mod promotion;
 mod v8;
 #[cfg(feature = "serve")]
-pub(in crate::rocm) use v8::V8_WORDS;
+pub(in crate::gpu) use v8::V8_WORDS;
 
-pub(in crate::rocm) const TILE_ROWS: usize = 1024;
-pub(in crate::rocm) const ROW_WORDS: usize = 2 * NKV * HD;
+pub(in crate::gpu) const TILE_ROWS: usize = 1024;
+pub(in crate::gpu) const ROW_WORDS: usize = 2 * NKV * HD;
 pub(super) const TILE_WORDS: usize = TILE_ROWS * ROW_WORDS;
 pub(super) const TILE_BYTES: usize = TILE_WORDS * size_of::<u16>();
 
 #[derive(Default)]
-pub(in crate::rocm) struct Traffic {
+pub(in crate::gpu) struct Traffic {
     pub gpu_pages: usize,
     pub ram_pages: usize,
     pub disk_pages: usize,
@@ -81,7 +81,7 @@ impl Staging {
     }
 }
 
-pub(in crate::rocm) struct Pager {
+pub(in crate::gpu) struct Pager {
     pub resident_rows: usize,
     encoding: super::Encoding,
     pub current: HipSlice<u16>,
@@ -142,7 +142,7 @@ impl Pager {
     }
 
     const fn fold_words() -> usize {
-        crate::rocm::paged_attention::WINDOW_PAGES * crate::rocm::paged_attention::STATE_WORDS
+        crate::gpu::paged_attention::WINDOW_PAGES * crate::gpu::paged_attention::STATE_WORDS
     }
 
     const fn tile_words(&self) -> usize {
@@ -200,12 +200,12 @@ impl Pager {
         }
     }
 
-    pub(in crate::rocm) fn allocated_device_bytes(&self) -> usize {
+    pub(in crate::gpu) fn allocated_device_bytes(&self) -> usize {
         self.allocated_workspace().0 + self.device_payload()
     }
 
     #[cfg(feature = "serve")]
-    pub(in crate::rocm) fn serving_memory(&self) -> (usize, usize, usize, usize) {
+    pub(in crate::gpu) fn serving_memory(&self) -> (usize, usize, usize, usize) {
         let mut ram = 0;
         let mut disk = 0;
         let mut rows = 0;
@@ -218,7 +218,7 @@ impl Pager {
     }
 
     #[cfg(feature = "serve")]
-    pub(in crate::rocm) fn total_packed_pages(&self) -> usize {
+    pub(in crate::gpu) fn total_packed_pages(&self) -> usize {
         self.visits
             .iter()
             .flatten()

@@ -9,7 +9,7 @@ mod metal;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal_cli;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-mod rocm;
+mod gpu;
 mod renderer;
 mod sampler;
 #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -79,7 +79,7 @@ struct Opts {
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     guidance: guidance::Guidance,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-    rocm_profile: Option<rocm::Profile>,
+    gpu_profile: Option<gpu::Profile>,
     model: String, prompt: String, n: usize, ctx: Option<usize>, raw: bool, effort: String, reference: String, quiet: bool, stop: usize,
     system: String, temp: f32, top_p: f32, top_k: usize, seed: u64, hide_thinking: bool, n_set: bool,
 }
@@ -96,7 +96,7 @@ fn print_usage(command: &str) {
     {
         println!("  --loopcd hidden|off  ROCm run/chat/serve guidance (default: hidden, alpha=0.30)\n  --kv-v8-on-spill     ROCm run/chat/serve: allow lossy V8 on old GPU pages before spill");
         println!("  --kv8                ROCm run/chat/serve: store both K and V as lossy 8-bit vectors from the first token");
-        if rocm::Profile::selectable(command) || matches!(command, "help" | "--help" | "-h") {
+        if gpu::Profile::selectable(command) || matches!(command, "help" | "--help" | "-h") {
             println!("  --profile fast|reference  ROCm inference profile (default: fast)");
         }
     }
@@ -137,7 +137,7 @@ fn parse() -> (String, Opts) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         guidance: guidance::Guidance::Off,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-        rocm_profile: None,
+        gpu_profile: None,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         kv_v8_on_spill: false,
         kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
@@ -162,15 +162,15 @@ fn parse() -> (String, Opts) {
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
             "--profile" => {
-                if !rocm::Profile::selectable(&cmd) {
+                if !gpu::Profile::selectable(&cmd) {
                     eprintln!("--profile requires a ROCm inference command");
                     std::process::exit(2);
                 }
-                if o.rocm_profile.is_some() {
+                if o.gpu_profile.is_some() {
                     eprintln!("--profile may only be specified once");
                     std::process::exit(2);
                 }
-                o.rocm_profile = Some(v().parse().unwrap_or_else(|error| {
+                o.gpu_profile = Some(v().parse().unwrap_or_else(|error| {
                     eprintln!("{error}");
                     std::process::exit(2);
                 }));
@@ -331,7 +331,7 @@ fn main() -> Result<()> {
     #[cfg(all(target_os = "macos", feature = "metal"))]
     metal_cli::command(&command, &options)?;
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-    rocm::command(&command, &options)?;
+    gpu::command(&command, &options)?;
     Ok(())
 }
 

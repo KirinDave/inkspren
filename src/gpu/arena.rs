@@ -145,7 +145,7 @@ impl VecAlloc {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rocm::{PrefillPolicy, MAX_SPLIT};
+    use crate::gpu::{PrefillPolicy, MAX_SPLIT};
 
     #[test]
     fn output_scratch_follows_all_rows_and_hidden_references() {

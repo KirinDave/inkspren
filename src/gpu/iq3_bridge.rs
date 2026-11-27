@@ -439,8 +439,8 @@ impl Drop for Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rocm::arena::Arena;
-    use crate::rocm::prefill::PrefillPolicy;
+    use crate::gpu::arena::Arena;
+    use crate::gpu::prefill::PrefillPolicy;
 
     #[test]
     fn reversed_fast_rows_fit_the_opened_bridge_and_native_arena() {

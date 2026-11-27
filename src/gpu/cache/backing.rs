@@ -53,7 +53,7 @@ impl PageBacking {
 
     /// Absolute append offset; releasing RAM blocks does not rebase it.
     #[cfg(feature = "serve")]
-    pub(in crate::rocm) fn retained_ram_bytes(&self) -> usize {
+    pub(in crate::gpu) fn retained_ram_bytes(&self) -> usize {
         match &self.medium {
             Medium::Ram { blocks, .. } => {
                 blocks.len().saturating_sub(1) * RAM_BLOCK_WORDS * size_of::<u16>()

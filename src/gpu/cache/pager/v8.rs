@@ -1,6 +1,6 @@
 use super::*;
 
-pub(in crate::rocm) const V8_WORDS: usize = (3 * NKV * HD + 2 * NKV) * TILE_ROWS / 2;
+pub(in crate::gpu) const V8_WORDS: usize = (3 * NKV * HD + 2 * NKV) * TILE_ROWS / 2;
 const V8_BYTES: usize = V8_WORDS * size_of::<u16>();
 
 #[derive(Default)]
@@ -21,7 +21,7 @@ fn old_complete_pages(pages: usize, open_tail: bool) -> usize {
 }
 
 impl Pager {
-    pub(in crate::rocm) fn enable_v8(&mut self) {
+    pub(in crate::gpu) fn enable_v8(&mut self) {
         assert_eq!(self.encoding, super::super::Encoding::Fp16);
         self.v8.enabled = true;
         self.v8.active = self.v8.pages != 0;

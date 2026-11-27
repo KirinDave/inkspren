@@ -8,27 +8,27 @@ fn main() {
         return;
     }
 
-    println!("cargo:rerun-if-changed=src/rocm/decode_common.h");
-    println!("cargo:rerun-if-changed=src/rocm/dense_dequant.h");
-    println!("cargo:rerun-if-changed=src/rocm/controller_common.h");
-    println!("cargo:rerun-if-changed=src/rocm/paged_attention.h");
-    println!("cargo:rerun-if-changed=src/rocm/paged_v8.h");
-    println!("cargo:rerun-if-changed=src/rocm/attention.hip");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/decode_common.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/dense_dequant.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/controller_common.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/paged_attention.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/paged_v8.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/attention.hip");
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     let compiler = env::var_os("HIPCC").unwrap_or_else(|| "hipcc".into());
     let iq3 = env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some();
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    println!("cargo:rerun-if-changed=src/rocm/routed_gu_layout.h");
-    println!("cargo:rerun-if-changed=src/rocm/routed_q8.h");
-    println!("cargo:rerun-if-changed=src/rocm/routed_q4_layout.h");
-    println!("cargo:rerun-if-changed=src/rocm/routed_q4_scratch.h");
-    println!("cargo:rerun-if-changed=src/rocm/routed_mmvq.h");
-    println!("cargo:rerun-if-changed=src/rocm/routed_iq2_q8.h");
-    println!("cargo:rerun-if-changed=src/rocm/routed_down_q8_layout.h");
-    println!("cargo:rerun-if-changed=src/rocm/routed_codebooks.h");
-    println!("cargo:rerun-if-changed=src/rocm/kv8.h");
-    println!("cargo:rerun-if-changed=src/rocm/kv8_device.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/routed_gu_layout.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/routed_q8.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/routed_q4_layout.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/routed_q4_scratch.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/routed_mmvq.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/routed_iq2_q8.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/routed_down_q8_layout.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/routed_codebooks.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/kv8.h");
+    println!("cargo:rerun-if-changed=src/gpu/kernels/kv8_device.h");
     for (module, stem, defines) in [
         ("state", "state", &[][..]),
         ("matvec", "matvec", &[][..]),
@@ -87,7 +87,7 @@ fn main() {
             &["-DINK_SWA_TENSOR"][..],
         ),
     ] {
-        let source = format!("src/rocm/{stem}.hip");
+        let source = format!("src/gpu/kernels/{stem}.hip");
         println!("cargo:rerun-if-changed={source}");
         let mut command = Command::new(&compiler);
         if matches!(

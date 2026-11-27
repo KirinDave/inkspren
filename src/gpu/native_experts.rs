@@ -864,7 +864,7 @@ impl NativeExperts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rocm::{Engine, SessionKind};
+    use crate::gpu::{Engine, SessionKind};
 
     #[test]
     fn grouped_tile_bound_includes_sparse_tail() {
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     #[ignore = "requires the guarded gfx1201 slot and canonical IQ3 GGUF"]
     fn matrix_and_sparse_prefill_agree_with_reversed_singletons() -> Result<()> {
-        use crate::rocm::model::RuntimeExperts;
+        use crate::gpu::model::RuntimeExperts;
         let batch = 15;
         let model = std::env::var("INK_TEST_IQ3_MODEL")?;
         assert_eq!(std::env::var("INK_IQ3_EXPERTS").as_deref(), Ok("native"));
@@ -1047,7 +1047,7 @@ mod tests {
     #[test]
     #[ignore = "requires the guarded gfx1201 slot and canonical IQ3 GGUF"]
     fn grouped_arithmetic_is_independent_of_bin_insertion_order() -> Result<()> {
-        use crate::rocm::model::{RuntimeExperts, RuntimeModel};
+        use crate::gpu::model::{RuntimeExperts, RuntimeModel};
         use rocmrc::HipContext;
         const BATCH: usize = 23;
         const Y: usize = E + 2 * TOPK;

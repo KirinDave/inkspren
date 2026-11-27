@@ -1,7 +1,7 @@
 use crate::cli_runtime::{InferenceSession, Stats};
 use crate::guidance::Guidance;
 use crate::renderer::Renderer;
-use crate::rocm::{reload, Engine, Profile, Session, SessionKind};
+use crate::gpu::{reload, Engine, Profile, Session, SessionKind};
 use crate::sampler::Sampler;
 use crate::{Result, Tokenizer};
 use serde_json::{json, Value};

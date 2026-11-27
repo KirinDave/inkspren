@@ -1,6 +1,6 @@
 //! Worker-owned, best-effort storage of scoped prompt checkpoints.
 
-use crate::rocm::cache::backing::PageBacking;
+use crate::gpu::cache::backing::PageBacking;
 use crate::serve::parking::Limits;
 use std::{
     cell::Cell,

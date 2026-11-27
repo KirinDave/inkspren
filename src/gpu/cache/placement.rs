@@ -15,14 +15,14 @@ pub(super) struct KvShape {
 
 /// Live free space sampled after existing weights, KV and workspaces were allocated.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::rocm) struct Headroom {
+pub(in crate::gpu) struct Headroom {
     pub hip_free: usize,
     pub pci_free: usize,
     pub reserve_bytes: usize,
 }
 
 impl Headroom {
-    pub(in crate::rocm) fn with_reclaim(self, bytes: usize) -> Self {
+    pub(in crate::gpu) fn with_reclaim(self, bytes: usize) -> Self {
         Self {
             hip_free: self.hip_free.saturating_add(bytes),
             pci_free: self.pci_free.saturating_add(bytes),
@@ -30,7 +30,7 @@ impl Headroom {
         }
     }
 
-    pub(in crate::rocm) fn available(self) -> usize {
+    pub(in crate::gpu) fn available(self) -> usize {
         self.hip_free
             .min(self.pci_free)
             .saturating_sub(self.reserve_bytes)

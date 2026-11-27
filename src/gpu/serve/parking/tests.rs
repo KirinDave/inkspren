@@ -434,7 +434,7 @@ fn expiry_refresh_requires_successful_reuse() {
 
 #[test]
 fn content_selects_longest_complete_checkpoint_across_scopes() {
-    use crate::rocm::serve::prefix::match_score;
+    use crate::gpu::serve::prefix::match_score;
     let mut cache = Parking::new(Limits {
         ram_bytes: 1024,
         sessions: 8,
