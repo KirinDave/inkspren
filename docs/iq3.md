@@ -23,6 +23,14 @@ rows keep their existing fallback kernels. These paths need not agree
 bitwise with the FP16, FP32, or GGML paths. See the [MIT notice](ggml-license.txt)
 for the embedded quantization codebooks.
 
+When the native weights do not fit, dense projections and the output head
+stay resident. Placement favours expert banks in the repeated layers; the
+cold banks remain in the GGUF, and requested experts share one bounded GPU
+staging allocation. Staging reduces initial VRAM requirements at the cost
+of host-to-device transfers. Live KV paging is separate and does not evict
+expert banks after startup. The explicit GGML and hybrid comparisons still
+require resident weights.
+
 ## Pinned GGML comparison
 
 Select `INK_IQ3_EXPERTS=ggml` explicitly to compare with the GGML companion.

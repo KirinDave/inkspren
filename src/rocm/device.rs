@@ -102,7 +102,7 @@ const FAST_MODULES: &[(&[u8], &[&str])] = &[
     ),
 ];
 
-fn expert_runs(mut selected: u128) -> impl Iterator<Item = std::ops::Range<usize>> {
+pub(super) fn expert_runs(mut selected: u128) -> impl Iterator<Item = std::ops::Range<usize>> {
     std::iter::from_fn(move || {
         if selected == 0 {
             return None;
@@ -276,6 +276,7 @@ enum WeightStorage {
     Iq3 {
         backend: Box<Iq3Backend>,
         sets: Vec<Option<HipSlice<u8>>>,
+        spill: Option<Box<super::expert_spill::Spill>>,
     },
 }
 
@@ -368,6 +369,7 @@ fn load_iq3(
     prefill: PrefillPolicy,
     mode: Iq3Mode,
     api: Option<BridgeApi>,
+    headroom: impl FnOnce() -> Result<usize>,
 ) -> Result<WeightStorage> {
     let width = prefill.width();
     let backend = Box::new(match mode {
@@ -382,6 +384,13 @@ fn load_iq3(
             native: NativeExperts::new(stream, 1, false)?,
         },
     });
+    let mut placement = match backend.as_ref() {
+        Iq3Backend::Native(native) => super::expert_spill::Placement::plan(
+            model,
+            headroom()?.saturating_sub(native.future_workspace_bytes()),
+        )?,
+        _ => None,
+    };
     let mut host = Vec::new();
     let mut total = 0;
     let mut sets = Vec::with_capacity(model.weights.len());
@@ -390,20 +399,36 @@ fn load_iq3(
             sets.push(None);
             continue;
         }
-        host.resize(set.size(), 0);
+        let bytes = placement
+            .as_ref()
+            .and_then(|p| p.banks.get(index))
+            .and_then(Option::as_ref)
+            .map_or(set.size(), |bank| bank.dense_bytes());
+        host.resize(bytes, 0);
         set.pack(&model.g, &mut host);
         sets.push(Some(stream.clone_htod(&host).map_err(|error| {
-            format!(
-                "IQ3 resident weight set {index} ({} bytes): {error}",
-                set.size()
-            )
+            format!("IQ3 resident weight set {index} ({} bytes): {error}", bytes)
         })?));
-        total += set.size();
+        total += bytes;
     }
-    eprintln!(
-        "[inkling] {total} packed IQ3 weight bytes resident, no staging; input embedding in RAM"
-    );
-    Ok(WeightStorage::Iq3 { backend, sets })
+    let spill = placement
+        .take()
+        .map(|layout| super::expert_spill::Spill::new(stream, layout))
+        .transpose()?
+        .map(Box::new);
+    if let Some(spill) = &spill {
+        let cold: Vec<_> = (0..super::model::N_PHYS)
+            .filter(|&id| spill.cold(id))
+            .collect();
+        eprintln!("[inkling] {total} packed IQ3 weight bytes resident, cold expert banks {cold:?}, {} shared stage bytes; input embedding in RAM", spill.bytes());
+    } else {
+        eprintln!("[inkling] {total} packed IQ3 weight bytes resident, no staging; input embedding in RAM");
+    }
+    Ok(WeightStorage::Iq3 {
+        backend,
+        sets,
+        spill,
+    })
 }
 
 pub(super) struct DecodeBindings {
@@ -576,7 +601,24 @@ impl Device {
             };
             #[cfg(feature = "rocm-iq3")]
             let (embedding, weights) = if model.is_iq3() {
-                (None, load_iq3(model, &stream, prefill, iq3_mode, iq3_api)?)
+                let headroom = || -> Result<usize> {
+                    let workspace = model.pb.len()
+                        + (act + cs + token_capacity) * 4
+                        + kv_workspace_bytes
+                        + tile_bytes;
+                    let available =
+                        free_vram(&ctx, &sysfs)?.saturating_sub(DRIVER_HEADROOM + workspace);
+                    #[cfg(test)]
+                    let available = match std::env::var("INK_TEST_IQ3_WEIGHT_BUDGET_BYTES") {
+                        Ok(value) => available.min(value.parse()?),
+                        Err(_) => available,
+                    };
+                    Ok(available)
+                };
+                (
+                    None,
+                    load_iq3(model, &stream, prefill, iq3_mode, iq3_api, headroom)?,
+                )
             } else {
                 load_q4()?
             };
@@ -1071,7 +1113,12 @@ impl Device {
         generation: bool,
         post_rows: usize,
     ) -> Result<()> {
-        let WeightStorage::Iq3 { backend, sets } = &mut self.weights else {
+        let WeightStorage::Iq3 {
+            backend,
+            sets,
+            spill,
+        } = &mut self.weights
+        else {
             unreachable!("IQ3 operands require resident IQ3 weights")
         };
         let weights = sets[layer].as_ref().unwrap();
@@ -1084,7 +1131,21 @@ impl Device {
                 }
                 None => (&mut self.act, None),
             };
-            // Weights and scratch share the native stream. No bridge pointer is used in this arm.
+            let addresses = if let Some(spill) = spill.as_mut().filter(|s| s.cold(layer)) {
+                let first = native.staging_rows(rows, act.len(), post_rows, scratch.as_deref())?;
+                Some(spill.stage(
+                    &self.stream,
+                    &native.spill_mask,
+                    model,
+                    layer,
+                    act,
+                    rows,
+                    first,
+                )?)
+            } else {
+                None
+            };
+            // Staged addresses and kernels share this stream, outside decode graph capture.
             return unsafe {
                 native.submit(
                     weights,
@@ -1094,7 +1155,7 @@ impl Device {
                     rows,
                     model.situ_beta,
                     model.situ_lbeta,
-                    None,
+                    addresses,
                     post.map(|offsets| (&mut self.cs, offsets)),
                     post_rows,
                     generation,
@@ -1129,7 +1190,9 @@ impl Device {
         let (sets, stage) = match &self.weights {
             WeightStorage::Q4(w) => (&w.resident, w.staging.len()),
             #[cfg(feature = "rocm-iq3")]
-            WeightStorage::Iq3 { sets, .. } => (sets, 0),
+            WeightStorage::Iq3 { sets, spill, .. } => {
+                (sets, spill.as_ref().map_or(0, |s| s.bytes()))
+            }
         };
         let ids = sets
             .iter()

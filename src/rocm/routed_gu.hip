@@ -321,6 +321,27 @@ __device__ __forceinline__ void tensor_down(const uint8_t *stack, const ExpertAd
 }
 }  // namespace
 
+extern "C" __global__ void k_routed_spill_mask(const float *arena, uint32_t routes,
+    int32_t stride, uint32_t first, uint32_t count, uint32_t *mask) {
+    __shared__ uint32_t selected[5];
+    if (threadIdx.x < 5) selected[threadIdx.x] = 0;
+    __syncthreads();
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count * slots) {
+        const float id = arena[int64_t(routes) + int64_t(first + i / slots) * stride + i % slots];
+        if (valid_route(id)) {
+            const uint32_t expert = uint32_t(id);
+            atomicOr(selected + expert / 32, 1u << (expert % 32));
+        } else {
+            atomicOr(selected + 4, 1u);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 5 && selected[threadIdx.x]) {
+        atomicOr(mask + threadIdx.x, selected[threadIdx.x]);
+    }
+}
+
 // One direct B1 launch, otherwise a device counting sort. The permutation stores
 // original flat assignments (token * 8 + slot), so no reduction order changes.
 template <bool Tensor, bool Tail = false, bool Pair = false>

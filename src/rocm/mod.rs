@@ -7,6 +7,8 @@ mod decode_graph;
 mod device;
 mod embedding;
 #[cfg(feature = "rocm-iq3")]
+mod expert_spill;
+#[cfg(feature = "rocm-iq3")]
 mod iq3_bridge;
 mod local_slots;
 mod model;

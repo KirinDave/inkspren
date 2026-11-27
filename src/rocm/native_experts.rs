@@ -227,6 +227,7 @@ pub(super) struct NativeExperts {
     reduce: HipFunction,
     reduce_post: HipFunction,
     route_group: HipFunction,
+    pub(super) spill_mask: HipFunction,
     matrix: Option<Matrix>,
     assignments: HipSlice<u32>,
     tiles: HipSlice<u32>,
@@ -367,6 +368,7 @@ impl NativeExperts {
             reduce: module.load_function("k_routed_reduce")?,
             reduce_post: module.load_function("k_routed_reduce_post")?,
             route_group: module.load_function("k_routed_group")?,
+            spill_mask: module.load_function("k_routed_spill_mask")?,
             assignments: stream.alloc_zeros(slots)?,
             tiles: stream.alloc_zeros(
                 (max_tiles(slots) + matrix.as_ref().map_or(0, |_| slots / MATRIX_MIN)) * 3,
@@ -379,6 +381,37 @@ impl NativeExperts {
             failed: stream.alloc_zeros(1)?,
             mmvq,
             capacity,
+        })
+    }
+
+    pub(super) fn first_live(&self, tokens: usize, post_rows: usize) -> usize {
+        if self.matrix.is_some() && tokens >= MATRIX_MIN {
+            tokens - post_rows
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn staging_rows(
+        &self,
+        rows: ExpertRows,
+        len: usize,
+        post_rows: usize,
+        wide: Option<&WideExpertScratch>,
+    ) -> Result<usize> {
+        rows.validate(len, wide.map_or(self.capacity, |w| w.capacity))?;
+        Ok(self.first_live(rows.tokens, post_rows))
+    }
+
+    pub(super) fn future_workspace_bytes(&self) -> usize {
+        self.matrix.as_ref().map_or(0, |m| {
+            if m.q8_down.is_some() {
+                self.capacity * DOWN_Q8_ROW_WORDS * size_of::<u32>()
+            } else if m.q8_gu.is_some() {
+                self.capacity * Q8_ROW_WORDS * size_of::<u32>()
+            } else {
+                0
+            }
         })
     }
 
@@ -426,6 +459,7 @@ impl NativeExperts {
         wide: Option<&mut WideExpertScratch>,
     ) -> Result<()> {
         use super::model::GateUpProjection::*;
+        let first = self.first_live(rows.tokens, post_rows);
         let stream = &self.stream;
         let (capacity, assignments_buf, tiles_buf, count_buf, act_buf, projected_buf) = (
             self.capacity,
@@ -547,11 +581,6 @@ impl NativeExperts {
         }
         // The vector-only path and singleton stay unchanged. Busy-expert
         // eligibility uses the full group even for just one live assignment.
-        let first = if matrix.is_some() {
-            rows.tokens - post_rows
-        } else {
-            0
-        };
         let first_assignment = u32::try_from(first * TOPK)?;
         let sparse_capacity = u32::try_from(
             max_tiles((assignments - first_assignment) as usize).min(super::model::NEXP * 2),
