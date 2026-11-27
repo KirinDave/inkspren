@@ -64,8 +64,9 @@ impl MatrixProjection {
 }
 
 struct Q8Gu {
+    all_formats: bool,
     quantize: HipFunction,
-    projection: MatrixProjection,
+    projection: [MatrixProjection; 4],
 }
 
 struct Matrix {
@@ -162,15 +163,14 @@ impl NativeExperts {
                 group_tail: module.load_function("k_wmma_group_tail")?,
                 gu: gu("wmma")?,
                 down: down("wmma")?,
-                q8_gu: (std::env::var_os("INK_IQ3_Q8_GU").as_deref()
-                    == Some(std::ffi::OsStr::new("1")))
-                .then(|| -> Result<_> {
-                    Ok(Q8Gu {
+                q8_gu: match std::env::var("INK_IQ3_Q8_GU").as_deref() {
+                    Ok(mode @ ("1" | "all")) => Some(Q8Gu {
+                        all_formats: mode == "all",
                         quantize: module.load_function("k_route_quantize_q8")?,
-                        projection: projection("wmma", "gu_iq3_q8")?,
-                    })
-                })
-                .transpose()?,
+                        projection: gu("wmma_q8")?,
+                    }),
+                    _ => None,
+                },
                 sparse: bounded
                     .then(|| -> Result<_> {
                         Ok(SparseProjection {
@@ -318,7 +318,9 @@ impl NativeExperts {
         let inv_beta = beta.recip();
         let inv_linear_beta = linear_beta.recip();
         let matrix = self.matrix.as_ref().filter(|_| rows.tokens >= MATRIX_MIN);
-        let q8 = matrix.and_then(|m| m.q8_gu.as_ref()).filter(|_| gi == 3);
+        let q8 = matrix
+            .and_then(|m| m.q8_gu.as_ref())
+            .filter(|q| q.all_formats || gi == 3);
         if q8.is_some() && self.q8_scratch.is_none() {
             // B1 and model load never allocate the integer workspace.
             self.q8_scratch = Some(unsafe { stream.alloc(self.capacity * Q8_ROW_WORDS)? });
@@ -411,7 +413,7 @@ impl NativeExperts {
                         .arg(&self.tile_count)
                         .arg(&mut *scratch)
                         .launch(grid(Q8_GROUPS.div_ceil(16) as u32, post_rows as u32, 1))?;
-                    let mut call = stream.launch_builder(q8.projection.kernel(indirect));
+                    let mut call = stream.launch_builder(q8.projection[gi].kernel(indirect));
                     call.arg(&gu_ptr)
                         .arg(&table)
                         .arg(&gscale)

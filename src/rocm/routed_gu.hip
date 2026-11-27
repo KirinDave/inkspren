@@ -2,6 +2,7 @@
 #include "routed_gu_layout.h"
 #include "routed_codebooks.h"
 #include "routed_q8.h"
+#include "routed_iq2_q8.h"
 
 namespace {
 using namespace ink_routed_gu;
@@ -522,34 +523,30 @@ __device__ __forceinline__ I32x2 iq3_words(const uint8_t *block, uint32_t group,
             int32_t(signed_codebook_word(grid_iq3_xxs[codes[1]], signs >> 4))};
 }
 
-__device__ __forceinline__ I32x8 iq3_dot(const uint8_t *block, uint32_t group, uint32_t half,
-                                        uint32_t meta, const Q8Group &x) {
-    I32x8 dots{};
-    #pragma unroll
-    for (uint32_t step = 0; step < 2; ++step) {
-        const uint32_t octet = half + 2 * step;
-        dots = integer_wmma(iq3_words(block, group, octet, meta), q8_words(x, octet), dots);
-    }
-    return dots;
+template <Format F>
+__device__ __forceinline__ I32x2 quant_words(const uint8_t *block, uint32_t group, uint32_t octet,
+                                           uint32_t meta) {
+    if constexpr (F == Format::iq3_xxs) return iq3_words(block, group, octet, meta);
+    else return decode_iq2_octet<F>(block, group * 4 + octet);
 }
 
-template <bool Indirect>
-__device__ __forceinline__ void tensor_gu_iq3_q8(const uint8_t *stack, const ExpertAddress *addresses,
+template <Format F, bool Indirect>
+__device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertAddress *addresses,
     const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
     Tile tile, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta,
     Q8Group (&staged)[groups_per_block][tensor_width]) {
-    constexpr auto format = Format::iq3_xxs;
+    constexpr bool iq3 = F == Format::iq3_xxs;
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t token = lane % tensor_width;
     const uint32_t half = lane / tensor_width;
     const uint32_t frag = half * 8;
     const uint32_t output = (blockIdx.x * waves + threadIdx.x / 32) * tensor_width;
-    const auto *base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<format>);
+    const auto *base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<F>);
     const bool live = token < tile.count;
     const uint32_t assignment = live ? perm[tile.first + token] : 0;
     F32x8 gate{}, up{};
     if (base) {
-        const auto *w = base + (output + token) * row_bytes<format>;
+        const auto *w = base + (output + token) * row_bytes<F>;
         const uint32_t load_token = threadIdx.x % tensor_width;
         const uint32_t load_group = threadIdx.x / tensor_width;
         const bool load_live = load_token < tile.count;
@@ -559,23 +556,33 @@ __device__ __forceinline__ void tensor_gu_iq3_q8(const uint8_t *stack, const Exp
             const Q8Group *src = quant + load_row * q8_groups + b * groups_per_block;
             staged[load_group][load_token] = load_live ? src[load_group] : Q8Group{};
             __syncthreads();
-            const auto *wg = w + b * block_bytes<format>;
-            const auto *wu = wg + hidden * row_bytes<format>;
+            const auto *wg = w + b * block_bytes<F>;
+            const auto *wu = wg + hidden * row_bytes<F>;
             const float dg = __half2float(__ushort_as_half(uint16_t(le16(wg))));
             const float du = __half2float(__ushort_as_half(uint16_t(le16(wu))));
             for (uint32_t g = 0; g < groups_per_block; ++g) {
-                const uint32_t mg = le32(wg + 66 + 4 * g);
-                const uint32_t mu = le32(wu + 66 + 4 * g);
+                const uint32_t mg = iq3 ? le32(wg + 66 + 4 * g) : 0;
+                const uint32_t mu = iq3 ? le32(wu + 66 + 4 * g) : 0;
                 const Q8Group &x = staged[g][token];
-                const I32x8 ng = iq3_dot(wg, g, half, mg, x);
-                const I32x8 nu = iq3_dot(wu, g, half, mu, x);
-                const float sg = scale<format>(dg, 1 + 2 * (mg >> 28));
-                const float su = scale<format>(du, 1 + 2 * (mu >> 28));
+                constexpr uint32_t steps = iq2_q8_scale_cols<F> == 16 && !iq3 ? 1 : 2;
                 #pragma unroll
-                for (uint32_t i = 0; i < 8; ++i) {
-                    // The A-side scales are per output row, unlike B's token scale.
-                    gate[i] = fmaf(__shfl(sg, frag + i, 32) * x.d, float(ng[i]), gate[i]);
-                    up[i] = fmaf(__shfl(su, frag + i, 32) * x.d, float(nu[i]), up[i]);
+                for (uint32_t first_step = 0; first_step < 2; first_step += steps) {
+                    I32x8 ng{}, nu{};
+                    #pragma unroll
+                    for (uint32_t step = first_step; step < first_step + steps; ++step) {
+                        const uint32_t octet = half + 2 * step;
+                        const I32x2 v = q8_words(x, octet);
+                        ng = integer_wmma(quant_words<F>(wg, g, octet, mg), v, ng);
+                        nu = integer_wmma(quant_words<F>(wu, g, octet, mu), v, nu);
+                    }
+                    const uint32_t octet = g * 4 + 2 * first_step;
+                    const float sg = scale<F>(dg, iq3 ? 1 + 2 * (mg >> 28) : unpack<F>(wg, octet).twice_scale);
+                    const float su = scale<F>(du, iq3 ? 1 + 2 * (mu >> 28) : unpack<F>(wu, octet).twice_scale);
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        gate[i] = fmaf(__shfl(sg, frag + i, 32) * x.d, float(ng[i]), gate[i]);
+                        up[i] = fmaf(__shfl(su, frag + i, 32) * x.d, float(nu[i]), up[i]);
+                    }
                 }
             }
             __syncthreads();
@@ -603,22 +610,26 @@ extern "C" __global__ __launch_bounds__(128) void k_route_quantize_q8(
     quantize_q8_part(p, quant[token * q8_groups + group], part);
 }
 
-#define MATRIX_IQ3_Q8(mode, indirect, suffix, bounded) \
-    extern "C" __global__ __launch_bounds__(128) void k_wmma_gu_iq3_q8_##mode##suffix( \
+#define MATRIX_Q8(format, mode, indirect, suffix, bounded) \
+    extern "C" __global__ __launch_bounds__(128) void k_wmma_q8_gu_##format##_##mode##suffix( \
         const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
         const Q8Group *quant, float *act, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity) { \
         __shared__ Q8Group staged[groups_per_block][tensor_width]; \
         launch_tiles<bounded>(counts[1], [&](uint32_t y) { \
-            tensor_gu_iq3_q8<indirect>(stack, addresses, scales, quant, act, perm, tiles[sparse_capacity + y], \
+            tensor_gu_q8<Format::format, indirect>(stack, addresses, scales, quant, act, perm, tiles[sparse_capacity + y], \
                 first, beta, lbeta, inv_beta, inv_lbeta, staged); \
         }); \
     }
-MATRIX_IQ3_Q8(direct, false, , false)
-MATRIX_IQ3_Q8(indirect, true, , false)
-MATRIX_IQ3_Q8(direct, false, _bounded, true)
-MATRIX_IQ3_Q8(indirect, true, _bounded, true)
-#undef MATRIX_IQ3_Q8
+#define MATRIX_Q8_FORMAT(format) \
+    MATRIX_Q8(format, direct, false, , false) MATRIX_Q8(format, indirect, true, , false) \
+    MATRIX_Q8(format, direct, false, _bounded, true) MATRIX_Q8(format, indirect, true, _bounded, true)
+MATRIX_Q8_FORMAT(iq2_xxs)
+MATRIX_Q8_FORMAT(iq2_xs)
+MATRIX_Q8_FORMAT(iq2_s)
+MATRIX_Q8_FORMAT(iq3_xxs)
+#undef MATRIX_Q8_FORMAT
+#undef MATRIX_Q8
 
 #define MATRIX_DOWN(format, mode, indirect, suffix, bounded) \
     extern "C" __global__ __launch_bounds__(128) void k_wmma_down_##format##_##mode##suffix( \

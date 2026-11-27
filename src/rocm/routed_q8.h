@@ -25,7 +25,7 @@ uint32_t signed_codebook_word(uint32_t word, uint32_t signs) {
         mask |= (255u * bit) << (8 * i);
         add |= bit << (8 * i);
     }
-    // No carry between bytes: every IQ3_XXS magnitude is positive.
+    // Positive magnitude bytes ensure that adding a sign bit cannot carry.
     return (word ^ mask) + add;
 }
 
