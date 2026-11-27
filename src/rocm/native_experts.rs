@@ -396,9 +396,11 @@ mod tests {
             let mut sparse = 0;
             let mut matrix = 0;
             for count in routes {
-                let rem = count % 16;
-                matrix += count / 16 + usize::from(rem >= 8);
-                sparse += if rem < 8 { rem.div_ceil(4) } else { 0 };
+                if count >= MATRIX_MIN {
+                    matrix += count.div_ceil(16);
+                } else {
+                    sparse += count.div_ceil(GROUP_WIDTH);
+                }
             }
             assert!(matrix <= assignments / 8 && sparse <= max_tiles(assignments).min(256));
         }
@@ -542,6 +544,131 @@ mod tests {
             assert!(relative_rms <= 0.005 && max_over_peak <= 0.02);
         }
         assert_eq!(exercised, [true; 5]);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires the guarded gfx1201 slot and canonical IQ3 GGUF"]
+    fn grouped_arithmetic_is_independent_of_bin_insertion_order() -> Result<()> {
+        use crate::rocm::model::{RuntimeExperts, RuntimeModel};
+        use rocmrc::HipContext;
+        const BATCH: usize = 23;
+        const Y: usize = E + 2 * TOPK;
+        const STRIDE: usize = Y + E;
+        let model = RuntimeModel::load_runtime(&std::env::var("INK_TEST_IQ3_MODEL")?)?;
+        let ctx = HipContext::new(0)?;
+        assert_eq!(ctx.gfx_arch()?.split(':').next(), Some("gfx1201"));
+        assert_eq!(ctx.properties()?.warpSize, 32);
+        let stream = ctx.new_stream()?;
+        let pb = stream.clone_htod(&model.pb)?;
+        let mut native = NativeExperts::new(&stream, BATCH)?;
+        let mut arena = vec![f32::NAN; STRIDE * BATCH];
+        for (t, row) in arena.chunks_exact_mut(STRIDE).enumerate() {
+            for (k, x) in row[..E].iter_mut().enumerate() {
+                *x = (((k * 71 + t * 29) % 211) as f32 - 105.0) / 128.0;
+            }
+            let hot = (t + 2) % TOPK;
+            for slot in 0..TOPK {
+                row[E + slot] = if slot == hot {
+                    127.0
+                } else if slot == (hot + 1) % TOPK {
+                    if t < 17 {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                } else {
+                    (2 + (t * TOPK + slot) % 125) as f32
+                };
+                row[E + TOPK + slot] = (slot + 1) as f32 / 36.0;
+            }
+        }
+        for layer in [0, 20] {
+            let RuntimeExperts::Iq3(experts) = &model.layers[layer].experts else {
+                unreachable!()
+            };
+            let set = &model.weights[layer];
+            let mut packed = vec![0; set.size()];
+            set.pack(&model.g, &mut packed);
+            let weights = stream.clone_htod(&packed)?;
+            let mut run = |reverse: bool| -> Result<_> {
+                let mut act = stream.clone_htod(&arena)?;
+                let first = if reverse { (BATCH - 1) * STRIDE } else { 0 };
+                let stride = if reverse {
+                    -(STRIDE as i32)
+                } else {
+                    STRIDE as i32
+                };
+                // The two descriptors address the same disjoint physical fields. Only the
+                // logical order changes; each result still lands in its original arena row.
+                unsafe {
+                    native.submit(
+                        &weights,
+                        &pb,
+                        experts,
+                        &mut act,
+                        ExpertRows {
+                            x: first,
+                            routes: first + E,
+                            y: first + Y,
+                            stride,
+                            tokens: BATCH,
+                        },
+                        model.situ_beta,
+                        model.situ_lbeta,
+                        None,
+                    )?;
+                }
+                native.check()?;
+                let permutation = stream.clone_dtoh(&native.assignments)?;
+                let hot = &permutation[permutation.len() - BATCH..];
+                // Permutations use logical token/slot. Map both back to physical rows.
+                let hot: Vec<_> = hot
+                    .iter()
+                    .map(|&assignment| {
+                        let (token, slot) =
+                            (assignment as usize / TOPK, assignment as usize % TOPK);
+                        let physical = if reverse { BATCH - 1 - token } else { token };
+                        assert_eq!(arena[physical * STRIDE + E + slot], 127.0);
+                        physical
+                    })
+                    .collect();
+                let raw = stream.clone_dtoh(&act)?;
+                let output: Vec<_> = raw
+                    .chunks_exact(STRIDE)
+                    .flat_map(|row| &row[Y..])
+                    .map(|value| {
+                        assert!(value.is_finite());
+                        value.to_bits()
+                    })
+                    .collect();
+                Ok((hot, output))
+            };
+            let (forward_bin, forward_output) = run(false)?;
+            let (reverse_bin, reverse_output) = run(true)?;
+            // The half-padded tile must receive different operands, not merely different
+            // ordering among the same rows in its first full tile.
+            let tail = |bin: &[usize]| {
+                bin[16..]
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            assert_ne!(tail(&forward_bin), tail(&reverse_bin));
+            assert_eq!(
+                forward_output
+                    .iter()
+                    .zip(&reverse_output)
+                    .position(|(a, b)| a != b),
+                None,
+                "layer {layer}"
+            );
+            eprintln!(
+                "[native IQ3 permutation] layer {layer}: {} words exact, tail {:?} → {:?}",
+                forward_output.len(),
+                tail(&forward_bin),
+                tail(&reverse_bin)
+            );
+        }
         Ok(())
     }
 }

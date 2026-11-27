@@ -364,9 +364,10 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
             const uint32_t count = counts[e];
             assignments += count;
             if constexpr (Tensor) {
-                matrix_jobs += count / tensor_width + (count % tensor_width >= tensor_min);
-                const uint32_t rest = count % tensor_width;
-                jobs += rest < tensor_min ? (rest + tile_width - 1) / tile_width : 0;
+                // Every assignment for a busy expert uses the same precision, regardless
+                // of which lanes win the atomics. Matrix kernels mask the padded lanes.
+                if (count >= tensor_min) matrix_jobs += (count + tensor_width - 1) / tensor_width;
+                else jobs += (count + tile_width - 1) / tile_width;
             } else {
                 jobs += (count + tile_width - 1) / tile_width;
             }
@@ -386,7 +387,7 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
         uint32_t used = 0;
         if constexpr (Tensor) {
             uint32_t j = 0;
-            while (counts[lane] - used >= tensor_min) {
+            while (counts[lane] >= tensor_min && used < counts[lane]) {
                 const uint32_t n = min(tensor_width, counts[lane] - used);
                 tiles[sparse_capacity + tensor_begin[lane] + j++] = {lane, begin[lane] + used, n};
                 used += n;
