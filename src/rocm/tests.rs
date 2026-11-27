@@ -141,7 +141,13 @@ fn elastic_cache_matches_preallocated_after_reset() -> Result<()> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
     assert_eq!(tokens.len(), 64);
     tokens.push(tokens[63]);
-    let mut engine = super::Engine::load(&model, 128, 0, super::SessionKind::Command, crate::guidance::Guidance::Off)?;
+    let mut engine = super::Engine::load(
+        &model,
+        128,
+        0,
+        super::SessionKind::Command,
+        crate::guidance::Guidance::Off,
+    )?;
     assert_eq!(engine.cache.slot(0).2, 64);
     let replay = |engine: &mut super::Engine| -> Result<Vec<f32>> {
         engine.set_tokens(0, &tokens)?;
@@ -187,7 +193,13 @@ fn check_prefill_across_wrap_and_reset(ctx: usize) -> Result<()> {
     const PREFIX: usize = 1033;
     const FIRST_TURN: usize = 3;
 
-    let mut engine = Engine::load(&model, ctx, 0, super::SessionKind::Command, crate::guidance::Guidance::Off)?;
+    let mut engine = Engine::load(
+        &model,
+        ctx,
+        0,
+        super::SessionKind::Command,
+        crate::guidance::Guidance::Off,
+    )?;
     engine.reserve(tokens.len())?;
     let tail = |engine: &mut Engine| -> Result<Vec<Vec<f32>>> {
         engine.set_tokens(PREFIX, &tokens[PREFIX..])?;
@@ -234,14 +246,32 @@ fn check_prefill_across_wrap_and_reset(ctx: usize) -> Result<()> {
 }
 
 #[test]
-fn prefill_width_preserves_private_alignment_and_service_cancellation() {
-    use super::{Layout, SessionKind::*};
-    assert_eq!(Command.plan(65_536), (Layout::Exact64k, 32));
-    assert_eq!(Messages.plan(65_536), (Layout::Exact64k, 16));
-    assert_eq!(PrivateChat.plan(65_536), (Layout::Elastic, 16));
-    for ctx in [2_048, 65_472, 65_600, 131_072] {
-        for kind in [Command, Messages, PrivateChat] {
-            assert_eq!(kind.plan(ctx), (Layout::Elastic, 16));
+fn profile_keeps_layout_separate_from_chunk_width() {
+    use super::{Layout, PrefillPolicy, Profile, SessionKind::*};
+    for ctx in [64, 2_048, 65_472, 65_536, 65_600, 131_072] {
+        for (kind, command) in [
+            (Command, "run"),
+            (Command, "bench"),
+            (PrivateChat, "chat"),
+            (Messages, "serve"),
+        ] {
+            let layout = if ctx == 65_536 && !matches!(kind, PrivateChat) {
+                Layout::Exact64k
+            } else {
+                Layout::Elastic
+            };
+            if Profile::selectable(command) {
+                assert_eq!(
+                    kind.plan(ctx, Profile::select(command, None)),
+                    (layout, PrefillPolicy::Fast)
+                );
+            }
+            let reference = if ctx == 65_536 && matches!(kind, Command) {
+                PrefillPolicy::ReferenceWide
+            } else {
+                PrefillPolicy::Reference
+            };
+            assert_eq!(kind.plan(ctx, Profile::Reference), (layout, reference));
         }
     }
 }

@@ -21,6 +21,7 @@ use self::cache::{Geometry, Layout};
 use self::device::Device;
 use self::model::{RuntimeModel, NCH, N_SLOT};
 use self::prefill::PrefillPolicy;
+pub(crate) use self::prefill::Profile;
 use self::schedule::Step;
 const MAX_SPLIT: usize = 256;
 use crate::cli_runtime::{self, InferenceSession, Stats};
@@ -32,7 +33,6 @@ use std::io::{BufReader, Read};
 use std::time::Instant;
 
 const BASE_PREFILL_WIDTH: usize = 16;
-const WIDE_PREFILL_WIDTH: usize = 32;
 
 #[derive(Clone, Copy)]
 enum SessionKind {
@@ -42,13 +42,10 @@ enum SessionKind {
 }
 
 impl SessionKind {
-    fn plan(self, max_ctx: usize) -> (Layout, usize) {
+    fn plan(self, max_ctx: usize, profile: Profile) -> (Layout, PrefillPolicy) {
         let layout = Layout::select(max_ctx, matches!(self, Self::PrivateChat));
-        let width = match (self, layout) {
-            (Self::Command, Layout::Exact64k) => WIDE_PREFILL_WIDTH,
-            _ => BASE_PREFILL_WIDTH,
-        };
-        (layout, width)
+        let reference_wide = matches!((self, layout), (Self::Command, Layout::Exact64k));
+        (layout, profile.resolve(reference_wide))
     }
 }
 
@@ -80,14 +77,7 @@ impl Engine {
         kind: SessionKind,
         guidance: Guidance,
     ) -> Result<Self> {
-        Self::load_with_prefill(
-            path,
-            max_ctx,
-            ordinal,
-            kind,
-            guidance,
-            PrefillPolicy::Reference,
-        )
+        Self::load_with_prefill(path, max_ctx, ordinal, kind, guidance, Profile::Reference)
     }
 
     fn load_with_prefill(
@@ -96,7 +86,7 @@ impl Engine {
         ordinal: usize,
         kind: SessionKind,
         guidance: Guidance,
-        requested: PrefillPolicy,
+        profile: Profile,
     ) -> Result<Self> {
         let started = Instant::now();
         let model = RuntimeModel::load_runtime(path)?;
@@ -111,14 +101,7 @@ impl Engine {
             )
             .into());
         }
-        let (layout, reference_width) = kind.plan(max_ctx);
-        let prefill = if requested.is_fast() {
-            requested
-        } else if reference_width == WIDE_PREFILL_WIDTH {
-            PrefillPolicy::ReferenceWide
-        } else {
-            PrefillPolicy::Reference
-        };
+        let (layout, prefill) = kind.plan(max_ctx, profile);
         let prefill_width = prefill.width();
         let arena = Arena::new(
             if prefill.is_fast() { 8 } else { MAX_SPLIT },
@@ -489,8 +472,9 @@ impl InferenceSession for Session<'_> {
         }
         if bench {
             note.push_str(&format!(
-                " | activation scratch {:.1} MiB; {}-token prefill chunks",
+                " | activation scratch {:.1} MiB; {} profile, up to {} tokens per prefill chunk",
                 mib(self.engine.device.act.len() * size_of::<f32>()),
+                self.engine.prefill.label(),
                 self.engine.prefill_width
             ));
         }
@@ -629,25 +613,20 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         "chat" if options.reuse_prefix_tokens.is_some() => SessionKind::PrivateChat,
         _ => SessionKind::Command,
     };
-    let prefill = if options.fast_prefill {
-        if !matches!(cmd, "chat" | "run") || options.reuse_prefix_tokens.is_some() {
-            return Err(
-                "--profile fast requires native ROCm run/chat without a private prefix".into(),
-            );
-        }
-        eprintln!("[inkling] native prefill: fast B256");
-        PrefillPolicy::Fast
-    } else {
-        PrefillPolicy::Reference
-    };
+    let profile = Profile::select(cmd, options.rocm_profile);
     let mut engine = Engine::load_with_prefill(
         &options.model,
         options.ctx,
         device,
         kind,
         options.guidance,
-        prefill,
+        profile,
     )?;
+    eprintln!(
+        "[inkling] native prefill: {} B{}",
+        engine.prefill.label(),
+        engine.prefill_width
+    );
     if options.guidance == Guidance::Hidden {
         eprintln!("[inkling] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
     }
