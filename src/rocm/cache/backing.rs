@@ -1,5 +1,6 @@
 //! Private session backing for native FP16 tiles. Offsets are byte offsets.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -15,14 +16,20 @@ pub struct PageBacking {
 }
 
 enum Medium {
-    Ram(Vec<Vec<u16>>),
+    Ram {
+        first: usize,
+        blocks: VecDeque<Vec<u16>>,
+    },
     Disk(File),
 }
 
 impl PageBacking {
     pub fn ram(max_bytes: u64) -> Self {
         Self {
-            medium: Medium::Ram(Vec::new()),
+            medium: Medium::Ram {
+                first: 0,
+                blocks: VecDeque::new(),
+            },
             len_bytes: 0,
             max_bytes,
         }
@@ -44,6 +51,7 @@ impl PageBacking {
         })
     }
 
+    /// Absolute append offset; releasing RAM blocks does not rebase it.
     pub fn len_bytes(&self) -> u64 {
         self.len_bytes
     }
@@ -52,7 +60,11 @@ impl PageBacking {
     pub fn append(&mut self, words: &[u16]) -> io::Result<u64> {
         let start = self.len_bytes;
         let end = checked_end(start, words.len())?;
-        if end > self.max_bytes {
+        let origin = match &self.medium {
+            Medium::Ram { first, .. } => *first as u64 * RAM_BLOCK_WORDS as u64 * WORD_BYTES,
+            Medium::Disk(_) => 0,
+        };
+        if end - origin > self.max_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
                 "page backing limit exceeded",
@@ -62,11 +74,11 @@ impl PageBacking {
             return Ok(start);
         }
         match &mut self.medium {
-            Medium::Ram(blocks) => {
+            Medium::Ram { first, blocks } => {
                 let a = word_index(start)?;
                 let b = word_index(end)?;
                 let old_count = blocks.len();
-                let needed = b.div_ceil(RAM_BLOCK_WORDS);
+                let needed = b.div_ceil(RAM_BLOCK_WORDS) - *first;
                 blocks.try_reserve(needed - old_count).map_err(allocation)?;
                 let cap = self.max_bytes / WORD_BYTES;
                 for i in old_count..needed {
@@ -78,12 +90,12 @@ impl PageBacking {
                         return Err(allocation(err));
                     }
                     block.resize(n, 0);
-                    blocks.push(block);
+                    blocks.push_back(block);
                 }
                 let mut offset = a;
                 let mut src = words;
                 while !src.is_empty() {
-                    let block = &mut blocks[offset / RAM_BLOCK_WORDS];
+                    let block = &mut blocks[offset / RAM_BLOCK_WORDS - *first];
                     let within = offset % RAM_BLOCK_WORDS;
                     let count = src.len().min(block.len() - within);
                     block[within..within + count].copy_from_slice(&src[..count]);
@@ -117,11 +129,17 @@ impl PageBacking {
             return Ok(());
         }
         match &self.medium {
-            Medium::Ram(blocks) => {
+            Medium::Ram { first, blocks } => {
                 let mut offset = word_index(byte_offset)?;
+                if offset / RAM_BLOCK_WORDS < *first {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "read before retained RAM backing",
+                    ));
+                }
                 let mut remaining = dst;
                 while !remaining.is_empty() {
-                    let block = &blocks[offset / RAM_BLOCK_WORDS];
+                    let block = &blocks[offset / RAM_BLOCK_WORDS - *first];
                     let within = offset % RAM_BLOCK_WORDS;
                     let count = remaining.len().min(block.len() - within);
                     let (out, rest) = remaining.split_at_mut(count);
@@ -151,11 +169,35 @@ impl PageBacking {
             ));
         }
         match &mut self.medium {
-            Medium::Ram(blocks) => blocks.truncate(words.div_ceil(RAM_BLOCK_WORDS)),
+            Medium::Ram { first, blocks } => {
+                if words < *first * RAM_BLOCK_WORDS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "truncate before retained RAM backing",
+                    ));
+                }
+                blocks.truncate(words.div_ceil(RAM_BLOCK_WORDS) - *first);
+            }
             Medium::Disk(file) => file.set_len(offset)?,
         }
         self.len_bytes = offset;
         Ok(())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn discard_ram_prefix(&mut self, end: u64) {
+        let words = usize::try_from(end / WORD_BYTES).unwrap();
+        assert!(
+            end <= self.len_bytes
+                && end.is_multiple_of(WORD_BYTES)
+                && words.is_multiple_of(RAM_BLOCK_WORDS)
+        );
+        let Medium::Ram { first, blocks } = &mut self.medium else {
+            unreachable!()
+        };
+        let remove = words / RAM_BLOCK_WORDS - *first;
+        blocks.drain(..remove);
+        *first += remove;
     }
 
     #[cfg(test)]
@@ -246,6 +288,42 @@ mod tests {
         let mut one = [0];
         backing.read(0, &mut one).unwrap();
         assert_eq!(one, [0x3c00]);
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    #[test]
+    fn ram_discards_sealed_prefix_without_rebasing_or_retaining_blocks() {
+        let bytes = (RAM_BLOCK_WORDS * 2) as u64;
+        let mut backing = PageBacking::ram(2 * bytes);
+        let block = vec![0xffff; RAM_BLOCK_WORDS];
+        backing.append(&block).unwrap();
+        backing.append(&vec![0x8123; RAM_BLOCK_WORDS]).unwrap();
+        assert_eq!(
+            backing.append(&[0]).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        backing.discard_ram_prefix(bytes);
+        let Medium::Ram { first, blocks } = &backing.medium else {
+            unreachable!()
+        };
+        assert_eq!((*first, blocks.len()), (1, 1));
+        assert_eq!(backing.len_bytes(), 2 * bytes);
+        assert!(backing.read(bytes - 2, &mut [0]).is_err());
+        let mut suffix = [0];
+        backing.read(bytes, &mut suffix).unwrap();
+        assert_eq!(suffix, [0x8123]);
+        assert_eq!(backing.append(&block).unwrap(), 2 * bytes);
+        assert_eq!(backing.len_bytes(), 3 * bytes);
+        assert_eq!(
+            backing.append(&[0]).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        backing.discard_ram_prefix(3 * bytes);
+        assert_eq!(backing.append(&[0x7d01]).unwrap(), 3 * bytes);
+        backing.read(3 * bytes, &mut suffix).unwrap();
+        assert_eq!(suffix, [0x7d01]);
+        backing.truncate(3 * bytes).unwrap();
+        assert!(backing.truncate(0).is_err());
     }
 
     #[test]

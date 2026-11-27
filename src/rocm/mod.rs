@@ -439,6 +439,12 @@ impl InferenceSession for Session<'_> {
                 self.pending = Some(token);
                 break;
             }
+            #[cfg(feature = "rocm-iq3")]
+            if i == 0 && self.engine.model.is_iq3() {
+                if let Some(pager) = &mut self.engine.pager {
+                    pager.promote_for_decode(&self.engine.device)?;
+                }
+            }
             if !greedy {
                 self.engine.set_tokens(self.pos, &[token])?;
             }

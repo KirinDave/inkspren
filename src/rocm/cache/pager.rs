@@ -6,6 +6,9 @@ use crate::rocm::Result;
 use rocmrc::{HipSlice, PinnedHostSlice};
 use std::{io, num::NonZeroUsize, ops::Range, path::PathBuf};
 
+#[cfg(feature = "rocm-iq3")]
+mod promotion;
+
 pub(in crate::rocm) const TILE_ROWS: usize = 1024;
 pub(in crate::rocm) const ROW_WORDS: usize = 2 * NKV * HD;
 pub(super) const TILE_WORDS: usize = TILE_ROWS * ROW_WORDS;
@@ -251,6 +254,11 @@ impl Pager {
         Ok((&mut io.device[stage], page.rows))
     }
 
+    fn table_entries(&self) -> usize {
+        let rows = (self.max_bytes / (ROW_WORDS * size_of::<u16>()) as u64) as usize;
+        rows.div_ceil(TILE_ROWS)
+    }
+
     fn allocate_page(&mut self, device: &Device, slot: usize) -> Result<Storage> {
         if !self.device_closed {
             let fits_cap = self
@@ -258,11 +266,10 @@ impl Pager {
                 .is_none_or(|limit| self.traffic.gpu_pages < limit / TILE_BYTES);
             let headroom = device.cache_headroom(2 * TILE_BYTES)?;
             if fits_cap && headroom.gpu_pages(NonZeroUsize::new(TILE_BYTES).unwrap(), 1) > 0 {
+                let entries = self.table_entries();
                 let visit = self.visits[slot].as_mut().unwrap();
                 if visit.table.is_none() {
-                    let table_rows =
-                        (self.max_bytes / (ROW_WORDS * size_of::<u16>()) as u64) as usize;
-                    visit.table = Some(device.stream.alloc_zeros(table_rows.div_ceil(TILE_ROWS))?);
+                    visit.table = Some(device.stream.alloc_zeros(entries)?);
                 }
                 if let Some(page) = DevicePage::allocate(
                     &device.stream,

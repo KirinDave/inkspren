@@ -1,0 +1,111 @@
+use super::*;
+use rocmrc::hip::result;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PromotionStop {
+    Complete,
+    Headroom,
+    AllocationOom,
+}
+
+impl Visit {
+    fn promotion(&self) -> Option<(usize, u64)> {
+        let index = self.device_pages;
+        match self.pages.get(index)? {
+            Page {
+                rows: TILE_ROWS,
+                storage: Storage::Ram(offset),
+            } => Some((index, *offset)),
+            _ => None,
+        }
+    }
+}
+
+impl Pager {
+    fn remaining_device_pages(&self) -> usize {
+        self.device_page_cap.map_or(usize::MAX, |bytes| {
+            (bytes / TILE_BYTES).saturating_sub(self.traffic.gpu_pages)
+        })
+    }
+
+    fn next_promotion(&self) -> Option<(usize, usize, u64)> {
+        if self.remaining_device_pages() == 0 {
+            return None;
+        }
+        self.visits
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, visit)| {
+                let (index, offset) = visit.as_ref()?.promotion()?;
+                Some((slot, index, offset))
+            })
+            .min_by_key(|&(slot, index, _)| (index, slot))
+    }
+
+    pub(in crate::rocm) fn promote_for_decode(&mut self, device: &Device) -> Result<()> {
+        let (count, stop) = self.promote_spare(device)?;
+        if count > 0 {
+            eprintln!(
+                "[inkling] FP16 decode: promoted {count} sealed RAM pages to spare VRAM ({stop:?})"
+            );
+        }
+        Ok(())
+    }
+
+    fn promote_spare(&mut self, device: &Device) -> Result<(usize, PromotionStop)> {
+        let mut promoted = 0;
+        while let Some(candidate) = self.next_promotion() {
+            let headroom = device.cache_headroom(2 * TILE_BYTES)?;
+            if headroom.gpu_pages(NonZeroUsize::new(TILE_BYTES).unwrap(), 1) == 0 {
+                return Ok((promoted, PromotionStop::Headroom));
+            }
+            let Some(page) = DevicePage::allocate(
+                &device.stream,
+                #[cfg(test)]
+                false,
+            )?
+            else {
+                return Ok((promoted, PromotionStop::AllocationOom));
+            };
+            self.promote(device, candidate, page)?;
+            promoted += 1;
+        }
+        Ok((promoted, PromotionStop::Complete))
+    }
+
+    fn promote(
+        &mut self,
+        device: &Device,
+        (slot, index, offset): (usize, usize, u64),
+        mut dst: DevicePage,
+    ) -> Result<()> {
+        let entries = self.table_entries();
+        let visit = self.visits[slot].as_mut().unwrap();
+        let host = &mut self
+            .staging
+            .as_mut()
+            .expect("RAM history uses staging")
+            .host[0];
+        visit.ram.read(offset, host.as_mut_slice()?)?;
+        let stream = &device.stream;
+        let transfer = (|| -> Result<()> {
+            if visit.table.is_none() {
+                visit.table = Some(stream.alloc_zeros(entries)?);
+            }
+            stream.memcpy_htod(host, dst.buffer_mut())?;
+            device.publish_page(dst.buffer(), visit.table.as_mut().unwrap(), index)
+        })();
+        // Drain even if publication failed after an upload. The old RAM record
+        // remains readable until both the data and the table are committed.
+        let retired = result::stream::synchronize(stream.hip_stream());
+        transfer?;
+        retired?;
+        visit.pages[index].storage = Storage::Device(dst);
+        visit.device_pages += 1;
+        visit.ram.discard_ram_prefix(offset + TILE_BYTES as u64);
+        self.traffic.gpu_pages += 1;
+        self.traffic.ram_pages -= 1;
+        self.traffic.h2d += TILE_BYTES as u64;
+        Ok(())
+    }
+}
