@@ -600,38 +600,7 @@ extern "C" __global__ __launch_bounds__(128) void k_route_quantize_q8(
     const uint32_t part = threadIdx.x % threads_per_group;
     const uint32_t token = blockIdx.y;
     const float *p = arena + rows.x + int64_t(first + token) * rows.stride + group * q8_group_width;
-    float values[4];
-    __builtin_memcpy(values, p + part * 4, sizeof(values));
-    float max_abs = 0.0f;
-    uint32_t invalid = 0;
-    #pragma unroll
-    for (float x : values) {
-        max_abs = fmaxf(max_abs, fabsf(x));
-        invalid |= !isfinite(x);
-    }
-    #pragma unroll
-    for (uint32_t offset = threads_per_group / 2; offset != 0; offset /= 2) {
-        max_abs = fmaxf(max_abs, __shfl_xor(max_abs, offset, threads_per_group));
-        invalid |= __shfl_xor(invalid, offset, threads_per_group);
-    }
-    const float inv = max_abs > 0.0f ? 127.0f / max_abs : 0.0f;
-    uint32_t packed = 0;
-    float d = 0.0f;
-    if (invalid) {
-        d = invalid_number();
-    } else if (max_abs > 0.0f) {
-        const bool normal_inv = isfinite(inv);
-        d = normal_inv ? 1.0f / inv : max_abs / 127.0f;
-        #pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-            const float scaled = normal_inv ? values[i] * inv : (values[i] / max_abs) * 127.0f;
-            const int q = min(127, max(-127, int(roundf(scaled))));
-            packed |= uint32_t(uint8_t(q)) << (8 * i);
-        }
-    }
-    auto &out = quant[token * q8_groups + group];
-    out.q[part] = packed;
-    if (part == 0) out.d = d;
+    quantize_q8_part(p, quant[token * q8_groups + group], part);
 }
 
 #define MATRIX_IQ3_Q8(mode, indirect, suffix, bounded) \
