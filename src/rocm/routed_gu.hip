@@ -414,7 +414,7 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
         }
         if constexpr (Pair) {
             if (counts[lane] >= tensor_min) {
-                // Preserve the original N16 queue for down. The GU-only queue names
+                // Keep the original N16 descriptors for quantization. The paired queue names
                 // one descriptor or two consecutive, full descriptors of this expert.
                 auto *gu = reinterpret_cast<uint32_t *>(tiles + sparse_capacity + matrix_capacity);
                 uint32_t j = 0, tile = tensor_begin[lane];

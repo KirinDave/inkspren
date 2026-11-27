@@ -76,6 +76,68 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
         }
     }
 }
+template <Down F, bool Indirect>
+__device__ __forceinline__ void project_pair(const uint8_t *stack, const ExpertAddress *addresses,
+    const Q8Group *q8, float *out, const uint32_t *perm, Tile left, Tile right) {
+    const uint32_t lane = threadIdx.x % 32;
+    const uint32_t column = lane % matrix_width;
+    const uint32_t plane = lane / matrix_width;
+    const uint32_t first_row = (blockIdx.x * waves + threadIdx.x / 32) * matrix_width;
+    const uint32_t assignments[2]{perm[left.first + column], perm[right.first + column]};
+    const auto *base = Indirect
+        ? reinterpret_cast<const uint8_t *>(addresses[left.expert].down)
+        : stack + left.expert * width * down_row_bytes<F>;
+    float values[2][8]{};
+    if (base) {
+        const auto *w = base + (first_row + column) * down_row_bytes<F>;
+        const auto *output_rows = base + (first_row + plane * 8) * down_row_bytes<F>;
+        for (uint32_t k = 0; k < q8_groups; ++k) {
+            const Q8Group &x0 = q8[assignments[0] * q8_groups + k];
+            const Q8Group &x1 = q8[assignments[1] * q8_groups + k];
+            constexpr uint32_t bytes = down_block_bytes<F>;
+            if constexpr (F == Down::iq4_nl) {
+                const auto *block = w + k * bytes;
+                const auto a0 = down_fragment<F>(block, plane * 2);
+                const auto a1 = down_fragment<F>(block, 4 + plane * 2);
+                const auto dots0 = integer_wmma(a1, q8_words(x0, 2 + plane),
+                    integer_wmma(a0, q8_words(x0, plane), I32x8{}));
+                const auto dots1 = integer_wmma(a1, q8_words(x1, 2 + plane),
+                    integer_wmma(a0, q8_words(x1, plane), I32x8{}));
+                #pragma unroll
+                for (uint32_t i = 0; i < 8; ++i) {
+                    const auto *scale = output_rows + i * down_row_bytes<F> + k * bytes;
+                    const float dw = __half2float(__ushort_as_half(uint16_t(le16(scale))));
+                    values[0][i] += (float(dots0[i]) * dw) * x0.d;
+                    values[1][i] += (float(dots1[i]) * dw) * x1.d;
+                }
+            } else {
+                const auto *block = w + (k / 2) * bytes;
+                #pragma unroll
+                for (uint32_t half = 0; half < 2; ++half) {
+                    const uint32_t sub = (k % 2) * 2 + half;
+                    const auto a = down_fragment<F>(block, sub * 4 + plane * 2);
+                    const auto dots0 = integer_wmma(a, q8_words(x0, half * 2 + plane), I32x8{});
+                    const auto dots1 = integer_wmma(a, q8_words(x1, half * 2 + plane), I32x8{});
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        const auto *scale = output_rows + i * down_row_bytes<F> + (k / 2) * bytes;
+                        const float dw = nvfp4_scale(scale[sub]);
+                        values[0][i] += (float(dots0[i]) * dw) * x0.d;
+                        values[1][i] += (float(dots1[i]) * dw) * x1.d;
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t rhs = 0; rhs < 2; ++rhs) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) {
+            out[assignments[rhs] * width + first_row + plane * 8 + i] =
+                base ? values[rhs][i] : __int_as_float(0x7fc00000);
+        }
+    }
+}
 } // namespace
 
 extern "C" __global__ __launch_bounds__(128) void k_routed_down_quant_q8(const float *act,
@@ -108,3 +170,25 @@ DOWN_MMQ(iq4_nl, indirect, true)
 DOWN_MMQ(nvfp4, direct, false)
 DOWN_MMQ(nvfp4, indirect, true)
 #undef DOWN_MMQ
+
+#define DOWN_PAIR(format, mode, indirect) \
+    extern "C" __global__ __launch_bounds__(128) void k_routed_down_mmq_##format##_##mode##_pair( \
+        const uint8_t *stack, const ExpertAddress *addresses, const Q8Group *q8, float *out, \
+        const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity, \
+        uint32_t matrix_capacity) { \
+        const auto *matrix = tiles + sparse_capacity; \
+        const auto *queue = reinterpret_cast<const uint32_t *>(matrix + matrix_capacity); \
+        for (uint32_t y = blockIdx.y; y < counts[2]; y += gridDim.y) { \
+            const uint32_t job = queue[y]; \
+            const auto tile = matrix[job >> 1]; \
+            if (job & 1) \
+                project_pair<Down::format, indirect>(stack, addresses, q8, out, perm, tile, matrix[(job >> 1) + 1]); \
+            else \
+                project<Down::format, indirect>(stack, addresses, q8, out, perm, tile); \
+        } \
+    }
+DOWN_PAIR(iq4_nl, direct, false)
+DOWN_PAIR(iq4_nl, indirect, true)
+DOWN_PAIR(nvfp4, direct, false)
+DOWN_PAIR(nvfp4, indirect, true)
+#undef DOWN_PAIR

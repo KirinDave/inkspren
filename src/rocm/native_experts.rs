@@ -119,6 +119,7 @@ struct PairGu {
 struct Q8Down {
     quantize: HipFunction,
     projection: [MatrixProjection; 2],
+    pair: [MatrixProjection; 2],
 }
 
 struct Matrix {
@@ -174,7 +175,7 @@ impl WideExpertScratch {
 
     fn tile_words(slots: usize) -> usize {
         let matrix = slots / MATRIX_MIN;
-        // The GU queue stores at most one u32 per original N16 descriptor.
+        // The paired queue stores at most one u32 per original N16 descriptor.
         (max_tiles(slots) + matrix) * 3 + matrix
     }
 
@@ -326,17 +327,19 @@ impl NativeExperts {
                         include_bytes!(concat!(env!("OUT_DIR"), "/routed_down_q8.hsaco")).to_vec(),
                         ctx.gfx_version()?,
                     ))?;
-                    let load = |t| -> Result<_> {
+                    let load = |t, suffix| -> Result<_> {
                         Ok(MatrixProjection {
                             direct: module
-                                .load_function(&format!("k_routed_down_mmq_{t}_direct"))?,
-                            indirect: module
-                                .load_function(&format!("k_routed_down_mmq_{t}_indirect"))?,
+                                .load_function(&format!("k_routed_down_mmq_{t}_direct{suffix}"))?,
+                            indirect: module.load_function(&format!(
+                                "k_routed_down_mmq_{t}_indirect{suffix}"
+                            ))?,
                         })
                     };
                     Ok(Q8Down {
                         quantize: module.load_function("k_routed_down_quant_q8")?,
-                        projection: [load("nvfp4")?, load("iq4_nl")?],
+                        projection: [load("nvfp4", "")?, load("iq4_nl", "")?],
+                        pair: [load("nvfp4", "_pair")?, load("iq4_nl", "_pair")?],
                     })
                 })
                 .transpose()?,
@@ -772,18 +775,21 @@ impl NativeExperts {
                         .arg(&*count_buf)
                         .arg(&sparse_capacity)
                         .launch(grid((FF / 128) as u32, matrix_y, 1))?;
-                    stream
-                        .launch_builder(q8.projection[di].kernel(indirect))
-                        .arg(&down_ptr)
+                    let paired = pair.is_some();
+                    let projection = if paired { &q8.pair } else { &q8.projection };
+                    let mut call = stream.launch_builder(projection[di].kernel(indirect));
+                    call.arg(&down_ptr)
                         .arg(&table)
                         .arg(&*scratch)
                         .arg(&mut *projected_buf)
                         .arg(&*assignments_buf)
                         .arg(&*tiles_buf)
                         .arg(&*count_buf)
-                        .arg(&sparse_capacity)
-                        .launch(grid((E / 64) as u32, wide_matrix_y, 1))?;
-                    {}
+                        .arg(&sparse_capacity);
+                    if paired {
+                        call.arg(&matrix_max);
+                    }
+                    call.launch(grid((E / 64) as u32, wide_matrix_y, 1))?;
                 } else {
                     stream
                         .launch_builder(m.down[di].kernel(indirect))
