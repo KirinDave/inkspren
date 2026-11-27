@@ -171,15 +171,24 @@ impl Geometry {
             full_visits: self.count[1],
             window_rows: EXT,
         };
-        let headroom = device.cache_headroom(reserve)?;
+        let mut headroom = device.cache_headroom(reserve)?;
         #[cfg(all(test, feature = "serve"))]
         let old = self.allocation();
-        let plan = if required > cap_rows {
-            DensePlan::Spill(placement::DenseLimit::Memory)
-        } else {
-            shape.plan_dense(self.cap, required, preferred.min(cap_rows), headroom)?
+        let plan = |headroom| {
+            if required > cap_rows {
+                Ok(DensePlan::Spill(placement::DenseLimit::Memory))
+            } else {
+                shape.plan_dense(self.cap, required, preferred.min(cap_rows), headroom)
+            }
         };
-        let (result, _target, _extra, _outcome) = match plan {
+        let mut selected = plan(headroom)?;
+        let reclaim = device.hot_pair_bytes();
+        if reclaim != 0 && plan(headroom.with_reclaim(reclaim))? != selected {
+            device.release_hot_pairs()?;
+            headroom = device.cache_headroom(reserve)?;
+            selected = plan(headroom)?;
+        }
+        let (result, _target, _extra, _outcome) = match selected {
             DensePlan::Keep => return Ok(true),
             DensePlan::Spill(reason) => (
                 false,
@@ -199,6 +208,10 @@ impl Geometry {
                 additional_bytes,
             } => {
                 let ok = self.resize(device, capacities)?;
+                if !ok && device.hot_pair_bytes() != 0 {
+                    device.release_hot_pairs()?;
+                    return self.reserve_dense(required, max_ctx, device, cap, reserve);
+                }
                 (
                     ok,
                     capacities,
@@ -222,6 +235,12 @@ impl Geometry {
     pub fn reserve_swa(&mut self, required: usize, device: &mut Device) -> Result<()> {
         let to = required.min(EXT);
         if to > self.cap[0] && !self.resize(device, [to, self.cap[1]])? {
+            if device.hot_pair_bytes() != 0 {
+                device.release_hot_pairs()?;
+                if self.resize(device, [to, self.cap[1]])? {
+                    return Ok(());
+                }
+            }
             return Err("HIP allocation failed for the live SWA ring".into());
         }
         Ok(())

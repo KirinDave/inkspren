@@ -22,7 +22,15 @@ pub(in crate::rocm) struct Headroom {
 }
 
 impl Headroom {
-    pub(super) fn available(self) -> usize {
+    pub(in crate::rocm) fn with_reclaim(self, bytes: usize) -> Self {
+        Self {
+            hip_free: self.hip_free.saturating_add(bytes),
+            pci_free: self.pci_free.saturating_add(bytes),
+            ..self
+        }
+    }
+
+    pub(in crate::rocm) fn available(self) -> usize {
         self.hip_free
             .min(self.pci_free)
             .saturating_sub(self.reserve_bytes)

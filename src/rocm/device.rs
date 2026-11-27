@@ -2,7 +2,9 @@ use super::arena::Arena;
 use super::cache::{fence_for_drop, DedicatedBuffer, DenseKv, Geometry, PrefixLayout, PrefixPlane};
 use super::decode_graph::{DecodeGraph, GraphBuilder};
 use super::embedding::EmbeddingStage;
-use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_SLOT, OUTPUT_SET, TOPK};
+use super::model::{
+    RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_PHYS, N_SLOT, OUTPUT_SET, TOPK,
+};
 use super::prefill::PrefillPolicy;
 use super::{abi::ArgPack, reload, Result};
 #[cfg(feature = "rocm-iq3")]
@@ -123,7 +125,10 @@ fn expert_staging_coalesces_only_selected_consecutive_runs() {
     );
 }
 
+mod hot_pairs;
+
 struct WeightCache {
+    hot: Option<hot_pairs::Cache>,
     resident: Vec<Option<HipSlice<u8>>>,
     staging: HipSlice<u8>,
     host: Vec<u8>,
@@ -168,6 +173,7 @@ impl WeightCache {
         let staged = cacheable.filter(|(index, _)| resident[*index].is_none());
         let staging_size = staged.map(|(_, weights)| weights.size()).max().unwrap_or(1);
         Ok(Self {
+            hot: None,
             resident,
             staging: stream.alloc_zeros(staging_size)?,
             host,
@@ -514,6 +520,16 @@ impl Device {
             for &name in names {
                 functions.insert(name, module.load_function(name)?);
             }
+            if prefill.is_fast() && !model.is_iq3() && names.contains(&"k_moe_gu") {
+                for name in [
+                    "k_moe_gu_hot",
+                    "k_moe_down_hot",
+                    "k_moe_gu_batch_hot",
+                    "k_moe_down_batch_hot",
+                ] {
+                    functions.insert(name, module.load_function(name)?);
+                }
+            }
         }
         if arena.loopcd_reference.is_some() {
             let module = ctx.load_module(Hsaco::from_binary(
@@ -595,6 +611,9 @@ impl Device {
                         drop(device);
                         return Err(reload::after_failure(error, &stream));
                     }
+                }
+                if prefill.is_fast() && cache.resident[..N_PHYS].iter().any(Option::is_none) {
+                    cache.hot = Some(hot_pairs::Cache::default());
                 }
                 cache.report();
             }
@@ -765,7 +784,8 @@ impl Device {
         index: usize,
         route: usize,
         reuse: bool,
-    ) -> Result<()> {
+        generation: bool,
+    ) -> Result<Option<[u32; 8]>> {
         let act = self
             .wide
             .as_ref()
@@ -773,10 +793,10 @@ impl Device {
         let weights = match &mut self.weights {
             WeightStorage::Q4(cache) => cache,
             #[cfg(feature = "rocm-iq3")]
-            WeightStorage::Iq3 { .. } => return Ok(()),
+            WeightStorage::Iq3 { .. } => return Ok(None),
         };
         if weights.resident[index].is_some() {
-            return Ok(());
+            return Ok(None);
         }
         assert_eq!(weights.active_cold, Some(index));
         let mut ids = [0f32; TOPK];
@@ -786,10 +806,21 @@ impl Device {
             .experts
             .q4()
             .expect("Q4 staging uses Q4 weights");
+        let hot_mask = weights.hot.as_ref().map_or(0, |hot| hot.mask(index));
+        let mut hit = false;
         for id in ids {
             let expert = id as usize;
             assert!(expert < NEXP && id == expert as f32);
+            if generation {
+                if let Some(hot) = &mut weights.hot {
+                    hot.observe(index, expert);
+                }
+            }
             let bit = 1u128 << expert;
+            if hot_mask & bit != 0 {
+                hit = true;
+                continue;
+            }
             if reuse && weights.staged_experts & bit != 0 {
                 continue;
             }
@@ -802,7 +833,7 @@ impl Device {
             }
             weights.staged_experts |= bit;
         }
-        Ok(())
+        Ok(hit.then(|| weights.hot.as_ref().unwrap().args(index, &self.stream)))
     }
 
     pub(super) fn stage_expert_batch(
@@ -811,14 +842,14 @@ impl Device {
         index: usize,
         batch: super::abi::MoeBatchArgs,
         dest: u32,
-    ) -> Result<()> {
+    ) -> Result<Option<[u32; 8]>> {
         let cache = match &self.weights {
             WeightStorage::Q4(cache) => cache,
             #[cfg(feature = "rocm-iq3")]
             _ => unreachable!("Q4 batch staging"),
         };
         if cache.resident[index].is_some() {
-            return Ok(());
+            return Ok(None);
         }
         assert_eq!(cache.active_cold, Some(index));
         let count = batch.token_count as usize * TOPK;
@@ -861,7 +892,9 @@ impl Device {
             #[cfg(feature = "rocm-iq3")]
             _ => unreachable!("Q4 batch staging"),
         };
-        let new = wanted & !cache.staged_experts;
+        let hot_mask = cache.hot.as_ref().map_or(0, |hot| hot.mask(index));
+        let missing = wanted & !hot_mask;
+        let new = missing & !cache.staged_experts;
         let experts = model.layers[index].experts.q4().unwrap();
         for run in expert_runs(new) {
             for stack in [experts.gu, experts.dn] {
@@ -873,8 +906,8 @@ impl Device {
                     .memcpy_htod(data, &mut cache.staging.slice_mut(offset..offset + len))?;
             }
         }
-        cache.staged_experts |= wanted;
-        Ok(())
+        cache.staged_experts |= missing;
+        Ok((wanted & hot_mask != 0).then(|| cache.hot.as_ref().unwrap().args(index, &self.stream)))
     }
 
     pub(super) fn reserve_tokens(&mut self, required: usize, limit: usize) -> Result<()> {
@@ -885,6 +918,12 @@ impl Device {
             return Ok(());
         }
         let cap = required.max(self.toks.len() * 2).min(limit);
+        if self.hot_pair_bytes() != 0 {
+            let live = self.cache_headroom(0)?;
+            if live.hip_free.min(live.pci_free) < cap * size_of::<i32>() {
+                self.release_hot_pairs()?;
+            }
+        }
         let mut next = self.stream.alloc_zeros(cap)?;
         self.stream
             .memcpy_dtod(&self.toks, &mut next.slice_mut(..self.toks.len()))?;
@@ -1272,7 +1311,7 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if self.wide.is_some() {
+        if self.wide.is_some() || self.hot_pair_bytes() != 0 {
             fence_for_drop(&self.stream);
         }
         if self.has_decode_graphs() {

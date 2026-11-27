@@ -218,6 +218,7 @@ impl Engine {
     }
 
     fn start_pager(&mut self, start: usize) -> Result<cache::pager::Pager> {
+        self.device.release_hot_pairs()?;
         self.device.load_paged()?;
         let pager = cache::pager::Pager::new(
             &self.device,
@@ -338,24 +339,36 @@ impl Engine {
         let vocab_pad = self.model.output.rows as usize;
         let guidance = self.guidance();
         let arena = |width| Arena::new(8, vocab_pad, width, guidance);
-        let live = self.device.cache_headroom(0)?;
-        let spare = live
-            .hip_free
-            .min(live.pci_free)
-            .saturating_sub(live.reserve_bytes);
+        let mut live = self.device.cache_headroom(0)?;
         let new_ids = if iq3 {
             new_ids.min(prefill::MAX_IQ3_WIDE)
         } else {
             new_ids
         };
-        for width in prefill::transient_widths(new_ids, spare, |width| {
-            Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3)
-        }) {
+        let widths = |spare| {
+            prefill::transient_widths(new_ids, spare, |width| {
+                Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3)
+            })
+        };
+        let reclaim = self.device.hot_pair_bytes();
+        if reclaim != 0
+            && widths(live.available()).next()
+                != widths(live.with_reclaim(reclaim).available()).next()
+        {
+            self.device.release_hot_pairs()?;
+            live = self.device.cache_headroom(0)?;
+        }
+        for width in widths(live.available()) {
             if self
                 .device
                 .try_wide_prefill(arena(width), width, row_bytes)?
             {
                 return Ok(true);
+            }
+            if self.device.hot_pair_bytes() != 0 {
+                // An actual allocation failure can reveal pressure not captured in the estimate.
+                self.device.release_hot_pairs()?;
+                return self.try_wide_prefill(end, new_ids);
             }
         }
         Ok(false)
@@ -459,6 +472,52 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
+    fn generate_turn(
+        &mut self,
+        first: u32,
+        max: usize,
+        sampler: &mut Sampler,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<()> {
+        let greedy = sampler.greedy();
+        let mut token = if greedy {
+            first
+        } else {
+            sampler.sample(&self.engine.logits()?)
+        };
+        for i in 0..max {
+            self.stats.gen_tokens += 1;
+            if token == self.eos || !on_token(token) || i + 1 == max || self.ctx_left() == 0 {
+                self.pending = Some(token);
+                break;
+            }
+            if i == 0 && self.engine.pager.is_none() {
+                let reserve = Engine::pager_workspace(self.engine.prefill_width);
+                self.engine
+                    .device
+                    .install_hot_pairs(&self.engine.model, reserve)?;
+            }
+            #[cfg(feature = "rocm-iq3")]
+            if i == 0 && self.engine.model.is_iq3() {
+                if let Some(pager) = &mut self.engine.pager {
+                    pager.promote_for_decode(&self.engine.device)?;
+                }
+            }
+            if !greedy {
+                self.engine.set_tokens(self.pos, &[token])?;
+            }
+            self.engine
+                .step_inner(self.pos, token, true, greedy, true)?;
+            self.pos += 1;
+            token = if greedy {
+                self.engine.next_token(self.pos)?
+            } else {
+                sampler.sample(&self.engine.logits()?)
+            };
+        }
+        Ok(())
+    }
+
     fn prefill_inner(
         &mut self,
         tokens: &[u32],
@@ -552,42 +611,18 @@ impl InferenceSession for Session<'_> {
         first: u32,
         max: usize,
         sampler: &mut Sampler,
-        mut on_token: impl FnMut(u32) -> bool,
+        on_token: impl FnMut(u32) -> bool,
     ) -> Result<()> {
         if max == 0 {
             return Ok(());
         }
         let started = Instant::now();
-        let greedy = sampler.greedy();
-        let mut token = if greedy {
-            first
-        } else {
-            sampler.sample(&self.engine.logits()?)
-        };
-        for i in 0..max {
-            self.stats.gen_tokens += 1;
-            if token == self.eos || !on_token(token) || i + 1 == max || self.ctx_left() == 0 {
-                self.pending = Some(token);
-                break;
-            }
-            #[cfg(feature = "rocm-iq3")]
-            if i == 0 && self.engine.model.is_iq3() {
-                if let Some(pager) = &mut self.engine.pager {
-                    pager.promote_for_decode(&self.engine.device)?;
-                }
-            }
-            if !greedy {
-                self.engine.set_tokens(self.pos, &[token])?;
-            }
-            self.engine
-                .step_inner(self.pos, token, true, greedy, true)?;
-            self.pos += 1;
-            token = if greedy {
-                self.engine.next_token(self.pos)?
-            } else {
-                sampler.sample(&self.engine.logits()?)
-            };
-        }
+        self.engine.device.begin_hot_turn();
+        let result = self.generate_turn(first, max, sampler, on_token);
+        self.engine
+            .device
+            .finish_hot_turn(result.is_ok() && self.pending == Some(self.eos));
+        result?;
         self.stats.gen_time += started.elapsed();
         Ok(())
     }

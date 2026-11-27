@@ -1598,8 +1598,17 @@ impl<'a> Step<'a> {
             return self.iq3_experts(std::slice::from_ref(moe), 1);
         }
         let route = self.act_range().start + moe.sel_off as usize;
-        self.device
-            .stage_experts(self.model, self.weight, route, self.reuse_experts)?;
+        if let Some(hot) = self.device.stage_experts(
+            self.model,
+            self.weight,
+            route,
+            self.reuse_experts,
+            self.generation,
+        )? {
+            let args = super::abi::HotArgs { hot, moe: *moe };
+            self.go("k_moe_gu_hot", &args, (FF / 4, TOPK, 1), 128)?;
+            return self.go("k_moe_down_hot", &args, (E / 4, 1, 1), 64);
+        }
         self.go("k_moe_gu", moe, (FF / 4, TOPK, 1), 128)?;
         self.go("k_moe_down", moe, (E / 4, 1, 1), 64)
     }
@@ -1620,17 +1629,38 @@ impl<'a> Step<'a> {
             // The attention combine was the last reader of this token-local scratch.
             sum_off: self.ar.part,
         };
+        let arenas = 0..count * stride as usize;
         if self.prefill.is_fast() {
-            self.device
-                .stage_expert_batch(self.model, self.weight, args, self.ar.logits)?;
+            if let Some(hot) =
+                self.device
+                    .stage_expert_batch(self.model, self.weight, args, self.ar.logits)?
+            {
+                let hot = super::abi::HotArgs { hot, moe: args };
+                self.go_in(
+                    "k_moe_gu_batch_hot",
+                    &hot,
+                    (FF / 4, TOPK, count),
+                    128,
+                    arenas.clone(),
+                    0,
+                )?;
+                self.go_in(
+                    "k_moe_down_batch_hot",
+                    &hot,
+                    (E / 4, 1, count),
+                    64,
+                    arenas,
+                    0,
+                )?;
+                return self.post_expert_rows(&args);
+            }
         } else {
             for arena in (0..count).rev() {
                 let route = arena * stride as usize + args.moe.sel_off as usize;
                 self.device
-                    .stage_experts(self.model, self.weight, route, true)?;
+                    .stage_experts(self.model, self.weight, route, true, false)?;
             }
         }
-        let arenas = 0..count * stride as usize;
         self.go_in(
             "k_moe_gu_batch",
             &args,

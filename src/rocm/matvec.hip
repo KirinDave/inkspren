@@ -458,15 +458,38 @@ namespace {
 
 #define GU_NSG 4
 
+struct HotWeights {
+    uint gu_lo, gu_hi, dn_lo, dn_hi, mask0, mask1, mask2, mask3;
+
+    __device__ __forceinline__ const uchar *expert(const uchar *fallback, uint id, uint stride,
+                                                   uint lo, uint hi) const {
+        const ulong lower = (ulong(mask1) << 32) | mask0;
+        const ulong upper = (ulong(mask3) << 32) | mask2;
+        const ulong mask = id < 64 ? lower : upper;
+        const ulong bit = ulong(1) << (id & 63);
+        if (!(mask & bit)) return fallback;
+        const uint rank = __popcll(mask & (bit - 1)) + (id < 64 ? 0 : __popcll(lower));
+        return reinterpret_cast<const uchar *>((ulong(hi) << 32) | lo) + ulong(rank) * stride;
+    }
+};
+
+template <typename T> struct HotArgs { HotWeights hot; T moe; };
+static_assert(sizeof(HotWeights) == 32);
+static_assert(sizeof(HotArgs<MoeArgs>) == 144 && sizeof(HotArgs<MoeBatchArgs>) == 160);
+
 // One wave computes gate row i and up row i of one expert -> SiTU.
-__device__ __forceinline__ void moe_gu(const MoeArgs &a, const uchar *W, float *A) {
+template <bool Direct = false>
+__device__ __forceinline__ void moe_gu(const MoeArgs &a, const uchar *W, float *A,
+                                       const HotWeights *hot = nullptr) {
     const uint k = blockIdx.y;
     const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int e = (int) A[a.sel_off + k];
     const uint i = blockIdx.x * GU_NSG + sg;
     const ulong base = (ulong(a.gu_hi) << 32 | a.gu_lo) + (ulong) e * a.gu_expert_bytes;
-    const uchar *wp[2] = { W + base + (ulong) i * a.gu_row_bytes,
-                           W + base + (ulong) (FF + i) * a.gu_row_bytes };
+    const uchar *expert = W + base;
+    if constexpr (Direct) expert = hot->expert(expert, e, a.gu_expert_bytes, hot->gu_lo, hot->gu_hi);
+    const uchar *wp[2] = { expert + (ulong) i * a.gu_row_bytes,
+                           expert + (ulong) (FF + i) * a.gu_row_bytes };
     float sumf[2] = {0.0f, 0.0f};
     dot_q4k<2>(wp, E / 256, A + a.x_off, lane, sumf);
     const float gt = simd_sum(sumf[0]), up = simd_sum(sumf[1]);
@@ -488,9 +511,10 @@ __device__ __forceinline__ void moe_post(const MoeArgs &a, const uchar *PB, floa
 #define DN_NSG 2
 #define DN_NR  2
 
-template <bool StoreSum>
+template <bool StoreSum, bool Direct = false>
 __device__ __forceinline__ void moe_down(const MoeArgs &a, const uchar *W, const uchar *PB,
-                                         float *A, float *CS, uint sum_off) {
+                                         float *A, float *CS, uint sum_off,
+                                         const HotWeights *hot = nullptr) {
     const uint tg = blockIdx.x, sg = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const uint row0 = (tg * DN_NSG + sg) * DN_NR;
     const ulong base = ulong(a.dn_hi) << 32 | a.dn_lo;
@@ -501,7 +525,9 @@ __device__ __forceinline__ void moe_down(const MoeArgs &a, const uchar *W, const
         float4 xv[8];
         for (int i = 0; i < 8; i++) xv[i] = x4[i];
         const int e = (int) A[a.sel_off + k];
-        down_rows<DN_NR>(W + base + (ulong) e * a.dn_expert_bytes, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
+        const uchar *expert = W + base + (ulong) e * a.dn_expert_bytes;
+        if constexpr (Direct) expert = hot->expert(expert, e, a.dn_expert_bytes, hot->dn_lo, hot->dn_hi);
+        down_rows<DN_NR>(expert, row0, a.dn_row_bytes, a.dn_type, b, xv, A[a.sel_off + TOPK + k], acc);
     }
     for (int rr = 0; rr < DN_NR; rr++) {
         const float y = simd_sum(acc[rr]);
@@ -532,6 +558,26 @@ INK_KERNEL(k_moe_gu_batch) {
 INK_KERNEL(k_moe_down_batch) {
     const MoeBatchArgs batch = arg<MoeBatchArgs>(packed_args);
     moe_down<true>(batch.moe, W, PB, batch.arena(A, blockIdx.z), CS, batch.sum_off);
+}
+
+INK_KERNEL(k_moe_gu_hot) {
+    const auto args = arg<HotArgs<MoeArgs>>(packed_args);
+    moe_gu<true>(args.moe, W, A, &args.hot);
+}
+
+INK_KERNEL(k_moe_down_hot) {
+    const auto args = arg<HotArgs<MoeArgs>>(packed_args);
+    moe_down<false, true>(args.moe, W, PB, A, CS, 0, &args.hot);
+}
+
+INK_KERNEL(k_moe_gu_batch_hot) {
+    const auto args = arg<HotArgs<MoeBatchArgs>>(packed_args);
+    moe_gu<true>(args.moe.moe, W, args.moe.arena(A, blockIdx.z), &args.hot);
+}
+
+INK_KERNEL(k_moe_down_batch_hot) {
+    const auto args = arg<HotArgs<MoeBatchArgs>>(packed_args);
+    moe_down<true, true>(args.moe.moe, W, PB, args.moe.arena(A, blockIdx.z), CS, args.moe.sum_off, &args.hot);
 }
 
 // One token, E / 128 workgroups of 128 threads. The host launches in chronological order.

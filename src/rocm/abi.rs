@@ -288,6 +288,13 @@ pub(super) struct ArgPack([u8; 1024]);
 // The ABI is an array of initialized bytes, aligned like the C++ ArgPack.
 unsafe impl rocmrc::DeviceRepr for ArgPack {}
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct HotArgs<T> {
+    pub(super) hot: [u32; 8],
+    pub(super) moe: T,
+}
+
 // Safety: POD argument layouts contain no padding or pointers.
 pub(super) unsafe trait Argument: Copy {}
 macro_rules! arguments {
@@ -299,7 +306,8 @@ macro_rules! arguments {
 arguments!(EmbedArgs:32, MixJob:200, MvArgs:992, MvQ8Args:996, FfnRouterArgs:92, CtrlArgs:176,
            AttnArgs:136, CombineArgs:16, MoeArgs:112, MoeBatchArgs:128, NormArgs:80, ArgmaxArgs:32);
 
-arguments!(AttnPostArgs:24, CombineChunkArgs:532, FullAttentionArgs:916, SlidingAttentionArgs:920);
+arguments!(AttnPostArgs:24, CombineChunkArgs:532, FullAttentionArgs:916, SlidingAttentionArgs:920,
+           HotArgs<MoeArgs>:144, HotArgs<MoeBatchArgs>:160);
 
 impl ArgPack {
     pub(super) fn new<T: Argument>(values: &[T]) -> Self {
