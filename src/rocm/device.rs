@@ -271,6 +271,43 @@ enum WeightStorage {
 enum Iq3Backend {
     Native(NativeExperts),
     Reference(Bridge),
+    Hybrid {
+        reference: Bridge,
+        native: NativeExperts,
+    },
+}
+
+#[cfg(feature = "rocm-iq3")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Iq3Mode {
+    Ggml,
+    Native,
+    Hybrid,
+}
+
+#[cfg(feature = "rocm-iq3")]
+impl Iq3Mode {
+    fn uses_native(self, generation: bool, rows: usize) -> bool {
+        self == Self::Native || (self == Self::Hybrid && generation && rows == 1)
+    }
+}
+
+#[cfg(feature = "rocm-iq3")]
+impl Iq3Backend {
+    fn mode(&self) -> Iq3Mode {
+        match self {
+            Self::Native(_) => Iq3Mode::Native,
+            Self::Reference(_) => Iq3Mode::Ggml,
+            Self::Hybrid { .. } => Iq3Mode::Hybrid,
+        }
+    }
+
+    fn native(&mut self) -> Option<&mut NativeExperts> {
+        match self {
+            Self::Native(native) | Self::Hybrid { native, .. } => Some(native),
+            Self::Reference(_) => None,
+        }
+    }
 }
 
 impl WeightStorage {
@@ -290,11 +327,16 @@ fn load_iq3(
     model: &RuntimeModel,
     stream: &Arc<HipStream>,
     width: usize,
+    mode: Iq3Mode,
     api: Option<BridgeApi>,
 ) -> Result<WeightStorage> {
-    let backend = Box::new(match api {
-        Some(api) => Iq3Backend::Reference(Bridge::new(stream, width, api)?),
-        None => Iq3Backend::Native(NativeExperts::new(stream, width)?),
+    let backend = Box::new(match mode {
+        Iq3Mode::Native => Iq3Backend::Native(NativeExperts::new(stream, width)?),
+        Iq3Mode::Ggml => Iq3Backend::Reference(Bridge::new(stream, width, api.unwrap())?),
+        Iq3Mode::Hybrid => Iq3Backend::Hybrid {
+            reference: Bridge::new(stream, width, api.unwrap())?,
+            native: NativeExperts::new(stream, 1)?,
+        },
     });
     let mut host = Vec::new();
     let mut total = 0;
@@ -358,14 +400,18 @@ impl Device {
         placement: reload::Placement<'_>,
     ) -> Result<Self> {
         #[cfg(feature = "rocm-iq3")]
-        let native_iq3 = model.is_iq3()
-            && match std::env::var("INK_IQ3_EXPERTS").as_deref() {
-                Ok("native") => true,
-                Ok("ggml") | Err(std::env::VarError::NotPresent) => false,
-                _ => return Err("INK_IQ3_EXPERTS must be ggml or native".into()),
-            };
+        let iq3_mode = if model.is_iq3() {
+            match std::env::var("INK_IQ3_EXPERTS").as_deref() {
+                Ok("native") => Iq3Mode::Native,
+                Ok("hybrid") => Iq3Mode::Hybrid,
+                Ok("ggml") | Err(std::env::VarError::NotPresent) => Iq3Mode::Ggml,
+                _ => return Err("INK_IQ3_EXPERTS must be ggml, native, or hybrid".into()),
+            }
+        } else {
+            Iq3Mode::Ggml
+        };
         #[cfg(feature = "rocm-iq3")]
-        let iq3_api = (model.is_iq3() && !native_iq3)
+        let iq3_api = (model.is_iq3() && iq3_mode != Iq3Mode::Native)
             .then(|| {
                 let path = std::env::var_os("INK_IQ3_BRIDGE").ok_or(
                 "IQ3 requires INK_IQ3_BRIDGE pointing to a locally built, pinned expert companion",
@@ -441,7 +487,10 @@ impl Device {
             };
             #[cfg(feature = "rocm-iq3")]
             let (embedding, weights) = if model.is_iq3() {
-                (embed()?, load_iq3(model, &stream, prefill_width, iq3_api)?)
+                (
+                    embed()?,
+                    load_iq3(model, &stream, prefill_width, iq3_mode, iq3_api)?,
+                )
             } else {
                 load_q4()?
             };
@@ -661,7 +710,7 @@ impl Device {
     pub fn reset(&mut self) -> Result<()> {
         #[cfg(feature = "rocm-iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &mut self.weights {
-            if let Iq3Backend::Native(native) = backend.as_mut() {
+            if let Some(native) = backend.native() {
                 native.reset()?;
             }
         }
@@ -685,7 +734,8 @@ impl Device {
     pub(super) fn check_experts(&self) -> Result<()> {
         #[cfg(feature = "rocm-iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
-            if let Iq3Backend::Native(native) = backend.as_ref() {
+            if let Iq3Backend::Native(native) | Iq3Backend::Hybrid { native, .. } = backend.as_ref()
+            {
                 native.check()?;
             }
         }
@@ -693,9 +743,9 @@ impl Device {
     }
 
     #[cfg(feature = "rocm-iq3")]
-    pub(super) fn has_fused_reference_post(&self) -> bool {
+    pub(super) fn has_fused_reference_post(&self, generation: bool, rows: usize) -> bool {
         matches!(&self.weights, WeightStorage::Iq3 { backend, .. }
-            if matches!(backend.as_ref(), Iq3Backend::Reference(_)))
+            if !backend.mode().uses_native(generation, rows))
     }
 
     #[cfg(feature = "rocm-iq3")]
@@ -712,8 +762,11 @@ impl Device {
             unreachable!("IQ3 operands require resident IQ3 weights")
         };
         let weights = sets[layer].as_ref().unwrap();
-        match backend.as_mut() {
-            Iq3Backend::Native(native) => unsafe {
+        if backend.mode().uses_native(generation, rows.tokens) {
+            debug_assert!(post.is_none());
+            let native = backend.native().unwrap();
+            // Weights and scratch share the native stream. No bridge pointer is used in this arm.
+            return unsafe {
                 native.submit(
                     weights,
                     &self.pb,
@@ -724,21 +777,28 @@ impl Device {
                     model.situ_lbeta,
                     None,
                 )
-            },
-            // The exclusive native router produces the bridge's ordered top-k operands.
-            Iq3Backend::Reference(bridge) => unsafe {
-                bridge.submit(
-                    weights,
-                    &self.pb,
-                    experts,
-                    &mut self.act,
-                    rows,
-                    model.situ_beta,
-                    model.situ_lbeta,
-                    post.map(|offsets| (&mut self.cs, offsets)),
-                    generation,
-                )
-            },
+            };
+        }
+        let bridge = match backend.as_mut() {
+            Iq3Backend::Reference(bridge)
+            | Iq3Backend::Hybrid {
+                reference: bridge, ..
+            } => bridge,
+            Iq3Backend::Native(_) => unreachable!(),
+        };
+        // The exclusive native router produces the bridge's ordered top-k operands.
+        unsafe {
+            bridge.submit(
+                weights,
+                &self.pb,
+                experts,
+                &mut self.act,
+                rows,
+                model.situ_beta,
+                model.situ_lbeta,
+                post.map(|offsets| (&mut self.cs, offsets)),
+                generation,
+            )
         }
     }
 
@@ -1149,4 +1209,19 @@ fn device_free(ctx: &HipContext, sysfs: &std::path::Path) -> Result<(usize, usiz
     let used = read("mem_info_vram_used")?;
     // HIP can report substantially more free memory than the desktop has left on the card.
     Ok((hip_free, total.saturating_sub(used)))
+}
+
+#[cfg(all(test, feature = "rocm-iq3"))]
+mod expert_mode_tests {
+    use super::Iq3Mode;
+
+    #[test]
+    fn hybrid_never_uses_native_for_prompt_rows() {
+        for rows in [1, 2, 16, 256] {
+            assert!(!Iq3Mode::Hybrid.uses_native(false, rows));
+            assert_eq!(Iq3Mode::Hybrid.uses_native(true, rows), rows == 1);
+            assert!(!Iq3Mode::Ggml.uses_native(true, rows));
+            assert!(Iq3Mode::Native.uses_native(false, rows));
+        }
+    }
 }

@@ -1622,7 +1622,7 @@ impl<'a> Step<'a> {
         };
         let oldest = first_arena * stride;
         let first = routed[0];
-        let post = (self.device.has_fused_reference_post()
+        let post = (self.device.has_fused_reference_post(self.generation, count)
             && controller::iq3_bundle(self.prefill, self.generation, count, true))
         .then_some(PostOffsets {
             history: first.cs_off as usize,

@@ -36,6 +36,13 @@ export LD_LIBRARY_PATH="$INK_GGML_LIB_DIR:$INK_IQ3_RUNTIME_LIBS"
 INK_IQ3_EXPERTS=ggml ./target/release/inkling chat -m "$IQ3_MODEL" --greedy
 ```
 
+### Hybrid comparison
+
+With the same pinned companion setup, `INK_IQ3_EXPERTS=hybrid` uses GGML
+for all prompt work and native projections for single-token generation.
+It shares the resident weights and adds only single-token native scratch.
+This is a comparison mode, not a required fallback for the native path.
+
 ### Experimental native gate/up for IQ3_XXS
 
 The default uses the pinned GGML companion for all expert projections. To
