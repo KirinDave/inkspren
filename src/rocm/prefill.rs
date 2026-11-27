@@ -46,6 +46,61 @@ impl Profile {
 }
 
 pub(super) const ATTENTION_PREFILL_WIDTH: usize = 128;
+pub(super) const FAST_PREFILL_WIDTH: usize = 256;
+const MIN_WIDE: usize = 512;
+const MAX_WIDE: usize = 4096;
+
+pub(super) fn transient_widths(
+    new_ids: usize,
+    spare: usize,
+    bytes: impl Fn(usize) -> usize,
+) -> impl Iterator<Item = usize> {
+    let unit = ATTENTION_PREFILL_WIDTH;
+    let requested = new_ids.min(MAX_WIDE).div_ceil(unit);
+    let preferred = (MIN_WIDE / unit..=requested)
+        .rev()
+        .find(|&units| bytes(units * unit) <= spare);
+    preferred
+        .into_iter()
+        .flat_map(move |units| [units, units / 2])
+        .map(move |units| units * unit)
+        .filter(|&width| width >= MIN_WIDE)
+}
+
+#[test]
+fn transient_width_respects_new_ids_and_live_spare() {
+    let bytes = |width| width * 17 + 23;
+    let choices = |ids, free| transient_widths(ids, free, bytes).collect::<Vec<_>>();
+    assert_eq!(choices(7702, bytes(4096)), [4096, 2048]);
+    assert_eq!(choices(7702, bytes(4096) - 1), [3968, 1920]);
+    assert_eq!(choices(2611, bytes(2190)), [2176, 1024]);
+    assert_eq!(choices(2611, bytes(4096)), [2688, 1280]);
+    assert!(choices(384, usize::MAX).is_empty());
+    assert!(choices(7702, bytes(512) - 1).is_empty());
+}
+
+pub(super) fn wide_prefill_eligible(
+    policy: PrefillPolicy,
+    cancelled: bool,
+    iq3: bool,
+    new_ids: usize,
+) -> bool {
+    policy.is_fast() && !cancelled && !iq3 && new_ids > MIN_WIDE - ATTENTION_PREFILL_WIDTH
+}
+
+#[test]
+fn transient_prefill_only_changes_uncancelled_long_fast_q4() {
+    use PrefillPolicy::{Fast, Reference};
+    for (policy, cancelled, iq3, ids, eligible) in [
+        (Fast, false, false, 2611, true),
+        (Fast, false, false, 384, false),
+        (Fast, true, false, 7702, false),
+        (Fast, false, true, 7702, false),
+        (Reference, false, false, 7702, false),
+    ] {
+        assert_eq!(wide_prefill_eligible(policy, cancelled, iq3, ids), eligible);
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PrefillPolicy {
@@ -60,7 +115,7 @@ impl PrefillPolicy {
         match self {
             Self::Reference => super::BASE_PREFILL_WIDTH,
             Self::ReferenceWide => 32,
-            Self::Fast => 256,
+            Self::Fast => FAST_PREFILL_WIDTH,
         }
     }
 

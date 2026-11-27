@@ -53,7 +53,8 @@ fn adopt<T>(
 
 // The HIP slice supplies stream and event tracking, but this owner retires the
 // allocation with hipFree, matching hipMalloc rather than the CLR pool API.
-pub(super) struct DevicePage(Option<HipSlice<u16>>);
+pub(in crate::rocm) struct DedicatedBuffer<T>(Option<HipSlice<T>>);
+pub(super) type DevicePage = DedicatedBuffer<u16>;
 
 impl DevicePage {
     pub(super) fn allocate(
@@ -67,15 +68,17 @@ impl DevicePage {
             inject,
         )
     }
+}
 
-    pub(super) fn allocate_words(
+impl<T> DedicatedBuffer<T> {
+    pub(in crate::rocm) fn allocate_words(
         stream: &Arc<HipStream>,
         words: usize,
         #[cfg(test)] inject: bool,
     ) -> Result<Option<Self>, HipError> {
         stream.context().bind_to_thread()?;
         let check_prior = || unsafe { sys::hipPeekAtLastError() }.result();
-        let request = || result::malloc_sync(words * size_of::<u16>());
+        let request = || result::malloc_sync(words * size_of::<T>());
         let acknowledge = || {
             acknowledge_page_oom(
                 || unsafe { sys::hipPeekAtLastError() },
@@ -103,15 +106,14 @@ impl DevicePage {
             |raw| unsafe { stream.upgrade_device_ptr(raw as sys::hipDeviceptr_t, words) },
             free,
         )?;
-        // Commit copies every newly exposed row before publishing its extent.
         Ok(Some(Self(Some(buffer))))
     }
 
-    pub(super) fn buffer(&self) -> &HipSlice<u16> {
+    pub(in crate::rocm) fn buffer(&self) -> &HipSlice<T> {
         self.0.as_ref().unwrap()
     }
 
-    pub(super) fn buffer_mut(&mut self) -> &mut HipSlice<u16> {
+    pub(in crate::rocm) fn buffer_mut(&mut self) -> &mut HipSlice<T> {
         self.0.as_mut().unwrap()
     }
 }
@@ -153,7 +155,7 @@ impl Drop for DenseKv {
     }
 }
 
-pub(super) fn fence_for_drop(stream: &HipStream) {
+pub(in crate::rocm) fn fence_for_drop(stream: &HipStream) {
     // Deferred wrapper errors must not skip the actual stream drain.
     if let Err(error) = result::device::set_device(stream.context().ordinal() as i32) {
         eprintln!("bind GPU KV pager for retirement: {error}");
@@ -169,17 +171,27 @@ fn free(raw: u64) {
     }
 }
 
-impl Drop for DevicePage {
-    fn drop(&mut self) {
-        let buffer = self.0.take().unwrap();
+impl<T> DedicatedBuffer<T> {
+    pub(in crate::rocm) fn retire(mut self) -> Result<(), HipError> {
+        self.release()
+    }
+
+    fn release(&mut self) -> Result<(), HipError> {
+        let Some(buffer) = self.0.take() else {
+            return Ok(());
+        };
         let stream = Arc::clone(buffer.stream());
-        // Pager lifetime fences work before dropping its pages. Keep the HIP
-        // context alive through the documented ownership transfer and free.
         let (raw, _) = buffer.leak();
-        if let Err(error) = result::device::set_device(stream.context().ordinal() as i32) {
-            eprintln!("bind synchronous GPU KV page for free: {error}");
+        result::device::set_device(stream.context().ordinal() as i32)?;
+        result::free_sync(raw as u64)
+    }
+}
+
+impl<T> Drop for DedicatedBuffer<T> {
+    fn drop(&mut self) {
+        if let Err(error) = self.release() {
+            eprintln!("retire synchronous device allocation: {error}");
         }
-        free(raw as u64);
     }
 }
 

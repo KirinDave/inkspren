@@ -1,7 +1,7 @@
 use super::device::Device;
 pub(super) mod backing;
 mod device_page;
-pub(super) use device_page::DenseKv;
+pub(super) use device_page::{fence_for_drop, DedicatedBuffer, DenseKv};
 #[cfg(all(test, feature = "serve"))]
 mod growth_test;
 pub(super) mod pager;

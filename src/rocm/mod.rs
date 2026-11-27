@@ -287,11 +287,15 @@ impl Engine {
     ) -> Result<()> {
         self.device.reserve_tokens(pos + 2, self.max_ctx + 1)?;
         self.prepare_range(pos, pos + 1)?;
+        let arena = self
+            .device
+            .prefill_geometry(self.arena, self.prefill_width)
+            .0;
         let mut step = Step::new(
             &self.model,
             &mut self.device,
             &self.cache,
-            self.arena,
+            arena,
             self.prefill,
         );
         step.use_pager(self.pager.as_mut());
@@ -311,6 +315,34 @@ impl Engine {
         self.device.read_logits(self.arena, self.model.n_vocab)
     }
 
+    fn try_wide_prefill(&mut self, end: usize, new_ids: usize, cancelled: bool) -> Result<bool> {
+        if !prefill::wide_prefill_eligible(self.prefill, cancelled, self.model.is_iq3(), new_ids)
+            || !self.dense_covers(end)
+        {
+            return Ok(false);
+        }
+        let row_bytes = self.model.tok_embd.row_bytes as usize;
+        let vocab_pad = self.model.output.rows as usize;
+        let guidance = self.guidance();
+        let arena = |width| Arena::new(8, vocab_pad, width, guidance);
+        let live = self.device.cache_headroom(0)?;
+        let spare = live
+            .hip_free
+            .min(live.pci_free)
+            .saturating_sub(live.reserve_bytes);
+        for width in prefill::transient_widths(new_ids, spare, |width| {
+            arena(width).allocation_words() * size_of::<f32>() + width * row_bytes
+        }) {
+            if self
+                .device
+                .try_wide_prefill(arena(width), width, row_bytes)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn prefill_range(
         &mut self,
         pos: usize,
@@ -321,7 +353,7 @@ impl Engine {
     ) -> Result<bool> {
         let end = pos + tokens.len();
         self.set_tokens(pos, tokens)?;
-        let width = self.prefill_width;
+        let (arena, width) = self.device.prefill_geometry(self.arena, self.prefill_width);
         for start in (pos..end).step_by(width) {
             if cancelled.is_some_and(|check| check()) {
                 return Ok(false);
@@ -333,7 +365,7 @@ impl Engine {
                 let readout = readout.as_mut().filter(|r| start >= r.first);
                 self.step(start, *id, emit || readout.is_some(), emit)?;
                 if let Some(readout) = readout {
-                    readout.read(&self.device, self.arena, start)?;
+                    readout.read(&self.device, arena, start)?;
                 }
             } else {
                 self.prepare_range(start, stop)?;
@@ -341,7 +373,7 @@ impl Engine {
                     &self.model,
                     &mut self.device,
                     &self.cache,
-                    self.arena,
+                    arena,
                     self.prefill,
                 );
                 step.use_pager(self.pager.as_mut());
@@ -401,7 +433,20 @@ impl Session<'_> {
         }
         let end = self.pos + input.len();
         self.engine.reserve(end)?;
-        if !self.prefill_range(self.pos, &input, true, cancelled.as_ref())? {
+        let wide = self
+            .engine
+            .try_wide_prefill(end, input.len(), cancelled.is_some())?;
+        let result = self.prefill_range(self.pos, &input, true, cancelled.as_ref());
+        let cleanup = if wide {
+            self.engine
+                .device
+                .finish_wide_prefill(self.engine.arena, matches!(result, Ok(true)))
+        } else {
+            Ok(())
+        };
+        let completed = result?;
+        cleanup?;
+        if !completed {
             return Ok(None);
         }
         let first = self.engine.next_token(end)?;
@@ -523,7 +568,7 @@ impl InferenceSession for Session<'_> {
         }
         if bench {
             note.push_str(&format!(
-                " | activation scratch {:.1} MiB; {} profile, up to {} tokens per prefill chunk",
+                " | activation scratch {:.1} MiB; {} profile, persistent width {} tokens",
                 mib(self.engine.device.act.len() * size_of::<f32>()),
                 self.engine.prefill.label(),
                 self.engine.prefill_width

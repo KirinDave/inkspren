@@ -32,7 +32,10 @@ ordinal (default `0`). For IQ3 weights, see [IQ3 setup](docs/iq3.md).
 ROCm `run`, `chat` (including `/reuse`), `serve`, and `bench` default to the
 Fast profile. Pass `--profile reference` to compare against the reference
 schedule. Fast can use smaller kernels for short chunks or when a cache or
-weight layout rules out an optimized kernel. `check --ref` compares the selected
+weight layout rules out an optimized kernel. Ordinary dense Q4 prefill can use
+spare VRAM for wider chunks without changing weight placement. The scratch is
+released before generation; cancellable requests keep their existing chunk size.
+`check --ref` compares the selected
 profile’s prompt logits against a supplied dump; `bench` remains greedy and
 unguided.
 

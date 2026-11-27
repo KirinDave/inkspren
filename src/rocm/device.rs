@@ -1,5 +1,5 @@
 use super::arena::Arena;
-use super::cache::{DenseKv, Geometry, PrefixLayout, PrefixPlane};
+use super::cache::{fence_for_drop, DedicatedBuffer, DenseKv, Geometry, PrefixLayout, PrefixPlane};
 use super::decode_graph::{DecodeGraph, GraphBuilder};
 use super::embedding::EmbeddingStage;
 use super::model::{RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_SLOT, OUTPUT_SET, TOPK};
@@ -368,6 +368,14 @@ pub(super) struct DecodeBindings {
     ptrs: [usize; 6],
 }
 
+struct WideScratch {
+    arena: Arena,
+    width: usize,
+    act: DedicatedBuffer<f32>,
+    embedding: EmbeddingStage,
+    routes: Box<[f32]>,
+}
+
 pub(super) struct Device {
     // Drop graph handles before the functions, stream, or captured allocations.
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
@@ -382,6 +390,7 @@ pub(super) struct Device {
     embedding: EmbeddingStage,
     pb: HipSlice<u8>,
     pub act: HipSlice<f32>,
+    wide: Option<WideScratch>,
     pub(super) swa: DenseKv,
     pub(super) full: DenseKv,
     cs: HipSlice<f32>,
@@ -501,6 +510,7 @@ impl Device {
                     .then(|| Box::new(std::array::from_fn(|_| None))),
                 pb: stream.clone_htod(&model.pb)?,
                 act: stream.alloc_zeros(act)?,
+                wide: None,
                 swa: DenseKv::allocate(&stream, kv[0])?
                     .ok_or("initial SWA KV allocation failed")?,
                 full: DenseKv::allocate(&stream, kv[1])?
@@ -554,6 +564,88 @@ impl Device {
         ))
     }
 
+    pub(super) fn try_wide_prefill(
+        &mut self,
+        arena: Arena,
+        width: usize,
+        row_bytes: usize,
+    ) -> Result<bool> {
+        debug_assert!(self.wide.is_none());
+        let tile_bytes = width * row_bytes;
+        let Some(mut tile) = DedicatedBuffer::allocate_words(
+            &self.stream,
+            tile_bytes,
+            #[cfg(test)]
+            false,
+        )?
+        else {
+            return Ok(false);
+        };
+        let Some(mut act) = DedicatedBuffer::allocate_words(
+            &self.stream,
+            arena.allocation_words(),
+            #[cfg(test)]
+            false,
+        )?
+        else {
+            return Ok(false);
+        };
+        let init = self
+            .stream
+            .memset_zeros(tile.buffer_mut())
+            .and_then(|()| self.stream.memset_zeros(act.buffer_mut()))
+            .and_then(|()| self.stream.synchronize());
+        if let Err(error) = init {
+            fence_for_drop(&self.stream);
+            return Err(error.into());
+        }
+        let embedding = EmbeddingStage::dedicated(&self.stream, tile_bytes, row_bytes, tile)?;
+        self.wide = Some(WideScratch {
+            arena,
+            width,
+            act,
+            embedding,
+            routes: vec![0.; width * TOPK].into_boxed_slice(),
+        });
+        Ok(true)
+    }
+
+    pub(super) fn prefill_geometry(&self, arena: Arena, width: usize) -> (Arena, usize) {
+        self.wide
+            .as_ref()
+            .map_or((arena, width), |wide| (wide.arena, wide.width))
+    }
+
+    pub(super) fn finish_wide_prefill(&mut self, base: Arena, keep_logits: bool) -> Result<()> {
+        let wide = self.wide.take().expect("wide prefill was allocated");
+        let copy = if keep_logits {
+            let src = wide.arena.logits as usize;
+            let dst = base.logits as usize..base.amax as usize;
+            self.stream.memcpy_dtod(
+                &wide.act.buffer().slice(src..src + dst.len()),
+                &mut self.act.slice_mut(dst),
+            )
+        } else {
+            Ok(())
+        };
+        let fence = self.stream.synchronize();
+        if fence.is_err() {
+            fence_for_drop(&self.stream);
+        }
+        let act = wide.act.retire();
+        let embed = wide.embedding.retire();
+        copy?;
+        fence?;
+        act?;
+        embed
+    }
+
+    fn active_act(&self) -> &HipSlice<f32> {
+        self.wide
+            .as_ref()
+            .map_or(&self.act, |wide| wide.act.buffer())
+    }
+
     pub(super) fn read_logits(&self, arena: Arena, n_vocab: usize) -> Result<Vec<f32>> {
         let mut logits = vec![0.; n_vocab];
         self.copy_logits(arena, &mut logits)?;
@@ -563,8 +655,10 @@ impl Device {
     pub(super) fn copy_logits(&self, arena: Arena, logits: &mut [f32]) -> Result<()> {
         self.check_experts()?;
         let start = arena.logits as usize;
-        self.stream
-            .memcpy_dtoh(&self.act.slice(start..start + logits.len()), logits)?;
+        self.stream.memcpy_dtoh(
+            &self.active_act().slice(start..start + logits.len()),
+            logits,
+        )?;
         Ok(())
     }
 
@@ -575,6 +669,10 @@ impl Device {
         route: usize,
         reuse: bool,
     ) -> Result<()> {
+        let act = self
+            .wide
+            .as_ref()
+            .map_or(&self.act, |wide| wide.act.buffer());
         let weights = match &mut self.weights {
             WeightStorage::Q4(cache) => cache,
             #[cfg(feature = "rocm-iq3")]
@@ -586,7 +684,7 @@ impl Device {
         assert_eq!(weights.active_cold, Some(index));
         let mut ids = [0f32; TOPK];
         self.stream
-            .memcpy_dtoh(&self.act.slice(route..route + TOPK), &mut ids[..])?;
+            .memcpy_dtoh(&act.slice(route..route + TOPK), &mut ids[..])?;
         let experts = model.layers[index]
             .experts
             .q4()
@@ -632,7 +730,7 @@ impl Device {
         assert!(
             batch.moe.sel_off + TOPK as u32 <= batch.arena_stride
                 && batch.arena_base as usize + batch.arena_stride as usize <= start
-                && end <= self.act.len()
+                && end <= self.active_act().len()
         );
         let args = super::abi::MoeBatchArgs {
             sum_off: dest,
@@ -650,10 +748,13 @@ impl Device {
             true,
             0..end,
         )?;
-        let mut ids = [0f32; 256 * TOPK];
-        self.stream
-            .memcpy_dtoh(&self.act.slice(start..end), &mut ids[..count])?;
-        let wanted = ids[..count].iter().fold(0u128, |mask, &id| {
+        let mut narrow_routes = [0.; super::prefill::FAST_PREFILL_WIDTH * TOPK];
+        let (act, ids) = match &mut self.wide {
+            Some(wide) => (wide.act.buffer(), &mut wide.routes[..count]),
+            None => (&self.act, &mut narrow_routes[..count]),
+        };
+        self.stream.memcpy_dtoh(&act.slice(start..end), ids)?;
+        let wanted = ids.iter().fold(0u128, |mask, &id| {
             let expert = id as usize;
             assert!(expert < NEXP && id == expert as f32);
             mask | (1u128 << expert)
@@ -720,7 +821,11 @@ impl Device {
     }
 
     pub(super) fn stage_embedding(&mut self, model: &RuntimeModel, ids: &[u32]) -> Result<()> {
-        self.embedding.upload(&self.stream, model, ids)
+        let embedding = self
+            .wide
+            .as_mut()
+            .map_or(&mut self.embedding, |wide| &mut wide.embedding);
+        embedding.upload(&self.stream, model, ids)
     }
 
     pub fn bind(&mut self, model: &RuntimeModel, weight: usize) -> Result<()> {
@@ -815,7 +920,7 @@ impl Device {
             .filter_map(|(i, w)| w.as_ref().map(|_| i))
             .collect();
         let resident = sets.iter().flatten().map(|s| s.len()).sum();
-        (ids, resident, stage, self.embedding.tile.len())
+        (ids, resident, stage, self.embedding.tile().len())
     }
 
     pub(super) fn load_paged(&mut self) -> Result<()> {
@@ -945,7 +1050,7 @@ impl Device {
     }
 
     pub(super) fn can_record_decode(&self, weight: usize) -> bool {
-        self.decode_graphs.is_some() && self.stable_weight_set(weight)
+        self.wide.is_none() && self.decode_graphs.is_some() && self.stable_weight_set(weight)
     }
 
     // The six operands are only used on this native stream or via the bridge's
@@ -1013,8 +1118,12 @@ impl Device {
         act_range: std::ops::Range<usize>,
         override_kv: Option<&mut HipSlice<u16>>,
     ) -> Result<()> {
+        let (embedding, act) = match &mut self.wide {
+            Some(wide) => (&wide.embedding, wide.act.buffer_mut()),
+            None => (&self.embedding, &mut self.act),
+        };
         let weights = if weight == EMBED_SET {
-            &self.embedding.tile
+            embedding.tile()
         } else {
             self.weights.get(weight)
         };
@@ -1025,7 +1134,7 @@ impl Device {
         } else {
             self.full.buffer_mut()
         };
-        let mut act = self.act.slice_mut(act_range);
+        let mut act = act.slice_mut(act_range);
         let mut call = self.stream.launch_builder(&self.functions[name]);
         call.arg(weights)
             .arg(&self.pb)
@@ -1050,6 +1159,9 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if self.wide.is_some() {
+            fence_for_drop(&self.stream);
+        }
         if self.has_decode_graphs() {
             if let Err(err) = self.stream.synchronize() {
                 eprintln!("native decode graph drain: {err}");
