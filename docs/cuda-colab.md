@@ -2,9 +2,9 @@
 
 Use the `#colab` Nix shell for Python, Git, OpenSSH and Colab CLI 0.8.0.
 The runner does not set up authentication. For execution, use an already
-configured Colab CLI and SSH identity. The VM needs `cargo`, `rustc`, `nvcc`
-with support for the selected SM, NVRTC, `nvidia-smi`, and CUDA driver API 12.0
-or newer. If Rust is missing, explicitly
+configured Colab CLI and SSH identity. The VM needs `nvidia-smi` and an `nvcc`
+that supports the selected SM. The Rust driver smoke also needs NVRTC, CUDA
+driver API 12.0 or newer, `cargo`, and `rustc`. If Rust is missing, explicitly
 add `--bootstrap-rust` to install Rust 1.99.1 on the VM. Colab accelerator
 availability and compute-unit charges depend on your account.
 
@@ -28,6 +28,22 @@ KV paging/KV8, or real-model output. For a reviewed oracle on a supported
 board, select its fully qualified ignored test with `--exact-test MODULE::TEST`
 and add `--iq3` only if that test needs the `cuda-iq3` feature. The switch does
 not download weights or run model inference.
+
+## Kernel oracle (FP16 and KV8)
+
+Set `REV` to the reviewed Git commit containing `tests/gpu-kernels/oracle.cu`
+and the matching kernel sources. This test needs `nvcc`, but not Rust:
+
+```sh
+nix develop .#colab --command python3 tools/colab_test.py oracle --gpu T4 -s inkling-t4 --rev "$REV"
+nix develop .#colab --command python3 tools/colab_test.py oracle --gpu L4 -s inkling-l4 --rev "$REV"
+```
+
+Add `--execute` to use the existing named session. The archive contains only
+that committed oracle and kernel sources. The runner checks the board, then
+builds and runs separate FP16 and `-DINK_KV8` binaries; both must pass. These
+check tensor adapters and scalar paged attention against numerical references.
+They do not cover tensor paged attention, the Rust pager, graphs, or inference.
 
 ## Session and source management
 

@@ -19,9 +19,21 @@ from typing import BinaryIO
 ROOT = Path(__file__).resolve().parents[1]
 ROOT_FILES = ("Cargo.toml", "Cargo.lock", "build.rs")
 SOURCE_SUFFIXES = frozenset({".rs", ".h", ".hip", ".cu", ".cuh", ".metal"})
+KERNEL_DIR = "src/gpu/kernels"
+KERNEL_SUFFIXES = frozenset({".h", ".hip", ".cu", ".cuh"})
+ORACLE = "tests/gpu-kernels/oracle.cu"
+ORACLE_KERNELS = (
+    "paged_attention.hip",
+    "paged_attention.h",
+    "paged_v8.h",
+    "decode_common.h",
+    "gpu_compat.h",
+    "kv8_device.h",
+    "kv8.h",
+)
 MAX_SOURCE_BYTES = 4 << 20
 GPU_ARCH = {"T4": "75", "L4": "89"}
-RUST_PATH = 'export PATH="$HOME/.cargo/bin:/usr/local/cuda/bin:$PATH"\n'
+RUST_PATH = 'export PATH="$HOME/.cargo/bin:$PATH"\n'
 RUST_BOOTSTRAP = """if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
     curl --disable --proto =https --tlsv1.2 -fsSL https://sh.rustup.rs |
         sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.99.1
@@ -48,36 +60,49 @@ def git(root: Path, *args: str) -> bytes:
     return subprocess.check_output(["git", "-C", str(root), *args])
 
 
-def allowed(path: str) -> bool:
-    return path in ROOT_FILES or (
-        path.startswith("src/")
-        and Path(path).suffix in SOURCE_SUFFIXES
+def allowed(path: str, *, oracle: bool) -> bool:
+    root, suffixes = (
+        (KERNEL_DIR, KERNEL_SUFFIXES) if oracle else ("src", SOURCE_SUFFIXES)
+    )
+    return path in ((ORACLE,) if oracle else ROOT_FILES) or (
+        path.startswith(f"{root}/")
+        and Path(path).suffix in suffixes
         and all(
             re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", p) for p in path.split("/")
         )
     )
 
 
-def source_archive(root: Path, rev: str) -> tuple[str, tuple[str, ...], bytes]:
+def source_archive(
+    root: Path, rev: str, *, oracle: bool = False
+) -> tuple[str, tuple[str, ...], bytes]:
     commit = (
         git(root, "rev-parse", "--verify", "--end-of-options", f"{rev}^{{commit}}")
         .decode("ascii")
         .strip()
     )
-    tree = git(root, "ls-tree", "-rlz", commit, "--", *ROOT_FILES, "src")
+    roots = (ORACLE, KERNEL_DIR) if oracle else (*ROOT_FILES, "src")
+    required = (
+        (ORACLE, *(f"{KERNEL_DIR}/{name}" for name in ORACLE_KERNELS))
+        if oracle
+        else (*ROOT_FILES, "src/main.rs")
+    )
+    tree = git(root, "ls-tree", "-rlz", commit, "--", *roots)
     paths = []
     total = 0
     for record in tree.decode("utf-8", errors="surrogateescape").split("\0")[:-1]:
         metadata, path = record.split("\t", 1)
-        if not allowed(path):
+        if not allowed(path, oracle=oracle):
             continue
         mode, kind, _, size = metadata.split()
         if kind != "blob" or mode not in {"100644", "100755"}:
             raise ValueError(f"not a regular source file: {path}")
         total += int(size)
         paths.append(path)
-    if not set(ROOT_FILES).issubset(paths) or "src/main.rs" not in paths:
-        raise ValueError("commit is missing required Cargo or Rust sources")
+    if missing := sorted(set(required).difference(paths)):
+        raise ValueError(
+            f"commit {commit} is missing required source: {', '.join(missing)}"
+        )
     if total > MAX_SOURCE_BYTES:
         raise ValueError(
             f"source archive exceeds {MAX_SOURCE_BYTES} bytes uncompressed"
@@ -106,22 +131,22 @@ def source_archive(root: Path, rev: str) -> tuple[str, tuple[str, ...], bytes]:
     return commit, tuple(paths), archive
 
 
-def probe(gpu: str, *, bootstrap: bool = False) -> str:
+def cuda_probe(gpu: str) -> str:
     arch = GPU_ARCH[gpu]
-    prepare_rust = RUST_BOOTSTRAP if bootstrap else ""
-    return (
-        RUST_PATH
-        + f"""mapfile -t devices < <(nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv,noheader)
+    return f"""export PATH="/usr/local/cuda/bin:$PATH"
+mapfile -t devices < <(nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv,noheader)
 [[ ${{#devices[@]}} == 1 ]] || {{ echo "Expected a single Colab GPU" >&2; exit 1; }}
 printf '%s\n' "${{devices[0]}}"
 IFS=, read -r name cc _ <<< "${{devices[0]}}"
 [[ ${{name##* }} == {gpu} && ${{cc//[.[:space:]]/}} == {arch} ]] || {{ echo "Expected {gpu} (sm_{arch})" >&2; exit 1; }}
 export INK_CUDA_ARCHS={arch} INK_CUDA_DEVICE=0
-{prepare_rust}rustc --version
-cargo --version
 nvcc --version
 """
-    )
+
+
+def probe(gpu: str, *, bootstrap: bool = False) -> str:
+    install = RUST_BOOTSTRAP if bootstrap else ""
+    return cuda_probe(gpu) + RUST_PATH + install + "rustc --version\ncargo --version\n"
 
 
 def extract_source(digest: str) -> str:
@@ -150,6 +175,29 @@ def qualify(
 {cargo} {selector} --list | grep -Fx -- {shlex.quote(test + ": test")}
 {cargo} {selector} | tee "$work/result.log"
 grep -Fxq -- {shlex.quote("test " + test + " ... ok")} "$work/result.log"
+"""
+    )
+
+
+def qualify_oracle(gpu: str, digest: str) -> str:
+    nvcc = f"nvcc -arch=sm_{GPU_ARCH[gpu]} -std=c++17 -O3 --fmad=false -I{KERNEL_DIR}"
+    return (
+        cuda_probe(gpu)
+        + extract_source(digest)
+        + f"""failed=0
+for mode in fp16 kv8; do
+    flags=()
+    if [[ $mode == kv8 ]]; then flags+=(-DINK_KV8); fi
+    binary="$work/oracle-$mode"
+    printf '== %s oracle ==\n' "$mode"
+    if {nvcc} "${{flags[@]}}" {ORACLE} -o "$binary" && "$binary"; then
+        printf '%s oracle passed\n' "$mode"
+    else
+        printf '%s oracle failed\n' "$mode" >&2
+        failed=1
+    fi
+done
+exit "$failed"
 """
     )
 
@@ -291,6 +339,7 @@ def parser() -> argparse.ArgumentParser:
         ("down", "stop a named session"),
         ("burst", "allocate, test, and stop a new session"),
         ("test", "qualify on an existing named session"),
+        ("oracle", "run the FP16 and KV8 kernel oracle on an existing named session"),
         ("sync", "copy the committed source-only archive to a new remote directory"),
         ("fetch-model", "download a pinned public model directly to Colab"),
         ("copy-model", "copy one intentional local GGUF to Colab"),
@@ -309,8 +358,9 @@ def parser() -> argparse.ArgumentParser:
         mode.add_argument(
             "--execute", action="store_true", help="perform the stated remote action"
         )
-        if name in {"up", "burst", "test"}:
+        if name in {"up", "burst", "test", "oracle"}:
             p.add_argument("--gpu", choices=GPU_ARCH, required=True)
+        if name in {"up", "burst", "test"}:
             p.add_argument(
                 "--bootstrap-rust",
                 action="store_true",
@@ -333,9 +383,12 @@ def parser() -> argparse.ArgumentParser:
                 action="store_true",
                 help="authorize a potentially billed allocation",
             )
-        if name in {"burst", "test", "sync"}:
+        if name in {"burst", "test", "sync", "oracle"}:
             p.add_argument(
-                "--rev", default="HEAD", help="reviewed Git commit (not the worktree)"
+                "--rev",
+                default="HEAD",
+                required=name == "oracle",
+                help="reviewed Git commit (not the worktree)",
             )
         if name == "fetch-model":
             p.add_argument("model", choices=HF_MODEL)
@@ -394,7 +447,8 @@ def main(argv: list[str] | None = None) -> int:
                 return remote(session, probe(args.gpu, bootstrap=True))
             return status
 
-        commit, paths, archive = source_archive(ROOT, args.rev)
+        is_oracle = args.command == "oracle"
+        commit, paths, archive = source_archive(ROOT, args.rev, oracle=is_oracle)
         digest = hashlib.sha256(archive).hexdigest()
         print(
             f"source: {commit}, {len(paths)} files, {len(archive)} bytes, sha256:{digest}",
@@ -410,9 +464,16 @@ def main(argv: list[str] | None = None) -> int:
                 f"{label}: {args.gpu} (sm_{GPU_ARCH[args.gpu]}), exact test {args.exact_test}",
                 flush=True,
             )
+        if is_oracle:
+            print(
+                f"kernel oracle: {args.gpu} (sm_{GPU_ARCH[args.gpu]}), {ORACLE}, FP16 and KV8",
+                flush=True,
+            )
         if not args.execute:
             print("\n".join(paths))
             return 0
+        if is_oracle:
+            return remote(args.session, qualify_oracle(args.gpu, digest), data=archive)
         if args.command == "sync":
             return remote(
                 args.session,
