@@ -235,8 +235,9 @@ void check_paged() {
             for (uint d = 0; d < HD; ++d) dot += input[Q + h * HD + d] * sample(row, g, d, false);
             const uint dist = Pos - row;
             const double bias = dist < EXT ? input[R + h * NREL] * coeff[Basis + dist * NREL] : 0;
+            // Apply the full diagonal bias after summing the four lane contributions.
             const double score = p.tau[0] * (dot / std::sqrt(double(HD)) + bias) - input[Sink + h]
-                               + (row == Pos ? a.lastbias * 0.25 : 0);
+                               + (row == Pos ? a.lastbias : 0);
             const double weight = std::exp(score);
             sum += weight;
             for (uint d = 0; d < HD; ++d) weighted[d] += weight * sample(row, g, d, true);
