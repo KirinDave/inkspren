@@ -257,6 +257,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "rocmrc",
+ "serde_core",
  "serde_json",
  "tokio",
  "tower",

@@ -13,10 +13,12 @@ cuda = ["dep:cudarc"]
 iq3 = []
 rocm-iq3 = ["rocm", "iq3"]
 cuda-iq3 = ["cuda", "iq3"]
-serve = ["dep:axum", "dep:futures-util", "dep:serde_json", "dep:tokio"]
+serve = ["dep:axum", "dep:futures-util", "dep:tokio"]
 
 [dependencies]
 libc = "0.2"
+serde_core = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }
@@ -29,7 +31,6 @@ rocmrc = { version = "=0.5.1", features = ["rocm-07024"], optional = true }
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "f16", "dynamic-loading", "cuda-12000"], optional = true }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
-serde_json = { version = "1", optional = true }
 tokio = { version = "1", features = ["net", "rt", "sync", "time"], optional = true }
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
