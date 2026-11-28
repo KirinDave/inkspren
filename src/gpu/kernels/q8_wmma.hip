@@ -1,6 +1,42 @@
 #include "decode_common.h"
+#include "cuda_dense_fp16.h"
 
 namespace {
+#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+using namespace ink_cuda_dense;
+
+__device__ __forceinline__ uint32_t dequant_pair(const ink_quant::block_q8_0 &w, uint k, float d) {
+    return pair(float(w.qs[k]) * d, float(w.qs[k + 1]) * d);
+}
+
+template<bool TwoTiles>
+__device__ __forceinline__ void project(
+    const Seg &s, const uint stride, const uint row0, const uint token, const uint lane_id,
+    const uchar *base, float *A
+) {
+    const Lane lane(lane_id);
+    using Block = ink_quant::block_q8_0;
+    const auto *w0 = reinterpret_cast<const Block *>(base + (row0 + lane.group) * s.row_bytes);
+    const auto *w1 = reinterpret_cast<const Block *>(base + (row0 + lane.group + 8) * s.row_bytes);
+    const float *x = A + (token + lane.group) * stride + s.in_off + lane.pair_k;
+    Tile c, c2;
+    for (uint k = 0; k < s.K; k += 32, ++w0, ++w1) {
+        const float d0 = __half2float(w0->d), d1 = __half2float(w1->d);
+#pragma unroll
+        for (uint j = 0; j < 32; j += 16) {
+            const uint i = j + lane.pair_k;
+            const Weights w{dequant_pair(*w0, i, d0), dequant_pair(*w1, i, d1),
+                            dequant_pair(*w0, i + 8, d0), dequant_pair(*w1, i + 8, d1)};
+            const float *lo = x + k + j, *hi = lo + 8 * stride;
+            c.add(w, lo, hi);
+            if constexpr (TwoTiles) c2.add(w, lo + 16 * stride, hi + 16 * stride);
+        }
+    }
+    float *y = A + token * stride + s.out_off + row0;
+    c.store(y, stride, lane);
+    if constexpr (TwoTiles) c2.store(y + 16 * stride, stride, lane);
+}
+#else
 __device__ __forceinline__ F16x8 weights(const int8_t *q, ink_f16 scale) {
     I8x8 packed;
     ink_memcpy(&packed, q, sizeof(packed));
@@ -43,6 +79,7 @@ __device__ __forceinline__ void project(
     ink_memcpy(y, &c, sizeof(c));
     if constexpr (TwoTiles) ink_memcpy(y + 16 * stride, &c2, sizeof(c2));
 }
+#endif
 } // namespace
 
 INK_KERNEL(k_mv_q8_wmma) {
