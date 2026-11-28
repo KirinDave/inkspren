@@ -62,9 +62,7 @@ impl Selection {
             * (super::super::super::paged_attention::MAX_QUERIES / QUERY_GROUP)
             * (capacity + capacity.div_ceil(32));
         let charge = (work_words + pin.len()) * size_of::<u32>();
-        if device.pager_headroom(0, 0)?.available() < charge {
-            return Err("WHT selector scratch does not fit".into());
-        }
+        device.check_required_kv(0, charge)?;
         let alloc = |n| -> Result<DedicatedBuffer<u32>> {
             Ok(DedicatedBuffer::allocate_words(
                 &device.stream,
@@ -109,9 +107,7 @@ impl Selection {
         {
             return Ok(());
         }
-        if device.pager_headroom(overhead, 0)?.available() < bound * size_of::<u32>() {
-            return Err("WHT summary slab does not fit".into());
-        }
+        device.check_required_kv(overhead, bound * size_of::<u32>())?;
         let mut next = DedicatedBuffer::allocate_words(
             &device.stream,
             bound,
@@ -255,13 +251,7 @@ impl Pool {
         }
         let page_bytes = self.mode.page_bytes();
         let required = count * page_bytes;
-        if device
-            .pager_headroom(overhead + self.allocation(), 0)?
-            .available()
-            < required
-        {
-            return Err("WHT device-only witness cannot fit its next full-attention pages".into());
-        }
+        device.check_required_kv(overhead + self.allocation(), required)?;
         for _ in 0..count {
             let page = DevicePage::allocate_words(
                 &device.stream,

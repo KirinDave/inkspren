@@ -1220,6 +1220,18 @@ impl Device {
             pci_free,
             reserve_bytes: DRIVER_HEADROOM + reserve,
         };
+        if let Some(remaining) = self.remaining_device_budget(_pager_bytes) {
+            let available = physical.available().min(remaining.saturating_sub(reserve));
+            return Ok(super::cache::Headroom {
+                hip_free: available,
+                pci_free: available,
+                reserve_bytes: 0,
+            });
+        }
+        Ok(physical)
+    }
+
+    fn remaining_device_budget(&self, _pager_bytes: usize) -> Option<usize> {
         #[cfg(feature = "serve")]
         if let Some((cap, others)) = self.live_device_capacity {
             let committed = others
@@ -1228,16 +1240,19 @@ impl Device {
                 + self.cs.num_bytes()
                 + self.toks.num_bytes()
                 + _pager_bytes;
-            let available = physical
-                .available()
-                .min(cap.saturating_sub(committed + reserve));
-            return Ok(super::cache::Headroom {
-                hip_free: available,
-                pci_free: available,
-                reserve_bytes: 0,
-            });
+            return Some(cap.saturating_sub(committed));
         }
-        Ok(physical)
+        None
+    }
+
+    #[cfg(feature = "rocm")]
+    pub(super) fn check_required_kv(&self, pager_bytes: usize, additional: usize) -> Result<()> {
+        if let Some(remaining) = self.remaining_device_budget(pager_bytes) {
+            if additional > remaining {
+                return Err(format!("KV device budget: {additional} bytes required, {remaining} remaining").into());
+            }
+        }
+        Ok(())
     }
 
     pub fn reset(&mut self) -> Result<()> {
