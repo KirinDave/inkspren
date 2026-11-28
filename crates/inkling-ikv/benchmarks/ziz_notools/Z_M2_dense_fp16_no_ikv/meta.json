@@ -1,0 +1,173 @@
+{
+  "id": "Z_M2_dense_fp16_no_ikv",
+  "short": "M2 Control (Dense FP16, --no-ikv)",
+  "label": "Dense 256K FP16 Control --no-ikv (--notools, temp=1.0)",
+  "flags": [
+    "--dense",
+    "-c",
+    "262016",
+    "--no-ikv",
+    "--notools"
+  ],
+  "baseline": "raw",
+  "prompt": "Inspect the files in this workspace (Ziz's writings) and write a thorough, comprehensive guide describing all of the undead types discussed across the writings, along with Ziz's thoughts, attitudes, and analysis of each one (how they form, how they behave, how they relate to each other and to alive/good/neutral/evil minds, and what Ziz thinks about them). Cite the specific files you draw from.",
+  "completed": true,
+  "rc": 0,
+  "timed_out": false,
+  "wall_s": 338.3,
+  "final_response_chars": 21329,
+  "final_response_words": 3155,
+  "telemetry": {
+    "kv_backend": "DENSE 262.0K",
+    "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+    "n_turns": 10,
+    "turns": [
+      {
+        "turn": 1,
+        "status": "done",
+        "ttft_ms": 579.0,
+        "gen_tok": 41,
+        "tps": 45.1,
+        "est_decode_s": 0.909
+      },
+      {
+        "turn": 2,
+        "status": "done",
+        "ttft_ms": 442.0,
+        "gen_tok": 82,
+        "tps": 43.6,
+        "est_decode_s": 1.881
+      },
+      {
+        "turn": 3,
+        "status": "done",
+        "ttft_ms": 1128.0,
+        "gen_tok": 44,
+        "tps": 42.7,
+        "est_decode_s": 1.03
+      },
+      {
+        "turn": 4,
+        "status": "done",
+        "ttft_ms": 4290.0,
+        "gen_tok": 260,
+        "tps": 42.8,
+        "est_decode_s": 6.075
+      },
+      {
+        "turn": 5,
+        "status": "done",
+        "ttft_ms": 5359.0,
+        "gen_tok": 280,
+        "tps": 44.6,
+        "est_decode_s": 6.278
+      },
+      {
+        "turn": 6,
+        "status": "done",
+        "ttft_ms": 3640.0,
+        "gen_tok": 157,
+        "tps": 44.4,
+        "est_decode_s": 3.536
+      },
+      {
+        "turn": 7,
+        "status": "done",
+        "ttft_ms": 40712.0,
+        "gen_tok": 212,
+        "tps": 33.0,
+        "est_decode_s": 6.424
+      },
+      {
+        "turn": 8,
+        "status": "done",
+        "ttft_ms": 13239.0,
+        "gen_tok": 281,
+        "tps": 31.4,
+        "est_decode_s": 8.949
+      },
+      {
+        "turn": 9,
+        "status": "done",
+        "ttft_ms": 8902.0,
+        "gen_tok": 204,
+        "tps": 34.1,
+        "est_decode_s": 5.982
+      },
+      {
+        "turn": 10,
+        "status": "done",
+        "ttft_ms": 6672.0,
+        "gen_tok": 6213,
+        "tps": 29.3,
+        "est_decode_s": 212.048
+      }
+    ],
+    "total_gen_tok": 7774,
+    "thinking_blocks": 9,
+    "thinking_chars": 2315,
+    "ttft_sum_s": 84.96,
+    "ttft_med_ms": 4824.5,
+    "ttft_max_ms": 40712.0,
+    "tps_start": 45.1,
+    "tps_end": 29.3,
+    "tps_weighted": 30.71,
+    "est_decode_s": 253.11,
+    "ikv_hits_count": 0,
+    "ikv_hits_tok": 0,
+    "ikv_stitch_s": 0.0,
+    "gpu_only_s": 338.08,
+    "tool_counts": {
+      "list_files": 1,
+      "read_file": 19
+    },
+    "blocked_counts": {},
+    "files_read_count": 19,
+    "unique_files_read_count": 19,
+    "files_read": [
+      "INDEX.md",
+      "31_vampires-and-more-undeath.md",
+      "25_aliveness.md",
+      "18_mana.md",
+      "41_fangs.md",
+      "29_assimilation.md",
+      "30_hero-capture.md",
+      "45_airlock.md",
+      "46_trash-can.md",
+      "43_glossary.md",
+      "44_cached-answers.md",
+      "32_gates.md",
+      "33_good-erasure.md",
+      "42_roko.md",
+      "09_drmd-ontology.md",
+      "23_neutral-and-evil.md",
+      "16_my-journey-to-the-dark-side.md",
+      "24_spectral-sight-and-good.md",
+      "05_treaties-vs-fusion.md"
+    ],
+    "unique_files_read": [
+      "INDEX.md",
+      "31_vampires-and-more-undeath.md",
+      "25_aliveness.md",
+      "18_mana.md",
+      "41_fangs.md",
+      "29_assimilation.md",
+      "30_hero-capture.md",
+      "45_airlock.md",
+      "46_trash-can.md",
+      "43_glossary.md",
+      "44_cached-answers.md",
+      "32_gates.md",
+      "33_good-erasure.md",
+      "42_roko.md",
+      "09_drmd-ontology.md",
+      "23_neutral-and-evil.md",
+      "16_my-journey-to-the-dark-side.md",
+      "24_spectral-sight-and-good.md",
+      "05_treaties-vs-fusion.md"
+    ],
+    "total_read_bytes": 363562,
+    "raw_reads_count": 19,
+    "ikv_hits": []
+  }
+}

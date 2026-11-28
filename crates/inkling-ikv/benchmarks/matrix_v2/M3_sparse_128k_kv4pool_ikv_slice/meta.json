@@ -1,0 +1,90 @@
+{
+  "id": "M3_sparse_128k_kv4pool_ikv_slice",
+  "label": "Sparse 128K KV4-pool + K3V2-IKV + sed-slice (temp=1.0)",
+  "flags": [
+    "--sparse",
+    "-c",
+    "131072",
+    "--pool-bits",
+    "4",
+    "--no-shadow"
+  ],
+  "baseline": "k3v2",
+  "completed": true,
+  "rc": 0,
+  "timed_out": false,
+  "wall_s": 366.37,
+  "telemetry": {
+    "kv_backend": "SPARSE 131.1K (KV4\u00b7P64\u00b7TopK=128)",
+    "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+    "n_turns": 22,
+    "total_gen_tok": 10441,
+    "thinking_blocks": 14,
+    "thinking_chars": 12845,
+    "ttft_sum_s": 28.65,
+    "ttft_med_ms": 916.5,
+    "ttft_max_ms": 8416.0,
+    "tps_start": 45.6,
+    "tps_end": 30.9,
+    "tps_weighted": 31.13,
+    "est_decode_s": 335.36,
+    "ikv_hits_count": 4,
+    "ikv_hits_tok": 46703,
+    "ikv_stitch_s": 0.578,
+    "slice_intercepts": 1,
+    "shell_time_s": 1.71,
+    "shell_nonzero": 0,
+    "gpu_only_s": 364.59,
+    "pure_compute_s": 366.3,
+    "tool_counts": {
+      "run_command": 15,
+      "read_file": 3,
+      "search_files": 3
+    },
+    "ikv_hits": [
+      {
+        "ms": 169.5,
+        "tok": 13237,
+        "size": "98.0 MiB",
+        "origin": "read_file: src/harness/tools.rs"
+      },
+      {
+        "ms": 280.8,
+        "tok": 25940,
+        "size": "165.1 MiB",
+        "origin": "read_file: src/harness/tui.rs"
+      },
+      {
+        "ms": 120.0,
+        "tok": 7246,
+        "size": "66.6 MiB",
+        "origin": "read_file: src/harness/shadow.rs"
+      },
+      {
+        "ms": 7.4,
+        "tok": 280,
+        "size": "1.6 MiB",
+        "origin": "sed: src/harness/tui.rs:350..=470"
+      }
+    ]
+  },
+  "verify": {
+    "zero_new_crates": true,
+    "changed_files": [
+      "src/harness/tui.rs",
+      "src/harness.rs"
+    ],
+    "patch_bytes": 14798,
+    "check_rc": 0,
+    "test_rc": 0,
+    "test_ok": true,
+    "tests_passed": 9,
+    "tests_failed": 0,
+    "check_warnings_ikv": 0,
+    "test_warnings_ikv": 0,
+    "has_diff_cmd": true,
+    "has_undo_cmd": true,
+    "has_atomic_undo": false,
+    "has_shadow_notify": true
+  }
+}

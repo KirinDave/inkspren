@@ -1,0 +1,65 @@
+{
+  "id": "M2_dense_128k_no_ikv",
+  "label": "Dense 128K Control --no-ikv (temp=1.0)",
+  "flags": [
+    "--dense",
+    "-c",
+    "128000",
+    "--no-ikv"
+  ],
+  "baseline": "k3v2",
+  "completed": true,
+  "rc": 0,
+  "timed_out": false,
+  "wall_s": 402.25,
+  "telemetry": {
+    "kv_backend": "DENSE 128.0K",
+    "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+    "n_turns": 14,
+    "total_gen_tok": 14206,
+    "thinking_blocks": 11,
+    "thinking_chars": 14363,
+    "ttft_sum_s": 39.73,
+    "ttft_med_ms": 277.0,
+    "ttft_max_ms": 23909.0,
+    "tps_start": 62.2,
+    "tps_end": 37.6,
+    "tps_weighted": 39.44,
+    "est_decode_s": 360.17,
+    "ikv_hits_count": 0,
+    "ikv_hits_tok": 0,
+    "ikv_stitch_s": 0.0,
+    "slice_intercepts": 0,
+    "shell_time_s": 1.56,
+    "shell_nonzero": 0,
+    "gpu_only_s": 399.9,
+    "pure_compute_s": 401.46,
+    "tool_counts": {
+      "list_files": 1,
+      "read_file": 4,
+      "write_file": 1,
+      "run_command": 9
+    },
+    "ikv_hits": []
+  },
+  "verify": {
+    "zero_new_crates": true,
+    "changed_files": [
+      "src/harness/history.rs",
+      "src/harness/tui.rs",
+      "src/harness.rs"
+    ],
+    "patch_bytes": 18907,
+    "check_rc": 0,
+    "test_rc": 0,
+    "test_ok": true,
+    "tests_passed": 9,
+    "tests_failed": 0,
+    "check_warnings_ikv": 1,
+    "test_warnings_ikv": 0,
+    "has_diff_cmd": true,
+    "has_undo_cmd": true,
+    "has_atomic_undo": true,
+    "has_shadow_notify": false
+  }
+}

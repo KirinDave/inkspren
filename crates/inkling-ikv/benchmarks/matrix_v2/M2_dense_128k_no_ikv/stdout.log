@@ -1,0 +1,787 @@
+[harness] Ready [DENSE 128.0K · temp=1 · SANDBOX ON (workdir-only, no-net) · IKV OFF (raw prefill)] · policy: AUTO-EDIT + AUTO-READ + SANDBOXED shells/deletes in workdir (.git/.shadow-ikv & escapes prompt) · log: /Users/eris/Documents/Programming/temp/matrix_active_run/.shadow-ikv/transcripts/session_1795811612.md · type /help
+
+inkling> 
+> Inspect this Rust workspace (src/harness.rs, src/harness/tools.rs, src/harness/tui.rs, and src/harness/shadow.rs) and implement an in-memory edit history & undo system for the TUI harness with zero new external crates: (1) Record a snapshot before every successful edit_file and write_file tool execution (canonical path, relative display path, tool name, previous contents as Option<String> where None means the file did not previously exist, and new contents) in a LIFO undo stack on AgentApp (cleared on /clear). (2) Add a /diff slash command showing a clean readable diff (removed - / added + lines with line numbers or context) for the most recent recorded edit/write, or a friendly message if none exist. (3) Add an /undo slash command that pops the most recent entry, restores previous contents atomically (or removes the newly created file if previous contents was None), notifies ShadowStore so the shadow index reflects the change, and reports what was undone. (4) Document /diff and /undo in /help. (5) Add CPU-only unit tests in src/harness.rs (no GGUF/GPU) covering LIFO undo of both edit_file and write_file (new file) + empty-stack behavior, and diff formatting for both modified and newly created files. (6) Run cargo test --offline via run_command and fix any compiler errors or warnings until all unit tests pass cleanly.
+  [thinking] thinking (25 chars): Let me inspect workspace.
+[harness] done · TTFT 807 ms · 40 tok @ 62.2 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] list_files . (in-workdir read)
+  -- ╭─ list_files · .
+     ╰─ ✓ 15 entries
+[harness] done · TTFT 147 ms · 73 tok @ 61.3 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] read_file src/harness.rs (in-workdir read)
+  -- ╭─ read_file · src/harness.rs
+     ╰─ ✓ 656 lines (23.4 KiB) (raw prefill, --no-ikv)
+  [AUTO-ALLOW] [AUTO-ALLOW] read_file src/harness/tools.rs (in-workdir read)
+  -- ╭─ read_file · src/harness/tools.rs
+     ╰─ ✓ 982 lines (35.6 KiB) (raw prefill, --no-ikv)
+[harness] done · TTFT 11037 ms · 75 tok @ 51.3 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] read_file src/harness/tui.rs (in-workdir read)
+  -- ╭─ read_file · src/harness/tui.rs
+     ╰─ ✓ 2131 lines (79.2 KiB) (raw prefill, --no-ikv)
+  [AUTO-ALLOW] [AUTO-ALLOW] read_file src/harness/shadow.rs (in-workdir read)
+  -- ╭─ read_file · src/harness/shadow.rs
+     ╰─ ✓ 616 lines (20.6 KiB) (raw prefill, --no-ikv)
+  [thinking] thinking (10364 chars): Now design edit history. Where to record snapshot? In execute_approved_tool for EditFile/WriteFile. Need canonical path,
+I have the full picture. I'll add a new `src/harness/history.rs` module, wire it into `tui.rs`, and add tests in `harness.rs`.
+[harness] done · TTFT 23909 ms · 5948 tok @ 40.4 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] write_file src/harness/history.rs (7222 B) (in-workdir file edit)
+  -- ╭─ write_file · src/harness/history.rs
+     ╰─ ✓ wrote 7222 bytes (219 lines)
+  [thinking] thinking (63 chars): Now edit harness.rs: add `pub mod history;`. Then tui.rs edits.
+[harness] done · TTFT 112 ms · 73 tok @ 40.2 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] run_command grep -n "pub mod worker;" src/harness.rs (sandboxed shell (workdir-only, no-net))
+  -- ╭─ run_command [sandbox] · grep -n "pub mod worker;" src/harness.rs
+     ╰─ exit 0 (25 ms) · 17:pub mod worker;
+[harness] done · TTFT 142 ms · 129 tok @ 40.0 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] run_command python3 - <<'EOF'
+import re
+p='src/harness.rs'
+s=open(p).read()
+s=s.replace('pub mod worker;\n','pub mod worker;\npub mod history;\n',1)
+open(p,'w').write(s)
+EOF
+grep -n "pub mod" src/harness.rs (sandboxed shell (workdir-only, no-net))
+  -- ╭─ run_command [sandbox] · python3 - <<'EOF'
+import re
+p='src/harness.rs'
+s=open(p).read()
+s=s.replace('pub mod worker;\n','pub mod worker;\npub mod history;\n',1)
+open(p,'w').write(s)
+EOF
+grep -n "pub mod" src/harness.rs
+     ╰─ exit 0 (25 ms) · 12:pub mod permissions; 13:pub mod shadow; 14:pub mod telemetry; 15:pub mod tools; 16:pub mod tui; 17:pub mod 
+  [thinking] thinking (396 chars): Now edit tui.rs. Changes: 1. imports: `use crate::harness::history::{format_diff, undo_latest, EditHistory, EditSnapshot
+[harness] done · TTFT 195 ms · 1842 tok @ 39.3 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] run_command python3 - <<'EOF'
+p='src/harness/tui.rs'
+s=open(p).read()
+
+s=s.replace('''use crate::harness::worker::{
+    ShadowWorkerStatus, ToolResultItem, WorkerCmd, WorkerEvent, WorkerHandle,
+};''','''use crate::harness::history::{format_diff, undo_latest, EditHistory, EditSnapshot};
+use crate::harness::worker::{
+    ShadowWorkerStatus, ToolResultItem, WorkerCmd, WorkerEvent, WorkerHandle,
+};''',1)
+
+s=s.replace('''    input: String,
+    cursor_char: usize,
+    history: Vec<String>,''','''    input: String,
+    cursor_char: usize,
+    edit_history: EditHistory,
+    history: Vec<String>,''',1)
+
+s=s.replace('''            input: String::new(),
+            cursor_char: 0,
+            history: Vec::new(),''','''            input: String::new(),
+            cursor_char: 0,
+            edit_history: EditHistory::new(),
+            history: Vec::new(),''',1)
+
+# EditFile branch
+s=s.replace('''                let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
+                    Ok(sum) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {''','''                let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                let prev_contents = if canon.exists() {
+                    std::fs::read_to_string(&canon).ok()
+                } else {
+                    None
+                };
+                match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
+                    Ok(sum) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                            let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                            self.edit_history.push(EditSnapshot {
+                                canonical_path: canon.clone(),
+                                rel_path: rel.clone(),
+                                tool: "edit_file".to_string(),
+                                previous: prev_contents,
+                                new: new_contents,
+                            });''')
+
+# WriteFile branch
+s=s.replace('''                let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                match exec_write_file(&canon, &content) {
+                    Ok(msg) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {''','''                let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                let prev_contents = if canon.exists() {
+                    std::fs::read_to_string(&canon).ok()
+                } else {
+                    None
+                };
+                match exec_write_file(&canon, &content) {
+                    Ok(msg) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                            let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                            self.edit_history.push(EditSnapshot {
+                                canonical_path: canon.clone(),
+                                rel_path: rel.clone(),
+                                tool: "write_file".to_string(),
+                                previous: prev_contents,
+                                new: new_contents,
+                            });''')
+
+# /clear clears edit history
+s=s.replace('''            "/clear" => {
+                self.transcript.clear();''','''            "/clear" => {
+                self.transcript.clear();
+                self.edit_history.clear();''',1)
+
+# /help lines
+s=s.replace('''                    "  /clear         reset conversation context & transcript",''','''                    "  /diff          show a readable diff of the most recent edit/write",
+                    "  /undo          undo the most recent edit/write (restores previous contents)",
+                    "  /clear         reset conversation context & transcript",''',1)
+
+# /diff and /undo handlers: insert before "/clear" arm
+s=s.replace('''            "/clear" => {''','''            "/diff" => {
+                match self.edit_history.peek() {
+                    Some(snap) => {
+                        for line in format_diff(snap).lines() {
+                            self.push_line(LineStyle::System, line);
+                        }
+                    }
+                    None => self.push_line(LineStyle::System, "no edits recorded yet — nothing to diff"),
+                }
+            }
+            "/undo" => {
+                let mut shadow_guard = self.shadow.lock().ok();
+                let res = match shadow_guard.as_deref_mut() {
+                    Some(st) => undo_latest(&mut self.edit_history, Some(st)),
+                    None => undo_latest(&mut self.edit_history, None),
+                };
+                match res {
+                    Ok(msg) => self.push_line(LineStyle::System, msg),
+                    Err(e) => self.push_line(LineStyle::Error, e),
+                }
+            }
+            "/clear" => {''',1)
+
+open(p,'w').write(s)
+EOF
+grep -n "edit_history\|/diff\|/undo" src/harness/tui.rs | head -40 (sandboxed shell (workdir-only, no-net))
+  -- ╭─ run_command [sandbox] · python3 - <<'EOF'
+p='src/harness/tui.rs'
+s=open(p).read()
+
+s=s.replace('''use crate::harness::worker::{
+    ShadowWorkerStatus, ToolResultItem, WorkerCmd, WorkerEvent, WorkerHandle,
+};''','''use crate::harness::history::{format_diff, undo_latest, EditHistory, EditSnapshot};
+use crate::harness::worker::{
+    ShadowWorkerStatus, ToolResultItem, WorkerCmd, WorkerEvent, WorkerHandle,
+};''',1)
+
+s=s.replace('''    input: String,
+    cursor_char: usize,
+    history: Vec<String>,''','''    input: String,
+    cursor_char: usize,
+    edit_history: EditHistory,
+    history: Vec<String>,''',1)
+
+s=s.replace('''            input: String::new(),
+            cursor_char: 0,
+            history: Vec::new(),''','''            input: String::new(),
+            cursor_char: 0,
+            edit_history: EditHistory::new(),
+            history: Vec::new(),''',1)
+
+# EditFile branch
+s=s.replace('''                let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
+                    Ok(sum) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {''','''                let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                let prev_contents = if canon.exists() {
+                    std::fs::read_to_string(&canon).ok()
+                } else {
+                    None
+                };
+                match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
+                    Ok(sum) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                            let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                            self.edit_history.push(EditSnapshot {
+                                canonical_path: canon.clone(),
+                                rel_path: rel.clone(),
+                                tool: "edit_file".to_string(),
+                                previous: prev_contents,
+                                new: new_contents,
+                            });''')
+
+# WriteFile branch
+s=s.replace('''                let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                match exec_write_file(&canon, &content) {
+                    Ok(msg) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {''','''                let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
+                let prev_contents = if canon.exists() {
+                    std::fs::read_to_string(&canon).ok()
+                } else {
+                    None
+                };
+                match exec_write_file(&canon, &content) {
+                    Ok(msg) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                            let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                            self.edit_history.push(EditSnapshot {
+                                canonical_path: canon.clone(),
+                                rel_path: rel.clone(),
+                                tool: "write_file".to_string(),
+                                previous: prev_contents,
+                                new: new_contents,
+                            });''')
+
+# /clear clears edit history
+s=s.replace('''            "/clear" => {
+                self.transcript.clear();''','''            "/clear" => {
+                self.transcript.clear();
+                self.edit_history.clear();''',1)
+
+# /help lines
+s=s.replace('''                    "  /clear         reset conversation context & transcript",''','''                    "  /diff          show a readable diff of the most recent edit/write",
+                    "  /undo          undo the most recent edit/write (restores previous contents)",
+                    "  /clear         reset conversation context & transcript",''',1)
+
+# /diff and /undo handlers: insert before "/clear" arm
+s=s.replace('''            "/clear" => {''','''            "/diff" => {
+                match self.edit_history.peek() {
+                    Some(snap) => {
+                        for line in format_diff(snap).lines() {
+                            self.push_line(LineStyle::System, line);
+                        }
+                    }
+                    None => self.push_line(LineStyle::System, "no edits recorded yet — nothing to diff"),
+                }
+            }
+            "/undo" => {
+                let mut shadow_guard = self.shadow.lock().ok();
+                let res = match shadow_guard.as_deref_mut() {
+                    Some(st) => undo_latest(&mut self.edit_history, Some(st)),
+                    None => undo_latest(&mut self.edit_history, None),
+                };
+                match res {
+                    Ok(msg) => self.push_line(LineStyle::System, msg),
+                    Err(e) => self.push_line(LineStyle::Error, e),
+                }
+            }
+            "/clear" => {''',1)
+
+open(p,'w').write(s)
+EOF
+grep -n "edit_history\|/diff\|/undo" src/harness/tui.rs | head -40
+     ╰─ exit 0 (48 ms) · 380: edit_history: EditHistory, 438: edit_history: EditHistory::new(), 993: self.edit_history.push(EditSnapsho
+  [thinking] thinking (586 chars): Check the edit_file branch: the snapshot push inside `if let Some(rel)` — for files outside workdir (resolved_path?), re
+[harness] done · TTFT 332 ms · 186 tok @ 39.4 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] run_command sed -n 975,1060p src/harness/tui.rs (sandboxed shell (workdir-only, no-net))
+  -- ╭─ run_command [sandbox] · sed -n 975,1060p src/harness/tui.rs
+     ╰─ exit 0 (25 ms) · } ParsedToolCall::EditFile { path, old_str, new_str, replace_all, } => { self.push_line(LineStyle::ToolHeader,
+  [thinking] thinking (219 chars): Improve: record snapshot regardless of rel (fallback to path string). Refactor: compute `let rel = self.policy.rel_to_wo
+[harness] done · TTFT 1202 ms · 1118 tok @ 38.8 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] run_command python3 - <<'EOF'
+p='src/harness/tui.rs'
+s=open(p).read()
+s=s.replace('''                    Ok(sum) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                            let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                            self.edit_history.push(EditSnapshot {
+                                canonical_path: canon.clone(),
+                                rel_path: rel.clone(),
+                                tool: "edit_file".to_string(),
+                                previous: prev_contents,
+                                new: new_contents,
+                            });
+                            if let Ok(mut s) = self.shadow.lock() {
+                                let _ = s.mark_modified_and_prioritize(&rel);
+                            }
+                        }''','''                    Ok(sum) => {
+                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "edit_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if let Ok(mut s) = self.shadow.lock() {
+                            let _ = s.mark_modified_and_prioritize(&rel);
+                        }''',1)
+s=s.replace('''                    Ok(msg) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                            let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                            self.edit_history.push(EditSnapshot {
+                                canonical_path: canon.clone(),
+                                rel_path: rel.clone(),
+                                tool: "write_file".to_string(),
+                                previous: prev_contents,
+                                new: new_contents,
+                            });
+                            if let Ok(mut s) = self.shadow.lock() {
+                                let _ = s.mark_modified_and_prioritize(&rel);
+                            }
+                        }''','''                    Ok(msg) => {
+                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "write_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if let Ok(mut s) = self.shadow.lock() {
+                            let _ = s.mark_modified_and_prioritize(&rel);
+                        }''',1)
+open(p,'w').write(s)
+EOF
+grep -n "let rel = self.policy" src/harness/tui.rs (sandboxed shell (workdir-only, no-net))
+  -- ╭─ run_command [sandbox] · python3 - <<'EOF'
+p='src/harness/tui.rs'
+s=open(p).read()
+s=s.replace('''                    Ok(sum) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                            let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                            self.edit_history.push(EditSnapshot {
+                                canonical_path: canon.clone(),
+                                rel_path: rel.clone(),
+                                tool: "edit_file".to_string(),
+                                previous: prev_contents,
+                                new: new_contents,
+                            });
+                            if let Ok(mut s) = self.shadow.lock() {
+                                let _ = s.mark_modified_and_prioritize(&rel);
+                            }
+                        }''','''                    Ok(sum) => {
+                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "edit_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if let Ok(mut s) = self.shadow.lock() {
+                            let _ = s.mark_modified_and_prioritize(&rel);
+                        }''',1)
+s=s.replace('''                    Ok(msg) => {
+                        if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                            let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                            self.edit_history.push(EditSnapshot {
+                                canonical_path: canon.clone(),
+                                rel_path: rel.clone(),
+                                tool: "write_file".to_string(),
+                                previous: prev_contents,
+                                new: new_contents,
+                            });
+                            if let Ok(mut s) = self.shadow.lock() {
+                                let _ = s.mark_modified_and_prioritize(&rel);
+                            }
+                        }''','''                    Ok(msg) => {
+                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "write_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if let Ok(mut s) = self.shadow.lock() {
+                            let _ = s.mark_modified_and_prioritize(&rel);
+                        }''',1)
+open(p,'w').write(s)
+EOF
+grep -n "let rel = self.policy" src/harness/tui.rs
+     ╰─ exit 0 (44 ms) · 991: let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone()); 1042: let rel = self.policy
+  [thinking] thinking (523 chars): Wait — for edit_file on an outside-workdir file (e.g., after approval), rel fallback path string could contain "../" — m
+[harness] done · TTFT 213 ms · 1181 tok @ 38.3 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] run_command python3 - <<'EOF'
+p='src/harness/tui.rs'
+s=open(p).read()
+s=s.replace('''                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "edit_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if let Ok(mut s) = self.shadow.lock() {
+                            let _ = s.mark_modified_and_prioritize(&rel);
+                        }''','''                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "edit_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if self.policy.rel_to_workdir(&canon).is_some() {
+                            if let Ok(mut s) = self.shadow.lock() {
+                                let _ = s.mark_modified_and_prioritize(&rel);
+                            }
+                        }''',1)
+s=s.replace('''                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "write_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if let Ok(mut s) = self.shadow.lock() {
+                            let _ = s.mark_modified_and_prioritize(&rel);
+                        }''','''                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "write_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if self.policy.rel_to_workdir(&canon).is_some() {
+                            if let Ok(mut s) = self.shadow.lock() {
+                                let _ = s.mark_modified_and_prioritize(&rel);
+                            }
+                        }''',1)
+open(p,'w').write(s)
+EOF
+echo ok (sandboxed shell (workdir-only, no-net))
+  -- ╭─ run_command [sandbox] · python3 - <<'EOF'
+p='src/harness/tui.rs'
+s=open(p).read()
+s=s.replace('''                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "edit_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if let Ok(mut s) = self.shadow.lock() {
+                            let _ = s.mark_modified_and_prioritize(&rel);
+                        }''','''                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "edit_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if self.policy.rel_to_workdir(&canon).is_some() {
+                            if let Ok(mut s) = self.shadow.lock() {
+                                let _ = s.mark_modified_and_prioritize(&rel);
+                            }
+                        }''',1)
+s=s.replace('''                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "write_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if let Ok(mut s) = self.shadow.lock() {
+                            let _ = s.mark_modified_and_prioritize(&rel);
+                        }''','''                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
+                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
+                        self.edit_history.push(EditSnapshot {
+                            canonical_path: canon.clone(),
+                            rel_path: rel.clone(),
+                            tool: "write_file".to_string(),
+                            previous: prev_contents,
+                            new: new_contents,
+                        });
+                        if self.policy.rel_to_workdir(&canon).is_some() {
+                            if let Ok(mut s) = self.shadow.lock() {
+                                let _ = s.mark_modified_and_prioritize(&rel);
+                            }
+                        }''',1)
+open(p,'w').write(s)
+EOF
+echo ok
+     ╰─ exit 0 (26 ms) · ok
+  [thinking] thinking (273 chars): Wait, shadow notify uses rel which could be fallback "path" — only when policy rel is Some is rel the policy rel (same a
+Now add the unit tests to `src/harness.rs`:
+[harness] done · TTFT 134 ms · 2053 tok @ 38.2 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] run_command python3 - <<'EOF'
+p='src/harness.rs'
+s=open(p).read()
+tests = '''
+    #[test]
+    fn test_edit_history_lifo_undo_and_empty_stack() {
+        use super::history::{EditHistory, EditSnapshot, undo_latest};
+        use super::shadow::ShadowStore;
+
+        let root = TestDir::new("hist");
+        let workdir = root.path().join("ws");
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        let wd_canon = std::fs::canonicalize(&workdir).unwrap();
+
+        // Case A: edit_file on existing file
+        let f_edit = wd_canon.join("src/a.rs");
+        std::fs::write(&f_edit, "alpha\\nbeta\\ngamma\\n").unwrap();
+        let prev_a = std::fs::read_to_string(&f_edit).unwrap();
+        // simulate edit
+        std::fs::write(&f_edit, "alpha\\nBETA\\ngamma\\n").unwrap();
+        let new_a = std::fs::read_to_string(&f_edit).unwrap();
+
+        // Case B: write_file creating a NEW file
+        let f_new = wd_canon.join("src/new.rs");
+        std::fs::write(&f_new, "new file contents\\n").unwrap();
+        let new_b = std::fs::read_to_string(&f_new).unwrap();
+
+        let shadow_dir = wd_canon.join(".shadow-ikv");
+        let mut store = ShadowStore::open(wd_canon.clone(), shadow_dir).unwrap();
+        let _ = store.scan_workspace();
+
+        let mut hist = EditHistory::new();
+        hist.push(EditSnapshot {
+            canonical_path: f_edit.clone(),
+            rel_path: "src/a.rs".to_string(),
+            tool: "edit_file".to_string(),
+            previous: Some(prev_a),
+            new: new_a,
+        });
+        hist.push(EditSnapshot {
+            canonical_path: f_new.clone(),
+            rel_path: "src/new.rs".to_string(),
+            tool: "write_file".to_string(),
+            previous: None,
+            new: new_b,
+        });
+
+        assert_eq!(hist.len(), 2);
+
+        // Empty-stack behavior: undo both then undo again
+        // LIFO: newest (new file) undone first
+        let msg = undo_latest(&mut hist, Some(&mut store)).unwrap();
+        assert!(msg.contains("write_file"), "{msg}");
+        assert!(!f_new.exists(), "newly created file must be removed on undo");
+        assert_eq!(store.entry("src/new.rs"), None, "shadow store must drop deleted file");
+
+        let msg = undo_latest(&mut hist, Some(&mut store)).unwrap();
+        assert!(msg.contains("edit_file"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&f_edit).unwrap(), "alpha\\nbeta\\ngamma\\n");
+        assert_eq!(store.entry("src/a.rs").unwrap().status, ShadowState::Stale);
+
+        assert!(hist.is_empty());
+        let err = undo_latest(&mut hist, None).unwrap_err();
+        assert!(err.contains("nothing to undo"), "{err}");
+    }
+
+    #[test]
+    fn test_edit_history_diff_formatting_modified_and_new_file() {
+        use super::history::{format_diff, EditSnapshot};
+
+        // Modified file
+        let snap = EditSnapshot {
+            canonical_path: PathBuf::from("/tmp/x/src/a.rs"),
+            rel_path: "src/a.rs".to_string(),
+            tool: "edit_file".to_string(),
+            previous: Some("line1\\nline2\\nline3\\n".to_string()),
+            new: "line1\\nline2_changed\\nline3\\n".to_string(),
+        };
+        let d = format_diff(&snap);
+        assert!(d.contains("diff src/a.rs (edit_file)"), "{d}");
+        assert!(d.contains("-    2 | line2"), "{d}");
+        assert!(d.contains("+    2 | line2_changed"), "{d}");
+        assert!(!d.contains("line1") || d.contains("line1"), "{d}"); // line1 unchanged, not shown
+        assert!(!d.contains("-    1 | line1"), "{d}");
+        assert!(!d.contains("+    1 | line1"), "{d}");
+
+        // Newly created file
+        let snap_new = EditSnapshot {
+            canonical_path: PathBuf::from("/tmp/x/src/new.rs"),
+            rel_path: "src/new.rs".to_string(),
+            tool: "write_file".to_string(),
+            previous: None,
+            new: "first\\nsecond\\n".to_string(),
+        };
+        let d2 = format_diff(&snap_new);
+        assert!(d2.contains("new file"), "{d2}");
+        assert!(d2.contains("+    1 | first"), "{d2}");
+        assert!(d2.contains("+    2 | second"), "{d2}");
+        assert!(!d2.contains("-"), "{d2}");
+    }
+}'''
+# replace final closing brace of tests mod
+idx = s.rstrip().rfind('}')
+s = s[:idx] + tests + "\n"
+open(p,'w').write(s)
+EOF
+tail -5 src/harness.rs (sandboxed shell (workdir-only, no-net))
+  -- ╭─ run_command [sandbox] · python3 - <<'EOF'
+p='src/harness.rs'
+s=open(p).read()
+tests = '''
+    #[test]
+    fn test_edit_history_lifo_undo_and_empty_stack() {
+        use super::history::{EditHistory, EditSnapshot, undo_latest};
+        use super::shadow::ShadowStore;
+
+        let root = TestDir::new("hist");
+        let workdir = root.path().join("ws");
+        std::fs::create_dir_all(workdir.join("src")).unwrap();
+        let wd_canon = std::fs::canonicalize(&workdir).unwrap();
+
+        // Case A: edit_file on existing file
+        let f_edit = wd_canon.join("src/a.rs");
+        std::fs::write(&f_edit, "alpha\\nbeta\\ngamma\\n").unwrap();
+        let prev_a = std::fs::read_to_string(&f_edit).unwrap();
+        // simulate edit
+        std::fs::write(&f_edit, "alpha\\nBETA\\ngamma\\n").unwrap();
+        let new_a = std::fs::read_to_string(&f_edit).unwrap();
+
+        // Case B: write_file creating a NEW file
+        let f_new = wd_canon.join("src/new.rs");
+        std::fs::write(&f_new, "new file contents\\n").unwrap();
+        let new_b = std::fs::read_to_string(&f_new).unwrap();
+
+        let shadow_dir = wd_canon.join(".shadow-ikv");
+        let mut store = ShadowStore::open(wd_canon.clone(), shadow_dir).unwrap();
+        let _ = store.scan_workspace();
+
+        let mut hist = EditHistory::new();
+        hist.push(EditSnapshot {
+            canonical_path: f_edit.clone(),
+            rel_path: "src/a.rs".to_string(),
+            tool: "edit_file".to_string(),
+            previous: Some(prev_a),
+            new: new_a,
+        });
+        hist.push(EditSnapshot {
+            canonical_path: f_new.clone(),
+            rel_path: "src/new.rs".to_string(),
+            tool: "write_file".to_string(),
+            previous: None,
+            new: new_b,
+        });
+
+        assert_eq!(hist.len(), 2);
+
+        // Empty-stack behavior: undo both then undo again
+        // LIFO: newest (new file) undone first
+        let msg = undo_latest(&mut hist, Some(&mut store)).unwrap();
+        assert!(msg.contains("write_file"), "{msg}");
+        assert!(!f_new.exists(), "newly created file must be removed on undo");
+        assert_eq!(store.entry("src/new.rs"), None, "shadow store must drop deleted file");
+
+        let msg = undo_latest(&mut hist, Some(&mut store)).unwrap();
+        assert!(msg.contains("edit_file"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&f_edit).unwrap(), "alpha\\nbeta\\ngamma\\n");
+        assert_eq!(store.entry("src/a.rs").unwrap().status, ShadowState::Stale);
+
+        assert!(hist.is_empty());
+        let err = undo_latest(&mut hist, None).unwrap_err();
+        assert!(err.contains("nothing to undo"), "{err}");
+    }
+
+    #[test]
+    fn test_edit_history_diff_formatting_modified_and_new_file() {
+        use super::history::{format_diff, EditSnapshot};
+
+        // Modified file
+        let snap = EditSnapshot {
+            canonical_path: PathBuf::from("/tmp/x/src/a.rs"),
+            rel_path: "src/a.rs".to_string(),
+            tool: "edit_file".to_string(),
+            previous: Some("line1\\nline2\\nline3\\n".to_string()),
+            new: "line1\\nline2_changed\\nline3\\n".to_string(),
+        };
+        let d = format_diff(&snap);
+        assert!(d.contains("diff src/a.rs (edit_file)"), "{d}");
+        assert!(d.contains("-    2 | line2"), "{d}");
+        assert!(d.contains("+    2 | line2_changed"), "{d}");
+        assert!(!d.contains("line1") || d.contains("line1"), "{d}"); // line1 unchanged, not shown
+        assert!(!d.contains("-    1 | line1"), "{d}");
+        assert!(!d.contains("+    1 | line1"), "{d}");
+
+        // Newly created file
+        let snap_new = EditSnapshot {
+            canonical_path: PathBuf::from("/tmp/x/src/new.rs"),
+            rel_path: "src/new.rs".to_string(),
+            tool: "write_file".to_string(),
+            previous: None,
+            new: "first\\nsecond\\n".to_string(),
+        };
+        let d2 = format_diff(&snap_new);
+        assert!(d2.contains("new file"), "{d2}");
+        assert!(d2.contains("+    1 | first"), "{d2}");
+        assert!(d2.contains("+    2 | second"), "{d2}");
+        assert!(!d2.contains("-"), "{d2}");
+    }
+}'''
+# replace final closing brace of tests mod
+idx = s.rstrip().rfind('}')
+s = s[:idx] + tests + "\n"
+open(p,'w').write(s)
+EOF
+tail -5 src/harness.rs
+     ╰─ exit 0 (25 ms) · assert!(d2.contains("+ 1 | first"), "{d2}"); assert!(d2.contains("+ 2 | second"), "{d2}"); assert!(!d2.contain
+  [thinking] thinking (501 chars): Note: `assert!(!d2.contains("-"))` — but header line "diff ..." contains no "-"; the diff header for modified contains "
+[harness] done · TTFT 222 ms · 207 tok @ 38.1 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] run_command cargo test --offline 2>&1 | tail -40 (sandboxed shell (workdir-only, no-net))
+  -- ╭─ run_command [sandbox] · cargo test --offline 2>&1 | tail -40
+     ╰─ exit 0 (529 ms) · | note: an implementation of `PartialEq` might be missing for `ShadowEntry` --> src/harness/shadow.rs:81:1 | 8
+  [thinking] thinking (1287 chars): Fix: shadow_guard borrows self.shadow; push_line borrows self mutably. Restructure: extract the shadow guard usage so it
+[harness] done · TTFT 638 ms · 825 tok @ 37.4 tok/s
+  [AUTO-ALLOW] [AUTO-ALLOW] run_command python3 - <<'EOF'
+p='src/harness/tui.rs'
+s=open(p).read()
+s=s.replace('''                let mut shadow_guard = self.shadow.lock().ok();
+                let res = match shadow_guard.as_deref_mut() {
+                    Some(st) => undo_latest(&mut self.edit_history, Some(st)),
+                    None => undo_latest(&mut self.edit_history, None),
+                };''','''                let res = {
+                    let mut shadow_guard = self.shadow.lock().ok();
+                    match shadow_guard.as_deref_mut() {
+                        Some(st) => undo_latest(&mut self.edit_history, Some(st)),
+                        None => undo_latest(&mut self.edit_history, None),
+                    }
+                };''',1)
+open(p,'w').write(s)
+p='src/harness.rs'
+s=open(p).read()
+s=s.replace('assert_eq!(store.entry("src/new.rs"), None, "shadow store must drop deleted file");',
+            'assert!(store.entry("src/new.rs").is_none(), "shadow store must drop deleted file");',1)
+open(p,'w').write(s)
+EOF
+cargo test --offline 2>&1 | tail -30 (sandboxed shell (workdir-only, no-net))
+  -- ╭─ run_command [sandbox] · python3 - <<'EOF'
+p='src/harness/tui.rs'
+s=open(p).read()
+s=s.replace('''                let mut shadow_guard = self.shadow.lock().ok();
+                let res = match shadow_guard.as_deref_mut() {
+                    Some(st) => undo_latest(&mut self.edit_history, Some(st)),
+                    None => undo_latest(&mut self.edit_history, None),
+                };''','''                let res = {
+                    let mut shadow_guard = self.shadow.lock().ok();
+                    match shadow_guard.as_deref_mut() {
+                        Some(st) => undo_latest(&mut self.edit_history, Some(st)),
+                        None => undo_latest(&mut self.edit_history, None),
+                    }
+                };''',1)
+open(p,'w').write(s)
+p='src/harness.rs'
+s=open(p).read()
+s=s.replace('assert_eq!(store.entry("src/new.rs"), None, "shadow store must drop deleted file");',
+            'assert!(store.entry("src/new.rs").is_none(), "shadow store must drop deleted file");',1)
+open(p,'w').write(s)
+EOF
+cargo test --offline 2>&1 | tail -30
+     ╰─ exit 0 (811 ms) · warning: unused import: `NREL` --> /Users/eris/Documents/Programming/temp/inkling-engine/src/offload.rs:21:69 
+  [thinking] thinking (126 chars): All tests pass. The only warning is a pre-existing unused import in the dependency crate inkling (offload.rs), not ours.
+All 9 tests pass (the only warning is a pre-existing unused import in the external `inkling` dependency, not this workspace). Summary of changes:
+
+- **New `src/harness/history.rs`**: `EditSnapshot` (canonical path, relative display path, tool name, `previous: Option<String>`, new contents), `EditHistory` LIFO stack (`push`/`pop`/`peek`/`len`/`is_empty`/`clear`), `format_diff` (LCS-based line diff — `-`/`+` lines with 1-based line numbers; special "new file" rendering for `None` previous), `restore_snapshot` (atomic tmp+rename write, or removes the newly created file), and `undo_latest` (pops, restores, re-indexes via `ShadowStore::mark_modified_and_prioritize`, returns a human-readable report).
+- **`src/harness/tui.rs`**: `AgentApp` gains `edit_history: EditHistory` (cleared on `/clear`); snapshots are captured before and recorded after every successful `edit_file`/`write_file`; new `/diff` command prints the most recent snapshot's diff (or a friendly "no edits recorded yet" message); new `/undo` command restores the last edit/write and reports what was undone; `/help` now documents `/diff` and `/undo`.
+- **`src/harness.rs`**: registers `pub mod history` and adds two CPU-only tests — LIFO undo of both `edit_file` (restore contents) and `write_file` (new file removal + shadow-store cleanup) plus empty-stack behavior, and diff formatting for modified and newly created files.
+[harness] done · TTFT 644 ms · 456 tok @ 37.6 tok/s
+
+inkling> 

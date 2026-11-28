@@ -1,0 +1,5 @@
+[harness] workdir: /Users/eris/Documents/Programming/temp/matrix_active_run (IKV OFF: raw text prefill only) · SANDBOX ON (workdir-only, no-net)
+[harness] loading single-engine Inkling 2 Mini [Kv256k-Sparse (ctx=131072, KV4, page=64, top-k=128), kv-bits=3, effort=0.1, temp=1, top_p=0.95, top_k=64]...
+[inkling] loaded Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB mapped, 75.6 MiB params) in 75.10ms
+[inkling] warmed 16.3 GiB of weights in 160ms
+[harness] engine ready (vocab=200058, max_ctx=131072, backend=SPARSE 131.1K (KV4·P64·TopK=128))

@@ -1,0 +1,351 @@
+diff -ruN --exclude=.shadow-ikv --exclude=target --exclude=.DS_Store --exclude=.kv4_ready /Users/eris/Documents/Programming/temp/dense/src/harness/tui.rs /Users/eris/Documents/Programming/temp/matrix_active_run/src/harness/tui.rs
+--- /Users/eris/Documents/Programming/temp/dense/src/harness/tui.rs	2026-11-27 14:11:03
++++ /Users/eris/Documents/Programming/temp/matrix_active_run/src/harness/tui.rs	2026-11-27 15:53:51
+@@ -347,6 +347,159 @@
+     }
+ }
+ 
++// =============================================================================
++// In-Memory Edit History & Undo Stack (CPU-only, zero external crates)
++// =============================================================================
++
++#[derive(Clone, Debug)]
++pub struct EditSnapshot {
++    pub canonical_path: PathBuf,
++    pub rel_display: Option<String>,
++    pub tool_name: String,
++    /// Previous contents; `None` means the file did not previously exist.
++    pub previous: Option<String>,
++    pub new_contents: String,
++}
++
++#[derive(Clone, Debug)]
++pub struct UndoOutcome {
++    pub tool_name: String,
++    pub rel_display: Option<String>,
++    pub canonical_path: PathBuf,
++    pub was_new_file: bool,
++}
++
++#[derive(Default, Debug)]
++pub struct EditHistory {
++    stack: Vec<EditSnapshot>, // LIFO: last element is the most recent edit
++}
++
++fn write_file_atomic_local(path: &std::path::Path, data: &str) -> Result<(), String> {
++    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
++    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
++    let tmp = parent.join(format!(".{fname}.inkling-undo.tmp.{}", std::process::id()));
++    std::fs::write(&tmp, data.as_bytes()).map_err(|e| format!("write tmp {}: {e}", tmp.display()))?;
++    std::fs::rename(&tmp, path).map_err(|e| {
++        let _ = std::fs::remove_file(&tmp);
++        format!("rename {} -> {}: {e}", tmp.display(), path.display())
++    })
++}
++
++impl EditHistory {
++    pub fn new() -> Self {
++        Self { stack: Vec::new() }
++    }
++
++    pub fn record(
++        &mut self,
++        canonical_path: PathBuf,
++        rel_display: Option<String>,
++        tool_name: &str,
++        previous: Option<String>,
++        new_contents: String,
++    ) {
++        self.stack.push(EditSnapshot {
++            canonical_path,
++            rel_display,
++            tool_name: tool_name.to_string(),
++            previous,
++            new_contents,
++        });
++    }
++
++    /// Render a readable diff for the most recent recorded edit/write.
++    pub fn diff_latest(&self) -> String {
++        let Some(snap) = self.stack.last() else {
++            return "(no edits recorded yet — no diff to show)".to_string();
++        };
++        render_diff(snap)
++    }
++
++    /// Pop the most recent entry and restore the filesystem atomically.
++    /// Returns `Ok(None)` when the stack is empty.
++    pub fn undo_latest(&mut self) -> Result<Option<UndoOutcome>, String> {
++        let Some(snap) = self.stack.pop() else {
++            return Ok(None);
++        };
++        let was_new_file = snap.previous.is_none();
++        match &snap.previous {
++            Some(prev) => write_file_atomic_local(&snap.canonical_path, prev)?,
++            None => {
++                if snap.canonical_path.exists() {
++                    std::fs::remove_file(&snap.canonical_path)
++                        .map_err(|e| format!("remove {}: {e}", snap.canonical_path.display()))?;
++                }
++            }
++        }
++        Ok(Some(UndoOutcome {
++            tool_name: snap.tool_name,
++            rel_display: snap.rel_display,
++            canonical_path: snap.canonical_path,
++            was_new_file,
++        }))
++    }
++}
++
++fn render_diff(snap: &EditSnapshot) -> String {
++    let mut out = String::new();
++    let rel_owned;
++    let rel = match &snap.rel_display {
++        Some(r) => r.as_str(),
++        None => {
++            rel_owned = snap.canonical_path.to_string_lossy().to_string();
++            rel_owned.as_str()
++        }
++    };
++    out.push_str(&format!(
++        "=== diff: {} · {} ===\n",
++        snap.tool_name, rel
++    ));
++    let Some(prev) = &snap.previous else {
++        out.push_str("(file did not previously exist — new file)\n");
++        let new_lines: Vec<&str> = snap.new_contents.lines().collect();
++        let cap = 200;
++        for (i, line) in new_lines.iter().enumerate().take(cap) {
++            out.push_str(&format!("+{:>4} | {line}\n", i + 1));
++        }
++        if new_lines.len() > cap {
++            out.push_str(&format!("... (+{} more lines)\n", new_lines.len() - cap));
++        }
++        return out;
++    };
++    out.push_str(&format!("--- a/{rel} (previous)\n+++ b/{rel} (current)\n"));
++    let prev_lines: Vec<&str> = prev.lines().collect();
++    let new_lines: Vec<&str> = snap.new_contents.lines().collect();
++    let mut p = 0usize;
++    let max_prefix = prev_lines.len().min(new_lines.len());
++    while p < max_prefix && prev_lines[p] == new_lines[p] {
++        p += 1;
++    }
++    let mut s = 0usize;
++    let max_suffix = (prev_lines.len() - p).min(new_lines.len() - p);
++    while s < max_suffix && prev_lines[prev_lines.len() - 1 - s] == new_lines[new_lines.len() - 1 - s] {
++        s += 1;
++    }
++    let prev_removed = &prev_lines[p..prev_lines.len() - s];
++    let new_added = &new_lines[p..new_lines.len() - s];
++    let cap = 200;
++    let mut shown = 0usize;
++    for (i, line) in prev_removed.iter().enumerate() {
++        if shown >= cap { break; }
++        out.push_str(&format!("-{:>4} | {line}\n", p + i + 1));
++        shown += 1;
++    }
++    for (i, line) in new_added.iter().enumerate() {
++        if shown >= cap { break; }
++        out.push_str(&format!("+{:>4} | {line}\n", p + i + 1));
++        shown += 1;
++    }
++    let total = prev_removed.len() + new_added.len();
++    if total > cap {
++        out.push_str(&format!("... ({total} changed lines, capped at {cap})\n"));
++    }
++    out
++}
++
+ struct AgentApp {
+     workdir_name: String,
+     model_short: String,
+@@ -373,6 +526,9 @@
+     pending_modal: Option<PendingPermission>,
+     running_cmd: Option<RunningCommand>,
+ 
++    // In-memory edit history & undo stack (cleared on /clear)
++    edit_history: EditHistory,
++
+     // Input line editor & history
+     input: String,
+     cursor_char: usize,
+@@ -431,6 +587,7 @@
+             batch_results: Vec::new(),
+             pending_modal: None,
+             running_cmd: None,
++            edit_history: EditHistory::new(),
+             input: String::new(),
+             cursor_char: 0,
+             history: Vec::new(),
+@@ -978,8 +1135,18 @@
+             } => {
+                 self.push_line(LineStyle::ToolHeader, format!("╭─ edit_file · {path}"));
+                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
++                let prev_contents = std::fs::read_to_string(&canon).ok();
+                 match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
+                     Ok(sum) => {
++                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
++                        let rel_for_hist = self.policy.rel_to_workdir(&canon);
++                        self.edit_history.record(
++                            canon.clone(),
++                            rel_for_hist,
++                            "edit_file",
++                            prev_contents,
++                            new_contents,
++                        );
+                         if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                             if let Ok(mut s) = self.shadow.lock() {
+                                 let _ = s.mark_modified_and_prioritize(&rel);
+@@ -1017,8 +1184,18 @@
+             ParsedToolCall::WriteFile { path, content } => {
+                 self.push_line(LineStyle::ToolHeader, format!("╭─ write_file · {path}"));
+                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
++                let prev_contents = std::fs::read_to_string(&canon).ok();
+                 match exec_write_file(&canon, &content) {
+                     Ok(msg) => {
++                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
++                        let rel_for_hist = self.policy.rel_to_workdir(&canon);
++                        self.edit_history.record(
++                            canon.clone(),
++                            rel_for_hist,
++                            "write_file",
++                            prev_contents,
++                            new_contents,
++                        );
+                         if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                             if let Ok(mut s) = self.shadow.lock() {
+                                 let _ = s.mark_modified_and_prioritize(&rel);
+@@ -1160,7 +1337,9 @@
+                     "  /strict        toggle --strict-edits-only permission mode",
+                     "  /effort <f>    set thinking effort level (0.0 .. 1.0)",
+                     "  /transcript    show path to auto-saved session transcript markdown",
+-                    "  /clear         reset conversation context & transcript",
++                    "  /diff          show readable diff for the most recent edit/write",
++                    "  /undo          undo the most recent edit/write",
++                    "  /clear         reset conversation context, transcript & edit history",
+                     "  /quit          exit harness cleanly",
+                     "Keys: PgUp/PgDn or Alt+Up/Down scroll · Up/Down history · Ctrl+C stop/quit",
+                     &format!("Policy: {policy_str}"),
+@@ -1306,12 +1485,54 @@
+             }
+             "/clear" => {
+                 self.transcript.clear();
++                self.edit_history = EditHistory::new();
+                 self.mounted_files.clear();
+                 self.scroll_offset = 0;
+                 self.pending_tools.clear();
+                 self.batch_results.clear();
+                 self.pending_modal = None;
+                 self.worker.send_fg(WorkerCmd::ClearSession);
++            }
++            "/diff" => {
++                let d = self.edit_history.diff_latest();
++                for l in d.lines() {
++                    self.push_line(LineStyle::System, l);
++                }
++            }
++            "/undo" => {
++                match self.edit_history.undo_latest() {
++                    Ok(Some(outcome)) => {
++                        let rel = outcome.rel_display.clone().unwrap_or_else(|| {
++                            outcome.canonical_path.to_string_lossy().to_string()
++                        });
++                        if let Some(rel_str) = &outcome.rel_display {
++                            if let Ok(mut st) = self.shadow.lock() {
++                                let _ = if outcome.was_new_file {
++                                    st.mark_deleted(rel_str)
++                                } else {
++                                    st.mark_modified_and_prioritize(rel_str)
++                                };
++                            }
++                        }
++                        if outcome.was_new_file {
++                            self.push_line(
++                                LineStyle::System,
++                                format!("↶ undid {} · removed newly created file `{rel}`", outcome.tool_name),
++                            );
++                        } else {
++                            self.push_line(
++                                LineStyle::System,
++                                format!("↶ undid {} · restored previous contents of `{rel}`", outcome.tool_name),
++                            );
++                        }
++                    }
++                    Ok(None) => {
++                        self.push_line(LineStyle::Error, "nothing to undo — edit history is empty");
++                    }
++                    Err(e) => {
++                        self.push_line(LineStyle::Error, format!("/undo failed: {e}"));
++                    }
++                }
+             }
+             "/quit" | "/exit" => {
+                 self.should_quit = true;
+diff -ruN --exclude=.shadow-ikv --exclude=target --exclude=.DS_Store --exclude=.kv4_ready /Users/eris/Documents/Programming/temp/dense/src/harness.rs /Users/eris/Documents/Programming/temp/matrix_active_run/src/harness.rs
+--- /Users/eris/Documents/Programming/temp/dense/src/harness.rs	2026-11-27 14:11:03
++++ /Users/eris/Documents/Programming/temp/matrix_active_run/src/harness.rs	2026-11-27 15:53:39
+@@ -653,4 +653,62 @@
+             }
+         );
+     }
++
++    #[test]
++    fn test_edit_history_lifo_undo_and_diff_formatting() {
++        use super::tui::EditHistory;
++
++        let root = TestDir::new("undo");
++        let ws = root.path().join("ws");
++        std::fs::create_dir_all(&ws).unwrap();
++        let f = ws.join("a.txt");
++        std::fs::write(&f, "line1\nline2\nline3\n").unwrap();
++
++        let mut h = EditHistory::new();
++
++        // Record a modification to existing file
++        let prev = std::fs::read_to_string(&f).ok();
++        std::fs::write(&f, "line1\nline2 changed\nline3\n").unwrap();
++        let new = std::fs::read_to_string(&f).unwrap();
++        h.record(f.clone(), Some("a.txt".to_string()), "edit_file", prev, new);
++
++        // Diff formatting for modified file
++        let d = h.diff_latest();
++        assert!(d.contains("edit_file"), "{d}");
++        assert!(d.contains("a.txt"), "{d}");
++        assert!(d.contains("-   2 | line2"), "{d}");
++        assert!(d.contains("+   2 | line2 changed"), "{d}");
++
++        // Record a new file write (previous = None)
++        let g = ws.join("new.txt");
++        let prev_g = std::fs::read_to_string(&g).ok();
++        assert!(prev_g.is_none());
++        std::fs::write(&g, "brand\nnew\n").unwrap();
++        let new_g = std::fs::read_to_string(&g).unwrap();
++        h.record(g.clone(), Some("new.txt".to_string()), "write_file", prev_g, new_g);
++
++        // Diff formatting for newly created file
++        let d2 = h.diff_latest();
++        assert!(d2.contains("write_file"), "{d2}");
++        assert!(d2.contains("did not previously exist"), "{d2}");
++        assert!(d2.contains("+   1 | brand"), "{d2}");
++        assert!(d2.contains("+   2 | new"), "{d2}");
++
++        // LIFO: undo newest first (new file removal)
++        let out = h.undo_latest().unwrap().expect("one entry");
++        assert!(out.was_new_file);
++        assert_eq!(out.tool_name, "write_file");
++        assert!(!g.exists(), "newly created file should be removed");
++
++        // Undo edit: restores previous contents
++        let out = h.undo_latest().unwrap().expect("one entry");
++        assert!(!out.was_new_file);
++        assert_eq!(out.tool_name, "edit_file");
++        assert_eq!(std::fs::read_to_string(&f).unwrap(), "line1\nline2\nline3\n");
++
++        // Empty stack behavior
++        assert!(h.undo_latest().unwrap().is_none());
++        let empty_diff = h.diff_latest();
++        assert!(empty_diff.contains("no edits recorded"), "{empty_diff}");
++    }
+ }

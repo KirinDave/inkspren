@@ -1,0 +1,212 @@
+{
+  "id": "Z_M3_sparse_kv4pool_k3v2ikv",
+  "short": "M3 (Sparse KV4-pool + K3V2 .ikv)",
+  "label": "Sparse 256K KV4-pool + K3V2-IKV (--notools, temp=1.0)",
+  "flags": [
+    "--sparse",
+    "-c",
+    "262016",
+    "--pool-bits",
+    "4",
+    "--kv-bits",
+    "3",
+    "--notools",
+    "--no-shadow"
+  ],
+  "baseline": "k3v2",
+  "prompt": "Inspect the files in this workspace (Ziz's writings) and write a thorough, comprehensive guide describing all of the undead types discussed across the writings, along with Ziz's thoughts, attitudes, and analysis of each one (how they form, how they behave, how they relate to each other and to alive/good/neutral/evil minds, and what Ziz thinks about them). Cite the specific files you draw from.",
+  "completed": true,
+  "rc": 0,
+  "timed_out": false,
+  "wall_s": 143.7,
+  "final_response_chars": 11224,
+  "final_response_words": 1695,
+  "telemetry": {
+    "kv_backend": "SPARSE 262.0K (KV4\u00b7P64\u00b7TopK=128)",
+    "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+    "n_turns": 8,
+    "turns": [
+      {
+        "turn": 1,
+        "status": "done",
+        "ttft_ms": 690.0,
+        "gen_tok": 39,
+        "tps": 44.7,
+        "est_decode_s": 0.872
+      },
+      {
+        "turn": 2,
+        "status": "done",
+        "ttft_ms": 667.0,
+        "gen_tok": 71,
+        "tps": 45.5,
+        "est_decode_s": 1.56
+      },
+      {
+        "turn": 3,
+        "status": "done",
+        "ttft_ms": 228.0,
+        "gen_tok": 134,
+        "tps": 41.7,
+        "est_decode_s": 3.213
+      },
+      {
+        "turn": 4,
+        "status": "done",
+        "ttft_ms": 281.0,
+        "gen_tok": 133,
+        "tps": 32.8,
+        "est_decode_s": 4.055
+      },
+      {
+        "turn": 5,
+        "status": "done",
+        "ttft_ms": 871.0,
+        "gen_tok": 151,
+        "tps": 29.6,
+        "est_decode_s": 5.101
+      },
+      {
+        "turn": 6,
+        "status": "done",
+        "ttft_ms": 543.0,
+        "gen_tok": 105,
+        "tps": 29.1,
+        "est_decode_s": 3.608
+      },
+      {
+        "turn": 7,
+        "status": "done",
+        "ttft_ms": 591.0,
+        "gen_tok": 214,
+        "tps": 22.8,
+        "est_decode_s": 9.386
+      },
+      {
+        "turn": 8,
+        "status": "done",
+        "ttft_ms": 838.0,
+        "gen_tok": 3238,
+        "tps": 29.3,
+        "est_decode_s": 110.512
+      }
+    ],
+    "total_gen_tok": 4085,
+    "thinking_blocks": 8,
+    "thinking_chars": 1534,
+    "ttft_sum_s": 4.71,
+    "ttft_med_ms": 629.0,
+    "ttft_max_ms": 871.0,
+    "tps_start": 44.7,
+    "tps_end": 29.3,
+    "tps_weighted": 29.54,
+    "est_decode_s": 138.31,
+    "ikv_hits_count": 11,
+    "ikv_hits_tok": 72336,
+    "ikv_stitch_s": 1.191,
+    "gpu_only_s": 144.21,
+    "tool_counts": {
+      "list_files": 1,
+      "read_file": 11
+    },
+    "blocked_counts": {},
+    "files_read_count": 11,
+    "unique_files_read_count": 11,
+    "files_read": [
+      "INDEX.md",
+      "31_vampires-and-more-undeath.md",
+      "41_fangs.md",
+      "43_glossary.md",
+      "05_treaties-vs-fusion.md",
+      "09_drmd-ontology.md",
+      "24_spectral-sight-and-good.md",
+      "25_aliveness.md",
+      "15_being-real-or-fake.md",
+      "19_fusion.md",
+      "28_lies-about-honesty.md"
+    ],
+    "unique_files_read": [
+      "INDEX.md",
+      "31_vampires-and-more-undeath.md",
+      "41_fangs.md",
+      "43_glossary.md",
+      "05_treaties-vs-fusion.md",
+      "09_drmd-ontology.md",
+      "24_spectral-sight-and-good.md",
+      "25_aliveness.md",
+      "15_being-real-or-fake.md",
+      "19_fusion.md",
+      "28_lies-about-honesty.md"
+    ],
+    "total_read_bytes": 305518,
+    "raw_reads_count": 0,
+    "ikv_hits": [
+      {
+        "ms": 74.1,
+        "tok": 1686,
+        "size": "37.3 MiB",
+        "origin": "read_file: INDEX.md"
+      },
+      {
+        "ms": 110.1,
+        "tok": 6281,
+        "size": "61.6 MiB",
+        "origin": "read_file: 31_vampires-and-more-undeath.md"
+      },
+      {
+        "ms": 68.5,
+        "tok": 1588,
+        "size": "36.6 MiB",
+        "origin": "read_file: 41_fangs.md"
+      },
+      {
+        "ms": 417.8,
+        "tok": 42331,
+        "size": "251.4 MiB",
+        "origin": "read_file: 43_glossary.md"
+      },
+      {
+        "ms": 53.8,
+        "tok": 1092,
+        "size": "34.2 MiB",
+        "origin": "read_file: 05_treaties-vs-fusion.md"
+      },
+      {
+        "ms": 68.4,
+        "tok": 1812,
+        "size": "38.0 MiB",
+        "origin": "read_file: 09_drmd-ontology.md"
+      },
+      {
+        "ms": 82.7,
+        "tok": 3915,
+        "size": "49.1 MiB",
+        "origin": "read_file: 24_spectral-sight-and-good.md"
+      },
+      {
+        "ms": 86.3,
+        "tok": 4503,
+        "size": "52.1 MiB",
+        "origin": "read_file: 25_aliveness.md"
+      },
+      {
+        "ms": 64.0,
+        "tok": 1418,
+        "size": "35.9 MiB",
+        "origin": "read_file: 15_being-real-or-fake.md"
+      },
+      {
+        "ms": 96.8,
+        "tok": 5680,
+        "size": "58.2 MiB",
+        "origin": "read_file: 19_fusion.md"
+      },
+      {
+        "ms": 68.7,
+        "tok": 2030,
+        "size": "39.0 MiB",
+        "origin": "read_file: 28_lies-about-honesty.md"
+      }
+    ]
+  }
+}

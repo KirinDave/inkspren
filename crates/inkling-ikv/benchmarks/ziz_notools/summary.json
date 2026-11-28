@@ -1,0 +1,810 @@
+[
+  {
+    "id": "Z_M3_sparse_kv4pool_k3v2ikv",
+    "short": "M3 (Sparse KV4-pool + K3V2 .ikv)",
+    "label": "Sparse 256K KV4-pool + K3V2-IKV (--notools, temp=1.0)",
+    "flags": [
+      "--sparse",
+      "-c",
+      "262016",
+      "--pool-bits",
+      "4",
+      "--kv-bits",
+      "3",
+      "--notools",
+      "--no-shadow"
+    ],
+    "baseline": "k3v2",
+    "prompt": "Inspect the files in this workspace (Ziz's writings) and write a thorough, comprehensive guide describing all of the undead types discussed across the writings, along with Ziz's thoughts, attitudes, and analysis of each one (how they form, how they behave, how they relate to each other and to alive/good/neutral/evil minds, and what Ziz thinks about them). Cite the specific files you draw from.",
+    "completed": true,
+    "rc": 0,
+    "timed_out": false,
+    "wall_s": 143.7,
+    "final_response_chars": 11224,
+    "final_response_words": 1695,
+    "telemetry": {
+      "kv_backend": "SPARSE 262.0K (KV4\u00b7P64\u00b7TopK=128)",
+      "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+      "n_turns": 8,
+      "turns": [
+        {
+          "turn": 1,
+          "status": "done",
+          "ttft_ms": 690.0,
+          "gen_tok": 39,
+          "tps": 44.7,
+          "est_decode_s": 0.872
+        },
+        {
+          "turn": 2,
+          "status": "done",
+          "ttft_ms": 667.0,
+          "gen_tok": 71,
+          "tps": 45.5,
+          "est_decode_s": 1.56
+        },
+        {
+          "turn": 3,
+          "status": "done",
+          "ttft_ms": 228.0,
+          "gen_tok": 134,
+          "tps": 41.7,
+          "est_decode_s": 3.213
+        },
+        {
+          "turn": 4,
+          "status": "done",
+          "ttft_ms": 281.0,
+          "gen_tok": 133,
+          "tps": 32.8,
+          "est_decode_s": 4.055
+        },
+        {
+          "turn": 5,
+          "status": "done",
+          "ttft_ms": 871.0,
+          "gen_tok": 151,
+          "tps": 29.6,
+          "est_decode_s": 5.101
+        },
+        {
+          "turn": 6,
+          "status": "done",
+          "ttft_ms": 543.0,
+          "gen_tok": 105,
+          "tps": 29.1,
+          "est_decode_s": 3.608
+        },
+        {
+          "turn": 7,
+          "status": "done",
+          "ttft_ms": 591.0,
+          "gen_tok": 214,
+          "tps": 22.8,
+          "est_decode_s": 9.386
+        },
+        {
+          "turn": 8,
+          "status": "done",
+          "ttft_ms": 838.0,
+          "gen_tok": 3238,
+          "tps": 29.3,
+          "est_decode_s": 110.512
+        }
+      ],
+      "total_gen_tok": 4085,
+      "thinking_blocks": 8,
+      "thinking_chars": 1534,
+      "ttft_sum_s": 4.71,
+      "ttft_med_ms": 629.0,
+      "ttft_max_ms": 871.0,
+      "tps_start": 44.7,
+      "tps_end": 29.3,
+      "tps_weighted": 29.54,
+      "est_decode_s": 138.31,
+      "ikv_hits_count": 11,
+      "ikv_hits_tok": 72336,
+      "ikv_stitch_s": 1.191,
+      "gpu_only_s": 144.21,
+      "tool_counts": {
+        "list_files": 1,
+        "read_file": 11
+      },
+      "blocked_counts": {},
+      "files_read_count": 11,
+      "unique_files_read_count": 11,
+      "files_read": [
+        "INDEX.md",
+        "31_vampires-and-more-undeath.md",
+        "41_fangs.md",
+        "43_glossary.md",
+        "05_treaties-vs-fusion.md",
+        "09_drmd-ontology.md",
+        "24_spectral-sight-and-good.md",
+        "25_aliveness.md",
+        "15_being-real-or-fake.md",
+        "19_fusion.md",
+        "28_lies-about-honesty.md"
+      ],
+      "unique_files_read": [
+        "INDEX.md",
+        "31_vampires-and-more-undeath.md",
+        "41_fangs.md",
+        "43_glossary.md",
+        "05_treaties-vs-fusion.md",
+        "09_drmd-ontology.md",
+        "24_spectral-sight-and-good.md",
+        "25_aliveness.md",
+        "15_being-real-or-fake.md",
+        "19_fusion.md",
+        "28_lies-about-honesty.md"
+      ],
+      "total_read_bytes": 305518,
+      "raw_reads_count": 0,
+      "ikv_hits": [
+        {
+          "ms": 74.1,
+          "tok": 1686,
+          "size": "37.3 MiB",
+          "origin": "read_file: INDEX.md"
+        },
+        {
+          "ms": 110.1,
+          "tok": 6281,
+          "size": "61.6 MiB",
+          "origin": "read_file: 31_vampires-and-more-undeath.md"
+        },
+        {
+          "ms": 68.5,
+          "tok": 1588,
+          "size": "36.6 MiB",
+          "origin": "read_file: 41_fangs.md"
+        },
+        {
+          "ms": 417.8,
+          "tok": 42331,
+          "size": "251.4 MiB",
+          "origin": "read_file: 43_glossary.md"
+        },
+        {
+          "ms": 53.8,
+          "tok": 1092,
+          "size": "34.2 MiB",
+          "origin": "read_file: 05_treaties-vs-fusion.md"
+        },
+        {
+          "ms": 68.4,
+          "tok": 1812,
+          "size": "38.0 MiB",
+          "origin": "read_file: 09_drmd-ontology.md"
+        },
+        {
+          "ms": 82.7,
+          "tok": 3915,
+          "size": "49.1 MiB",
+          "origin": "read_file: 24_spectral-sight-and-good.md"
+        },
+        {
+          "ms": 86.3,
+          "tok": 4503,
+          "size": "52.1 MiB",
+          "origin": "read_file: 25_aliveness.md"
+        },
+        {
+          "ms": 64.0,
+          "tok": 1418,
+          "size": "35.9 MiB",
+          "origin": "read_file: 15_being-real-or-fake.md"
+        },
+        {
+          "ms": 96.8,
+          "tok": 5680,
+          "size": "58.2 MiB",
+          "origin": "read_file: 19_fusion.md"
+        },
+        {
+          "ms": 68.7,
+          "tok": 2030,
+          "size": "39.0 MiB",
+          "origin": "read_file: 28_lies-about-honesty.md"
+        }
+      ]
+    }
+  },
+  {
+    "id": "Z_M9_sparse_kv4pool_kv4ikv",
+    "short": "M9 (Sparse KV4-pool + KV4 .ikv)",
+    "label": "Sparse 256K KV4-pool + KV4-IKV (--notools, temp=1.0)",
+    "flags": [
+      "--sparse",
+      "-c",
+      "262016",
+      "--pool-bits",
+      "4",
+      "--kv-bits",
+      "4",
+      "--notools",
+      "--no-shadow"
+    ],
+    "baseline": "kv4",
+    "prompt": "Inspect the files in this workspace (Ziz's writings) and write a thorough, comprehensive guide describing all of the undead types discussed across the writings, along with Ziz's thoughts, attitudes, and analysis of each one (how they form, how they behave, how they relate to each other and to alive/good/neutral/evil minds, and what Ziz thinks about them). Cite the specific files you draw from.",
+    "completed": true,
+    "rc": 0,
+    "timed_out": false,
+    "wall_s": 214.17,
+    "final_response_chars": 12168,
+    "final_response_words": 1652,
+    "telemetry": {
+      "kv_backend": "SPARSE 262.0K (KV4\u00b7P64\u00b7TopK=128)",
+      "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+      "n_turns": 10,
+      "turns": [
+        {
+          "turn": 1,
+          "status": "done",
+          "ttft_ms": 623.0,
+          "gen_tok": 50,
+          "tps": 47.1,
+          "est_decode_s": 1.062
+        },
+        {
+          "turn": 2,
+          "status": "done",
+          "ttft_ms": 624.0,
+          "gen_tok": 167,
+          "tps": 38.1,
+          "est_decode_s": 4.383
+        },
+        {
+          "turn": 3,
+          "status": "done",
+          "ttft_ms": 230.0,
+          "gen_tok": 164,
+          "tps": 36.5,
+          "est_decode_s": 4.493
+        },
+        {
+          "turn": 4,
+          "status": "done",
+          "ttft_ms": 543.0,
+          "gen_tok": 112,
+          "tps": 29.8,
+          "est_decode_s": 3.758
+        },
+        {
+          "turn": 5,
+          "status": "done",
+          "ttft_ms": 653.0,
+          "gen_tok": 209,
+          "tps": 29.6,
+          "est_decode_s": 7.061
+        },
+        {
+          "turn": 6,
+          "status": "done",
+          "ttft_ms": 807.0,
+          "gen_tok": 175,
+          "tps": 29.5,
+          "est_decode_s": 5.932
+        },
+        {
+          "turn": 7,
+          "status": "done",
+          "ttft_ms": 845.0,
+          "gen_tok": 243,
+          "tps": 29.3,
+          "est_decode_s": 8.294
+        },
+        {
+          "turn": 8,
+          "status": "done",
+          "ttft_ms": 1077.0,
+          "gen_tok": 306,
+          "tps": 29.1,
+          "est_decode_s": 10.515
+        },
+        {
+          "turn": 9,
+          "status": "done",
+          "ttft_ms": 936.0,
+          "gen_tok": 208,
+          "tps": 28.5,
+          "est_decode_s": 7.298
+        },
+        {
+          "turn": 10,
+          "status": "done",
+          "ttft_ms": 1022.0,
+          "gen_tok": 4199,
+          "tps": 27.4,
+          "est_decode_s": 153.248
+        }
+      ],
+      "total_gen_tok": 5833,
+      "thinking_blocks": 10,
+      "thinking_chars": 5031,
+      "ttft_sum_s": 7.36,
+      "ttft_med_ms": 730.0,
+      "ttft_max_ms": 1077.0,
+      "tps_start": 47.1,
+      "tps_end": 27.4,
+      "tps_weighted": 28.31,
+      "est_decode_s": 206.04,
+      "ikv_hits_count": 20,
+      "ikv_hits_tok": 118068,
+      "ikv_stitch_s": 1.986,
+      "gpu_only_s": 215.39,
+      "tool_counts": {
+        "list_files": 1,
+        "read_file": 20
+      },
+      "blocked_counts": {},
+      "files_read_count": 20,
+      "unique_files_read_count": 20,
+      "files_read": [
+        "INDEX.md",
+        "31_vampires-and-more-undeath.md",
+        "41_fangs.md",
+        "43_glossary.md",
+        "44_cached-answers.md",
+        "45_airlock.md",
+        "46_trash-can.md",
+        "23_neutral-and-evil.md",
+        "24_spectral-sight-and-good.md",
+        "30_hero-capture.md",
+        "29_assimilation.md",
+        "32_gates.md",
+        "33_good-erasure.md",
+        "40_troll-line-in-the-first-post.md",
+        "16_my-journey-to-the-dark-side.md",
+        "25_aliveness.md",
+        "37_good-group-and-paseks-doom.md",
+        "42_roko.md",
+        "15_being-real-or-fake.md",
+        "35_net-negative.md"
+      ],
+      "unique_files_read": [
+        "INDEX.md",
+        "31_vampires-and-more-undeath.md",
+        "41_fangs.md",
+        "43_glossary.md",
+        "44_cached-answers.md",
+        "45_airlock.md",
+        "46_trash-can.md",
+        "23_neutral-and-evil.md",
+        "24_spectral-sight-and-good.md",
+        "30_hero-capture.md",
+        "29_assimilation.md",
+        "32_gates.md",
+        "33_good-erasure.md",
+        "40_troll-line-in-the-first-post.md",
+        "16_my-journey-to-the-dark-side.md",
+        "25_aliveness.md",
+        "37_good-group-and-paseks-doom.md",
+        "42_roko.md",
+        "15_being-real-or-fake.md",
+        "35_net-negative.md"
+      ],
+      "total_read_bytes": 499680,
+      "raw_reads_count": 0,
+      "ikv_hits": [
+        {
+          "ms": 60.1,
+          "tok": 1686,
+          "size": "57.3 MiB",
+          "origin": "read_file: INDEX.md"
+        },
+        {
+          "ms": 105.7,
+          "tok": 6281,
+          "size": "95.1 MiB",
+          "origin": "read_file: 31_vampires-and-more-undeath.md"
+        },
+        {
+          "ms": 64.7,
+          "tok": 1588,
+          "size": "56.3 MiB",
+          "origin": "read_file: 41_fangs.md"
+        },
+        {
+          "ms": 410.2,
+          "tok": 42331,
+          "size": "390.5 MiB",
+          "origin": "read_file: 43_glossary.md"
+        },
+        {
+          "ms": 90.7,
+          "tok": 4991,
+          "size": "84.1 MiB",
+          "origin": "read_file: 44_cached-answers.md"
+        },
+        {
+          "ms": 42.4,
+          "tok": 573,
+          "size": "29.7 MiB",
+          "origin": "read_file: 45_airlock.md"
+        },
+        {
+          "ms": 61.9,
+          "tok": 1277,
+          "size": "53.7 MiB",
+          "origin": "read_file: 46_trash-can.md"
+        },
+        {
+          "ms": 71.6,
+          "tok": 2447,
+          "size": "63.6 MiB",
+          "origin": "read_file: 23_neutral-and-evil.md"
+        },
+        {
+          "ms": 83.3,
+          "tok": 3915,
+          "size": "75.7 MiB",
+          "origin": "read_file: 24_spectral-sight-and-good.md"
+        },
+        {
+          "ms": 71.4,
+          "tok": 2387,
+          "size": "63.1 MiB",
+          "origin": "read_file: 30_hero-capture.md"
+        },
+        {
+          "ms": 40.2,
+          "tok": 640,
+          "size": "33.0 MiB",
+          "origin": "read_file: 29_assimilation.md"
+        },
+        {
+          "ms": 74.8,
+          "tok": 2963,
+          "size": "67.8 MiB",
+          "origin": "read_file: 32_gates.md"
+        },
+        {
+          "ms": 73.9,
+          "tok": 2753,
+          "size": "66.3 MiB",
+          "origin": "read_file: 33_good-erasure.md"
+        },
+        {
+          "ms": 60.2,
+          "tok": 1195,
+          "size": "53.1 MiB",
+          "origin": "read_file: 40_troll-line-in-the-first-post.md"
+        },
+        {
+          "ms": 66.5,
+          "tok": 1872,
+          "size": "58.9 MiB",
+          "origin": "read_file: 16_my-journey-to-the-dark-side.md"
+        },
+        {
+          "ms": 90.2,
+          "tok": 4503,
+          "size": "80.4 MiB",
+          "origin": "read_file: 25_aliveness.md"
+        },
+        {
+          "ms": 142.3,
+          "tok": 11161,
+          "size": "135.0 MiB",
+          "origin": "read_file: 37_good-group-and-paseks-doom.md"
+        },
+        {
+          "ms": 59.8,
+          "tok": 999,
+          "size": "50.6 MiB",
+          "origin": "read_file: 42_roko.md"
+        },
+        {
+          "ms": 61.7,
+          "tok": 1418,
+          "size": "55.2 MiB",
+          "origin": "read_file: 15_being-real-or-fake.md"
+        },
+        {
+          "ms": 254.1,
+          "tok": 23088,
+          "size": "232.6 MiB",
+          "origin": "read_file: 35_net-negative.md"
+        }
+      ]
+    }
+  },
+  {
+    "id": "Z_M4_sparse_kv4pool_no_ikv",
+    "short": "M4 Control (Sparse KV4-pool, --no-ikv)",
+    "label": "Sparse 256K KV4-pool Control --no-ikv (--notools, temp=1.0)",
+    "flags": [
+      "--sparse",
+      "-c",
+      "262016",
+      "--pool-bits",
+      "4",
+      "--no-ikv",
+      "--notools"
+    ],
+    "baseline": "raw",
+    "prompt": "Inspect the files in this workspace (Ziz's writings) and write a thorough, comprehensive guide describing all of the undead types discussed across the writings, along with Ziz's thoughts, attitudes, and analysis of each one (how they form, how they behave, how they relate to each other and to alive/good/neutral/evil minds, and what Ziz thinks about them). Cite the specific files you draw from.",
+    "completed": true,
+    "rc": 0,
+    "timed_out": false,
+    "wall_s": 278.71,
+    "final_response_chars": 11605,
+    "final_response_words": 1719,
+    "telemetry": {
+      "kv_backend": "SPARSE 262.0K (KV4\u00b7P64\u00b7TopK=128)",
+      "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+      "n_turns": 6,
+      "turns": [
+        {
+          "turn": 1,
+          "status": "done",
+          "ttft_ms": 550.0,
+          "gen_tok": 48,
+          "tps": 52.5,
+          "est_decode_s": 0.914
+        },
+        {
+          "turn": 2,
+          "status": "done",
+          "ttft_ms": 605.0,
+          "gen_tok": 158,
+          "tps": 45.4,
+          "est_decode_s": 3.48
+        },
+        {
+          "turn": 3,
+          "status": "done",
+          "ttft_ms": 90577.0,
+          "gen_tok": 210,
+          "tps": 31.1,
+          "est_decode_s": 6.752
+        },
+        {
+          "turn": 4,
+          "status": "done",
+          "ttft_ms": 13085.0,
+          "gen_tok": 197,
+          "tps": 28.0,
+          "est_decode_s": 7.036
+        },
+        {
+          "turn": 5,
+          "status": "done",
+          "ttft_ms": 10237.0,
+          "gen_tok": 134,
+          "tps": 27.9,
+          "est_decode_s": 4.803
+        },
+        {
+          "turn": 6,
+          "status": "done",
+          "ttft_ms": 13585.0,
+          "gen_tok": 3329,
+          "tps": 26.3,
+          "est_decode_s": 126.578
+        }
+      ],
+      "total_gen_tok": 4076,
+      "thinking_blocks": 6,
+      "thinking_chars": 1073,
+      "ttft_sum_s": 128.64,
+      "ttft_med_ms": 11661.0,
+      "ttft_max_ms": 90577.0,
+      "tps_start": 52.5,
+      "tps_end": 26.3,
+      "tps_weighted": 27.25,
+      "est_decode_s": 149.56,
+      "ikv_hits_count": 0,
+      "ikv_hits_tok": 0,
+      "ikv_stitch_s": 0.0,
+      "gpu_only_s": 278.2,
+      "tool_counts": {
+        "list_files": 1,
+        "read_file": 9
+      },
+      "blocked_counts": {},
+      "files_read_count": 9,
+      "unique_files_read_count": 9,
+      "files_read": [
+        "31_vampires-and-more-undeath.md",
+        "43_glossary.md",
+        "25_aliveness.md",
+        "INDEX.md",
+        "16_my-journey-to-the-dark-side.md",
+        "41_fangs.md",
+        "29_assimilation.md",
+        "23_neutral-and-evil.md",
+        "32_gates.md"
+      ],
+      "unique_files_read": [
+        "31_vampires-and-more-undeath.md",
+        "43_glossary.md",
+        "25_aliveness.md",
+        "INDEX.md",
+        "16_my-journey-to-the-dark-side.md",
+        "41_fangs.md",
+        "29_assimilation.md",
+        "23_neutral-and-evil.md",
+        "32_gates.md"
+      ],
+      "total_read_bytes": 270085,
+      "raw_reads_count": 9,
+      "ikv_hits": []
+    }
+  },
+  {
+    "id": "Z_M2_dense_fp16_no_ikv",
+    "short": "M2 Control (Dense FP16, --no-ikv)",
+    "label": "Dense 256K FP16 Control --no-ikv (--notools, temp=1.0)",
+    "flags": [
+      "--dense",
+      "-c",
+      "262016",
+      "--no-ikv",
+      "--notools"
+    ],
+    "baseline": "raw",
+    "prompt": "Inspect the files in this workspace (Ziz's writings) and write a thorough, comprehensive guide describing all of the undead types discussed across the writings, along with Ziz's thoughts, attitudes, and analysis of each one (how they form, how they behave, how they relate to each other and to alive/good/neutral/evil minds, and what Ziz thinks about them). Cite the specific files you draw from.",
+    "completed": true,
+    "rc": 0,
+    "timed_out": false,
+    "wall_s": 338.3,
+    "final_response_chars": 21329,
+    "final_response_words": 3155,
+    "telemetry": {
+      "kv_backend": "DENSE 262.0K",
+      "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+      "n_turns": 10,
+      "turns": [
+        {
+          "turn": 1,
+          "status": "done",
+          "ttft_ms": 579.0,
+          "gen_tok": 41,
+          "tps": 45.1,
+          "est_decode_s": 0.909
+        },
+        {
+          "turn": 2,
+          "status": "done",
+          "ttft_ms": 442.0,
+          "gen_tok": 82,
+          "tps": 43.6,
+          "est_decode_s": 1.881
+        },
+        {
+          "turn": 3,
+          "status": "done",
+          "ttft_ms": 1128.0,
+          "gen_tok": 44,
+          "tps": 42.7,
+          "est_decode_s": 1.03
+        },
+        {
+          "turn": 4,
+          "status": "done",
+          "ttft_ms": 4290.0,
+          "gen_tok": 260,
+          "tps": 42.8,
+          "est_decode_s": 6.075
+        },
+        {
+          "turn": 5,
+          "status": "done",
+          "ttft_ms": 5359.0,
+          "gen_tok": 280,
+          "tps": 44.6,
+          "est_decode_s": 6.278
+        },
+        {
+          "turn": 6,
+          "status": "done",
+          "ttft_ms": 3640.0,
+          "gen_tok": 157,
+          "tps": 44.4,
+          "est_decode_s": 3.536
+        },
+        {
+          "turn": 7,
+          "status": "done",
+          "ttft_ms": 40712.0,
+          "gen_tok": 212,
+          "tps": 33.0,
+          "est_decode_s": 6.424
+        },
+        {
+          "turn": 8,
+          "status": "done",
+          "ttft_ms": 13239.0,
+          "gen_tok": 281,
+          "tps": 31.4,
+          "est_decode_s": 8.949
+        },
+        {
+          "turn": 9,
+          "status": "done",
+          "ttft_ms": 8902.0,
+          "gen_tok": 204,
+          "tps": 34.1,
+          "est_decode_s": 5.982
+        },
+        {
+          "turn": 10,
+          "status": "done",
+          "ttft_ms": 6672.0,
+          "gen_tok": 6213,
+          "tps": 29.3,
+          "est_decode_s": 212.048
+        }
+      ],
+      "total_gen_tok": 7774,
+      "thinking_blocks": 9,
+      "thinking_chars": 2315,
+      "ttft_sum_s": 84.96,
+      "ttft_med_ms": 4824.5,
+      "ttft_max_ms": 40712.0,
+      "tps_start": 45.1,
+      "tps_end": 29.3,
+      "tps_weighted": 30.71,
+      "est_decode_s": 253.11,
+      "ikv_hits_count": 0,
+      "ikv_hits_tok": 0,
+      "ikv_stitch_s": 0.0,
+      "gpu_only_s": 338.08,
+      "tool_counts": {
+        "list_files": 1,
+        "read_file": 19
+      },
+      "blocked_counts": {},
+      "files_read_count": 19,
+      "unique_files_read_count": 19,
+      "files_read": [
+        "INDEX.md",
+        "31_vampires-and-more-undeath.md",
+        "25_aliveness.md",
+        "18_mana.md",
+        "41_fangs.md",
+        "29_assimilation.md",
+        "30_hero-capture.md",
+        "45_airlock.md",
+        "46_trash-can.md",
+        "43_glossary.md",
+        "44_cached-answers.md",
+        "32_gates.md",
+        "33_good-erasure.md",
+        "42_roko.md",
+        "09_drmd-ontology.md",
+        "23_neutral-and-evil.md",
+        "16_my-journey-to-the-dark-side.md",
+        "24_spectral-sight-and-good.md",
+        "05_treaties-vs-fusion.md"
+      ],
+      "unique_files_read": [
+        "INDEX.md",
+        "31_vampires-and-more-undeath.md",
+        "25_aliveness.md",
+        "18_mana.md",
+        "41_fangs.md",
+        "29_assimilation.md",
+        "30_hero-capture.md",
+        "45_airlock.md",
+        "46_trash-can.md",
+        "43_glossary.md",
+        "44_cached-answers.md",
+        "32_gates.md",
+        "33_good-erasure.md",
+        "42_roko.md",
+        "09_drmd-ontology.md",
+        "23_neutral-and-evil.md",
+        "16_my-journey-to-the-dark-side.md",
+        "24_spectral-sight-and-good.md",
+        "05_treaties-vs-fusion.md"
+      ],
+      "total_read_bytes": 363562,
+      "raw_reads_count": 19,
+      "ikv_hits": []
+    }
+  }
+]
