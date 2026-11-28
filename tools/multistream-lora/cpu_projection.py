@@ -57,7 +57,10 @@ class CpuProjection:
         t1 = time.monotonic()
         source = x.to("cpu")
         t2 = time.monotonic()
-        out = source @ weight if adjoint else F.linear(source, weight)
+        if self.group == "expert":
+            # FP32 BLAS can lose cancellation accuracy on real IQ3 experts.
+            weight, source = weight.double(), source.double()
+        out = (source @ weight if adjoint else F.linear(source, weight)).float()
         t3 = time.monotonic()
         size = out.numel() * out.element_size()
         store.prepare_required(size)
@@ -67,7 +70,7 @@ class CpuProjection:
         self.compute_seconds += t3 - t2
         self.transfer_seconds += t2 - t1 + t4 - t3
         self.calls += 1
-        self.d2h += source.numel() * source.element_size()
+        self.d2h += x.numel() * x.element_size()
         self.h2d += size
         return result
 
