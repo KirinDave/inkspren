@@ -254,7 +254,7 @@ fn q8_reference_handles_exact_ties_and_zero() {
 }
 
 #[test]
-#[ignore = "requires a named exclusive gfx1201 lease"]
+#[ignore = "requires an exclusive supported GPU lease"]
 fn integer_oracle_on_device() -> Result<()> {
     let ctx = crate::gpu::driver::new_context(crate::gpu::driver::device_ordinal()?)?;
     crate::gpu::driver::validate_device(&ctx)?;
@@ -274,6 +274,13 @@ fn integer_oracle_on_device() -> Result<()> {
         arena[routes + i] = id as f32;
     }
     let q = quantize(&arena[x..x + E]);
+    for (slot, v) in arena[routes + TOPK..routes + 2 * TOPK]
+        .iter_mut()
+        .enumerate()
+    {
+        *v = (slot + 1) as f32 / 32.0;
+    }
+    let route_and_weights = arena[routes..routes + 2 * TOPK].to_vec();
     let arena = stream.clone_htod(&arena)?;
     let mut act = stream.alloc_zeros(FF * TOPK)?;
     let mut out = stream.alloc_zeros(E * TOPK)?;
@@ -334,6 +341,35 @@ fn integer_oracle_on_device() -> Result<()> {
         .collect();
     stream.memcpy_htod(&input, &mut act)?;
     let q = quantize(&input);
+    let words = groups_words(&q);
+    let words = if cfg!(feature = "cuda") {
+        words
+            .chunks_exact(FF / GROUP_COLS * GROUP_WORDS)
+            .flat_map(|route| {
+                (0..GROUP_WORDS).flat_map(move |word| route.iter().skip(word).step_by(GROUP_WORDS))
+            })
+            .copied()
+            .collect()
+    } else {
+        words
+    };
+    let residual = vec![0.25f32; E];
+    let weights = [0.125f32, -0.25, 0.375, 0.5];
+    let pb = stream.clone_htod(
+        &weights
+            .into_iter()
+            .cycle()
+            .take(E * 4)
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>(),
+    )?;
+    let history: Vec<f32> = [0.25, -0.5, 0.75].into_iter().cycle().take(3 * E).collect();
+    let mut fused = vec![0.0; 3 * E + 2 * TOPK];
+    fused[..2 * TOPK].copy_from_slice(&route_and_weights);
+    fused[2 * TOPK..2 * TOPK + E].copy_from_slice(&residual);
+    let mut fused = stream.clone_htod(&fused)?;
+    let mut cs = stream.clone_htod(&history)?;
+    let mut failed = stream.alloc_zeros(1)?;
     for ty in 0..2 {
         let block = if ty == 0 { 36 } else { 18 };
         let rb = 648;
@@ -360,7 +396,7 @@ fn integer_oracle_on_device() -> Result<()> {
                 &mut out,
             )?;
         }
-        assert_eq!(stream.clone_dtoh(&op.scratch)?, groups_words(&q));
+        assert_eq!(stream.clone_dtoh(&op.scratch)?, words);
         let observed = stream.clone_dtoh(&out)?;
         for (slot, id) in ROUTES.into_iter().enumerate() {
             for i in [0, 1, 17, E / 2, E - 1] {
@@ -376,6 +412,58 @@ fn integer_oracle_on_device() -> Result<()> {
                     "down {ty} slot {slot} row {i}: {seen} != {expected}"
                 );
             }
+        }
+        stream.memcpy_htod(&history, &mut cs)?;
+        let sum_off = 2 * TOPK + E;
+        let out_off = sum_off + E;
+        unsafe {
+            op.down_post(
+                ty,
+                MmvqWeights {
+                    stack,
+                    table: 0,
+                    scale,
+                },
+                &mut fused,
+                0,
+                sum_off as u32,
+                &act,
+                &mut failed,
+                &pb,
+                &mut cs,
+                PostOffsets {
+                    history: 0,
+                    convw: 0,
+                    residual: (2 * TOPK) as u32,
+                    out: out_off as u32,
+                },
+            )?;
+        }
+        assert_eq!(stream.clone_dtoh(&op.scratch)?, words);
+        assert_eq!(stream.clone_dtoh(&failed)?, [0]);
+        let fused_out = stream.clone_dtoh(&fused)?;
+        let cs_out = stream.clone_dtoh(&cs)?;
+        for i in 0..E {
+            let mut terms = ROUTES.into_iter().enumerate().map(|(slot, id)| {
+                (observed[slot * E + i] * scales[id]) * ((slot + 1) as f32 / 32.0)
+            });
+            let first = terms.next().unwrap();
+            let sum = terms.fold(first, |a, b| a + b);
+            assert_eq!(
+                fused_out[sum_off + i].to_bits(),
+                sum.to_bits(),
+                "fused sum {ty} row {i}"
+            );
+            let [h0, h1, h2] = <[f32; 3]>::try_from(&history[3 * i..3 * i + 3]).unwrap();
+            let conv = weights[0] * h0 + weights[1] * h1 + weights[2] * h2 + weights[3] * sum;
+            let expected = residual[i] + (sum + conv) * 0.447_213_6;
+            assert!((fused_out[out_off + i] - expected).abs() <= f32::EPSILON);
+            assert_eq!(
+                <[f32; 3]>::try_from(&cs_out[3 * i..3 * i + 3])
+                    .unwrap()
+                    .map(f32::to_bits),
+                [h1.to_bits(), h2.to_bits(), sum.to_bits()]
+            );
         }
     }
     Ok(())

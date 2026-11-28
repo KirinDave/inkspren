@@ -19,8 +19,29 @@ __device__ __forceinline__ float q8_d(const Q8_1 &q) {
 
 __device__ __forceinline__ float invalid() { return __int_as_float(0x7fc00000); }
 
-// Each eight-lane subgroup publishes one K32 group. All subgroups are independent.
+#if defined(__CUDACC__)
+// GU owns an octet per lane; down owns a K32 group per lane. Down's
+// nine word planes let adjacent CUDA lanes load adjacent dp4a operands.
+struct DownQ8Planes {
+    static constexpr uint32_t groups = hidden / 32;
+    uint32_t ds[groups];
+    uint32_t q[8][groups];
+};
+static_assert(sizeof(DownQ8Planes) == DownQ8Planes::groups * sizeof(Q8_1));
+
+__device__ __forceinline__ Q8_1 load_down_group(const DownQ8Planes &x, uint32_t group) {
+    Q8_1 q;
+    q.ds = x.ds[group];
+    #pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) q.q[i] = x.q[i][group];
+    return q;
+}
+
+// Each eight-lane subgroup publishes one K32 group.
+template <uint32_t Width, bool Down = false>
+#else
 template <uint32_t Width>
+#endif
 __device__ __forceinline__ void quantize(const float *x, Q8_1 *out) {
     const uint32_t part = threadIdx.x % 8;
     const uint32_t group = blockIdx.x * 16 + threadIdx.x / 8;
@@ -49,10 +70,19 @@ __device__ __forceinline__ void quantize(const float *x, Q8_1 *out) {
         }
     }
     for (uint32_t step = 4; step != 0; step /= 2) sum += ink_subwarp_xor<8>(sum, int(step));
-    out[group].q[part] = word;
+#if defined(__CUDACC__)
+    if constexpr (Down) reinterpret_cast<DownQ8Planes *>(out)->q[part][group] = word;
+    else
+#endif
+        out[group].q[part] = word;
     if (part == 0) {
-        out[group].ds = uint32_t(__half_as_ushort(__float2half_rn(d)))
+        const auto ds = uint32_t(__half_as_ushort(__float2half_rn(d)))
                       | (uint32_t(__half_as_ushort(__float2half_rn(d * float(sum)))) << 16);
+#if defined(__CUDACC__)
+        if constexpr (Down) reinterpret_cast<DownQ8Planes *>(out)->ds[group] = ds;
+        else
+#endif
+            out[group].ds = ds;
     }
 }
 
@@ -192,8 +222,16 @@ __device__ __forceinline__ float down_wave(const uint8_t *stack, const ExpertAdd
                                      : stack + expert * width * down_row_bytes<F>;
         if (base) {
             const uint8_t *w = base + row * down_row_bytes<F>;
+#if defined(__CUDACC__)
+            const auto &planes = *reinterpret_cast<const DownQ8Planes *>(x);
+            float sum = down_group<F>(w, load_down_group(planes, lane), lane);
+            if (lane < hidden / 32 - 32) {
+                sum += down_group<F>(w, load_down_group(planes, lane + 32), lane + 32);
+            }
+#else
             float sum = down_group<F>(w, x[lane], lane);
             if (lane < hidden / 32 - 32) sum += down_group<F>(w, x[lane + 32], lane + 32);
+#endif
             return simd_sum(sum);
         }
     }
@@ -241,7 +279,11 @@ __device__ __forceinline__ void project_down_post(const uint8_t *stack,
 
 extern "C" __global__ __launch_bounds__(128) void k_mmvq_quantize_situ(const float *act, Q8_1 *q) {
     constexpr uint32_t groups = hidden / 32;
+#if defined(__CUDACC__)
+    quantize<hidden, true>(act + blockIdx.y * hidden, q + blockIdx.y * groups);
+#else
     quantize<hidden>(act + blockIdx.y * hidden, q + blockIdx.y * groups);
+#endif
 }
 
 #define DOWN(F) \
