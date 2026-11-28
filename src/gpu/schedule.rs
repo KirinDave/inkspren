@@ -243,8 +243,11 @@ impl<'a> Step<'a> {
         rows: usize,
         act: std::ops::Range<usize>,
     ) -> Result<()> {
-        use super::cache::pager::wht::{SparseArgs, WhtArgs, PAGE_ROWS, QUERY_GROUP};
+        use super::cache::pager::wht::{
+            fold_shape, FoldArgs, SparseArgs, WhtArgs, PAGE_ROWS, QUERY_GROUP,
+        };
         use super::driver::Buffer;
+        use super::driver::{DevicePtr, DevicePtrMut};
         let pager = self.pager.as_deref_mut().unwrap();
         let overhead = pager.allocated_workspace().0;
         let pool = pager.wht.as_mut().unwrap();
@@ -300,67 +303,65 @@ impl<'a> Step<'a> {
             head_grid,
             None,
         )?;
+        let stream = self.device.stream.clone();
         let visit = &mut pool.visits[slot];
+        let logical = 0..end.div_ceil(PAGE_ROWS);
+        let table = visit.table.as_ref().unwrap().slice(logical.clone());
+        let (table, table_guard) = table.device_ptr(&stream);
+        let (_, tiles) = fold_shape(logical.len(), rows);
+        let (partial, partial_guard) = if tiles > 1 {
+            let (ptr, guard) = pool.partial.as_mut().unwrap().device_ptr_mut(&stream);
+            (ptr as usize, Some(guard))
+        } else {
+            (0, None)
+        };
         let mut attend = |device: &mut Device, sparse: Option<SparseArgs>| -> Result<()> {
             let groups = rows.div_ceil(QUERY_GROUP);
-            if let Some(a) = sparse {
-                if a.top > 0 && a.top < a.far {
-                    launch(
-                        device,
-                        "k_wht_select",
-                        &ArgPack::new(&[a]),
-                        (groups as u32, NKV as u32, 1),
-                        256,
-                        None,
-                    )?;
-                }
+            let scored = sparse.filter(|a| a.top > 0 && a.top < a.far);
+            if let Some(a) = scored {
+                launch(
+                    device,
+                    "k_wht_select",
+                    &ArgPack::new(&[a]),
+                    (groups as u32, NKV as u32, 1),
+                    256,
+                    None,
+                )?;
             }
-            for (index, page) in visit.pages.iter_mut().enumerate() {
-                let page_start = index * PAGE_ROWS;
-                let valid_rows = (end - page_start).min(PAGE_ROWS);
-                let read = WhtArgs {
-                    page_start: page_start as u32,
-                    valid_rows: valid_rows as u32,
-                    ..prepared
-                };
-                if page_start + valid_rows > pos {
-                    let first = page_start.max(pos);
-                    let n = page_start + valid_rows - first;
-                    let write = WhtArgs {
-                        first_row: (first - pos) as u32,
-                        row_count: n as u32,
-                        ..read
-                    };
-                    issue(
-                        device,
-                        "k_wht_append",
-                        &packed(write),
-                        (n as u32, NKV as u32, 1),
-                        Some(page.buffer_mut()),
-                    )?;
-                    if let Some(mut a) = sparse.filter(|_| valid_rows == PAGE_ROWS) {
-                        a.base = read;
-                        issue(
-                            device,
-                            "k_wht_summary",
-                            &ArgPack::new(&[a]),
-                            (NKV as u32, 1, 1),
-                            Some(page.buffer_mut()),
-                        )?;
-                    }
-                }
-                let args = if let Some(mut a) = sparse {
-                    a.base = read;
-                    ArgPack::new(&[a])
-                } else {
-                    packed(read)
-                };
+            let append = ArgPack::new(&[FoldArgs::new(
+                prepared,
+                sparse,
+                table as usize,
+                partial,
+                logical.clone(),
+                rows,
+                true,
+            )]);
+            issue(device, "k_wht_append_chunk", &append, head_grid, None)?;
+            let sealed = end / PAGE_ROWS - pos / PAGE_ROWS;
+            if sparse.is_some() && sealed != 0 {
                 issue(
                     device,
-                    "k_wht_fold",
-                    &args,
-                    head_grid,
-                    Some(page.buffer_mut()),
+                    "k_wht_seal_chunk",
+                    &append,
+                    (NKV as u32, sealed as u32, 1),
+                    None,
+                )?;
+            }
+            issue(
+                device,
+                "k_wht_fold_pages",
+                &append,
+                (rows as u32, NKV as u32, tiles as u32),
+                None,
+            )?;
+            if tiles > 1 {
+                issue(
+                    device,
+                    "k_wht_merge_pages",
+                    &append,
+                    (1, NH as u32, 1),
+                    None,
                 )?;
             }
             Ok(())
@@ -372,13 +373,7 @@ impl<'a> Step<'a> {
         } else {
             attend(self.device, None)?;
         }
-        issue(
-            self.device,
-            "k_wht_finish",
-            &packed(prepared),
-            (rows as u32, NH as u32, 1),
-            None,
-        )?;
+        drop((table_guard, partial_guard));
         visit.rows = end;
         Ok(())
     }

@@ -1249,7 +1249,10 @@ impl Device {
     pub(super) fn check_required_kv(&self, pager_bytes: usize, additional: usize) -> Result<()> {
         if let Some(remaining) = self.remaining_device_budget(pager_bytes) {
             if additional > remaining {
-                return Err(format!("KV device budget: {additional} bytes required, {remaining} remaining").into());
+                return Err(format!(
+                    "KV device budget: {additional} bytes required, {remaining} remaining"
+                )
+                .into());
             }
         }
         Ok(())
@@ -1417,15 +1420,15 @@ impl Device {
 
     #[cfg(feature = "rocm")]
     pub(super) fn load_wht(&mut self) -> Result<()> {
-        if !self.functions.contains_key("k_wht_append") {
+        if !self.functions.contains_key("k_wht_append_chunk") {
             let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/wht_attention.module"));
             let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
             for name in [
                 "k_wht_query",
-                "k_wht_append",
-                "k_wht_fold",
-                "k_wht_finish",
-                "k_wht_summary",
+                "k_wht_append_chunk",
+                "k_wht_fold_pages",
+                "k_wht_merge_pages",
+                "k_wht_seal_chunk",
                 "k_wht_select",
             ] {
                 self.functions.insert(name, module.load_function(name)?);

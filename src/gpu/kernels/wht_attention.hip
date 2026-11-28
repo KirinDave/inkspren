@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Full-scan attention adapted from Eris, Inkling Engine batch_opt.metal
+// Multi-page WHT attention adapted from Eris, Inkling Engine
+// batch_opt.metal k_attn_wht_chunk and k_attn_sparse_wht_b
 // 4be5bed685e937e4cb6f0143bb17afa5cb51a763, 2026-11-28.
 #include "paged_attention.h"
 #include "wht_sparse.h"
@@ -22,6 +23,13 @@ struct SparseArgs {
     uint style, far, top, words;
 };
 static_assert(sizeof(SparseArgs) == 772 && alignof(SparseArgs) == 4);
+
+struct FoldArgs {
+    SparseArgs sparse;
+    WideWords table, partial;
+    uint page_width, tiles, begin, end, emit;
+};
+static_assert(sizeof(FoldArgs) == 808 && alignof(FoldArgs) == 4);
 
 __device__ inline uint *mask_for(SparseArgs a, uint group, uint g) {
     return reinterpret_cast<uint *>(a.work.value()) +
@@ -89,17 +97,14 @@ INK_KERNEL(k_wht_query) {
     if (h < 3) act[d.r_off + ci] = r * clamp(REL_CLIP / (sqrtf(ss) + 1e-6f), 0.0f, 1.0f) * c.tau[row];
 }
 
-// A new native row is written in the same rotated representation as history.
-INK_KERNEL(k_wht_append) {
-    const auto a = arg<WhtArgs>(packed_args);
-    const uint tid = threadIdx.x, g = blockIdx.y, i = blockIdx.x;
-    if (i >= a.row_count) return;
+namespace {
+__device__ __forceinline__ void append_row(const WhtArgs &a, float *A, half *page,
+                                            uint i, uint row, float *scratch, float *reduce) {
+    const uint tid = threadIdx.x, g = blockIdx.y;
     const auto l = layout(a.mode);
-    const uint row = a.chunk.attn.pos + a.first_row + i - a.page_start;
-    const float *act = a.chunk.arena(A, a.first_row + i);
-    auto *codes = reinterpret_cast<uint32_t *>(KV);
-    auto *sc = scales(KV, l);
-    __shared__ float scratch[HD], reduce[4];
+    const float *act = a.chunk.arena(A, i);
+    auto *codes = reinterpret_cast<uint32_t *>(page);
+    auto *sc = scales(page, l);
     pool::Wave32 wave;
     for (bool value : {false, true}) {
         const uint offset = value ? a.chunk.attn.v_off : a.chunk.attn.k_off;
@@ -110,12 +115,46 @@ INK_KERNEL(k_wht_append) {
                    sc + l.scale(0, 0, g, value, row));
     }
 }
+} // namespace
+
+#ifdef INK_WHT_TEST_REFERENCE
+INK_KERNEL(k_wht_append) {
+    const auto a = arg<WhtArgs>(packed_args);
+    const uint i = blockIdx.x;
+    if (i >= a.row_count) return;
+    const uint row = a.chunk.attn.pos + a.first_row + i - a.page_start;
+    __shared__ float scratch[HD], reduce[4];
+    append_row(a, A, KV, a.first_row + i, row, scratch, reduce);
+}
 
 INK_KERNEL(k_wht_summary) {
     const auto a = arg<SparseArgs>(packed_args);
     __shared__ float scratch[4];
     if (a.style == 1) make_summary<sp::Wht2>(a, KV, scratch);
     else make_summary<sp::Quest>(a, KV, scratch);
+}
+#endif
+
+INK_KERNEL(k_wht_append_chunk) {
+    const auto a = arg<FoldArgs>(packed_args);
+    const auto *table = reinterpret_cast<const uint64_t *>(a.table.value());
+    const uint pos = a.sparse.base.chunk.attn.pos + blockIdx.x;
+    auto *page = reinterpret_cast<half *>(table[pos / page_rows - a.begin]);
+    __shared__ float scratch[HD], reduce[4];
+    append_row(a.sparse.base, A, page, blockIdx.x, pos % page_rows, scratch, reduce);
+}
+
+INK_KERNEL(k_wht_seal_chunk) {
+    const auto f = arg<FoldArgs>(packed_args);
+    auto a = f.sparse;
+    const auto *table = reinterpret_cast<const uint64_t *>(f.table.value());
+    const uint p = a.base.chunk.attn.pos / page_rows + blockIdx.y;
+    a.base.page_start = p * page_rows;
+    a.base.valid_rows = page_rows;
+    const auto *page = reinterpret_cast<const half *>(table[p - f.begin]);
+    __shared__ float scratch[4];
+    if (a.style == 1) make_summary<sp::Wht2>(a, page, scratch);
+    else make_summary<sp::Quest>(a, page, scratch);
 }
 
 // This stage scores up to sixteen chronological queries together, sharing a retrieval mask.
@@ -190,6 +229,7 @@ INK_KERNEL(k_wht_select) {
     }
 }
 
+#ifdef INK_WHT_TEST_REFERENCE
 template<class Summary>
 __device__ void fold_centroid(const SparseArgs a, float *act, uint pg, uint g, uint d, float *sync) {
     const auto &c = a.base.chunk.attn;
@@ -337,4 +377,205 @@ INK_KERNEL(k_wht_finish) {
     pool::Wave32 wave;
     const float o = pool::transform(wave, part[2 + tid] * w / norm, tid, scratch) * pool::sign(a.visit, h / 3, tid);
     act[d.out_off + i] = o * sigm(act[d.gate_off + i]);
+}
+#endif
+
+namespace {
+// Stage Q and R once per CTA. The four wave32 accumulators persist across
+// pages: four lanes per key dot, with one four-coordinate V vector per lane.
+__device__ __forceinline__ void accumulate_page(
+    const Fold &tile, const float4 *relb, half *kv, pool::Layout l, uint page_start,
+    uint pos, uint count, uint g, uint lane, uint sg, float lastbias,
+    const float (&sink)[3], float (&m)[3], float (&z)[3], float4 (&val)[3]) {
+    const uint kk = lane >> 2, pp = lane & 3u;
+    for (uint j = 8 * sg; j < count; j += 32u) {
+        const uint i = j + kk;
+        const bool valid = i < count;
+        float acc[3] = {};
+        if (valid) {
+            for (uint k = 0; k < HD / 16; ++k) {
+                const uint at = pp * (HD / 16) + k;
+                const float4 key = read4(kv, l, i, g, at * 4, false);
+                for (uint h = 0; h < 3; ++h) acc[h] += dot(tile.q[h][at], key);
+            }
+            const uint dist = pos - page_start - i;
+            if (dist < EXT) {
+                for (uint h = 0; h < 3; ++h) acc[h] += dot(tile.rel[h][pp], relb[dist * 4 + pp]);
+            }
+            if (dist == 0) for (auto &x : acc) x += lastbias * 0.25f;
+        }
+        float p[3];
+        for (uint h = 0; h < 3; ++h) {
+            float logit = acc[h];
+            logit += simd_shuffle_xor(logit, 1);
+            logit += simd_shuffle_xor(logit, 2);
+            logit = valid ? logit - sink[h] : -INFINITY;
+            const float high = max(m[h], simd_max(logit));
+            const float w = expf(m[h] - high);
+            p[h] = expf(logit - high);
+            z[h] = z[h] * w + simd_sum(p[h]) * 0.25f;
+            val[h] = make_float4(val[h].x * w, val[h].y * w, val[h].z * w, val[h].w * w);
+            m[h] = high;
+        }
+        for (uint k = 0; k < 8 && j + k < count; ++k) {
+            const float4 v = read4(kv, l, j + k, g, lane * 4, true);
+            for (uint h = 0; h < 3; ++h) {
+                const float w = simd_shuffle(p[h], int(k * 4));
+                val[h] = make_float4(val[h].x + v.x * w, val[h].y + v.y * w,
+                                     val[h].z + v.z * w, val[h].w + v.w * w);
+            }
+        }
+    }
+
+}
+
+template<class Summary>
+__device__ __forceinline__ void accumulate_centroid(
+    const Fold &tile, const Summary &s, uint lane, const float (&sink)[3],
+    float (&m)[3], float (&z)[3], float4 (&val)[3]) {
+    const uint dim = 4 * lane;
+    const float4 key = make_float4(sp::centroid(s, dim, false),
+        sp::centroid(s, dim + 1, false), sp::centroid(s, dim + 2, false),
+        sp::centroid(s, dim + 3, false));
+    const float4 value = make_float4(sp::centroid(s, dim, true),
+        sp::centroid(s, dim + 1, true), sp::centroid(s, dim + 2, true),
+        sp::centroid(s, dim + 3, true));
+    const float log_mass = logf(float(s.count));
+    for (uint h = 0; h < 3; ++h) {
+        const float t = simd_sum(dot(tile.q[h][lane], key)) + log_mass - sink[h];
+        const float high = max(m[h], t);
+        const float old = expf(m[h] - high), fresh = expf(t - high);
+        m[h] = high;
+        z[h] = z[h] * old + fresh;
+        val[h] = make_float4(val[h].x * old + value.x * fresh,
+            val[h].y * old + value.y * fresh, val[h].z * old + value.z * fresh,
+            val[h].w * old + value.w * fresh);
+    }
+}
+
+__device__ __forceinline__ void wht_output(
+    float *act, const WhtArgs &a, uint h, uint tid, float m, float mass,
+    float value, float *scratch) {
+    const auto &d = a.chunk.attn;
+    const float high = max(0.f, m), w = expf(m - high);
+    const float norm = expf(-high) + mass * w;
+    const uint i = h * HD + tid;
+    pool::Wave32 wave;
+    const float o = pool::transform(wave, value * w / norm, tid, scratch) * pool::sign(a.visit, h / 3, tid);
+    act[d.out_off + i] = o * sigm(act[d.gate_off + i]);
+}
+__device__ __forceinline__ void resolve_range(
+    float *act, const FoldArgs &f, uint h, uint tid, float m, float mass,
+    float value, float *scratch) {
+    const auto &a = f.sparse.base;
+    float *accum = act + a.chunk.attn.part_off + h * (HD + 2);
+    if (f.begin != 0) {
+        const float pm = accum[0], pl = accum[1], pv = accum[2 + tid];
+        // Keep the whole block's loads ahead of lane-zero's next scalar store.
+        __syncthreads();
+        const float high = max(pm, m);
+        const float prev = pl > 0.f ? expf(pm - high) : 0.f;
+        const float next = mass > 0.f ? expf(m - high) : 0.f;
+        m = high;
+        mass = pl * prev + mass * next;
+        value = pv * prev + value * next;
+    }
+    if (f.emit != 0) {
+        wht_output(act, a, h, tid, m, mass, value, scratch);
+    } else {
+        if (tid == 0) { accum[0] = m; accum[1] = mass; }
+        accum[2 + tid] = value;
+    }
+}
+} // namespace
+
+INK_KERNEL(k_wht_fold_pages) {
+    const auto f = arg<FoldArgs>(packed_args);
+    const auto &s = f.sparse;
+    const auto &a = s.base;
+    const auto &c = a.chunk;
+    const auto &d = c.attn;
+    const auto l = layout(a.mode);
+    const uint row = blockIdx.x, g = blockIdx.y, part = blockIdx.z, tid = threadIdx.x;
+    const uint lane = tid & 31u, sg = tid >> 5;
+    const uint pos = d.pos + row;
+    const uint first = f.begin + part * f.page_width;
+    const uint last = min(f.end, min(first + f.page_width, pos / page_rows + 1u));
+    float *act = c.arena(A, row);
+    __shared__ Fold tile;
+    __shared__ float scratch[HD];
+    float sink[3];
+    for (uint h = 0; h < 3; ++h) {
+        const uint head = g * 3 + h;
+        reinterpret_cast<float *>(tile.q[h])[tid] = act[d.q_off + head * HD + tid];
+        sink[h] = act[d.sink_off + head];
+    }
+    if (tid < 3 * NREL) reinterpret_cast<float *>(tile.rel)[tid] = act[d.r_off + g * 3 * NREL + tid];
+    __syncthreads();
+
+    const auto *tables = reinterpret_cast<const uint64_t *>(f.table.value());
+    const auto *relb = reinterpret_cast<const float4 *>(PB + d.relbias_w);
+    const auto *mask = s.style != 0 && s.top != 0 && s.top < s.far ? mask_for(s, row / sp::subgroup, g) : nullptr;
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, z[3] = {};
+    float4 val[3] = {};
+    for (uint page = first; page < last; ++page) {
+        const uint start = page * page_rows;
+        const uint count = min(page_rows, pos - start + 1u);
+        const bool far = s.style != 0 && page < s.far;
+        const bool exact = !far || s.top >= s.far || (mask && ((mask[page / 32] >> (page % 32)) & 1u));
+        if (exact) {
+            auto *kv = reinterpret_cast<half *>(tables[page - f.begin]);
+            accumulate_page(tile, relb, kv, l, start, pos, count, g, lane, sg, d.lastbias, sink, m, z, val);
+        } else if (sg == page % 4) {
+            // All three grouped query heads use the same selected/centroid decision.
+            if (s.style == 1) {
+                const auto *summary = reinterpret_cast<const sp::Wht2 *>(s.summary.value());
+                accumulate_centroid(tile, summary[page*NKV+g], lane, sink, m, z, val);
+            } else {
+                const auto *summary = reinterpret_cast<const sp::Quest *>(s.summary.value());
+                accumulate_centroid(tile, summary[page*NKV+g], lane, sink, m, z, val);
+            }
+        }
+    }
+    for (uint h = 0; h < 3; ++h) {
+        if (lane == 0) { tile.m[sg][h] = m[h]; tile.l[sg][h] = z[h]; }
+        tile.o[sg][h][lane] = val[h];
+    }
+    __syncthreads();
+    for (uint h = 0; h < 3; ++h) {
+        float m_all = -INFINITY, mass = 0.f, value = 0.f;
+        for (uint w = 0; w < 4; ++w) m_all = max(m_all, tile.m[w][h]);
+        for (uint w = 0; w < 4; ++w) if (tile.l[w][h] != 0.f) {
+            const float n = expf(tile.m[w][h] - m_all);
+            mass += n * tile.l[w][h];
+            value += n * reinterpret_cast<const float *>(tile.o[w][h])[tid];
+        }
+        const uint head = g * 3 + h;
+        if (f.tiles == 1) {
+            resolve_range(act, f, head, tid, m_all, mass, value, scratch);
+        } else {
+            // The split applies to B=1 only. Entries are independent stores in
+            // [tile][head][m, mass, rotated V], reused by the next Full visit.
+            float *out = reinterpret_cast<float *>(f.partial.value()) + (size_t(part) * NH + head) * (HD + 2);
+            if (tid == 0) { out[0] = m_all; out[1] = mass; }
+            out[2 + tid] = value;
+        }
+    }
+}
+
+INK_KERNEL(k_wht_merge_pages) {
+    const auto f = arg<FoldArgs>(packed_args);
+    const auto &a = f.sparse.base;
+    const uint tid = threadIdx.x, h = blockIdx.y;
+    float *act = a.chunk.arena(A, 0);
+    const float *p = reinterpret_cast<const float *>(f.partial.value()) + h * (HD + 2);
+    float high = -INFINITY, mass = 0.f, value = 0.f;
+    for (uint t = 0; t < f.tiles; ++t) high = max(high, p[t * NH * (HD + 2)]);
+    for (uint t = 0; t < f.tiles; ++t, p += NH * (HD + 2)) if (p[1] != 0.f) {
+        const float w = expf(p[0] - high);
+        mass += w * p[1];
+        value += w * p[2 + tid];
+    }
+    __shared__ float scratch[HD];
+    resolve_range(act, f, h, tid, high, mass, value, scratch);
 }

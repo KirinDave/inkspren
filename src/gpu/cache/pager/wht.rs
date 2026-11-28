@@ -1,8 +1,8 @@
-use super::{Device, DevicePage, Result};
+use super::{table_capacity, Device, DevicePage, Result};
 use crate::gpu::abi::Argument;
 use crate::gpu::cache::DedicatedBuffer;
-use crate::gpu::driver::{DevicePtr, DevicePtrMut};
-use crate::gpu::model::{EXT, NKV, N_SLOT};
+use crate::gpu::driver::{Buffer, DevicePtr, DevicePtrMut};
+use crate::gpu::model::{EXT, HD, NH, NKV, N_SLOT};
 use crate::gpu::paged_attention::PagedArgs;
 
 pub(in crate::gpu) const PAGE_ROWS: usize = 128;
@@ -26,6 +26,72 @@ pub(in crate::gpu) struct SparseArgs {
 const _: () = assert!(size_of::<SparseArgs>() == 772 && align_of::<SparseArgs>() == 4);
 // Pointers are serialized as two initialized words; owners live on the same stream.
 unsafe impl Argument for SparseArgs {}
+
+const B1_MAX_TILES: usize = 64;
+const B1_PAGES_PER_TILE: usize = 4;
+const PARTIAL_WORDS: usize = NH * (HD + 2);
+const B1_PARTIAL_WORDS: usize = B1_MAX_TILES * PARTIAL_WORDS;
+
+pub(in crate::gpu) fn fold_shape(pages: usize, rows: usize) -> (usize, usize) {
+    assert!(pages > 0 && rows > 0);
+    let width = if rows == 1 {
+        B1_PAGES_PER_TILE.max(pages.div_ceil(B1_MAX_TILES))
+    } else {
+        pages
+    };
+    (width, pages.div_ceil(width))
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(in crate::gpu) struct FoldArgs {
+    sparse: SparseArgs,
+    table: [u32; 2],
+    partial: [u32; 2],
+    page_width: u32,
+    tiles: u32,
+    begin: u32,
+    end: u32,
+    emit: u32,
+}
+const _: () = assert!(size_of::<FoldArgs>() == 808 && align_of::<FoldArgs>() == 4);
+// Matches the HIP struct; included buffers and the page owners live on the same stream.
+unsafe impl Argument for FoldArgs {}
+
+impl FoldArgs {
+    pub fn new(
+        base: WhtArgs,
+        sparse: Option<SparseArgs>,
+        table: usize,
+        partial: usize,
+        range: std::ops::Range<usize>,
+        rows: usize,
+        emit: bool,
+    ) -> Self {
+        let (page_width, tiles) = fold_shape(range.len(), rows);
+        let sparse = sparse.unwrap_or(SparseArgs {
+            base,
+            summary: [0; 2],
+            work: [0; 2],
+            pins: [0; 2],
+            counters: [0; 2],
+            style: 0,
+            far: 0,
+            top: 0,
+            words: 0,
+        });
+        Self {
+            sparse: SparseArgs { base, ..sparse },
+            table: address(table),
+            partial: address(partial),
+            page_width: page_width as u32,
+            tiles: tiles as u32,
+            begin: range.start as u32,
+            end: range.end as u32,
+            emit: u32::from(emit),
+        }
+    }
+}
 
 fn address(p: usize) -> [u32; 2] {
     [p as u32, (p >> 32) as u32]
@@ -205,12 +271,14 @@ unsafe impl Argument for WhtArgs {}
 pub(in crate::gpu) struct Visit {
     pub(in crate::gpu) rows: usize,
     pub(in crate::gpu) pages: Vec<DevicePage>,
+    pub(in crate::gpu) table: Option<Buffer<u64>>,
 }
 
 pub(in crate::gpu) struct Pool {
     pub(in crate::gpu) mode: Mode,
     pub(in crate::gpu) visits: [Visit; N_SLOT],
     pages: usize,
+    pub partial: Option<Buffer<f32>>,
     pub selection: Option<Selection>,
 }
 
@@ -220,6 +288,7 @@ impl Pool {
             mode,
             visits: std::array::from_fn(|_| Visit::default()),
             pages: 0,
+            partial: None,
             selection: None,
         }
     }
@@ -229,7 +298,36 @@ impl Pool {
     }
 
     pub fn allocation(&self) -> usize {
-        self.bytes() + self.selection.as_ref().map_or(0, Selection::bytes)
+        self.bytes()
+            + self.selection.as_ref().map_or(0, Selection::bytes)
+            + self.partial.as_ref().map_or(0, Buffer::num_bytes)
+            + self
+                .visits
+                .iter()
+                .filter_map(|v| v.table.as_ref())
+                .map(Buffer::num_bytes)
+                .sum::<usize>()
+    }
+
+    pub fn reserve_decode_partial(
+        &mut self,
+        device: &Device,
+        overhead: usize,
+        end: usize,
+    ) -> Result<()> {
+        if self.partial.is_none() && fold_shape(end.div_ceil(PAGE_ROWS), 1).1 > 1 {
+            device.check_required_kv(
+                overhead + self.allocation(),
+                B1_PARTIAL_WORDS * size_of::<f32>(),
+            )?;
+            self.partial = Some(device.stream.alloc_zeros(B1_PARTIAL_WORDS).map_err(|err| {
+                format!(
+                    "HIP WHT B1 partial allocation ({} bytes) failed: {err}",
+                    B1_PARTIAL_WORDS * size_of::<f32>()
+                )
+            })?);
+        }
+        Ok(())
     }
 
     pub fn reserve(
@@ -239,19 +337,45 @@ impl Pool {
         slot: usize,
         end: usize,
     ) -> Result<()> {
-        let charge = overhead + self.allocation();
-        if let Some(s) = &mut self.selection {
-            s.grow(device, charge, slot, end / PAGE_ROWS)?;
+        let rows = end - self.visits[slot].rows;
+        if rows == 1 {
+            self.reserve_decode_partial(device, overhead, end)?;
         }
-        let count = end
-            .div_ceil(PAGE_ROWS)
-            .saturating_sub(self.visits[slot].pages.len());
+        let occupied = overhead + self.allocation();
+        if let Some(s) = &mut self.selection {
+            s.grow(device, occupied, slot, end / PAGE_ROWS)?;
+        }
+        let logical = end.div_ceil(PAGE_ROWS);
+        let count = logical.saturating_sub(self.visits[slot].pages.len());
         if count == 0 {
             return Ok(());
         }
+        let table = &self.visits[slot].table;
+        let need_table = table.as_ref().map_or(true, |t| t.len() < logical);
+        let table_len = if need_table {
+            table_capacity(logical)?
+        } else {
+            0
+        };
         let page_bytes = self.mode.page_bytes();
-        let required = count * page_bytes;
-        device.check_required_kv(overhead + self.allocation(), required)?;
+        device.check_required_kv(
+            overhead + self.allocation(),
+            count * page_bytes + table_len * size_of::<u64>(),
+        )?;
+        let visit = &mut self.visits[slot];
+        if need_table {
+            let mut next = device.stream.alloc_zeros(table_len)?;
+            if let Some(previous) = &visit.table {
+                device
+                    .stream
+                    .memcpy_dtod(previous, &mut next.slice_mut(..previous.len()))?;
+            }
+            visit.table = Some(next);
+        }
+        let table = visit
+            .table
+            .as_mut()
+            .expect("WHT table initialized by reserve");
         for _ in 0..count {
             let page = DevicePage::allocate_words(
                 &device.stream,
@@ -260,8 +384,11 @@ impl Pool {
                 false,
             )?
             .ok_or("WHT page allocation failed")?;
-            self.visits[slot].pages.push(page);
+            // Keep the owner even if same-stream publication fails after submission.
+            let index = visit.pages.len();
+            visit.pages.push(page);
             self.pages += 1;
+            device.publish_page_encoding(visit.pages[index].buffer(), table, index, false)?;
         }
         Ok(())
     }
