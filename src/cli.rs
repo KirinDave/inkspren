@@ -74,7 +74,7 @@ pub(crate) struct ConcurrencyOptions {
 
 pub(crate) struct Opts {
     #[cfg(all(target_os = "macos", feature = "metal"))]
-    pub(crate) release: Option<metal_release_cli::Options>,
+    release: Option<metal_release_cli::Options>,
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) port: u16,
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
@@ -116,6 +116,13 @@ fn supports_private_chat(command: &str) -> bool {
 
 fn print_usage(command: &str) {
     println!("{USAGE}");
+    #[cfg(all(
+        feature = "serve",
+        feature = "rocm-iq3",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    println!("  fork-exact       local shared-FP16 fork (see inkling fork-exact --help)");
     #[cfg(all(target_os = "macos", feature = "metal"))]
     metal_release_cli::print_usage(command);
     #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -405,8 +412,16 @@ pub(crate) fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() }
 
 pub(crate) fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("policy")) {
-        return policy_cli::run(args);
+    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("policy") => return policy_cli::run(args),
+        #[cfg(all(
+            feature = "serve",
+            feature = "rocm-iq3",
+            target_os = "linux",
+            target_arch = "x86_64"
+        ))]
+        Some("fork-exact") => return gpu::local_fork::run(args),
+        _ => {}
     }
     let (command, options) = parse();
     if matches!(command.as_str(), "help" | "--help" | "-h") {

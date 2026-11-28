@@ -18,6 +18,8 @@ mod iq3_bridge;
 #[cfg(feature = "iq3")]
 mod iq3_dispatch;
 mod local_chat;
+#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+pub(crate) mod local_fork;
 mod local_slots;
 mod model;
 #[cfg(feature = "iq3")]

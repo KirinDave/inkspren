@@ -231,10 +231,22 @@ struct AttentionLds {
     float4 os[4][3][32];
 };
 
-template<bool Sliding>
+struct MasterHistory {
+    const half *words;
+    uint seam, k_base, v_base, cap, ring;
+};
+
+template<bool Sliding, bool Shared>
 __device__ __forceinline__ const half *history_row(
-    const AttnArgs &a, const half *KV, uint g, uint pos, bool value, SlidingHistory history
+    const AttnArgs &a, const half *KV, uint g, uint pos, bool value,
+    SlidingHistory history, MasterHistory master
 ) {
+    if constexpr (Shared) {
+        if (pos < master.seam) {
+            const uint row = master.ring ? pos % master.cap : pos;
+            return master.words + (value ? master.v_base : master.k_base) + (g * master.cap + row) * HD;
+        }
+    }
     if constexpr (Sliding) {
         if (pos >= history.start) {
             return history.row(pos) + ((value ? NKV : 0) + g) * a.istr;
@@ -251,10 +263,10 @@ __device__ __forceinline__ float4 load_history4(const half *base, uint d) {
 #endif
 }
 
-template<bool Prepared, bool Sliding = false>
+template<bool Prepared, bool Sliding = false, bool Shared = false>
 __device__ __forceinline__ void attn_partial(
     const AttnArgs &a, uint sp, uint g, const uchar *PB, float *A, half *KV, float *CS,
-    AttentionLds &lds, SlidingHistory history = {}
+    AttentionLds &lds, SlidingHistory history = {}, MasterHistory master = {}
 ) {
     const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
     auto &[qs4, rs, kc, vc, red, ms_, ls_, os_] = lds;
@@ -329,7 +341,7 @@ __device__ __forceinline__ void attn_partial(
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         } else {
-            const half *kr = history_row<Sliding>(a, KV, g, p, false, history);
+            const half *kr = history_row<Sliding, Shared>(a, KV, g, p, false, history, master);
             for (int c = 0; c < 8; c++) {
                 const float4 kf = load_history4(kr, pp * 32 + c * 4);
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
@@ -360,7 +372,7 @@ __device__ __forceinline__ void attn_partial(
             const uint pq = a.first_pos + jq;
             const float4 v = (pq == a.pos)
                 ? *reinterpret_cast<const float4 *>(&vc[lane * 4])
-                : load_history4(history_row<Sliding>(a, KV, g, pq, true, history), lane * 4);
+                : load_history4(history_row<Sliding, Shared>(a, KV, g, pq, true, history, master), lane * 4);
             for (int h = 0; h < 3; h++) o[h] = fma4(o[h], simd_shuffle(pr[h], (int) (ks * 4)), v);
         }
     }
@@ -440,6 +452,21 @@ INK_KERNEL(k_swa_kv_commit) {
 INK_KERNEL(k_attn) {
     __shared__ AttentionLds lds;
     attn_partial<false>(arg<AttnArgs>(packed_args), blockIdx.x, blockIdx.y, PB, A, KV, CS, lds);
+}
+
+struct SharedAttentionArgs {
+    AttnArgs private_tail;
+    uint seam, master_k_base, master_v_base, master_cap;
+};
+static_assert(sizeof(SharedAttentionArgs) == 152);
+
+// W binds a read-only FP16 master bank; KV and CS remain private to this branch.
+INK_KERNEL(k_attn_shared) {
+    const auto args = arg<SharedAttentionArgs>(packed_args);
+    const MasterHistory master{reinterpret_cast<const half *>(W), args.seam,
+        args.master_k_base, args.master_v_base, args.master_cap, args.private_tail.ring};
+    __shared__ AttentionLds lds;
+    attn_partial<false, false, true>(args.private_tail, blockIdx.x, blockIdx.y, PB, A, KV, CS, lds, {}, master);
 }
 #endif
 

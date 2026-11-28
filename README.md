@@ -88,6 +88,36 @@ from the configured seed.
 Up to four slots share a 2 GiB RAM budget. A switch that cannot save the
 current chat leaves it active. Slots and fixed-prefix mode are mutually exclusive.
 
+### Local exact fork
+
+With `--features serve,rocm-iq3`, run two local continuations from one shared
+FP16 prefix:
+
+```sh
+inkling fork-exact --model /path/to/iq3.gguf --plan fork.json
+```
+
+```json
+{
+  "prefix": "The depot register is stamped 8762.\n\n",
+  "device_mib": 512,
+  "branches": [
+    {"suffix": "Question: What is the stamp?\nAnswer:", "tail_rows": 128, "max_tokens": 64},
+    {"suffix": "Question: Which register is stamped?\nAnswer:", "tail_rows": 128, "max_tokens": 64}
+  ]
+}
+```
+
+Inputs are raw UTF-8, with no chat template or inserted separator. Each full
+prompt must tokenize with exactly the supplied prefix's token IDs. `tail_rows`
+includes the branch suffix and all forwarded generation tokens. There is no
+configured context cap; the combined position and each dense FP16 KV buffer
+must fit the native position and row-address limits. The GGUF training context
+is not an allocation limit. `device_mib` budgets only the shared and private
+KV, convolution and tape buffers, not model weights or workspaces. The command interleaves greedy generations on one stream
+and retires each branch at EOS or its own cap. It prints one JSON result with
+both responses, selected IDs and EOS flags. No state survives the process.
+
 ### Messages API
 
 ```sh
