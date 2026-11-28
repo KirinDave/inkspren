@@ -680,7 +680,7 @@ impl NativeExperts {
                     shared_mem_bytes: 0,
                 })?;
             }
-            if let Some((mmvq, _)) = self.mmvq.as_mut().filter(|_| generation && !grouped) {
+            if let Some((mmvq, _)) = self.mmvq.as_mut().filter(|_| mmvq_gu) {
                 mmvq.gate_up(
                     gi,
                     MmvqWeights {

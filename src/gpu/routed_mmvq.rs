@@ -32,7 +32,7 @@ impl RoutedMmvq {
             &ctx,
             include_bytes!(concat!(env!("OUT_DIR"), "/routed_mmvq.module")),
         )?;
-        let load = |name| module.load_function(name);
+        let load = |name: &str| -> Result<Function> { Ok(module.load_function(name)?) };
         Ok(Self {
             quantize_x: load("k_mmvq_quantize_x")?,
             quantize_situ: load("k_mmvq_quantize_situ")?,
