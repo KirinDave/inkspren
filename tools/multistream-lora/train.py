@@ -1,10 +1,12 @@
 """Train rank-limited pass-2 layer-17 WO with the saved prefix on CPU, ROCm, or CUDA."""
 
 import argparse
+import hashlib
 import json
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 from attention import attention
@@ -130,11 +132,152 @@ def zero_gate(store, rows, cut, native, adapter, config):
         return report
 
 
+class Episode(NamedTuple):
+    source: Path
+    trace: Path
+    steps: int
+
+
+def episode_schedule(parser, sources, traces, steps):
+    if len(sources) != len(traces):
+        parser.error("provide one --trace per --episode, in the same order")
+    steps = steps or [2]
+    if len(steps) == 1:
+        steps = steps * len(sources)
+    elif len(steps) != len(sources):
+        parser.error("provide one --steps value, or one value per episode")
+    return tuple(Episode(*item) for item in zip(sources, traces, steps, strict=True))
+
+
+def optimizer_state_bytes(opt):
+    return sum(
+        v.numel() * v.element_size()
+        for state in opt.state.values()
+        for v in state.values()
+    )
+
+
+def train_step(
+    log, out, store, adapter, opt, initial, episode, step, rows, cut, readout
+):
+    device = store.device
+    label = {"episode": episode, "step": step}
+    residency = getattr(store, "residency", None)
+
+    def compute_grad():
+        with phase(log, "forward", device, store=store, **label):
+            features = suffix(store, rows, cut, adapter, attention)
+            objective = loss(features, rows, store, readout)
+            assert features.device == objective.device == device
+            if not bool(objective.isfinite()):
+                raise ValueError("nonfinite objective")
+        with phase(log, "backward", device, store=store, **label):
+            objective.backward()
+            grads = [float(p.grad.norm()) for p in adapter.parameters()]
+            if (
+                not grads[1] > 0
+                or (step > 0 and not grads[0] > 0)
+                or any(not bool(p.grad.isfinite().all()) for p in adapter.parameters())
+            ):
+                raise ValueError(f"missing or nonfinite trainable gradient: {grads}")
+        return float(objective.detach()), grads
+
+    if residency is None:
+        opt.zero_grad(set_to_none=True)
+        value, grads = compute_grad()
+    else:
+        value, grads = residency.run_attempt(opt, compute_grad)
+    param_bytes = sum(p.numel() * p.element_size() for p in adapter.parameters())
+    grad_bytes = sum(
+        p.grad.numel() * p.grad.element_size() for p in adapter.parameters()
+    )
+    state_bytes = optimizer_state_bytes(opt)
+    if residency is not None:
+        # Two lazy Adam moments per parameter, plus foreach intermediates.
+        residency.prepare_required(max(0, 2 * param_bytes - state_bytes) + param_bytes)
+    with phase(
+        log,
+        "optimizer",
+        device,
+        store=store,
+        **label,
+        trainable_bytes=param_bytes,
+        gradient_bytes=grad_bytes,
+        optimizer_before_bytes=state_bytes,
+    ):
+        opt.step()
+        if device.type == "cuda":
+            assert all(
+                p.device == p.grad.device == device
+                and all(v.device == device for v in opt.state[p].values())
+                for p in adapter.parameters()
+            )
+    with phase(log, "record-step", device, **label):
+        torch.save(
+            {
+                name: {"gradient": p.grad.detach().cpu(), "value": p.detach().cpu()}
+                for name, p in adapter.named_parameters()
+            },
+            out / f"step-{step}.pt",
+        )
+        return {
+            **label,
+            "loss": value,
+            "gradient_l2": grads,
+            "optimizer_state_bytes": optimizer_state_bytes(opt),
+            "update_l2": [
+                float((p.detach() - v).norm())
+                for p, v in zip(adapter.parameters(), initial, strict=True)
+            ],
+        }
+
+
+def train_episode(
+    log, out, episode, spec, readout_file, store, adapter, opt, initial, step_base
+):
+    device = store.device
+    with phase(log, "episode-load", device, episode=episode):
+        rows, cut, native, readout = load_trace(spec.source, spec.trace, readout_file)
+        counts = {
+            "active_rows": len(rows.tokens),
+            "ticks": int(rows.ticks[-1]) + 1,
+            "supervised_rows": len(rows.targets),
+            "compact_keys": len(rows.keys),
+        }
+    with phase(log, "episode-upload", device, episode=episode):
+        rows = rows.to(device)
+        cut = {k: v.to(device) for k, v in cut.items()}
+        native["stages"] = {k: v.to(device) for k, v in native["stages"].items()}
+        readout = tuple(v.to(device) for v in readout)
+    with phase(log, "zero-lora-parity", device, store=store, episode=episode):
+        # Validate each cut without using the accumulated adapter on later episodes.
+        zero = adapter if step_base == 0 else lambda _: torch.zeros_like(cut["raw_wo"])
+        report = zero_gate(store, rows, cut, native, zero, readout)
+        parity_file = (
+            "zero-parity.json" if episode == 0 else f"zero-parity-{episode}.json"
+        )
+        (out / parity_file).write_text(json.dumps(report, indent=2) + "\n")
+        if not report["max_raw_logit_error"] <= 0.15 or any(
+            not m["relative_rms"] <= 0.01 for m in report["states"].values()
+        ):
+            raise ValueError(
+                f"zero-LoRA suffix parity failed for episode {spec.source}"
+            )
+    del native, zero
+    updates = [
+        train_step(
+            log, out, store, adapter, opt, initial, episode, step, rows, cut, readout
+        )
+        for step in range(step_base, step_base + spec.steps)
+    ]
+    return counts, updates
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, type=Path)
-    p.add_argument("--episode", required=True, type=Path)
-    p.add_argument("--trace", required=True, type=Path)
+    p.add_argument("--episode", required=True, type=Path, action="append")
+    p.add_argument("--trace", required=True, type=Path, action="append")
     p.add_argument("--readout", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--ggml-library", type=Path)
@@ -142,7 +285,7 @@ def main():
     p.add_argument("--weight-store", choices=("decoded", "packed"), default="decoded")
     p.add_argument("--packed-module", type=Path)
     p.add_argument("--rank", type=int, default=2, choices=(1, 2, 4, 8))
-    p.add_argument("--steps", type=int, default=2, choices=(2, 3, 4))
+    p.add_argument("--steps", type=int, choices=range(1, 5), action="append")
     p.add_argument("--threads", type=int, default=4, choices=(2, 4, 8))
     p.add_argument("--device", default="cpu")
     p.add_argument("--expect-gcn-arch")
@@ -159,6 +302,7 @@ def main():
         help="cap on CPU payload for saved tensors under device pressure",
     )
     args = p.parse_args()
+    episodes = episode_schedule(p, args.episode, args.trace, args.steps)
     device = torch.device(args.device)
     gpu = device.type == "cuda"
     if device.type not in {"cpu", "cuda"} or (gpu and device.index is None):
@@ -205,7 +349,7 @@ def main():
     seed = 1592026
     alpha = float(args.rank)
     with (args.out / "phases.jsonl").open("x") as log:
-        with phase(log, "load", device):
+        with phase(log, "runtime-init", device):
             if gpu:
                 if not runtime or not torch.cuda.is_available():
                     raise RuntimeError(
@@ -234,12 +378,11 @@ def main():
                     )
                     + "\n"
                 )
-            rows, cut, native, readout = load_trace(
-                args.episode, args.trace, args.readout
-            )
+        with phase(log, "model-open", device):
             reader = Weights(
                 args.model, ggml_library=args.ggml_library, ggml_sha256=args.ggml_sha256
             )
+        with phase(log, "store-init", device):
             residency = (
                 Residency(
                     device,
@@ -260,16 +403,56 @@ def main():
                 if packed
                 else Store(reader, device, args.cache_gib * 2**30)
             )
-            counts = {
-                "active_rows": len(rows.tokens),
-                "ticks": int(rows.ticks[-1]) + 1,
-                "supervised_rows": len(rows.targets),
-                "compact_keys": len(rows.keys),
-            }
-            rows = rows.to(device)
-            cut = {k: v.to(device) for k, v in cut.items()}
-            native["stages"] = {k: v.to(device) for k, v in native["stages"].items()}
-            readout = tuple(v.to(device) for v in readout)
+        try:
+            with phase(log, "optimizer-init", device):
+                adapter = LateWo(
+                    args.rank, alpha, torch.Generator().manual_seed(seed)
+                ).to(device)
+                opt = torch.optim.AdamW(
+                    adapter.parameters(),
+                    lr=1e-3,
+                    weight_decay=0,
+                    foreach=gpu,
+                    capturable=gpu,
+                )
+                initial = [p.detach().clone() for p in adapter.parameters()]
+            updates = []
+            sequence = []
+            for episode, spec in enumerate(episodes):
+                counts, recorded = train_episode(
+                    log,
+                    args.out,
+                    episode,
+                    spec,
+                    args.readout,
+                    store,
+                    adapter,
+                    opt,
+                    initial,
+                    len(updates),
+                )
+                if episode == 0:
+                    first_counts = counts
+                sequence.append(
+                    {
+                        "episode": str(spec.source),
+                        "trace": str(spec.trace),
+                        "steps": spec.steps,
+                        "source_sha256": hashlib.sha256(
+                            spec.source.read_bytes()
+                        ).hexdigest(),
+                        "trace_manifest_sha256": hashlib.sha256(
+                            (spec.trace / "manifest.json").read_bytes()
+                        ).hexdigest(),
+                        **counts,
+                    }
+                )
+                updates.extend(recorded)
+        finally:
+            if packed:
+                with phase(log, "store-close", device):
+                    store.close()
+        with phase(log, "export", device):
             (args.out / "settings.json").write_text(
                 json.dumps(
                     {
@@ -279,7 +462,8 @@ def main():
                         "target": "wo",
                         "rank": args.rank,
                         "alpha": alpha,
-                        **counts,
+                        **first_counts,
+                        "episode_sequence": sequence,
                         "cache_budget_gib": args.cache_gib,
                         "device_budget_mib": args.device_budget_mib,
                         "saved_host_mib": args.saved_host_mib,
@@ -293,130 +477,17 @@ def main():
                 )
                 + "\n"
             )
-            adapter = LateWo(args.rank, alpha, torch.Generator().manual_seed(seed)).to(
-                device
-            )
-            opt = torch.optim.AdamW(
-                adapter.parameters(),
-                lr=1e-3,
-                weight_decay=0,
-                foreach=gpu,
-                capturable=gpu,
-            )
-        with phase(log, "zero-lora-parity", device, store=store):
-            report = zero_gate(store, rows, cut, native, adapter, readout)
-            (args.out / "zero-parity.json").write_text(
-                json.dumps(report, indent=2) + "\n"
-            )
-            if not report["max_raw_logit_error"] <= 0.15 or any(
-                not m["relative_rms"] <= 0.01 for m in report["states"].values()
-            ):
-                raise ValueError(
-                    "zero-LoRA suffix did not reproduce native operands within declared tolerance"
-                )
-        initial = [p.detach().clone() for p in adapter.parameters()]
-        updates = []
-
-        def compute_grad(step):
-            with phase(log, "forward", device, store=store, step=step):
-                features = suffix(store, rows, cut, adapter, attention)
-                objective = loss(features, rows, store, readout)
-                assert features.device == objective.device == device
-                if not bool(objective.isfinite()):
-                    raise ValueError("nonfinite objective")
-            with phase(log, "backward", device, store=store, step=step):
-                objective.backward()
-                grads = [float(p.grad.norm()) for p in adapter.parameters()]
-                if (
-                    not grads[1] > 0
-                    or (step > 0 and not grads[0] > 0)
-                    or any(
-                        not bool(p.grad.isfinite().all()) for p in adapter.parameters()
-                    )
-                ):
-                    raise ValueError(
-                        f"missing or nonfinite trainable gradient: {grads}"
-                    )
-            return objective.detach(), grads
-
-        for step in range(args.steps):
-            if residency is None:
-                opt.zero_grad(set_to_none=True)
-                objective, grads = compute_grad(step)
-            else:
-                objective, grads = residency.run_attempt(
-                    opt, lambda step=step: compute_grad(step)
-                )
-            param_bytes = sum(
-                p.numel() * p.element_size() for p in adapter.parameters()
-            )
-            grad_bytes = sum(
-                p.grad.numel() * p.grad.element_size() for p in adapter.parameters()
-            )
-            state_bytes = sum(
-                v.numel() * v.element_size()
-                for state in opt.state.values()
-                for v in state.values()
-            )
-            if residency is not None:
-                # Two lazy Adam moment tensors per parameter; foreach intermediates
-                # may also need roughly another parameter-sized list.
-                residency.prepare_required(
-                    max(0, 2 * param_bytes - state_bytes) + param_bytes
-                )
-            with phase(
-                log,
-                "optimizer",
-                device,
-                store=store,
-                step=step,
-                trainable_bytes=param_bytes,
-                gradient_bytes=grad_bytes,
-                optimizer_before_bytes=state_bytes,
-            ):
-                opt.step()
-                if gpu:
-                    assert all(
-                        p.device == p.grad.device == device
-                        and all(v.device == device for v in opt.state[p].values())
-                        for p in adapter.parameters()
-                    )
-            torch.save(
-                {
-                    name: {"gradient": p.grad.detach().cpu(), "value": p.detach().cpu()}
-                    for name, p in adapter.named_parameters()
-                },
-                args.out / f"step-{step}.pt",
-            )
-            updates.append(
-                {
-                    "step": step,
-                    "loss": float(objective.detach()),
-                    "gradient_l2": grads,
-                    "optimizer_state_bytes": sum(
-                        v.numel() * v.element_size()
-                        for state in opt.state.values()
-                        for v in state.values()
-                    ),
-                    "update_l2": [
-                        float((p.detach() - v).norm())
-                        for p, v in zip(adapter.parameters(), initial, strict=True)
-                    ],
-                }
-            )
             (args.out / "updates.json").write_text(json.dumps(updates, indent=2) + "\n")
-        if packed:
-            store.close()
-        export_imsa(
-            args.readout,
-            args.out / "trained.imsa",
-            layer=17,
-            projection="wo",
-            pass_index=2,
-            a=adapter.a.detach().cpu().numpy(),
-            b=adapter.b.detach().cpu().numpy(),
-            alpha=alpha,
-        )
+            export_imsa(
+                args.readout,
+                args.out / "trained.imsa",
+                layer=17,
+                projection="wo",
+                pass_index=2,
+                a=adapter.a.detach().cpu().numpy(),
+                b=adapter.b.detach().cpu().numpy(),
+                alpha=alpha,
+            )
 
 
 if __name__ == "__main__":

@@ -7,7 +7,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-
 from colab import sha256
 from export import parse_adapter
 from suffix import LateWo
@@ -30,14 +29,28 @@ def norms(close, stored, label):
 
 def load_steps(root, readout):
     settings = read_json(root / "settings.json")
-    parity = read_json(root / "zero-parity.json")
     updates = read_json(root / "updates.json")
-    require(parity["max_raw_logit_error"] <= 0.15, f"{root}: zero-LoRA head parity")
-    require(
-        all(x["relative_rms"] <= 0.01 for x in parity["states"].values()),
-        f"{root}: zero-LoRA state parity",
-    )
-    require(len(updates) >= 2, f"{root}: need at least two completed steps")
+    require(bool(updates), f"{root}: no completed steps")
+    sequence = settings.get("episode_sequence")
+    if sequence is not None:
+        expected = [
+            i for i, episode in enumerate(sequence) for _ in range(episode["steps"])
+        ]
+        require(
+            [u["episode"] for u in updates] == expected,
+            f"{root}: episode schedule changed",
+        )
+    for i in range(len(sequence) if sequence is not None else 1):
+        path = "zero-parity.json" if i == 0 else f"zero-parity-{i}.json"
+        parity = read_json(root / path)
+        require(
+            parity["max_raw_logit_error"] <= 0.15,
+            f"{root}/{path}: zero-LoRA head parity",
+        )
+        require(
+            all(x["relative_rms"] <= 0.01 for x in parity["states"].values()),
+            f"{root}/{path}: zero-LoRA state parity",
+        )
     rank = settings["rank"]
     sizes = {"a": (rank, 3072), "b": (2304, rank)}
     module = LateWo(
@@ -104,6 +117,16 @@ def load_steps(root, readout):
     return settings, init, updates, steps
 
 
+def same_episodes(left, right):
+    left, right = left.get("episode_sequence"), right.get("episode_sequence")
+    if left is None or right is None:
+        # Historical single-episode receipts relied on the launch input seal.
+        return len(left or right or ()) <= 1
+    return [
+        {k: v for k, v in e.items() if k not in {"episode", "trace"}} for e in left
+    ] == [{k: v for k, v in e.items() if k not in {"episode", "trace"}} for e in right]
+
+
 def difference(reference, candidate):
     ref, cand = reference.double(), candidate.double()
     delta = cand - ref
@@ -137,7 +160,9 @@ def main():
         "objective",
     )
     require(
-        all(left[k] == right[k] for k in fixed) and len(ls) == len(rs),
+        all(left[k] == right[k] for k in fixed)
+        and len(ls) == len(rs)
+        and same_episodes(left, right),
         "unmatched workloads",
     )
     match = ("input_pins_sha256", "model_sha256")

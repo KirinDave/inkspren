@@ -40,3 +40,9 @@ python "$TOOL/colab.py" "$INPUT" --model "$MODEL" --device cuda:0 \
   --packed-module "$MODULE" --packed-sha256 "$module_sha" --cache-gib 4 --out packed-device
 python "$TOOL/compare_runs.py" cpu-reference packed-device "$INPUT/readout.imsa"
 ```
+
+### Multiple episodes
+
+Repeat `--episode` and `--trace` in the same order. A single `--steps N` applies to every episode (default 2); repeat it once per episode for different counts. For example, add `--episode A.jsonl --trace trace-A --steps 1 --episode B.jsonl --trace trace-B --steps 2` to train A/B/B. Both traces must match the same `--readout` and native Fast/Hidden contract. Each trace is loaded and checked in order; the model and Store, LoRA module and AdamW state stay live across transitions. The trainer exports one `trained.imsa` after the final episode.
+
+`phases.jsonl` separates runtime initialisation, model mmap, Store creation, optimiser setup, each episode's load/upload and zero-LoRA check, and each step's forward/backward/update/record costs. Step snapshots keep their global zero-based numbering; settings record the ordered episode identities. Measure command wall time separately for process start and teardown.
