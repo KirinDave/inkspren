@@ -28,12 +28,14 @@ impl BoundAdapter {
             }
         }
         let rank = raw.out_head_rank as usize;
+        let channels = raw.layout.channels().len();
+        let outputs = raw.layout.outputs().len();
         let shapes: [(&str, &[usize]); 11] = [
-            ("channel_embedding.weight", &[7, E]),
-            ("output_channel_embedding.weight", &[7, E]),
-            ("output_channel_head.w1", &[4, rank, E]),
-            ("output_channel_head.b1", &[4, rank]),
-            ("output_channel_head.w2", &[4, E, rank]),
+            ("channel_embedding.weight", &[channels, E]),
+            ("output_channel_embedding.weight", &[channels, E]),
+            ("output_channel_head.w1", &[outputs, rank, E]),
+            ("output_channel_head.b1", &[outputs, rank]),
+            ("output_channel_head.w2", &[outputs, E, rank]),
             ("silence_adapter.embed_delta", &[E]),
             ("tool_adapter.embed_delta", &[E]),
             ("peer_adapter.embed_delta", &[E]),

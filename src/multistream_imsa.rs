@@ -687,6 +687,84 @@ mod tests {
     use super::*;
     use serde_json::{json, Map, Value};
 
+    #[test]
+    fn explicit_channel_axes_are_independent_of_loop_passes() {
+        use crate::multistream_tick::{Channel, Direction};
+        for (channels, outputs) in [(4, 3), (10, 4)] {
+            let layout = ChannelLayout::new(
+                (0..channels)
+                    .map(|i| Channel {
+                        name: format!("c{i}"),
+                        direction: if i < outputs {
+                            Direction::Output
+                        } else {
+                            Direction::Input
+                        },
+                    })
+                    .collect(),
+            )
+            .unwrap();
+            let mut b = Builder::new();
+            b.field("channels", json!(layout.json()))
+                .tensor(
+                    "channel_embedding.weight",
+                    "f32",
+                    &[channels, 8],
+                    fill(channels * 8 * 4),
+                )
+                .tensor(
+                    "output_channel_embedding.weight",
+                    "f32",
+                    &[channels, 8],
+                    fill(channels * 8 * 4),
+                )
+                .tensor(
+                    "output_channel_head.w1",
+                    "f32",
+                    &[outputs, 2, 8],
+                    fill(outputs * 2 * 8 * 4),
+                )
+                .tensor(
+                    "output_channel_head.b1",
+                    "f32",
+                    &[outputs, 2],
+                    fill(outputs * 2 * 4),
+                )
+                .tensor(
+                    "output_channel_head.w2",
+                    "f32",
+                    &[outputs, 8, 2],
+                    fill(outputs * 8 * 2 * 4),
+                )
+                .tensor("p.lora_a", "f16", &[3, 2, 8], fill(3 * 2 * 8 * 2))
+                .tensor("p.lora_b", "f16", &[3, 8, 2], fill(3 * 8 * 2 * 2));
+            let a = Adapter::parse(b.build()).unwrap();
+            assert_eq!(a.layout, layout);
+            assert_eq!(a.out_head_rank, 2);
+            assert!(a.lora("p", 2).is_some() && a.lora("p", 3).is_none());
+            let mut bad = Builder::new();
+            bad.field("channels", json!(layout.json())).tensor(
+                "output_channel_embedding.weight",
+                "f32",
+                &[outputs, 8],
+                fill(outputs * 8 * 4),
+            );
+            assert!(Adapter::parse(bad.build()).is_err());
+            let mut implicit = Builder::new();
+            implicit.tensor(
+                "channel_embedding.weight",
+                "f32",
+                &[channels, 8],
+                fill(channels * 8 * 4),
+            );
+            assert!(Adapter::parse(implicit.build()).is_err());
+        }
+        assert_eq!(
+            Adapter::parse(file("{}", &[])).unwrap().layout,
+            ChannelLayout::legacy()
+        );
+    }
+
     /// Deterministic filler bytes.
     fn fill(n: usize) -> Vec<u8> {
         (0..n)

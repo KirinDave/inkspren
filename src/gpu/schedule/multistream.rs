@@ -2,7 +2,7 @@ use super::*;
 use crate::gpu::device::multistream::{CtrlGf, Embed, Lora, Output};
 use crate::gpu::multistream::NativeAdapter;
 use inkling::multistream_imsa::LoraPass;
-use inkling::multistream_tick::{TickPlan, OUTPUTS};
+use inkling::multistream_tick::{TickPlan, MAX_CHANNELS};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -28,7 +28,7 @@ impl<'a> Step<'a> {
         plan: &'a TickPlan,
         adapter: Option<&'a NativeAdapter>,
         project: bool,
-    ) -> Result<[Vec<f32>; OUTPUTS]> {
+    ) -> Result<Vec<Vec<f32>>> {
         let count = plan.rows.len();
         self.ms_rows = Some(&plan.rows);
         self.ms_adapter = adapter;
@@ -136,23 +136,23 @@ impl<'a> Step<'a> {
                 self.router_projection(visit.layer, x, count)?;
                 let (out, ma) = self.route_args(visit, blocks, mid, x, &mut va, pinned);
                 self.router_topk(&ma, count)?;
-                let routed = [ma; inkling::multistream_tick::CHANNELS];
+                let routed = [ma; MAX_CHANNELS];
                 self.grouped_experts(&routed[..count], count)?;
                 self.loopcd_after(visit, count, blocks, out)?;
                 Ok(out)
             })?;
-        let mut logits = std::array::from_fn(|_| Vec::new());
+        let mut logits = Vec::with_capacity(plan.output_rows().len());
         if project {
             blocks.push(cur);
-            for (i, target) in logits.iter_mut().enumerate() {
-                let pos = plan.first_output + i;
-                let row = count - 1 - pos;
-                if let Some(ad) = adapter {
-                    *target = self.ms_project_head(row, plan.rows[pos].channel, &blocks, ad)?;
+            for (slot, output) in plan.output_rows().iter().enumerate() {
+                let row = count - 1 - plan.first_output - slot;
+                let head = if let Some(ad) = adapter {
+                    self.ms_project_head(row, output.channel, slot, &blocks, ad)?
                 } else {
                     self.project_head(row, &blocks)?;
-                    *target = self.device.read_logits(self.ar, self.model.n_vocab)?;
-                }
+                    self.device.read_logits(self.ar, self.model.n_vocab)?
+                };
+                logits.push(head);
             }
         }
         self.device.check_experts()?;
@@ -246,6 +246,7 @@ impl<'a> Step<'a> {
         &mut self,
         row: usize,
         channel: usize,
+        output_slot: usize,
         states: &[usize],
         ad: &NativeAdapter,
     ) -> Result<Vec<f32>> {
@@ -268,6 +269,7 @@ impl<'a> Step<'a> {
                 fin_off: ar.fout,
                 out_half_off: ar.finc,
                 channel: channel as u32,
+                output_slot: output_slot as u32,
                 out_ch_emb_off: ad.spec.offset("output_channel_embedding.weight"),
                 head_rank: ad.spec.raw.out_head_rank,
                 head_w1_off: ad.spec.offset("output_channel_head.w1"),

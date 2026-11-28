@@ -1,4 +1,4 @@
-//! Local script and interactive frontend for the seven-channel native engine.
+//! Local script and interactive frontend for the native multistream engine.
 //!
 //! One tick line drives one tick:
 //!
@@ -6,7 +6,7 @@
 //! {"inputs": [null, 41, "relay_lookup result"], "interrupt": false}
 //! ```
 //!
-//! Each of the three input entries is idle (`null`), a token id, or text. Text
+//! Each input entry is idle (`null`), a token id, or text. Text
 //! becomes a per-channel queue consumed one token per tick, so queues on several
 //! channels advance in parallel in channel order. A numeric id requires its
 //! channel queue to be empty unless the line interrupts, which drops every
@@ -25,40 +25,39 @@
 
 use super::multistream::{Multistream, TickReceipt};
 use super::{Result, Tokenizer};
+use inkling::multistream_tick::ChannelLayout;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, IsTerminal, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-const INPUTS: usize = 3;
-const OUTPUTS: usize = 4;
-/// Output channels in receipt order.
-const OUTPUT_NAMES: [&str; OUTPUTS] = ["thinking", "user_output", "agent_msg_output", "tool_calls"];
 const DEFAULT_MAX_KV: usize = 4096;
 const MAX_LINE_BYTES: usize = 256 * 1024;
 
 const USAGE: &str = "usage: inkling multistream --model PATH (--adapter PATH | --base) \
-[--ticks PATH] [--max-ticks N] [--max-kv N] [--device N]
+[--layout PATH] [--ticks PATH] [--max-ticks N] [--max-kv N] [--device N]
 
   --model PATH     GGUF model (required)
   --adapter PATH   .imsa adapter carrying the learned multistream deltas
   --base           explicit no learned deltas (exclusive with --adapter)
+  --layout PATH    ordered channel JSON array for --base (default: legacy seven)
   --ticks PATH     tick script, one JSON object per line ('-' reads stdin)
   --max-ticks N    scripts: fail past N ticks; stdin: stop after N ticks
   --max-kv N       shared KV capacity in keys (default 4096)
   --device N       GPU ordinal (default 0)
 
-A tick line is {\"inputs\":[user,peer,tool]}; each entry is null, a token id,
+A tick line has one \"inputs\" entry per declared input, in schema order. Entries are null, token ids,
 or text (queued, one token per tick, channels in parallel). \"interrupt\":true
 drops every queued token before the tick. Interactive empty lines are idle
 ticks; /idle, /interrupt, /reset, /config, /help and /quit are commands, and a
-bare text line queues on the user channel. EOF ends a script or the session.";
+bare text line queues on the first declared input. EOF ends a script or the session.";
 
 #[derive(Debug, PartialEq)]
 struct Args {
     model: String,
     adapter: Option<String>,
+    layout: Option<PathBuf>,
     ticks: Option<PathBuf>,
     max_ticks: Option<u32>,
     max_kv: usize,
@@ -85,6 +84,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         args.adapter.as_deref(),
         args.max_kv,
         args.device,
+        args.layout.as_deref().map(read_layout).transpose()?,
     )?;
     let mut driver = Driver::new(engine, args.max_ticks);
     let input: Box<dyn BufRead> = match &args.ticks {
@@ -98,6 +98,17 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     } else {
         run_script(&mut driver, input, &mut out)
     }
+}
+
+fn read_layout(path: &Path) -> Result<ChannelLayout> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take((MAX_LINE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_LINE_BYTES {
+        return Err("channel layout file exceeds 256 KiB".into());
+    }
+    Ok(ChannelLayout::from_json(&serde_json::from_slice(&bytes)?)?)
 }
 
 fn open(path: &Path) -> Result<File> {
@@ -123,6 +134,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
     let mut model = None;
     let mut adapter = None;
     let mut base = false;
+    let mut layout = None;
     let mut ticks = None;
     let mut max_ticks = None;
     let mut max_kv = None;
@@ -132,6 +144,9 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
             "--model" if model.is_none() => model = Some(value(&arg, args.next())?),
             "--adapter" if adapter.is_none() => adapter = Some(value(&arg, args.next())?),
             "--base" if !base => base = true,
+            "--layout" if layout.is_none() => {
+                layout = Some(PathBuf::from(value(&arg, args.next())?))
+            }
             "--ticks" if ticks.is_none() => {
                 ticks = Some(PathBuf::from(value(&arg, args.next())?));
             }
@@ -161,9 +176,15 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
             return Err(format!("one of --adapter PATH or --base is required; {USAGE}").into());
         }
     };
+    if adapter.is_some() && layout.is_some() {
+        return Err(
+            "--layout is only supported with --base; the adapter declares its layout".into(),
+        );
+    }
     Ok(Args {
         model: model.ok_or_else(|| format!("--model PATH is required; {USAGE}"))?,
         adapter,
+        layout,
         ticks,
         max_ticks,
         max_kv: max_kv.unwrap_or(DEFAULT_MAX_KV),
@@ -171,17 +192,17 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
     })
 }
 
-/// One script line: the three input entries plus an optional queue interrupt.
+/// One script line: one entry per input channel plus an optional queue interrupt.
 #[derive(Debug, PartialEq)]
 struct TickLine {
-    inputs: [Entry; INPUTS],
+    inputs: Vec<Entry>,
     interrupt: bool,
 }
 
 impl TickLine {
-    fn idle() -> Self {
+    fn idle(inputs: usize) -> Self {
         Self {
-            inputs: Default::default(),
+            inputs: (0..inputs).map(|_| Entry::Idle).collect(),
             interrupt: false,
         }
     }
@@ -195,7 +216,7 @@ enum Entry {
     Text(String),
 }
 
-fn parse_line(line: &str, at: &str, vocab: Option<u32>) -> Result<TickLine> {
+fn parse_line(line: &str, at: &str, vocab: Option<u32>, input_count: usize) -> Result<TickLine> {
     let mut object = match serde_json::from_str::<Value>(line) {
         Ok(Value::Object(object)) => object,
         Ok(other) => return Err(format!("{at}: expected a JSON object, got {other}").into()),
@@ -218,19 +239,20 @@ fn parse_line(line: &str, at: &str, vocab: Option<u32>) -> Result<TickLine> {
         .into());
     }
     let Value::Array(entries) = inputs else {
-        return Err(format!("{at}: \"inputs\" must be an array of {INPUTS} entries").into());
+        return Err(format!("{at}: \"inputs\" must be an array of {input_count} entries").into());
     };
-    if entries.len() != INPUTS {
+    if entries.len() != input_count {
         return Err(format!(
-            "{at}: \"inputs\" needs {INPUTS} entries, got {}",
+            "{at}: \"inputs\" needs {input_count} entries, got {}",
             entries.len()
         )
         .into());
     }
-    let mut parsed: [Entry; INPUTS] = Default::default();
-    for (channel, entry) in entries.into_iter().enumerate() {
-        parsed[channel] = parse_entry(entry, channel, at, vocab)?;
-    }
+    let parsed = entries
+        .into_iter()
+        .enumerate()
+        .map(|(channel, entry)| parse_entry(entry, channel, at, vocab))
+        .collect::<Result<_>>()?;
     Ok(TickLine {
         inputs: parsed,
         interrupt,
@@ -272,16 +294,16 @@ fn parse_entry(entry: Value, channel: usize, at: &str, vocab: Option<u32>) -> Re
 
 /// Resolve one line against the channel queues, one token per channel per tick.
 fn resolve(
-    queues: &mut [VecDeque<u32>; INPUTS],
+    queues: &mut [VecDeque<u32>],
     line: TickLine,
     encode: impl Fn(&str) -> Vec<u32>,
-) -> Result<[Option<u32>; INPUTS]> {
+) -> Result<Vec<Option<u32>>> {
     if line.interrupt {
         for queue in queues.iter_mut() {
             queue.clear();
         }
     }
-    let mut inputs = [None; INPUTS];
+    let mut inputs = vec![None; queues.len()];
     for (channel, entry) in line.inputs.into_iter().enumerate() {
         match entry {
             Entry::Idle => {}
@@ -328,28 +350,23 @@ impl Control {
     }
 }
 
-/// Incremental raw text of the four output channels. A multi-byte character
+/// Incremental raw text of the output channels. A multi-byte character
 /// split across ticks stays pending until it decodes, and a control token emits
 /// no text without dropping a pending fragment.
 #[derive(Default)]
 struct TextStream {
-    pending: [Vec<u8>; OUTPUTS],
+    pending: Vec<Vec<u8>>,
 }
 
 impl TextStream {
-    fn observe(
-        &mut self,
-        emitted: &[u32; OUTPUTS],
-        tokenizer: &Tokenizer,
-        control: Control,
-    ) -> [String; OUTPUTS] {
-        let mut deltas: [String; OUTPUTS] = Default::default();
+    fn observe(&mut self, emitted: &[u32], tokenizer: &Tokenizer, control: Control) -> Vec<String> {
+        let mut deltas = Vec::with_capacity(emitted.len());
         for (channel, &id) in emitted.iter().enumerate() {
             let pending = &mut self.pending[channel];
             if !control.is_control(tokenizer, id) {
                 pending.extend_from_slice(&tokenizer.decode_bytes(id));
             }
-            deltas[channel] = take_text(pending);
+            deltas.push(take_text(pending));
         }
         deltas
     }
@@ -393,13 +410,13 @@ fn take_text(pending: &mut Vec<u8>) -> String {
 
 /// What the interactive echo shows for the last finished tick.
 struct Echo {
-    emitted: [u32; OUTPUTS],
-    text: [String; OUTPUTS],
+    emitted: Vec<u32>,
+    text: Vec<String>,
 }
 
 struct Driver {
     engine: Multistream,
-    queues: [VecDeque<u32>; INPUTS],
+    queues: Vec<VecDeque<u32>>,
     text: TextStream,
     last: Option<Echo>,
     ticks: u32,
@@ -423,10 +440,14 @@ impl Driver {
             silence: id("silence_id"),
             eom: id("eom_id"),
         };
+        let queues = vec![VecDeque::new(); engine.layout().inputs().len()];
+        let text = TextStream {
+            pending: vec![Vec::new(); engine.layout().outputs().len()],
+        };
         Self {
             engine,
-            queues: Default::default(),
-            text: TextStream::default(),
+            queues,
+            text,
             last: None,
             ticks: 0,
             n_kv: 0,
@@ -441,11 +462,11 @@ impl Driver {
         let inputs = resolve(&mut self.queues, line, |text| {
             engine.tokenizer().encode(text, false)
         })?;
-        let receipt = self.engine.step(inputs)?;
+        let receipt = self.engine.step(&inputs)?;
         let deltas = self
             .text
             .observe(&receipt.emitted, self.engine.tokenizer(), self.control);
-        let value = receipt_json(&receipt, inputs, &deltas);
+        let value = receipt_json(&receipt, &inputs, &deltas);
         serde_json::to_writer(&mut *out, &value)?;
         out.write_all(b"\n")?;
         out.flush()?;
@@ -468,11 +489,7 @@ impl Driver {
     }
 }
 
-fn receipt_json(
-    receipt: &TickReceipt,
-    inputs: [Option<u32>; INPUTS],
-    deltas: &[String; OUTPUTS],
-) -> Value {
+fn receipt_json(receipt: &TickReceipt, inputs: &[Option<u32>], deltas: &[String]) -> Value {
     let rows: Vec<Value> = receipt
         .rows
         .iter()
@@ -534,7 +551,7 @@ fn run_script(driver: &mut Driver, mut input: impl BufRead, out: &mut impl Write
             continue;
         }
         let text = std::str::from_utf8(&line).map_err(|error| format!("{at}: {error}"))?;
-        let tick = parse_line(text, &at, driver.vocab)?;
+        let tick = parse_line(text, &at, driver.vocab, driver.queues.len())?;
         if let Some(max) = driver.max_ticks {
             if driver.ticks >= max {
                 return Err(format!(
@@ -579,7 +596,7 @@ fn run_interactive(
         let trimmed = text.trim();
         let started = driver.ticks;
         match trimmed {
-            "" | "/idle" => driver.step(TickLine::idle(), out)?,
+            "" | "/idle" => driver.step(TickLine::idle(driver.queues.len()), out)?,
             "/quit" | "/exit" => break,
             "/interrupt" => {
                 for queue in driver.queues.iter_mut() {
@@ -598,16 +615,14 @@ fn run_interactive(
             }
             line if line.starts_with('{') => {
                 let at = format!("tick {}", driver.ticks);
-                match parse_line(line, &at, driver.vocab) {
+                match parse_line(line, &at, driver.vocab, driver.queues.len()) {
                     Ok(tick) => driver.step(tick, out)?,
                     Err(error) => eprintln!("[multistream] {error}"),
                 }
             }
             text => {
-                let tick = TickLine {
-                    inputs: [Entry::Text(text.to_owned()), Entry::Idle, Entry::Idle],
-                    interrupt: false,
-                };
+                let mut tick = TickLine::idle(driver.queues.len());
+                tick.inputs[0] = Entry::Text(text.to_owned());
                 driver.step(tick, out)?;
             }
         }
@@ -625,7 +640,11 @@ fn echo(driver: &Driver) {
     };
     for (channel, (&id, delta)) in receipt.emitted.iter().zip(&receipt.text).enumerate() {
         if !delta.is_empty() {
-            eprintln!("  {:16} {id} {delta:?}", OUTPUT_NAMES[channel]);
+            let layout = driver.engine.layout();
+            eprintln!(
+                "  {:16} {id} {delta:?}",
+                layout.channels()[layout.outputs()[channel]].name
+            );
         }
     }
 }
@@ -643,7 +662,7 @@ mod tests {
     }
 
     fn parse(script: &str, vocab: Option<u32>) -> Result<TickLine> {
-        parse_line(script, "line 1", vocab)
+        parse_line(script, "line 1", vocab, 3)
     }
 
     #[test]
@@ -693,6 +712,29 @@ mod tests {
     }
 
     #[test]
+    fn custom_input_axes_are_not_legacy_padded() {
+        let mut queues = vec![VecDeque::new(); 1];
+        let line = parse_line(r#"{"inputs":["ab"]}"#, "small", None, 1).unwrap();
+        assert_eq!(
+            resolve(&mut queues, line, encode_chars).unwrap(),
+            [Some(97)]
+        );
+        assert_eq!(
+            resolve(&mut queues, TickLine::idle(1), encode_chars).unwrap(),
+            [Some(98)]
+        );
+        assert!(parse_line(r#"{"inputs":[null,null,null]}"#, "small", None, 1).is_err());
+        assert!(parse_line(
+            r#"{"inputs":[null,null,null,null,null,42]}"#,
+            "large",
+            None,
+            6
+        )
+        .is_ok());
+        assert!(parse_args(lines(&["--model", "m", "--adapter", "a", "--layout", "l"])).is_err());
+    }
+
+    #[test]
     fn lines_accept_idle_ids_text_and_interrupt() {
         let tick = parse(r#"{"inputs":[null,41,"hi there"]}"#, None).unwrap();
         assert_eq!(
@@ -735,9 +777,9 @@ mod tests {
 
     #[test]
     fn string_queues_advance_in_parallel_and_interrupts_clear_them() {
-        let mut queues: [VecDeque<u32>; INPUTS] = Default::default();
+        let mut queues = vec![VecDeque::new(); 3];
         let line = TickLine {
-            inputs: [
+            inputs: vec![
                 Entry::Text("ab".into()),
                 Entry::Idle,
                 Entry::Text("xy".into()),
@@ -749,26 +791,26 @@ mod tests {
             [Some(u32::from('a')), None, Some(u32::from('x'))]
         );
         assert_eq!(
-            resolve(&mut queues, TickLine::idle(), encode_chars).unwrap(),
+            resolve(&mut queues, TickLine::idle(3), encode_chars).unwrap(),
             [Some(u32::from('b')), None, Some(u32::from('y'))]
         );
         assert_eq!(
-            resolve(&mut queues, TickLine::idle(), encode_chars).unwrap(),
+            resolve(&mut queues, TickLine::idle(3), encode_chars).unwrap(),
             [None, None, None]
         );
 
         let line = TickLine {
-            inputs: [Entry::Text("ab".into()), Entry::Idle, Entry::Idle],
+            inputs: vec![Entry::Text("ab".into()), Entry::Idle, Entry::Idle],
             interrupt: false,
         };
         resolve(&mut queues, line, encode_chars).unwrap();
         let blocked = TickLine {
-            inputs: [Entry::Id(9), Entry::Idle, Entry::Idle],
+            inputs: vec![Entry::Id(9), Entry::Idle, Entry::Idle],
             interrupt: false,
         };
         assert!(resolve(&mut queues, blocked, encode_chars).is_err());
         let interrupt = TickLine {
-            inputs: [Entry::Id(9), Entry::Idle, Entry::Idle],
+            inputs: vec![Entry::Id(9), Entry::Idle, Entry::Idle],
             interrupt: true,
         };
         assert_eq!(

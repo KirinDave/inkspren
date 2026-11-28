@@ -6,7 +6,7 @@ pub(super) mod adapter;
 mod tests;
 use super::*;
 use adapter::BoundAdapter;
-use inkling::multistream_tick::{Row, TickState, CHANNELS, OUTPUTS};
+use inkling::multistream_tick::{ChannelLayout, Row, TickState};
 use serde_json::{json, Value};
 
 const INKLING_SILENCE: u32 = 200007;
@@ -21,7 +21,7 @@ const MAX_KEYS: usize = 32768;
 
 pub(super) struct TickReceipt {
     pub tick: u32,
-    pub emitted: [u32; OUTPUTS],
+    pub emitted: Vec<u32>,
     pub n_kv: usize,
     pub rows: Vec<Row>,
 }
@@ -45,9 +45,13 @@ impl Multistream {
         adapter: Option<&str>,
         cap: usize,
         ordinal: usize,
+        layout: Option<ChannelLayout>,
     ) -> Result<Self> {
         if !(64..=MAX_KEYS).contains(&cap) {
             return Err(format!("multistream --max-kv must be between 64 and {MAX_KEYS}").into());
+        }
+        if adapter.is_some() && layout.is_some() {
+            return Err("an IMSA adapter owns its channel layout".into());
         }
         let mut model = RuntimeModel::load_runtime(path)?;
         let spec = adapter
@@ -65,8 +69,16 @@ impl Multistream {
         {
             return Err("model lacks the Inkling multistream silence token".into());
         }
+        let layout = spec
+            .as_ref()
+            .map(|a| a.raw.layout.clone())
+            .or(layout)
+            .unwrap_or_else(ChannelLayout::legacy);
+        let channels = layout.channels().len();
         let prefill = Profile::Fast.resolve(false);
-        let arena = Arena::new(8, model.output.rows as usize, CHANNELS, Guidance::Hidden);
+        // The embedding tile and shared expert workspaces are sized for this prefill width.
+        assert!(channels <= prefill.width());
+        let arena = Arena::new(8, model.output.rows as usize, channels, Guidance::Hidden);
         let cache = Geometry::new(&model, cache::Encoding::Fp16);
         // Charge the growing shared cache against optional weight residency,
         // not admission. The minimum KV storage is small and grows as needed.
@@ -74,7 +86,7 @@ impl Multistream {
             &model,
             ordinal,
             arena,
-            CHANNELS * N_SLOT * NCH * 3,
+            channels * N_SLOT * NCH * 3,
             cache.allocation(),
             cache.encoding(),
             cap * N_SLOT * 2 * NKV * model::HD * size_of::<u16>() + adapter_bytes,
@@ -101,7 +113,7 @@ impl Multistream {
             arena,
             prefill,
             tokenizer,
-            clock: TickState::new(silence, cap, EXT),
+            clock: TickState::with_layout(silence, cap, EXT, layout),
             cap,
             broken: false,
             adapter,
@@ -114,9 +126,13 @@ impl Multistream {
         &self.tokenizer
     }
 
+    pub(super) fn layout(&self) -> &ChannelLayout {
+        self.clock.layout()
+    }
+
     pub(super) fn report_config(&self) -> Value {
         json!({"backend":driver::BACKEND_NAME,"guidance":if self.arena.loopcd_reference.is_some(){"Hidden"}else{"Off"},
-            "profile":"Fast","mode":"seven-channel","kv":"fp16-compact","n_vocab":self.model.n_vocab,
+            "profile":"Fast","mode":if self.layout() == &ChannelLayout::legacy() {"seven-channel"} else {"multistream"},"channels":self.layout().json(),"kv":"fp16-compact","n_vocab":self.model.n_vocab,
             "silence_id":self.silence(),"eom_id":self.adapter.as_ref().map_or(INKLING_EOM,|a|a.spec.raw.eom_id),"eos_id":self.tokenizer.eos,
             "max_kv":self.cap,"adapter":self.adapter.as_ref().map(|a|json!({"native_framing":a.spec.raw.native_framing,"lora_alpha":a.spec.raw.lora_alpha})),
             "output_initialisation":"silence-feedback; greedy independent outputs"})
@@ -140,28 +156,32 @@ impl Multistream {
         if let Some(adapter) = &self.adapter {
             if adapter.spec.raw.native_framing {
                 let ids = self.tokenizer.encode(&adapter.spec.raw.preamble, true);
+                let mut input = vec![None; self.layout().inputs().len()];
+                let silence = vec![self.silence(); self.layout().outputs().len()];
                 for id in ids {
-                    self.step_inner(
-                        [Some(id), None, None],
-                        Some([self.silence(); OUTPUTS]),
-                        false,
-                    )?;
+                    input[0] = Some(id);
+                    self.step_inner(&input, Some(&silence), false)?;
                 }
             }
         }
         Ok(())
     }
 
-    pub(super) fn step(&mut self, inputs: [Option<u32>; 3]) -> Result<TickReceipt> {
+    pub(super) fn step(&mut self, inputs: &[Option<u32>]) -> Result<TickReceipt> {
         Ok(self.step_inner(inputs, None, true)?.0)
     }
 
     fn step_inner(
         &mut self,
-        inputs: [Option<u32>; 3],
-        forced: Option<[u32; OUTPUTS]>,
+        inputs: &[Option<u32>],
+        forced: Option<&[u32]>,
         project: bool,
-    ) -> Result<(TickReceipt, [Vec<f32>; OUTPUTS])> {
+    ) -> Result<(TickReceipt, Vec<Vec<f32>>)> {
+        if inputs.len() != self.layout().inputs().len()
+            || forced.is_some_and(|ids| ids.len() != self.layout().outputs().len())
+        {
+            return Err("multistream tick axes do not match the channel layout".into());
+        }
         if self.broken {
             return Err("previous multistream tick failed; reset required".into());
         }
@@ -179,7 +199,7 @@ impl Multistream {
             .reserve_multistream(plan.key_count, self.cap, &mut self.device)?;
         if plan.key_count != plan.past_keys {
             self.device.reserve_tokens(plan.key_count, self.cap)?;
-            let ticks = [tick_i32; CHANNELS];
+            let ticks = [tick_i32; inkling::multistream_tick::MAX_CHANNELS];
             self.device.stream.memcpy_htod(
                 &ticks[..plan.key_count - plan.past_keys],
                 &mut self.device.toks.slice_mut(plan.past_keys..plan.key_count),
@@ -197,23 +217,23 @@ impl Multistream {
         );
         let logits = step.multistream_tick(&plan, self.adapter.as_ref(), project)?;
         let emitted = match forced {
-            Some(ids) => ids,
+            Some(ids) => ids.to_vec(),
             None => sample_heads(&logits, self.model.softcap)?,
         };
         self.broken = false;
+        self.clock.commit(plan.clone(), &emitted);
         let receipt = TickReceipt {
             tick: plan.tick,
             n_kv: plan.key_count,
-            rows: plan.rows.clone(),
+            rows: plan.rows,
             emitted,
         };
-        self.clock.commit(plan, emitted);
         Ok((receipt, logits))
     }
 }
 
-fn sample_heads(logits: &[Vec<f32>; OUTPUTS], softcap_value: f32) -> Result<[u32; OUTPUTS]> {
-    let mut next = [0; OUTPUTS];
+fn sample_heads(logits: &[Vec<f32>], softcap_value: f32) -> Result<Vec<u32>> {
+    let mut next = vec![0; logits.len()];
     for (row, out) in logits.iter().zip(&mut next) {
         let mut best = f32::NEG_INFINITY;
         for (i, &v) in row.iter().enumerate() {

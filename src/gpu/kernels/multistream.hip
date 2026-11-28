@@ -21,8 +21,6 @@ constexpr int MS_WAVES = MS_TG / 32;      // simdgroups per block (tg_sum width)
 constexpr int MS_MAX_RANK = 64;           // adapter LoRA tmp slot width (arena lora_tmp)
 constexpr int MS_HEAD_RANK_MAX = 128;     // z_sh width in k_ms_out_prep
 constexpr uint MS_ABSENT = 0xFFFFFFFFu;   // "tensor absent" adapter byte offset
-constexpr uint MS_CH_FIRST_OUT = 3;       // first channel owned by the gated output head
-constexpr uint MS_CHANNELS = 7;
 
 // MsLora.flags: which arena-side boundaries of a LoRA add were f16 in the pinned layout.
 constexpr uint MS_LORA_IN_HALF = 1u;      // round x to f16 precision before the dot
@@ -54,9 +52,9 @@ static_assert(sizeof(MsCtrlGf) == 44);
 
 struct alignas(4) MsOut {
     uint fin_off, out_half_off;
-    uint channel, out_ch_emb_off, head_rank, head_w1_off, head_b1_off, head_w2_off;
+    uint channel, output_slot, out_ch_emb_off, head_rank, head_w1_off, head_b1_off, head_w2_off;
 };
-static_assert(sizeof(MsOut) == 32);
+static_assert(sizeof(MsOut) == 36);
 
 // q4_K sub-block scale/minimum pair for sub-block j (same decode as state.hip's
 // scale_min_k4 and kernels.metal's scale_min_k4).
@@ -204,10 +202,9 @@ extern "C" __global__ void k_ms_out_prep(float *A, const uchar *ad, MsOut a) {
     for (int k = 0; k < 9; k++) x[k] = row[tid + k * 256];
 
     const bool has_head = a.head_rank > 0 && a.head_rank <= MS_HEAD_RANK_MAX
-        && a.head_w1_off != MS_ABSENT && a.head_b1_off != MS_ABSENT && a.head_w2_off != MS_ABSENT
-        && a.channel >= MS_CH_FIRST_OUT && a.channel < MS_CHANNELS;
+        && a.head_w1_off != MS_ABSENT && a.head_b1_off != MS_ABSENT && a.head_w2_off != MS_ABSENT;
     if (has_head) {
-        const uint slot = a.channel - MS_CH_FIRST_OUT, R = a.head_rank;
+        const uint slot = a.output_slot, R = a.head_rank;
         const float *w1 = (const float *) (ad + a.head_w1_off);
         const float *b1 = (const float *) (ad + a.head_b1_off);
         for (uint r = 0; r < R; r++) {
@@ -221,7 +218,7 @@ extern "C" __global__ void k_ms_out_prep(float *A, const uchar *ad, MsOut a) {
     }
     const float *w2 = nullptr;
     if (has_head) w2 = (const float *) (ad + a.head_w2_off)
-        + (ulong) (a.channel - MS_CH_FIRST_OUT) * E * a.head_rank;
+        + (ulong) (a.output_slot) * E * a.head_rank;
 
     for (int k = 0; k < 9; k++) {
         const int i = tid + k * 256;

@@ -41,6 +41,7 @@ pub(in crate::gpu) struct Output {
     pub fin_off: u32,
     pub out_half_off: u32,
     pub channel: u32,
+    pub output_slot: u32,
     pub out_ch_emb_off: u32,
     pub head_rank: u32,
     pub head_w1_off: u32,
@@ -70,7 +71,7 @@ unsafe impl crate::gpu::driver::DeviceRepr for CtrlGf {}
 const _: () = {
     assert!(size_of::<Embed>() == 40);
     assert!(size_of::<Lora>() == 40);
-    assert!(size_of::<Output>() == 32);
+    assert!(size_of::<Output>() == 36);
     assert!(size_of::<CtrlGf>() == 44);
 };
 
