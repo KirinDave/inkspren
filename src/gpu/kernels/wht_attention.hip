@@ -381,8 +381,43 @@ INK_KERNEL(k_wht_finish) {
 #endif
 
 namespace {
+__device__ __forceinline__ float4 unpack_kv4x4(uint word, float scale) {
+    return make_float4(float(int(word & 15u) - 8) * scale,
+                       float(int((word >> 4) & 15u) - 8) * scale,
+                       float(int((word >> 8) & 15u) - 8) * scale,
+                       float(int((word >> 12) & 15u) - 8) * scale);
+}
+
+__device__ __forceinline__ void dot_kv4_group(
+    const Fold &tile, half *kv, pool::Layout l, uint row, uint head, uint quarter,
+    float (&acc)[3]) {
+    const auto *words = reinterpret_cast<const uint *>(kv) + l.word(0, 0, head, false, row);
+    const float scale = ink_from_f16(scales(kv, l)[l.scale(0, 0, head, false, row)]);
+    #pragma clang loop unroll(disable)
+    for (uint i = 0; i < 4; ++i) {
+        const uint at = quarter * 8 + i * 2;
+        const uint code = words[quarter * 4 + i];
+        const float4 lo = unpack_kv4x4(code, scale);
+        const float4 hi = unpack_kv4x4(code >> 16, scale);
+        #pragma unroll
+        for (uint h = 0; h < 3; ++h) {
+            acc[h] += dot(tile.q[h][at], lo);
+            acc[h] += dot(tile.q[h][at + 1], hi);
+        }
+    }
+}
+
+__device__ __forceinline__ float4 load_kv4_value(half *kv, pool::Layout l, uint row, uint head, uint lane) {
+    const auto *words = reinterpret_cast<const uint *>(kv) + l.word(0, 0, head, true, row);
+    uint16_t packed;
+    ink_memcpy(&packed, reinterpret_cast<const uint16_t *>(words) + lane, sizeof(packed));
+    const float scale = ink_from_f16(scales(kv, l)[l.scale(0, 0, head, true, row)]);
+    return unpack_kv4x4(packed, scale);
+}
+
 // Stage Q and R once per CTA. The four wave32 accumulators persist across
 // pages: four lanes per key dot, with one four-coordinate V vector per lane.
+template<bool Kv4>
 __device__ __forceinline__ void accumulate_page(
     const Fold &tile, const float4 *relb, half *kv, pool::Layout l, uint page_start,
     uint pos, uint count, uint g, uint lane, uint sg, float lastbias,
@@ -393,7 +428,9 @@ __device__ __forceinline__ void accumulate_page(
         const bool valid = i < count;
         float acc[3] = {};
         if (valid) {
-            for (uint k = 0; k < HD / 16; ++k) {
+            if constexpr (Kv4) {
+                dot_kv4_group(tile, kv, l, i, g, pp, acc);
+            } else for (uint k = 0; k < HD / 16; ++k) {
                 const uint at = pp * (HD / 16) + k;
                 const float4 key = read4(kv, l, i, g, at * 4, false);
                 for (uint h = 0; h < 3; ++h) acc[h] += dot(tile.q[h][at], key);
@@ -418,7 +455,8 @@ __device__ __forceinline__ void accumulate_page(
             m[h] = high;
         }
         for (uint k = 0; k < 8 && j + k < count; ++k) {
-            const float4 v = read4(kv, l, j + k, g, lane * 4, true);
+            const float4 v = Kv4 ? load_kv4_value(kv, l, j + k, g, lane)
+                                 : read4(kv, l, j + k, g, lane * 4, true);
             for (uint h = 0; h < 3; ++h) {
                 const float w = simd_shuffle(p[h], int(k * 4));
                 val[h] = make_float4(val[h].x + v.x * w, val[h].y + v.y * w,
@@ -487,23 +525,22 @@ __device__ __forceinline__ void resolve_range(
         accum[2 + tid] = value;
     }
 }
-} // namespace
 
-INK_KERNEL(k_wht_fold_pages) {
-    const auto f = arg<FoldArgs>(packed_args);
+
+template<bool Kv4>
+__device__ __forceinline__ void fold_pages(
+    const FoldArgs &f, const uchar *PB, float *A, Fold &tile, float *scratch) {
     const auto &s = f.sparse;
     const auto &a = s.base;
     const auto &c = a.chunk;
     const auto &d = c.attn;
-    const auto l = layout(a.mode);
+    const auto l = Kv4 ? pool::Layout{page_rows, 1, pool::Mode::KV4} : layout(a.mode);
     const uint row = blockIdx.x, g = blockIdx.y, part = blockIdx.z, tid = threadIdx.x;
     const uint lane = tid & 31u, sg = tid >> 5;
     const uint pos = d.pos + row;
     const uint first = f.begin + part * f.page_width;
     const uint last = min(f.end, min(first + f.page_width, pos / page_rows + 1u));
     float *act = c.arena(A, row);
-    __shared__ Fold tile;
-    __shared__ float scratch[HD];
     float sink[3];
     for (uint h = 0; h < 3; ++h) {
         const uint head = g * 3 + h;
@@ -525,7 +562,7 @@ INK_KERNEL(k_wht_fold_pages) {
         const bool exact = !far || s.top >= s.far || (mask && ((mask[page / 32] >> (page % 32)) & 1u));
         if (exact) {
             auto *kv = reinterpret_cast<half *>(tables[page - f.begin]);
-            accumulate_page(tile, relb, kv, l, start, pos, count, g, lane, sg, d.lastbias, sink, m, z, val);
+            accumulate_page<Kv4>(tile, relb, kv, l, start, pos, count, g, lane, sg, d.lastbias, sink, m, z, val);
         } else if (sg == page % 4) {
             // All three grouped query heads use the same selected/centroid decision.
             if (s.style == 1) {
@@ -561,6 +598,20 @@ INK_KERNEL(k_wht_fold_pages) {
             out[2 + tid] = value;
         }
     }
+}
+
+} // namespace
+
+INK_KERNEL(k_wht_fold_pages) {
+    __shared__ Fold tile;
+    __shared__ float scratch[HD];
+    fold_pages<false>(arg<FoldArgs>(packed_args), PB, A, tile, scratch);
+}
+
+INK_KERNEL(k_wht_fold_pages_kv4) {
+    __shared__ Fold tile;
+    __shared__ float scratch[HD];
+    fold_pages<true>(arg<FoldArgs>(packed_args), PB, A, tile, scratch);
 }
 
 INK_KERNEL(k_wht_merge_pages) {

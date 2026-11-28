@@ -304,6 +304,11 @@ impl<'a> Step<'a> {
             None,
         )?;
         let stream = self.device.stream.clone();
+        let fold_kernel = match pool.mode {
+            super::cache::pager::wht::Mode::Kv4 => "k_wht_fold_pages_kv4",
+            #[cfg(test)]
+            super::cache::pager::wht::Mode::K3V2 => "k_wht_fold_pages",
+        };
         let visit = &mut pool.visits[slot];
         let logical = 0..end.div_ceil(PAGE_ROWS);
         let table = visit.table.as_ref().unwrap().slice(logical.clone());
@@ -315,7 +320,7 @@ impl<'a> Step<'a> {
         } else {
             (0, None)
         };
-        let mut attend = |device: &mut Device, sparse: Option<SparseArgs>| -> Result<()> {
+        let attend = |device: &mut Device, sparse: Option<SparseArgs>| -> Result<()> {
             let groups = rows.div_ceil(QUERY_GROUP);
             let scored = sparse.filter(|a| a.top > 0 && a.top < a.far);
             if let Some(a) = scored {
@@ -350,7 +355,7 @@ impl<'a> Step<'a> {
             }
             issue(
                 device,
-                "k_wht_fold_pages",
+                fold_kernel,
                 &append,
                 (rows as u32, NKV as u32, tiles as u32),
                 None,

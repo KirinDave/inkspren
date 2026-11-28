@@ -1427,6 +1427,7 @@ impl Device {
                 "k_wht_query",
                 "k_wht_append_chunk",
                 "k_wht_fold_pages",
+                "k_wht_fold_pages_kv4",
                 "k_wht_merge_pages",
                 "k_wht_seal_chunk",
                 "k_wht_select",
