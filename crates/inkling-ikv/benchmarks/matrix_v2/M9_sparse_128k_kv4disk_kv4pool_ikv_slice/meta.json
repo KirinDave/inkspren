@@ -1,0 +1,111 @@
+{
+  "id": "M9_sparse_128k_kv4disk_kv4pool_ikv_slice",
+  "label": "Sparse 128K KV4-pool + KV4-IKV + sed-slice (temp=1.0)",
+  "flags": [
+    "--sparse",
+    "-c",
+    "131072",
+    "--kv-bits",
+    "4",
+    "--pool-bits",
+    "4",
+    "--no-shadow"
+  ],
+  "baseline": "kv4",
+  "completed": true,
+  "rc": 0,
+  "timed_out": false,
+  "wall_s": 488.13,
+  "telemetry": {
+    "kv_backend": "SPARSE 131.1K (KV4\u00b7P64\u00b7TopK=128)",
+    "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+    "n_turns": 24,
+    "total_gen_tok": 13462,
+    "thinking_blocks": 15,
+    "thinking_chars": 17497,
+    "ttft_sum_s": 24.93,
+    "ttft_med_ms": 468.5,
+    "ttft_max_ms": 3998.0,
+    "tps_start": 45.5,
+    "tps_end": 29.3,
+    "tps_weighted": 29.23,
+    "est_decode_s": 460.51,
+    "ikv_hits_count": 7,
+    "ikv_hits_tok": 101439,
+    "ikv_stitch_s": 1.233,
+    "slice_intercepts": 2,
+    "shell_time_s": 1.92,
+    "shell_nonzero": 0,
+    "gpu_only_s": 486.68,
+    "pure_compute_s": 488.6,
+    "tool_counts": {
+      "run_command": 16,
+      "read_file": 6,
+      "write_file": 1
+    },
+    "ikv_hits": [
+      {
+        "ms": 141.3,
+        "tok": 8748,
+        "size": "115.1 MiB",
+        "origin": "read_file: src/harness.rs"
+      },
+      {
+        "ms": 173.7,
+        "tok": 13237,
+        "size": "151.8 MiB",
+        "origin": "read_file: src/harness/tools.rs"
+      },
+      {
+        "ms": 278.0,
+        "tok": 25940,
+        "size": "256.2 MiB",
+        "origin": "read_file: src/harness/tui.rs"
+      },
+      {
+        "ms": 119.0,
+        "tok": 7246,
+        "size": "103.0 MiB",
+        "origin": "read_file: src/harness/shadow.rs"
+      },
+      {
+        "ms": 284.3,
+        "tok": 25927,
+        "size": "252.5 MiB",
+        "origin": "read_file: src/harness/tui.rs:1..=2131"
+      },
+      {
+        "ms": 222.7,
+        "tok": 19294,
+        "size": "201.6 MiB",
+        "origin": "read_file: src/harness/worker.rs"
+      },
+      {
+        "ms": 14.4,
+        "tok": 1047,
+        "size": "8.8 MiB",
+        "origin": "sed: src/harness/worker.rs:1..=200"
+      }
+    ]
+  },
+  "verify": {
+    "zero_new_crates": true,
+    "changed_files": [
+      "src/harness/history.rs",
+      "src/harness/tui.rs",
+      "src/harness.rs"
+    ],
+    "patch_bytes": 17109,
+    "check_rc": 0,
+    "test_rc": 0,
+    "test_ok": true,
+    "tests_passed": 9,
+    "tests_failed": 0,
+    "check_warnings_ikv": 0,
+    "test_warnings_ikv": 0,
+    "has_diff_cmd": true,
+    "has_undo_cmd": true,
+    "has_atomic_undo": true,
+    "has_shadow_notify": true
+  }
+}

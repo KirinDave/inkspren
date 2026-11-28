@@ -1,0 +1,93 @@
+=== CARGO.TOML / CARGO.LOCK DIFF ===
+Cargo.toml: IDENTICAL
+Cargo.lock: IDENTICAL
+=== CARGO CHECK --OFFLINE ===
+warning: unused import: `NREL`
+  --> /Users/eris/Documents/Programming/temp/inkling-engine/src/offload.rs:21:69
+   |
+21 | ...LOOP_START, NCH, NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
+   |                                    ^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `inkling` (lib) generated 1 warning (run `cargo fix --lib -p inkling` to apply 1 suggestion)
+    Checking inkling-ikv v0.1.0 (/Users/eris/Documents/Programming/temp/sparse)
+warning: method `is_empty` is never used
+  --> src/harness/history.rs:88:12
+   |
+79 | impl History {
+   | ------------ method in this implementation
+...
+88 |     pub fn is_empty(&self) -> bool {
+   |            ^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `inkling-ikv` (bin "inkling-ikv") generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.22s
+CHECK_EXIT=0
+=== CARGO TEST --OFFLINE (IN-PLACE) ===
+warning: unused import: `NREL`
+  --> /Users/eris/Documents/Programming/temp/inkling-engine/src/offload.rs:21:69
+   |
+21 | ...LOOP_START, NCH, NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
+   |                                    ^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `inkling` (lib) generated 1 warning (run `cargo fix --lib -p inkling` to apply 1 suggestion)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+     Running unittests src/main.rs (/Users/eris/Documents/Programming/temp/sparse/target/debug/deps/inkling_ikv-3105cfd1c1f7fa88)
+
+running 9 tests
+test harness::tests::test_dual_token_telemetry_accounting_math ... ok
+test harness::tests::test_native_inkling_tool_declare_and_parsing ... ok
+test task_bench::tests::verify_word_boundary_grader_precision ... ok
+test harness::tests::test_diff_formatting_modified_and_new_file ... ok
+test task_bench::tests::verify_all_suite_a_anchors_exist_and_are_far_from_eof ... ok
+test harness::tests::test_tool_call_json_extraction_and_edit_file_exact_replacement ... ok
+test harness::tests::test_history_lifo_undo_edit_and_write_new_file_and_empty_stack ... ok
+test harness::tests::test_permission_policy_in_workdir_traversal_symlinks_protected_and_strict ... ok
+test harness::tests::test_shadow_store_scan_manifest_staleness_and_priority_requeue ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+TEST_EXIT=0
+=== CARGO TEST --OFFLINE (CLEAN TARGET) ===
+   Compiling objc2 v0.6.5
+   Compiling objc2-encode v4.1.0
+   Compiling libc v0.2.191
+   Compiling bitflags v2.13.2
+   Compiling block2 v0.6.2
+   Compiling objc2-core-foundation v0.3.2
+   Compiling dispatch2 v0.3.1
+   Compiling objc2-foundation v0.3.2
+   Compiling objc2-metal v0.3.2
+   Compiling inkling v0.1.0 (/Users/eris/Documents/Programming/temp/inkling-engine)
+warning: unused import: `NREL`
+  --> /Users/eris/Documents/Programming/temp/inkling-engine/src/offload.rs:21:69
+   |
+21 | ...LOOP_START, NCH, NEXP, NH, NKV, NREL, N_PASS, N_PHYS, N_SLOT, TOPK,
+   |                                    ^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `inkling` (lib) generated 1 warning (run `cargo fix --lib -p inkling` to apply 1 suggestion)
+   Compiling inkling-ikv v0.1.0 (/Users/eris/Documents/Programming/temp/sparse)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.72s
+     Running unittests src/main.rs (/tmp/sparse_audit_target/debug/deps/inkling_ikv-3105cfd1c1f7fa88)
+
+running 9 tests
+test harness::tests::test_dual_token_telemetry_accounting_math ... ok
+test task_bench::tests::verify_word_boundary_grader_precision ... ok
+test harness::tests::test_native_inkling_tool_declare_and_parsing ... ok
+test harness::tests::test_diff_formatting_modified_and_new_file ... ok
+test task_bench::tests::verify_all_suite_a_anchors_exist_and_are_far_from_eof ... ok
+test harness::tests::test_tool_call_json_extraction_and_edit_file_exact_replacement ... ok
+test harness::tests::test_history_lifo_undo_edit_and_write_new_file_and_empty_stack ... ok
+test harness::tests::test_permission_policy_in_workdir_traversal_symlinks_protected_and_strict ... ok
+test harness::tests::test_shadow_store_scan_manifest_staleness_and_priority_requeue ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+CLEAN_TEST_EXIT=0

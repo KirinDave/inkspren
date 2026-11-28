@@ -1,0 +1,65 @@
+{
+  "id": "M4_sparse_128k_kv4pool_no_ikv",
+  "label": "Sparse 128K KV4-pool Control --no-ikv (temp=1.0)",
+  "flags": [
+    "--sparse",
+    "-c",
+    "131072",
+    "--pool-bits",
+    "4",
+    "--no-ikv"
+  ],
+  "baseline": "k3v2",
+  "completed": true,
+  "rc": 0,
+  "timed_out": false,
+  "wall_s": 467.66,
+  "telemetry": {
+    "kv_backend": "SPARSE 131.1K (KV4\u00b7P64\u00b7TopK=128)",
+    "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+    "n_turns": 17,
+    "total_gen_tok": 11024,
+    "thinking_blocks": 9,
+    "thinking_chars": 12694,
+    "ttft_sum_s": 112.19,
+    "ttft_med_ms": 985.0,
+    "ttft_max_ms": 53433.0,
+    "tps_start": 45.5,
+    "tps_end": 30.7,
+    "tps_weighted": 31.23,
+    "est_decode_s": 352.97,
+    "ikv_hits_count": 0,
+    "ikv_hits_tok": 0,
+    "ikv_stitch_s": 0.0,
+    "slice_intercepts": 0,
+    "shell_time_s": 1.48,
+    "shell_nonzero": 0,
+    "gpu_only_s": 465.16,
+    "pure_compute_s": 466.64,
+    "tool_counts": {
+      "run_command": 12,
+      "read_file": 3,
+      "search_files": 1
+    },
+    "ikv_hits": []
+  },
+  "verify": {
+    "zero_new_crates": true,
+    "changed_files": [
+      "src/harness/tui.rs",
+      "src/harness.rs"
+    ],
+    "patch_bytes": 15135,
+    "check_rc": 0,
+    "test_rc": 0,
+    "test_ok": true,
+    "tests_passed": 8,
+    "tests_failed": 0,
+    "check_warnings_ikv": 0,
+    "test_warnings_ikv": 0,
+    "has_diff_cmd": true,
+    "has_undo_cmd": true,
+    "has_atomic_undo": true,
+    "has_shadow_notify": true
+  }
+}

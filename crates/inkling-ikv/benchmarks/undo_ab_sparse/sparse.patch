@@ -1,0 +1,337 @@
+diff -ruN --exclude=.shadow-ikv --exclude=target --exclude=.DS_Store /Users/eris/Documents/Programming/temp/dense/src/harness/history.rs /Users/eris/Documents/Programming/temp/sparse/src/harness/history.rs
+--- /Users/eris/Documents/Programming/temp/dense/src/harness/history.rs	1969-12-31 19:00:00
++++ /Users/eris/Documents/Programming/temp/sparse/src/harness/history.rs	2026-11-27 14:25:27
+@@ -0,0 +1,157 @@
++//! In-memory edit history & undo stack for the TUI harness.
++//!
++//! A snapshot is recorded before every successful `edit_file` / `write_file` tool execution.
++//! The stack is LIFO; `/diff` renders the most recent snapshot and `/undo` restores it.
++
++use crate::harness::shadow::ShadowStore;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex};
++
++#[derive(Clone, Debug)]
++pub struct EditSnapshot {
++    pub rel_path: String,
++    pub canonical_path: PathBuf,
++    pub tool_name: String,
++    /// `None` means the file did not previously exist.
++    pub previous: Option<String>,
++    pub new_contents: String,
++}
++
++/// Render a readable line diff: `-` removed, `+` added, with line numbers.
++pub fn render_diff(previous: Option<&str>, new: &str) -> String {
++    let old_lines: Vec<&str> = previous.map(|s| s.lines().collect()).unwrap_or_default();
++    let new_lines: Vec<&str> = new.lines().collect();
++
++    // Fast path: brand-new file.
++    if previous.is_none() {
++        let mut out = String::new();
++        for (i, line) in new_lines.iter().enumerate() {
++            out.push_str(&format!("+ {:>4} | {}\n", i + 1, line));
++        }
++        return out;
++    }
++
++    let n = old_lines.len();
++    let m = new_lines.len();
++    let mut dp: Vec<Vec<usize>> = vec![vec![0usize; m + 2]; n + 2];
++    for i in (1..=n).rev() {
++        for j in (1..=m).rev() {
++            if old_lines[i - 1] == new_lines[j - 1] {
++                dp[i][j] = dp[i + 1][j + 1] + 1;
++            } else {
++                dp[i][j] = dp[i + 1][j].max(dp[i][j + 1]);
++            }
++        }
++    }
++
++    let mut out = String::new();
++    let (mut i, mut j) = (0usize, 0usize);
++    while i < n && j < m {
++        if old_lines[i] == new_lines[j] {
++            out.push_str(&format!("  {:>4} | {}\n", j + 1, new_lines[j]));
++            i += 1;
++            j += 1;
++        } else if dp[i + 1][j] >= dp[i][j + 1] {
++            out.push_str(&format!("- {:>4} | {}\n", i + 1, old_lines[i]));
++            i += 1;
++        } else {
++            out.push_str(&format!("+ {:>4} | {}\n", j + 1, new_lines[j]));
++            j += 1;
++        }
++    }
++    while i < n {
++        out.push_str(&format!("- {:>4} | {}\n", i + 1, old_lines[i]));
++        i += 1;
++    }
++    while j < m {
++        out.push_str(&format!("+ {:>4} | {}\n", j + 1, new_lines[j]));
++        j += 1;
++    }
++    out
++}
++
++pub struct History {
++    workdir: PathBuf,
++    shadow: Arc<Mutex<ShadowStore>>,
++    stack: Vec<EditSnapshot>,
++}
++
++impl History {
++    pub fn new(workdir: PathBuf, shadow: Arc<Mutex<ShadowStore>>) -> Self {
++        Self {
++            workdir,
++            shadow,
++            stack: Vec::new(),
++        }
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.stack.is_empty()
++    }
++
++    pub fn record(
++        &mut self,
++        rel_path: String,
++        canonical_path: PathBuf,
++        tool_name: &str,
++        previous: Option<String>,
++        new_contents: String,
++    ) {
++        self.stack.push(EditSnapshot {
++            rel_path,
++            canonical_path,
++            tool_name: tool_name.to_string(),
++            previous,
++            new_contents: new_contents,
++        });
++    }
++
++    pub fn clear(&mut self) {
++        self.stack.clear();
++    }
++
++    pub fn diff_latest(&self) -> Option<String> {
++        self.stack.last().map(|snap| {
++            let mut out = format!("--- {} ({}) ---\n", snap.rel_path, snap.tool_name);
++            out.push_str(&render_diff(snap.previous.as_deref(), &snap.new_contents));
++            out
++        })
++    }
++
++    /// Pop the most recent snapshot, restore previous contents (or remove the newly created
++    /// file if it did not previously exist), and notify ShadowStore. Returns a report line.
++    pub fn undo_latest(&mut self) -> String {
++        let Some(snap) = self.stack.pop() else {
++            return "Nothing to undo (history empty).".to_string();
++        };
++        let rel = snap.rel_path.clone();
++        match snap.previous {
++            Some(prev) => {
++                if let Err(e) = std::fs::write(&snap.canonical_path, prev.as_bytes()) {
++                    return format!("Undo failed for {}: {e}", rel);
++                }
++                if let Some(ref rel_str) = rel_opt(&self.workdir, &snap.canonical_path) {
++                    if let Ok(mut s) = self.shadow.lock() {
++                        let _ = s.mark_modified_and_prioritize(&rel_str);
++                    }
++                }
++                format!("Undid {} on {} (restored previous contents).", snap.tool_name, rel)
++            }
++            None => {
++                let _ = std::fs::remove_file(&snap.canonical_path);
++                if let Some(ref rel_str) = rel_opt(&self.workdir, &snap.canonical_path) {
++                    if let Ok(mut s) = self.shadow.lock() {
++                        let _ = s.mark_deleted(rel_str);
++                    }
++                }
++                format!("Undid {} on {} (removed newly created file).", snap.tool_name, rel)
++            }
++        }
++    }
++}
++
++fn rel_opt(workdir: &Path, abs: &Path) -> Option<String> {
++    abs.strip_prefix(workdir)
++        .ok()
++        .map(|p| p.to_string_lossy().replace('\\', "/"))
++}
+diff -ruN --exclude=.shadow-ikv --exclude=target --exclude=.DS_Store /Users/eris/Documents/Programming/temp/dense/src/harness/tui.rs /Users/eris/Documents/Programming/temp/sparse/src/harness/tui.rs
+--- /Users/eris/Documents/Programming/temp/dense/src/harness/tui.rs	2026-11-27 14:11:03
++++ /Users/eris/Documents/Programming/temp/sparse/src/harness/tui.rs	2026-11-27 14:24:27
+@@ -9,6 +9,7 @@
+ //! - Cooperative tool loop: permission modals and child shell commands execute on Thread 1 / a
+ //!   helper thread while Thread 2 keeps the GPU idle shadow compiler running!
+ 
++use crate::harness::history::History;
+ use crate::harness::permissions::{PermissionDecision, PermissionPolicy, SessionGrantKey};
+ use crate::harness::shadow::{ShadowEntry, ShadowState, ShadowStore};
+ use crate::harness::telemetry::{fmt_bytes_compact, fmt_tok_compact, TokenTelemetry};
+@@ -372,6 +373,7 @@
+     batch_results: Vec<ToolResultItem>,
+     pending_modal: Option<PendingPermission>,
+     running_cmd: Option<RunningCommand>,
++    edit_history: History,
+ 
+     // Input line editor & history
+     input: String,
+@@ -405,6 +407,8 @@
+             effort,
+             max_ctx,
+         );
++        let history_shadow = shadow.clone();
++        let history_workdir = policy.workdir().to_path_buf();
+         let transcript_hint = recorder
+             .as_ref()
+             .map(|r| format!(" · log: {}", r.path.display()))
+@@ -431,6 +435,7 @@
+             batch_results: Vec::new(),
+             pending_modal: None,
+             running_cmd: None,
++            edit_history: History::new(history_workdir, history_shadow),
+             input: String::new(),
+             cursor_char: 0,
+             history: Vec::new(),
+@@ -978,8 +983,12 @@
+             } => {
+                 self.push_line(LineStyle::ToolHeader, format!("╭─ edit_file · {path}"));
+                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
++                let previous = std::fs::read_to_string(&canon).ok();
+                 match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
+                     Ok(sum) => {
++                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| canon.to_string_lossy().replace('\\', "/"));
++                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
++                        self.edit_history.record(rel, canon.clone(), "edit_file", previous, new_contents);
+                         if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                             if let Ok(mut s) = self.shadow.lock() {
+                                 let _ = s.mark_modified_and_prioritize(&rel);
+@@ -1017,8 +1026,11 @@
+             ParsedToolCall::WriteFile { path, content } => {
+                 self.push_line(LineStyle::ToolHeader, format!("╭─ write_file · {path}"));
+                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
++                let previous = std::fs::read_to_string(&canon).ok();
+                 match exec_write_file(&canon, &content) {
+                     Ok(msg) => {
++                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| canon.to_string_lossy().replace('\\', "/"));
++                        self.edit_history.record(rel, canon.clone(), "write_file", previous, content.clone());
+                         if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                             if let Ok(mut s) = self.shadow.lock() {
+                                 let _ = s.mark_modified_and_prioritize(&rel);
+@@ -1158,6 +1170,8 @@
+                     "  /mount <path>  mount a file's .ikv directly into live KV context (compiles if needed)",
+                     "  /pack-now      prioritize & pack all pending/stale workspace files into .shadow-ikv/",
+                     "  /strict        toggle --strict-edits-only permission mode",
++                    "  /diff          show a readable diff of the most recent recorded edit/write",
++                    "  /undo          undo the most recent recorded edit/write",
+                     "  /effort <f>    set thinking effort level (0.0 .. 1.0)",
+                     "  /transcript    show path to auto-saved session transcript markdown",
+                     "  /clear         reset conversation context & transcript",
+@@ -1304,7 +1318,21 @@
+                     }
+                 }
+             }
++            "/diff" => {
++                if let Some(diff) = self.edit_history.diff_latest() {
++                    for line in diff.lines() {
++                        self.push_line(LineStyle::ToolBody, line.to_string());
++                    }
++                } else {
++                    self.push_line(LineStyle::System, "No recorded edit/write yet.");
++                }
++            }
++            "/undo" => {
++                let report = self.edit_history.undo_latest();
++                self.push_line(LineStyle::System, report);
++            }
+             "/clear" => {
++                self.edit_history.clear();
+                 self.transcript.clear();
+                 self.mounted_files.clear();
+                 self.scroll_offset = 0;
+diff -ruN --exclude=.shadow-ikv --exclude=target --exclude=.DS_Store /Users/eris/Documents/Programming/temp/dense/src/harness.rs /Users/eris/Documents/Programming/temp/sparse/src/harness.rs
+--- /Users/eris/Documents/Programming/temp/dense/src/harness.rs	2026-11-27 14:11:03
++++ /Users/eris/Documents/Programming/temp/sparse/src/harness.rs	2026-11-27 14:23:43
+@@ -11,6 +11,7 @@
+ 
+ pub mod permissions;
+ pub mod shadow;
++pub mod history;
+ pub mod telemetry;
+ pub mod tools;
+ pub mod tui;
+@@ -652,5 +653,72 @@
+                 content: "hi".into(),
+             }
+         );
++    }
++
++    #[test]
++    fn test_history_lifo_undo_edit_and_write_new_file_and_empty_stack() {
++        use crate::harness::history::History;
++        use std::sync::{Arc, Mutex};
++        let root = TestDir::new("history");
++        let wd = root.path().join("ws");
++        std::fs::create_dir_all(&wd).unwrap();
++        let wd_canon = std::fs::canonicalize(&wd).unwrap();
++        let shadow_dir = wd.join(".shadow-ikv");
++        let store = ShadowStore::open(wd_canon.clone(), shadow_dir.clone()).unwrap();
++        let shadow_arc = Arc::new(Mutex::new(store));
++        let mut history = History::new(wd_canon.clone(), shadow_arc.clone());
++
++        assert!(history.is_empty());
++        assert_eq!(history.undo_latest(), "Nothing to undo (history empty).");
++
++        let p = wd_canon.join("a.txt");
++        // write_file for a new file (previous = None)
++        history.record("a.txt".into(), p.clone(), "write_file", None, "hello\n".into());
++        std::fs::write(&p, "hello\n").unwrap();
++        // edit_file on that file
++        history.record("a.txt".into(), p.clone(), "edit_file", Some("hello\n".to_string()), "world\n".into());
++        std::fs::write(&p, "world\n").unwrap();
++
++        let report = history.undo_latest();
++        assert!(report.contains("edit_file"), "{report}");
++        assert_eq!(std::fs::read_to_string(&p).unwrap(), "hello\n");
++
++        let report = history.undo_latest();
++        assert!(report.contains("write_file"), "{report}");
++        assert!(!p.exists(), "newly created file should be removed");
++
++        assert!(history.is_empty());
++        assert_eq!(history.undo_latest(), "Nothing to undo (history empty).");
++    }
++
++    #[test]
++    fn test_diff_formatting_modified_and_new_file() {
++        use crate::harness::history::{render_diff, History};
++        use std::sync::{Arc, Mutex};
++
++        // modified file
++        let d = render_diff(Some("line1\nline2\nline3\n"), "line1\nline2 changed\nline3\n");
++        assert!(d.contains("-"), "{d}");
++        assert!(d.contains("+"), "{d}");
++        assert!(d.contains("line2"), "{d}");
++
++        // newly created file (previous = None)
++        let d2 = render_diff(None, "new line one\nnew line two\n");
++        assert!(d2.contains("+"), "{d2}");
++        assert!(d2.contains("new line one"), "{d2}");
++        assert!(d2.contains("new line two"), "{d2}");
++
++        // History::diff_latest includes tool header
++        let root = TestDir::new("diff");
++        let wd = root.path().join("ws");
++        std::fs::create_dir_all(&wd).unwrap();
++        let wd_canon = std::fs::canonicalize(&wd).unwrap();
++        let shadow_arc = Arc::new(Mutex::new(ShadowStore::open(wd_canon.clone(), wd.join(".shadow-ikv")).unwrap()));
++        let mut history = History::new(wd_canon.clone(), shadow_arc);
++        let p = wd_canon.join("n.txt");
++        history.record("n.txt".into(), p.clone(), "write_file", None, "alpha\nbeta\n".into());
++        let diff = history.diff_latest().unwrap();
++        assert!(diff.contains("write_file"), "{diff}");
++        assert!(diff.contains("alpha"), "{diff}");
+     }
+ }

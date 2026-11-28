@@ -1,0 +1,32 @@
+#[cfg(target_os = "macos")]
+include!("metal_main.rs");
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> std::process::ExitCode {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("inspect") => {
+            let mut paths = args.peekable();
+            if paths.peek().is_none() {
+                eprintln!("usage: inkling-ikv inspect CARTRIDGE [CARTRIDGE ...]");
+                return std::process::ExitCode::FAILURE;
+            }
+            let mut ok = true;
+            for path in paths {
+                if let Err(err) = inkling_ikv::ikv::inspect_ikv(&path) {
+                    eprintln!("{err}");
+                    ok = false;
+                }
+            }
+            if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
+        }
+        Some("--help" | "-h") | None => {
+            println!("usage: inkling-ikv inspect CARTRIDGE [CARTRIDGE ...]");
+            std::process::ExitCode::SUCCESS
+        }
+        Some(command) => {
+            eprintln!("{command}: requires a supported cartridge inference backend");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}

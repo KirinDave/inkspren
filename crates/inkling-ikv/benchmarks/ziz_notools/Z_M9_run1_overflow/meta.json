@@ -1,0 +1,510 @@
+{
+  "id": "Z_M9_sparse_kv4pool_kv4ikv",
+  "short": "M9 (Sparse KV4-pool + KV4 .ikv)",
+  "label": "Sparse 256K KV4-pool + KV4-IKV (--notools, temp=1.0)",
+  "flags": [
+    "--sparse",
+    "-c",
+    "262016",
+    "--pool-bits",
+    "4",
+    "--kv-bits",
+    "4",
+    "--notools",
+    "--no-shadow"
+  ],
+  "baseline": "kv4",
+  "prompt": "Inspect the files in this workspace (Ziz's writings) and write a thorough, comprehensive guide describing all of the undead types discussed across the writings, along with Ziz's thoughts, attitudes, and analysis of each one (how they form, how they behave, how they relate to each other and to alive/good/neutral/evil minds, and what Ziz thinks about them). Cite the specific files you draw from.",
+  "completed": true,
+  "rc": 0,
+  "timed_out": false,
+  "wall_s": 216.51,
+  "final_response_chars": 85,
+  "final_response_words": 14,
+  "telemetry": {
+    "kv_backend": "SPARSE 262.0K (KV4\u00b7P64\u00b7TopK=128)",
+    "sampling": "`temp=1`, `top_p=0.95`, `top_k=64`",
+    "n_turns": 13,
+    "turns": [
+      {
+        "turn": 1,
+        "status": "done",
+        "ttft_ms": 571.0,
+        "gen_tok": 50,
+        "tps": 48.3,
+        "est_decode_s": 1.035
+      },
+      {
+        "turn": 2,
+        "status": "done",
+        "ttft_ms": 672.0,
+        "gen_tok": 102,
+        "tps": 44.7,
+        "est_decode_s": 2.282
+      },
+      {
+        "turn": 3,
+        "status": "done",
+        "ttft_ms": 474.0,
+        "gen_tok": 276,
+        "tps": 30.5,
+        "est_decode_s": 9.049
+      },
+      {
+        "turn": 4,
+        "status": "done",
+        "ttft_ms": 620.0,
+        "gen_tok": 303,
+        "tps": 29.3,
+        "est_decode_s": 10.341
+      },
+      {
+        "turn": 5,
+        "status": "done",
+        "ttft_ms": 1331.0,
+        "gen_tok": 282,
+        "tps": 28.9,
+        "est_decode_s": 9.758
+      },
+      {
+        "turn": 6,
+        "status": "done",
+        "ttft_ms": 1510.0,
+        "gen_tok": 215,
+        "tps": 29.7,
+        "est_decode_s": 7.239
+      },
+      {
+        "turn": 7,
+        "status": "done",
+        "ttft_ms": 1097.0,
+        "gen_tok": 600,
+        "tps": 29.0,
+        "est_decode_s": 20.69
+      },
+      {
+        "turn": 8,
+        "status": "done",
+        "ttft_ms": 1345.0,
+        "gen_tok": 294,
+        "tps": 29.7,
+        "est_decode_s": 9.899
+      },
+      {
+        "turn": 9,
+        "status": "done",
+        "ttft_ms": 1655.0,
+        "gen_tok": 306,
+        "tps": 27.4,
+        "est_decode_s": 11.168
+      },
+      {
+        "turn": 10,
+        "status": "done",
+        "ttft_ms": 1462.0,
+        "gen_tok": 281,
+        "tps": 27.8,
+        "est_decode_s": 10.108
+      },
+      {
+        "turn": 11,
+        "status": "done",
+        "ttft_ms": 1600.0,
+        "gen_tok": 586,
+        "tps": 25.1,
+        "est_decode_s": 23.347
+      },
+      {
+        "turn": 12,
+        "status": "done",
+        "ttft_ms": 1771.0,
+        "gen_tok": 529,
+        "tps": 25.7,
+        "est_decode_s": 20.584
+      },
+      {
+        "turn": 13,
+        "status": "done",
+        "ttft_ms": 41389.0,
+        "gen_tok": 653,
+        "tps": 26.1,
+        "est_decode_s": 25.019
+      }
+    ],
+    "total_gen_tok": 4477,
+    "thinking_blocks": 13,
+    "thinking_chars": 7934,
+    "ttft_sum_s": 55.5,
+    "ttft_med_ms": 1345.0,
+    "ttft_max_ms": 41389.0,
+    "tps_start": 48.3,
+    "tps_end": 26.1,
+    "tps_weighted": 27.89,
+    "est_decode_s": 160.52,
+    "ikv_hits_count": 43,
+    "ikv_hits_tok": 238701,
+    "ikv_stitch_s": 4.394,
+    "gpu_only_s": 220.41,
+    "tool_counts": {
+      "list_files": 1,
+      "read_file": 45
+    },
+    "blocked_counts": {},
+    "files_read_count": 45,
+    "unique_files_read_count": 43,
+    "files_read": [
+      "INDEX.md",
+      "31_vampires-and-more-undeath.md",
+      "43_glossary.md",
+      "42_roko.md",
+      "41_fangs.md",
+      "44_cached-answers.md",
+      "45_airlock.md",
+      "46_trash-can.md",
+      "23_neutral-and-evil.md",
+      "24_spectral-sight-and-good.md",
+      "25_aliveness.md",
+      "32_gates.md",
+      "33_good-erasure.md",
+      "18_mana.md",
+      "19_fusion.md",
+      "20_schelling-reach.md",
+      "21_schelling-orders.md",
+      "22_justice.md",
+      "27_choices-made-long-ago.md",
+      "28_lies-about-honesty.md",
+      "29_assimilation.md",
+      "30_hero-capture.md",
+      "34_punching-evil.md",
+      "35_net-negative.md",
+      "36_rationalist-fleet.md",
+      "37_good-group-and-paseks-doom.md",
+      "17_cache-loyalty.md",
+      "10_social-reality.md",
+      "15_being-real-or-fake.md",
+      "16_my-journey-to-the-dark-side.md",
+      "05_treaties-vs-fusion.md",
+      "38_intersex-brains-and-conceptual-warfare.md",
+      "39_the-matrix-is-a-system.md",
+      "40_troll-line-in-the-first-post.md",
+      "26_obrien-technique.md",
+      "06_narrative-breadcrumbs-vs-grizzly-bear.md",
+      "07_optimizing-styles.md",
+      "09_drmd-ontology.md",
+      "12_single-responsibility-principle-for-the-human-mind.md",
+      "13_subagents-are-not-a-metaphor.md",
+      "14_dont-fight-your-default-mode-network.md",
+      "08_judgement-extrapolations.md",
+      "11_the-slider-fallacy.md",
+      "34_punching-evil.md",
+      "35_net-negative.md"
+    ],
+    "unique_files_read": [
+      "INDEX.md",
+      "31_vampires-and-more-undeath.md",
+      "43_glossary.md",
+      "42_roko.md",
+      "41_fangs.md",
+      "44_cached-answers.md",
+      "45_airlock.md",
+      "46_trash-can.md",
+      "23_neutral-and-evil.md",
+      "24_spectral-sight-and-good.md",
+      "25_aliveness.md",
+      "32_gates.md",
+      "33_good-erasure.md",
+      "18_mana.md",
+      "19_fusion.md",
+      "20_schelling-reach.md",
+      "21_schelling-orders.md",
+      "22_justice.md",
+      "27_choices-made-long-ago.md",
+      "28_lies-about-honesty.md",
+      "29_assimilation.md",
+      "30_hero-capture.md",
+      "34_punching-evil.md",
+      "35_net-negative.md",
+      "36_rationalist-fleet.md",
+      "37_good-group-and-paseks-doom.md",
+      "17_cache-loyalty.md",
+      "10_social-reality.md",
+      "15_being-real-or-fake.md",
+      "16_my-journey-to-the-dark-side.md",
+      "05_treaties-vs-fusion.md",
+      "38_intersex-brains-and-conceptual-warfare.md",
+      "39_the-matrix-is-a-system.md",
+      "40_troll-line-in-the-first-post.md",
+      "26_obrien-technique.md",
+      "06_narrative-breadcrumbs-vs-grizzly-bear.md",
+      "07_optimizing-styles.md",
+      "09_drmd-ontology.md",
+      "12_single-responsibility-principle-for-the-human-mind.md",
+      "13_subagents-are-not-a-metaphor.md",
+      "14_dont-fight-your-default-mode-network.md",
+      "08_judgement-extrapolations.md",
+      "11_the-slider-fallacy.md"
+    ],
+    "total_read_bytes": 1199524,
+    "raw_reads_count": 0,
+    "ikv_hits": [
+      {
+        "ms": 66.0,
+        "tok": 1686,
+        "size": "57.3 MiB",
+        "origin": "read_file: INDEX.md"
+      },
+      {
+        "ms": 113.9,
+        "tok": 6281,
+        "size": "95.1 MiB",
+        "origin": "read_file: 31_vampires-and-more-undeath.md"
+      },
+      {
+        "ms": 412.0,
+        "tok": 42331,
+        "size": "390.5 MiB",
+        "origin": "read_file: 43_glossary.md"
+      },
+      {
+        "ms": 59.2,
+        "tok": 999,
+        "size": "50.6 MiB",
+        "origin": "read_file: 42_roko.md"
+      },
+      {
+        "ms": 66.2,
+        "tok": 1588,
+        "size": "56.3 MiB",
+        "origin": "read_file: 41_fangs.md"
+      },
+      {
+        "ms": 87.4,
+        "tok": 4991,
+        "size": "84.1 MiB",
+        "origin": "read_file: 44_cached-answers.md"
+      },
+      {
+        "ms": 40.4,
+        "tok": 573,
+        "size": "29.7 MiB",
+        "origin": "read_file: 45_airlock.md"
+      },
+      {
+        "ms": 59.6,
+        "tok": 1277,
+        "size": "53.7 MiB",
+        "origin": "read_file: 46_trash-can.md"
+      },
+      {
+        "ms": 74.4,
+        "tok": 2447,
+        "size": "63.6 MiB",
+        "origin": "read_file: 23_neutral-and-evil.md"
+      },
+      {
+        "ms": 81.6,
+        "tok": 3915,
+        "size": "75.7 MiB",
+        "origin": "read_file: 24_spectral-sight-and-good.md"
+      },
+      {
+        "ms": 97.0,
+        "tok": 4503,
+        "size": "80.4 MiB",
+        "origin": "read_file: 25_aliveness.md"
+      },
+      {
+        "ms": 76.9,
+        "tok": 2963,
+        "size": "67.8 MiB",
+        "origin": "read_file: 32_gates.md"
+      },
+      {
+        "ms": 80.6,
+        "tok": 2753,
+        "size": "66.3 MiB",
+        "origin": "read_file: 33_good-erasure.md"
+      },
+      {
+        "ms": 68.0,
+        "tok": 2070,
+        "size": "60.5 MiB",
+        "origin": "read_file: 18_mana.md"
+      },
+      {
+        "ms": 102.4,
+        "tok": 5680,
+        "size": "89.9 MiB",
+        "origin": "read_file: 19_fusion.md"
+      },
+      {
+        "ms": 64.5,
+        "tok": 1465,
+        "size": "55.2 MiB",
+        "origin": "read_file: 20_schelling-reach.md"
+      },
+      {
+        "ms": 58.3,
+        "tok": 1225,
+        "size": "53.7 MiB",
+        "origin": "read_file: 21_schelling-orders.md"
+      },
+      {
+        "ms": 72.9,
+        "tok": 1471,
+        "size": "55.2 MiB",
+        "origin": "read_file: 22_justice.md"
+      },
+      {
+        "ms": 82.5,
+        "tok": 2529,
+        "size": "64.2 MiB",
+        "origin": "read_file: 27_choices-made-long-ago.md"
+      },
+      {
+        "ms": 71.4,
+        "tok": 2030,
+        "size": "60.0 MiB",
+        "origin": "read_file: 28_lies-about-honesty.md"
+      },
+      {
+        "ms": 45.1,
+        "tok": 640,
+        "size": "33.0 MiB",
+        "origin": "read_file: 29_assimilation.md"
+      },
+      {
+        "ms": 80.9,
+        "tok": 2387,
+        "size": "63.1 MiB",
+        "origin": "read_file: 30_hero-capture.md"
+      },
+      {
+        "ms": 227.5,
+        "tok": 20321,
+        "size": "210.0 MiB",
+        "origin": "read_file: 34_punching-evil.md"
+      },
+      {
+        "ms": 253.1,
+        "tok": 23088,
+        "size": "232.6 MiB",
+        "origin": "read_file: 35_net-negative.md"
+      },
+      {
+        "ms": 176.7,
+        "tok": 13467,
+        "size": "153.9 MiB",
+        "origin": "read_file: 36_rationalist-fleet.md"
+      },
+      {
+        "ms": 158.7,
+        "tok": 11161,
+        "size": "135.0 MiB",
+        "origin": "read_file: 37_good-group-and-paseks-doom.md"
+      },
+      {
+        "ms": 92.9,
+        "tok": 3393,
+        "size": "71.5 MiB",
+        "origin": "read_file: 17_cache-loyalty.md"
+      },
+      {
+        "ms": 81.8,
+        "tok": 2621,
+        "size": "64.7 MiB",
+        "origin": "read_file: 10_social-reality.md"
+      },
+      {
+        "ms": 64.1,
+        "tok": 1418,
+        "size": "55.2 MiB",
+        "origin": "read_file: 15_being-real-or-fake.md"
+      },
+      {
+        "ms": 71.9,
+        "tok": 1872,
+        "size": "58.9 MiB",
+        "origin": "read_file: 16_my-journey-to-the-dark-side.md"
+      },
+      {
+        "ms": 67.1,
+        "tok": 1092,
+        "size": "52.6 MiB",
+        "origin": "read_file: 05_treaties-vs-fusion.md"
+      },
+      {
+        "ms": 521.5,
+        "tok": 48959,
+        "size": "444.5 MiB",
+        "origin": "read_file: 38_intersex-brains-and-conceptual-warfare.md"
+      },
+      {
+        "ms": 87.3,
+        "tok": 3513,
+        "size": "72.0 MiB",
+        "origin": "read_file: 39_the-matrix-is-a-system.md"
+      },
+      {
+        "ms": 62.5,
+        "tok": 1195,
+        "size": "53.1 MiB",
+        "origin": "read_file: 40_troll-line-in-the-first-post.md"
+      },
+      {
+        "ms": 36.5,
+        "tok": 460,
+        "size": "24.7 MiB",
+        "origin": "read_file: 26_obrien-technique.md"
+      },
+      {
+        "ms": 89.7,
+        "tok": 2949,
+        "size": "67.8 MiB",
+        "origin": "read_file: 06_narrative-breadcrumbs-vs-grizzly-bear.md"
+      },
+      {
+        "ms": 73.7,
+        "tok": 1460,
+        "size": "55.2 MiB",
+        "origin": "read_file: 07_optimizing-styles.md"
+      },
+      {
+        "ms": 78.9,
+        "tok": 1812,
+        "size": "58.4 MiB",
+        "origin": "read_file: 09_drmd-ontology.md"
+      },
+      {
+        "ms": 47.7,
+        "tok": 661,
+        "size": "34.3 MiB",
+        "origin": "read_file: 12_single-responsibility-principle-for-the-human-mind.md"
+      },
+      {
+        "ms": 55.7,
+        "tok": 840,
+        "size": "43.1 MiB",
+        "origin": "read_file: 13_subagents-are-not-a-metaphor.md"
+      },
+      {
+        "ms": 63.5,
+        "tok": 933,
+        "size": "47.4 MiB",
+        "origin": "read_file: 14_dont-fight-your-default-mode-network.md"
+      },
+      {
+        "ms": 74.3,
+        "tok": 1017,
+        "size": "51.3 MiB",
+        "origin": "read_file: 08_judgement-extrapolations.md"
+      },
+      {
+        "ms": 47.4,
+        "tok": 665,
+        "size": "34.5 MiB",
+        "origin": "read_file: 11_the-slider-fallacy.md"
+      }
+    ]
+  }
+}

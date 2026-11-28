@@ -1,0 +1,334 @@
+diff -ruN --exclude=.shadow-ikv --exclude=target --exclude=.DS_Store --exclude=.kv4_ready /Users/eris/Documents/Programming/temp/dense/src/harness/tui.rs /Users/eris/Documents/Programming/temp/matrix_active_run/src/harness/tui.rs
+--- /Users/eris/Documents/Programming/temp/dense/src/harness/tui.rs	2026-11-27 14:11:03
++++ /Users/eris/Documents/Programming/temp/matrix_active_run/src/harness/tui.rs	2026-11-27 15:44:31
+@@ -30,6 +30,120 @@
+ const CMD_TIMEOUT_SECS: u64 = 120;
+ 
+ // =============================================================================
++// In-memory edit history & undo system
++// =============================================================================
++
++#[derive(Clone, Debug)]
++pub struct EditRecord {
++    pub canonical_path: PathBuf,
++    pub rel_path: String,
++    pub tool_name: String,
++    pub prev_contents: Option<String>,
++    pub new_contents: String,
++}
++
++/// Format a readable diff for the most recent recorded edit/write.
++/// Removed lines get a `-` prefix, added lines a `+` prefix, each with line numbers.
++pub fn format_diff(record: &EditRecord) -> Vec<String> {
++    let mut out = Vec::new();
++    out.push(format!(
++        "--- {} ({}) — {}",
++        record.tool_name,
++        record.rel_path,
++        match &record.prev_contents {
++            None => "new file",
++            Some(_) => "modified file",
++        }
++    ));
++    let new_lines: Vec<&str> = record.new_contents.lines().collect();
++    match &record.prev_contents {
++        None => {
++            for (i, line) in new_lines.iter().enumerate() {
++                out.push(format!("+ {:>5} | {line}", i + 1));
++            }
++        }
++        Some(prev) => {
++            let prev_lines: Vec<&str> = prev.lines().collect();
++            // Common prefix / suffix trim
++            let mut start = 0usize;
++            while start < prev_lines.len()
++                && start < new_lines.len()
++                && prev_lines[start] == new_lines[start]
++            {
++                start += 1;
++            }
++            let mut prev_end = prev_lines.len();
++            let mut new_end = new_lines.len();
++            while prev_end > start
++                && new_end > start
++                && prev_lines[prev_end - 1] == new_lines[new_end - 1]
++            {
++                prev_end -= 1;
++                new_end -= 1;
++            }
++            for (i, line) in prev_lines[start..prev_end].iter().enumerate() {
++                out.push(format!("- {:>5} | {line}", start + i + 1));
++            }
++            for (i, line) in new_lines[start..new_end].iter().enumerate() {
++                out.push(format!("+ {:>5} | {line}", start + i + 1));
++            }
++            if start == 0 && prev_end == prev_lines.len() && start == 0 && new_end == 0 {
++                // unchanged (should not happen); fall back to listing new file
++                for (i, line) in new_lines.iter().enumerate() {
++                    out.push(format!("+ {:>5} | {line}", i + 1));
++                }
++            }
++        }
++    }
++    if out.len() == 1 {
++        out.push("  (no line-level changes)".to_string());
++    }
++    out
++}
++
++/// Restore previous contents (or remove the newly created file) and notify ShadowStore.
++/// Returns a human-readable report of what was undone.
++pub fn perform_undo(
++    record: &EditRecord,
++    shadow: &Arc<Mutex<ShadowStore>>,
++) -> Result<String, String> {
++    let abs = &record.canonical_path;
++    let report = match &record.prev_contents {
++        None => {
++            if abs.exists() {
++                std::fs::remove_file(abs)
++                    .map_err(|e| format!("remove {}: {e}", abs.display()))?;
++                "restored by removing newly created file".to_string()
++            } else {
++                "newly created file was already absent".to_string()
++            }
++        }
++        Some(prev) => {
++            if let Some(parent) = abs.parent() {
++                if !parent.as_os_str().is_empty() {
++                    let _ = std::fs::create_dir_all(parent);
++                }
++            }
++            std::fs::write(abs, prev).map_err(|e| format!("restore {}: {e}", abs.display()))?;
++            "restored previous contents".to_string()
++        }
++    };
++
++    if let Ok(mut st) = shadow.lock() {
++        if record.prev_contents.is_none() {
++            let _ = st.mark_deleted(&record.rel_path);
++        } else {
++            let _ = st.mark_modified_and_prioritize(&record.rel_path);
++        }
++    }
++
++    Ok(format!(
++        "undid {} {} ({})",
++        record.tool_name, record.rel_path, report
++    ))
++}
++
++// =============================================================================
+ // RAII TerminalGuard + Panic-Safe Restoration (`panic = "abort"` safe!)
+ // =============================================================================
+ 
+@@ -377,6 +491,7 @@
+     input: String,
+     cursor_char: usize,
+     history: Vec<String>,
++    undo_stack: Vec<EditRecord>,
+     history_idx: Option<usize>,
+ 
+     last_rescan: Instant,
+@@ -434,6 +549,7 @@
+             input: String::new(),
+             cursor_char: 0,
+             history: Vec::new(),
++            undo_stack: Vec::new(),
+             history_idx: None,
+             last_rescan: Instant::now(),
+             should_quit: false,
+@@ -978,8 +1094,21 @@
+             } => {
+                 self.push_line(LineStyle::ToolHeader, format!("╭─ edit_file · {path}"));
+                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
++                let prev_contents = std::fs::read_to_string(&canon).ok();
+                 match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
+                     Ok(sum) => {
++                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
++                        let rel_display = self
++                            .policy
++                            .rel_to_workdir(&canon)
++                            .unwrap_or_else(|| canon.to_string_lossy().to_string());
++                        self.undo_stack.push(EditRecord {
++                            canonical_path: canon.clone(),
++                            rel_path: rel_display,
++                            tool_name: "edit_file".to_string(),
++                            prev_contents,
++                            new_contents,
++                        });
+                         if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                             if let Ok(mut s) = self.shadow.lock() {
+                                 let _ = s.mark_modified_and_prioritize(&rel);
+@@ -1017,8 +1146,21 @@
+             ParsedToolCall::WriteFile { path, content } => {
+                 self.push_line(LineStyle::ToolHeader, format!("╭─ write_file · {path}"));
+                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
++                let prev_contents = std::fs::read_to_string(&canon).ok();
+                 match exec_write_file(&canon, &content) {
+                     Ok(msg) => {
++                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_else(|_| content.clone());
++                        let rel_display = self
++                            .policy
++                            .rel_to_workdir(&canon)
++                            .unwrap_or_else(|| canon.to_string_lossy().to_string());
++                        self.undo_stack.push(EditRecord {
++                            canonical_path: canon.clone(),
++                            rel_path: rel_display,
++                            tool_name: "write_file".to_string(),
++                            prev_contents,
++                            new_contents,
++                        });
+                         if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                             if let Ok(mut s) = self.shadow.lock() {
+                                 let _ = s.mark_modified_and_prioritize(&rel);
+@@ -1160,7 +1302,9 @@
+                     "  /strict        toggle --strict-edits-only permission mode",
+                     "  /effort <f>    set thinking effort level (0.0 .. 1.0)",
+                     "  /transcript    show path to auto-saved session transcript markdown",
+-                    "  /clear         reset conversation context & transcript",
++                    "  /diff          show a readable diff of the most recent recorded edit/write",
++                    "  /undo          undo the most recent recorded edit/write",
++                    "  /clear         reset conversation context & transcript (also clears undo history)",
+                     "  /quit          exit harness cleanly",
+                     "Keys: PgUp/PgDn or Alt+Up/Down scroll · Up/Down history · Ctrl+C stop/quit",
+                     &format!("Policy: {policy_str}"),
+@@ -1304,8 +1448,28 @@
+                     }
+                 }
+             }
++            "/diff" => {
++                match self.undo_stack.last() {
++                    None => self.push_line(LineStyle::System, "no recorded edits/writes yet (nothing to diff)"),
++                    Some(rec) => {
++                        for l in format_diff(rec) {
++                            self.push_line(LineStyle::System, l);
++                        }
++                    }
++                }
++            }
++            "/undo" => {
++                match self.undo_stack.pop() {
++                    None => self.push_line(LineStyle::System, "nothing to undo (empty history)"),
++                    Some(rec) => match perform_undo(&rec, &self.shadow) {
++                        Ok(report) => self.push_line(LineStyle::BadgeSession, report),
++                        Err(e) => self.push_line(LineStyle::Error, format!("undo failed: {e}")),
++                    },
++                }
++            }
+             "/clear" => {
+                 self.transcript.clear();
++                self.undo_stack.clear();
+                 self.mounted_files.clear();
+                 self.scroll_offset = 0;
+                 self.pending_tools.clear();
+diff -ruN --exclude=.shadow-ikv --exclude=target --exclude=.DS_Store --exclude=.kv4_ready /Users/eris/Documents/Programming/temp/dense/src/harness.rs /Users/eris/Documents/Programming/temp/matrix_active_run/src/harness.rs
+--- /Users/eris/Documents/Programming/temp/dense/src/harness.rs	2026-11-27 14:11:03
++++ /Users/eris/Documents/Programming/temp/matrix_active_run/src/harness.rs	2026-11-27 15:46:08
+@@ -197,6 +197,9 @@
+     use std::os::unix::fs::symlink;
+     use std::path::{Path, PathBuf};
+     use std::sync::atomic::{AtomicU64, Ordering};
++    use super::tui::{format_diff, perform_undo, EditRecord};
++    use std::sync::{Arc, Mutex};
++    use super::tools::exec_write_file;
+ 
+     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+ 
+@@ -652,5 +655,96 @@
+                 content: "hi".into(),
+             }
+         );
++    }
++
++    fn setup_ws(label: &str) -> (TestDir, PathBuf, Arc<Mutex<ShadowStore>>) {
++        let root = TestDir::new(label);
++        let workdir = root.path().join("ws");
++        std::fs::create_dir_all(workdir.join("src")).unwrap();
++        let wd_canon = std::fs::canonicalize(&workdir).unwrap();
++        let shadow_dir = wd_canon.join(".shadow-ikv");
++        let store = ShadowStore::open(wd_canon.clone(), shadow_dir).unwrap();
++        (root, wd_canon, Arc::new(Mutex::new(store)))
++    }
++
++    #[test]
++    fn test_undo_lifo_edit_and_write_new_file_and_empty_stack() {
++        let (_root, wd, shadow) = setup_ws("undo");
++        let file = wd.join("src/a.rs");
++        std::fs::write(&file, "line1\nline2\nline3\n").unwrap();
++
++        let mut stack: Vec<EditRecord> = Vec::new();
++
++        // edit_file
++        let prev = std::fs::read_to_string(&file).ok();
++        let sum = exec_edit_file(&file, "line2", "line2_changed", false).unwrap();
++        assert_eq!(sum.replacements, 1);
++        let new_c = std::fs::read_to_string(&file).unwrap();
++        stack.push(EditRecord {
++            canonical_path: file.clone(),
++            rel_path: "src/a.rs".to_string(),
++            tool_name: "edit_file".to_string(),
++            prev_contents: prev,
++            new_contents: new_c,
++        });
++
++        // write_file (new file)
++        let new_file = wd.join("src/new.txt");
++        let prev_new = std::fs::read_to_string(&new_file).ok();
++        assert!(prev_new.is_none());
++        exec_write_file(&new_file, "fresh\n").unwrap();
++        stack.push(EditRecord {
++            canonical_path: new_file.clone(),
++            rel_path: "src/new.txt".to_string(),
++            tool_name: "write_file".to_string(),
++            prev_contents: prev_new,
++            new_contents: "fresh\n".to_string(),
++        });
++
++        // LIFO: undo write_file first -> new file removed
++        let rec = stack.pop().expect("stack not empty");
++        assert_eq!(rec.tool_name, "write_file");
++        let report = perform_undo(&rec, &shadow).unwrap();
++        assert!(report.contains("write_file"));
++        assert!(!new_file.exists());
++
++        // undo edit_file -> contents restored
++        let rec = stack.pop().expect("stack not empty");
++        assert_eq!(rec.tool_name, "edit_file");
++        let report = perform_undo(&rec, &shadow).unwrap();
++        assert!(report.contains("edit_file"));
++        assert_eq!(std::fs::read_to_string(&file).unwrap(), "line1\nline2\nline3\n");
++
++        // empty stack
++        assert!(stack.pop().is_none());
++    }
++
++    #[test]
++    fn test_diff_format_modified_and_new_file() {
++        let modified = EditRecord {
++            canonical_path: PathBuf::from("/tmp/x"),
++            rel_path: "src/a.rs".to_string(),
++            tool_name: "edit_file".to_string(),
++            prev_contents: Some("alpha\nbeta\ngamma\n".to_string()),
++            new_contents: "alpha\nBETA\ngamma\n".to_string(),
++        };
++        let lines = format_diff(&modified);
++        assert!(lines.iter().any(|l| l.contains("modified file")));
++        assert!(lines.iter().any(|l| l.starts_with("- ")));
++        assert!(lines.iter().any(|l| l.starts_with("+ ")));
++        assert!(lines.iter().any(|l| l.contains("beta")));
++        assert!(lines.iter().any(|l| l.contains("BETA")));
++
++        let new_file = EditRecord {
++            canonical_path: PathBuf::from("/tmp/y"),
++            rel_path: "src/new.txt".to_string(),
++            tool_name: "write_file".to_string(),
++            prev_contents: None,
++            new_contents: "one\ntwo\n".to_string(),
++        };
++        let lines = format_diff(&new_file);
++        assert!(lines.iter().any(|l| l.contains("new file")));
++        assert!(lines.iter().all(|l| !l.starts_with("- ")));
++        assert_eq!(lines.iter().filter(|l| l.starts_with("+ ")).count(), 2);
+     }
+ }

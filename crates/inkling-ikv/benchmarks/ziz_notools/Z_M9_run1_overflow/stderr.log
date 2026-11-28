@@ -1,0 +1,6 @@
+[harness] workdir: /Users/eris/Documents/Programming/temp/ziz_active_run (47 text files, 47 fresh .ikv in /Users/eris/Documents/Programming/temp/ziz_active_run/.shadow-ikv) · NO-TOOLS (read_file & list_files only)
+[harness] loading single-engine Inkling 2 Mini [Kv256k-Sparse (ctx=262016, KV4, page=64, top-k=128), kv-bits=4, effort=0.1, temp=1, top_p=0.95, top_k=64]...
+[inkling] loaded Inkling-2-Mini-Q4_K_M.gguf (16.3 GiB mapped, 75.6 MiB params) in 73.97ms
+[inkling] warmed 16.3 GiB of weights in 162ms
+[harness] engine ready (vocab=200058, max_ctx=262016, backend=SPARSE 262.0K (KV4·P64·TopK=128))
+[error] context window full (275254 / 262016 tok); run /clear to reset session

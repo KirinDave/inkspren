@@ -1,0 +1,1 @@
+- **ERROR**: `context window full (275254 / 262016 tok); run /clear to reset session`

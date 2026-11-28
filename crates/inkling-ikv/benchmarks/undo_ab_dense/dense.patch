@@ -1,0 +1,314 @@
+diff --git a/src/harness/history.rs b/src/harness/history.rs
+new file mode 100644
+--- /dev/null
++++ b/src/harness/history.rs
+@@ -0,0 +1,103 @@
++//! In-memory edit history & undo stack for the TUI harness.
++
++use crate::harness::shadow::ShadowStore;
++use std::path::{Path, PathBuf};
++use std::sync::{Arc, Mutex};
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct EditSnapshot {
++    pub rel_path: String,
++    pub abs_path: PathBuf,
++    pub tool: String,
++    pub previous: Option<String>,
++    pub new_contents: String,
++}
++
++/// Read current file contents (None if missing/unreadable).
++pub fn capture_previous(abs_path: &Path) -> Option<String> {
++    std::fs::read_to_string(abs_path).ok()
++}
++
++/// Simple readable line diff: removed `-` lines with old line numbers, added `+` lines with new.
++pub fn compute_diff(rel_path: &str, old: Option<&str>, new: &str) -> String {
++    let old_lines: Vec<&str> = old.map(|s| s.lines().collect()).unwrap_or_default();
++    let new_lines: Vec<&str> = new.lines().collect();
++
++    let mut prefix = 0usize;
++    let max_prefix = old_lines.len().min(new_lines.len());
++    while prefix < max_prefix && old_lines[prefix] == new_lines[prefix] {
++        prefix += 1;
++    }
++    let mut suffix = 0usize;
++    while suffix < max_prefix - prefix
++        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
++    {
++        suffix += 1;
++    }
++
++    let old_removed = &old_lines[prefix..old_lines.len() - suffix];
++    let new_added = &new_lines[prefix..new_lines.len() - suffix];
++
++    let mut out = String::new();
++    out.push_str(&format!("--- a/{rel_path}\n+++ b/{rel_path}\n"));
++    if old.is_none() {
++        out.push_str("(new file)\n");
++    }
++    for (i, line) in old_removed.iter().enumerate() {
++        out.push_str(&format!("-{:>5} | {line}\n", prefix + i + 1));
++    }
++    for (i, line) in new_added.iter().enumerate() {
++        out.push_str(&format!("+{:>5} | {line}\n", prefix + i + 1));
++    }
++    if old_removed.is_empty() && new_added.is_empty() {
++        out.push_str("(no changes)\n");
++    }
++    out
++}
++
++/// Atomically restore previous contents (or remove the file if it did not exist before),
++/// then notify the ShadowStore so the shadow index reflects the change.
++pub fn apply_undo(
++    snap: &EditSnapshot,
++    shadow: &Arc<Mutex<ShadowStore>>,
++) -> Result<String, String> {
++    match &snap.previous {
++        Some(prev) => {
++            let parent = snap.abs_path.parent().unwrap_or_else(|| Path::new("."));
++            let fname = snap
++                .abs_path
++                .file_name()
++                .and_then(|s| s.to_str())
++                .unwrap_or("file");
++            let tmp = parent.join(format!(".{fname}.undo.tmp.{}", std::process::id()));
++            std::fs::write(&tmp, prev.as_bytes())
++                .map_err(|e| format!("write undo tmp {}: {e}", tmp.display()))?;
++            std::fs::rename(&tmp, &snap.abs_path).map_err(|e| {
++                let _ = std::fs::remove_file(&tmp);
++                format!("rename undo {} -> {}: {e}", tmp.display(), snap.abs_path.display())
++            })?;
++            if let Ok(mut st) = shadow.lock() {
++                let _ = st.mark_modified_and_prioritize(&snap.rel_path);
++            }
++            Ok(format!(
++                "undid {} on {} (restored {} bytes)",
++                snap.tool,
++                snap.rel_path,
++                prev.len()
++            ))
++        }
++        None => {
++            if snap.abs_path.exists() {
++                std::fs::remove_file(&snap.abs_path)
++                    .map_err(|e| format!("remove {}: {e}", snap.abs_path.display()))?;
++            }
++            if let Ok(mut st) = shadow.lock() {
++                let _ = st.mark_deleted(&snap.rel_path);
++            }
++            Ok(format!(
++                "undid {} on {} (removed newly created file)",
++                snap.tool, snap.rel_path
++            ))
++        }
++    }
++}
+diff --git a/src/harness/tui.rs b/src/harness/tui.rs
+--- a/src/harness/tui.rs
++++ b/src/harness/tui.rs
+@@ -9,6 +9,7 @@
+ //! - Cooperative tool loop: permission modals and child shell commands execute on Thread 1 / a
+ //!   helper thread while Thread 2 keeps the GPU idle shadow compiler running!
+ 
++use crate::harness::history::{self, EditSnapshot};
+ use crate::harness::permissions::{PermissionDecision, PermissionPolicy, SessionGrantKey};
+ use crate::harness::shadow::{ShadowEntry, ShadowState, ShadowStore};
+ use crate::harness::telemetry::{fmt_bytes_compact, fmt_tok_compact, TokenTelemetry};
+@@ -382,6 +383,7 @@
+     last_rescan: Instant,
+     should_quit: bool,
+     plain_mode: bool,
++    undo_stack: Vec<EditSnapshot>,
+ }
+ 
+ impl AgentApp {
+@@ -438,6 +440,7 @@
+             last_rescan: Instant::now(),
+             should_quit: false,
+             plain_mode,
++            undo_stack: Vec::new(),
+         };
+         let mode_desc = if app.policy.strict_edits_only() {
+             "STRICT edits-only (reads + shells + external writes prompt)"
+@@ -978,8 +981,18 @@
+             } => {
+                 self.push_line(LineStyle::ToolHeader, format!("╭─ edit_file · {path}"));
+                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
++                let prev_contents = history::capture_previous(&canon);
+                 match exec_edit_file(&canon, &old_str, &new_str, replace_all) {
+                     Ok(sum) => {
++                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
++                        let new_contents = std::fs::read_to_string(&canon).unwrap_or_default();
++                        self.undo_stack.push(EditSnapshot {
++                            rel_path: rel,
++                            abs_path: canon.clone(),
++                            tool: "edit_file".to_string(),
++                            previous: prev_contents,
++                            new_contents,
++                        });
+                         if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                             if let Ok(mut s) = self.shadow.lock() {
+                                 let _ = s.mark_modified_and_prioritize(&rel);
+@@ -1017,8 +1030,17 @@
+             ParsedToolCall::WriteFile { path, content } => {
+                 self.push_line(LineStyle::ToolHeader, format!("╭─ write_file · {path}"));
+                 let canon = resolved_path.unwrap_or_else(|| workdir.join(&path));
++                let prev_contents = history::capture_previous(&canon);
+                 match exec_write_file(&canon, &content) {
+                     Ok(msg) => {
++                        let rel = self.policy.rel_to_workdir(&canon).unwrap_or_else(|| path.clone());
++                        self.undo_stack.push(EditSnapshot {
++                            rel_path: rel,
++                            abs_path: canon.clone(),
++                            tool: "write_file".to_string(),
++                            previous: prev_contents,
++                            new_contents: content.clone(),
++                        });
+                         if let Some(rel) = self.policy.rel_to_workdir(&canon) {
+                             if let Ok(mut s) = self.shadow.lock() {
+                                 let _ = s.mark_modified_and_prioritize(&rel);
+@@ -1159,6 +1181,8 @@
+                     "  /pack-now      prioritize & pack all pending/stale workspace files into .shadow-ikv/",
+                     "  /strict        toggle --strict-edits-only permission mode",
+                     "  /effort <f>    set thinking effort level (0.0 .. 1.0)",
++                    "  /diff          show a readable diff of the most recent edit/write",
++                    "  /undo          undo the most recent edit/write",
+                     "  /transcript    show path to auto-saved session transcript markdown",
+                     "  /clear         reset conversation context & transcript",
+                     "  /quit          exit harness cleanly",
+@@ -1304,8 +1328,33 @@
+                     }
+                 }
+             }
++            "/diff" => {
++                if let Some(snap) = self.undo_stack.last() {
++                    let diff = history::compute_diff(&snap.rel_path, snap.previous.as_deref(), &snap.new_contents);
++                    self.push_line(LineStyle::System, format!("diff for {} ({}):", snap.tool, snap.rel_path));
++                    for line in diff.lines() {
++                        self.push_line(LineStyle::ToolBody, line.to_string());
++                    }
++                } else {
++                    self.push_line(LineStyle::System, "no edits recorded yet — nothing to diff");
++                }
++            }
++            "/undo" => {
++                if let Some(snap) = self.undo_stack.pop() {
++                    match history::apply_undo(&snap, &self.shadow) {
++                        Ok(msg) => self.push_line(LineStyle::System, msg),
++                        Err(e) => {
++                            self.undo_stack.push(snap);
++                            self.push_line(LineStyle::Error, format!("undo failed: {e}"));
++                        }
++                    }
++                } else {
++                    self.push_line(LineStyle::System, "nothing to undo");
++                }
++            }
+             "/clear" => {
+                 self.transcript.clear();
++                self.undo_stack.clear();
+                 self.mounted_files.clear();
+                 self.scroll_offset = 0;
+                 self.pending_tools.clear();
+diff --git a/src/harness.rs b/src/harness.rs
+--- a/src/harness.rs
++++ b/src/harness.rs
+@@ -13,6 +13,7 @@
+ pub mod shadow;
+ pub mod telemetry;
+ pub mod tools;
++pub mod history;
+ pub mod tui;
+ pub mod worker;
+ 
+@@ -609,6 +610,87 @@
+         assert!(bar.contains("800 computed"));
+         assert!(bar.contains("97.7% skipped"));
+         assert!(bar.contains("SWA 1.0K / Glob 35.2K"));
++    }
++
++    #[test]
++    fn test_undo_lifo_edit_and_write_new_file_and_empty_stack() {
++        use crate::harness::history::{apply_undo, EditSnapshot};
++        use crate::harness::shadow::ShadowStore;
++        use std::sync::{Arc, Mutex};
++
++        let root = TestDir::new("undo");
++        let workdir = root.path().join("ws");
++        std::fs::create_dir_all(&workdir).unwrap();
++        let workdir = std::fs::canonicalize(&workdir).unwrap();
++        let shadow_dir = workdir.join(".shadow-ikv");
++        let shadow = Arc::new(Mutex::new(ShadowStore::open(workdir.clone(), shadow_dir).unwrap()));
++
++        // edit_file on existing file
++        let f = workdir.join("a.txt");
++        std::fs::write(&f, "line1\nline2\n").unwrap();
++        let snap_edit = EditSnapshot {
++            rel_path: "a.txt".to_string(),
++            abs_path: f.clone(),
++            tool: "edit_file".to_string(),
++            previous: Some("line1\nline2\n".to_string()),
++            new_contents: "line1\nline2\nline3\n".to_string(),
++        };
++        std::fs::write(&f, &snap_edit.new_contents).unwrap();
++
++        // write_file creating a new file
++        let g = workdir.join("new.txt");
++        let snap_write = EditSnapshot {
++            rel_path: "new.txt".to_string(),
++            abs_path: g.clone(),
++            tool: "write_file".to_string(),
++            previous: None,
++            new_contents: "fresh\n".to_string(),
++        };
++        std::fs::write(&g, &snap_write.new_contents).unwrap();
++
++        let mut stack = vec![snap_edit.clone(), snap_write.clone()];
++
++        // Empty-stack behavior
++        assert!(stack.pop().is_some()); // pop write
++        assert!(stack.pop().is_some()); // pop edit
++        assert!(stack.pop().is_none());
++
++        // Re-push and undo in LIFO order
++        let mut stack = vec![snap_edit.clone(), snap_write.clone()];
++        let top = stack.pop().unwrap();
++        assert_eq!(top.tool, "write_file");
++        let msg = apply_undo(&top, &shadow).unwrap();
++        assert!(msg.contains("removed newly created file"));
++        assert!(!g.exists());
++
++        let top = stack.pop().unwrap();
++        assert_eq!(top.tool, "edit_file");
++        let msg = apply_undo(&top, &shadow).unwrap();
++        assert!(msg.contains("restored"));
++        assert_eq!(std::fs::read_to_string(&f).unwrap(), "line1\nline2\n");
++
++        assert!(stack.pop().is_none());
++    }
++
++    #[test]
++    fn test_diff_formatting_modified_and_new_file() {
++        use crate::harness::history::compute_diff;
++
++        // Modified file
++        let old = "a\nb\nc\n";
++        let new = "a\nx\nc\n";
++        let d = compute_diff("f.txt", Some(old), new);
++        assert!(d.contains("--- a/f.txt"));
++        assert!(d.contains("+++ b/f.txt"));
++        assert!(d.contains("-    2 | b"));
++        assert!(d.contains("+    2 | x"));
++
++        // Newly created file
++        let d2 = compute_diff("new.txt", None, "hello\nworld\n");
++        assert!(d2.contains("(new file)"));
++        assert!(d2.contains("+    1 | hello"));
++        assert!(d2.contains("+    2 | world"));
++        assert!(!d2.lines().any(|l| l.starts_with('-') && l[1..].trim_start().chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)));
+     }
+ 
+     #[test]

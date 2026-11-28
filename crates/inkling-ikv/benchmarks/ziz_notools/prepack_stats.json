@@ -1,0 +1,12 @@
+{
+  "kv4": {
+    "kv_bits": 4,
+    "files_expected": 47,
+    "files_fresh": 47,
+    "total_tokens": 243420,
+    "ikv_disk_bytes": 4094353408,
+    "shadow_dir_bytes": 4094358216,
+    "pack_wall_s": 199.13,
+    "pack_tok_per_s": 1222.4
+  }
+}
