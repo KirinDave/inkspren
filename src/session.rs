@@ -2,6 +2,7 @@
 
 use crate::engine::Engine;
 use crate::metal::CmdBuf;
+pub use crate::renderer::Renderer;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 use objc2_metal::MTLCommandBuffer;
@@ -27,6 +28,11 @@ impl<'a> Session<'a> {
     pub fn new(eng: &'a Engine, tk: &'a Tokenizer) -> Session<'a> {
         eng.reset();
         Session { eng, tk, n_past: 0, pending: None, stats: Stats::default() }
+    }
+
+    /// Resume a session whose first `n_past` tokens are already committed in `eng`'s KV/conv cache.
+    pub fn resume(eng: &'a Engine, tk: &'a Tokenizer, n_past: usize) -> Session<'a> {
+        Session { eng, tk, n_past, pending: None, stats: Stats::default() }
     }
 
     pub fn ctx_left(&self) -> usize { self.eng.position_limit().saturating_sub(self.n_past + 1) }

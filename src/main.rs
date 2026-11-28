@@ -1,25 +1,22 @@
 mod cli_runtime;
+#[cfg(any(test, target_os = "linux"))]
 mod context;
 #[cfg(all(target_os = "macos", feature = "metal"))]
-mod engine;
-mod gguf;
-mod guidance;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-mod metal;
+use inkling::{engine, metal, session};
+use inkling::{guidance, policy, renderer, sampler, tokenizer};
+#[cfg(all(target_os = "linux", target_arch = "x86_64", any(feature = "rocm", feature = "cuda")))]
+use inkling::{gguf, traversal};
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal_cli;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod metal_release_cli;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
     any(feature = "rocm", feature = "cuda")
 ))]
 mod gpu;
-mod policy;
 mod policy_cli;
-mod renderer;
-mod sampler;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-mod session;
 #[cfg(all(
     feature = "serve",
     any(feature = "rocm", feature = "cuda"),
@@ -27,18 +24,6 @@ mod session;
     target_arch = "x86_64"
 ))]
 mod serve;
-mod tokenizer;
-#[cfg(any(
-    test,
-    all(target_os = "macos", feature = "metal"),
-    all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        any(feature = "rocm", feature = "cuda")
-    )
-))]
-mod traversal;
-mod unicode_tables;
 
 use std::error::Error;
 use tokenizer::Tokenizer;
@@ -54,7 +39,7 @@ usage: inkling <command> [options]
 commands:
   chat              interactive multi-turn chat (KV cache reused across turns)
   run -p TEXT       one prompt, streamed
-  serve             loopback Messages endpoint (Linux ROCm/CUDA, --features serve)
+  serve             opt-in loopback service (Messages on Linux; Multi-Stream on Metal)
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
   policy            typed policy JSONL (see inkling policy --help)
@@ -85,6 +70,8 @@ struct ConcurrencyOptions {
 }
 
 struct Opts {
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    release: Option<metal_release_cli::Options>,
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     port: u16,
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
@@ -127,6 +114,8 @@ fn supports_private_chat(command: &str) -> bool {
 fn print_usage(command: &str) {
     println!("{USAGE}");
     #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_release_cli::print_usage(command);
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     println!("  --kv8             (Metal) 8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)");
     #[cfg(all(
         target_os = "linux",
@@ -166,6 +155,8 @@ fn parse() -> (String, Opts) {
     let home = std::env::var("HOME").unwrap_or_default();
     let mut guidance = None;
     let mut o = Opts {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        release: metal_release_cli::supports(&cmd).then(metal_release_cli::Options::default),
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         port: 8899,
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
@@ -196,7 +187,7 @@ fn parse() -> (String, Opts) {
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
     while let Some(a) = args.next() {
-        if cmd == "serve" && matches!(a.as_str(), "--system" | "--raw" | "-p" | "--prompt" | "-f" | "--file" | "-q" | "--hide-thinking" | "--ref" | "--stop") {
+        if cfg!(target_os = "linux") && cmd == "serve" && matches!(a.as_str(), "--system" | "--raw" | "-p" | "--prompt" | "-f" | "--file" | "-q" | "--hide-thinking" | "--ref" | "--stop") {
             eprintln!("{a} is not supported by serve");
             std::process::exit(2);
         }
@@ -315,11 +306,19 @@ fn parse() -> (String, Opts) {
             "--kv-disk" => o.kv_disk = true,
             "--effort" => o.effort = v(),
             "--system" => o.system = v(),
-            "--temp" => o.temp = v().parse().unwrap(),
+            "--temp" => {
+                o.temp = v().parse().unwrap();
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                if let Some(release) = &mut o.release { release.temp_set = true; }
+            }
             "--top-p" => o.top_p = v().parse().unwrap(),
             "--top-k" => o.top_k = v().parse().unwrap(),
             "--seed" => o.seed = v().parse().unwrap(),
-            "--greedy" => o.temp = 0.0,
+            "--greedy" => {
+                o.temp = 0.0;
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                if let Some(release) = &mut o.release { release.temp_set = true; }
+            }
             "--hide-thinking" => o.hide_thinking = true,
             "--ref" => o.reference = v(),
             "-q" => o.quiet = true,
@@ -328,7 +327,21 @@ fn parse() -> (String, Opts) {
                 print_usage(&cmd);
                 std::process::exit(0);
             }
-            _ => { eprintln!("unknown option {a}\n\n{USAGE}"); std::process::exit(2) }
+            _ => {
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                if let Some(release) = &mut o.release {
+                    match release.parse(&a, &mut v) {
+                        Ok(true) => continue,
+                        Ok(false) => {},
+                        Err(error) => {
+                            eprintln!("invalid {a}: {error}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                eprintln!("unknown option {a}\n\n{USAGE}");
+                std::process::exit(2);
+            }
         }
     }
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
@@ -401,7 +414,11 @@ fn main() -> Result<()> {
         return Err("--kv8 and --kv-disk are mutually exclusive".into());
     }
     #[cfg(all(target_os = "macos", feature = "metal"))]
-    metal_cli::command(&command, &options)?;
+    if options.release.is_some() {
+        metal_release_cli::command(&command, &options)?;
+    } else {
+        metal_cli::command(&command, &options)?;
+    }
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",

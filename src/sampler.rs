@@ -1,10 +1,10 @@
 //! CPU sampler over the GPU logits: softcap -> top-k -> temperature -> top-p -> draw.
 
 #[derive(Clone, Copy)]
-pub(crate) struct SamplerRng(u64);
+pub struct SamplerRng(u64);
 
 impl SamplerRng {
-    pub(crate) fn seeded(seed: u64) -> Self {
+    pub fn seeded(seed: u64) -> Self {
         Self(seed ^ 0x9E37_79B9_7F4A_7C15)
     }
 }
@@ -25,9 +25,9 @@ impl Sampler {
 
     pub fn greedy(&self) -> bool { self.temp <= 0.0 }
 
-    pub(crate) fn rng(&self) -> SamplerRng { self.state }
+    pub fn rng(&self) -> SamplerRng { self.state }
 
-    pub(crate) fn set_rng(&mut self, state: SamplerRng) { self.state = state; }
+    pub fn set_rng(&mut self, state: SamplerRng) { self.state = state; }
 
     fn next_f32(&mut self) -> f32 {
         // splitmix64

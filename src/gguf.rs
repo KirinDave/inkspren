@@ -80,7 +80,7 @@ impl Tensor {
 }
 
 pub struct Gguf {
-    _file: File,
+    pub(crate) file: File,
     pub map: *mut u8,
     pub map_len: usize,
     pub file_len: usize,
@@ -133,13 +133,8 @@ impl<'a> Rd<'a> {
 }
 
 impl Gguf {
-    #[cfg(all(
-        any(feature = "rocm", feature = "cuda"),
-        target_os = "linux",
-        target_arch = "x86_64"
-    ))]
-    pub(crate) fn opened_metadata(&self) -> std::io::Result<std::fs::Metadata> {
-        self._file.metadata()
+    pub fn opened_metadata(&self) -> std::io::Result<std::fs::Metadata> {
+        self.file.metadata()
     }
 
     pub fn open(path: &str) -> std::io::Result<Gguf> {
@@ -184,7 +179,7 @@ impl Gguf {
             assert!(t.file_off + t.nbytes <= file_len as u64, "tensor {} out of bounds", t.name);
             tensors.insert(t.name.clone(), t);
         }
-        Ok(Gguf { _file: file, map, map_len, file_len, kv, tensors })
+        Ok(Gguf { file, map, map_len, file_len, kv, tensors })
     }
 
     pub fn u(&self, k: &str) -> u64 {
@@ -202,7 +197,7 @@ impl Gguf {
         self.tensors.get(name).unwrap_or_else(|| panic!("missing tensor {name}"))
     }
     pub fn opt(&self, name: &str) -> Option<&Tensor> { self.tensors.get(name) }
-    pub(crate) fn span(&self, start: usize, len: usize) -> &[u8] {
+    pub fn span(&self, start: usize, len: usize) -> &[u8] {
         assert!(start <= self.file_len && len <= self.file_len - start);
         // The checked range is within the still-owned mapping.
         unsafe { std::slice::from_raw_parts(self.map.add(start), len) }

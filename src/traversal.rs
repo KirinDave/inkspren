@@ -1,11 +1,11 @@
-pub(crate) const N_PHYS: usize = 24;
-pub(crate) const LOOP_START: usize = 6;
-pub(crate) const LOOP_END: usize = 18;
-pub(crate) const N_PASS: usize = 3;
-pub(crate) const BLOCK: usize = 6;
-pub(crate) const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
+pub const N_PHYS: usize = 24;
+pub const LOOP_START: usize = 6;
+pub const LOOP_END: usize = 18;
+pub const N_PASS: usize = 3;
+pub const BLOCK: usize = 6;
+pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
 
-pub(crate) fn physical_layer(slot: usize) -> usize {
+pub fn physical_layer(slot: usize) -> usize {
     if slot < N_PHYS {
         slot
     } else {
@@ -14,7 +14,7 @@ pub(crate) fn physical_layer(slot: usize) -> usize {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Visit {
+pub struct Visit {
     pub layer: usize,
     pub slot: usize,
 }
@@ -33,14 +33,13 @@ fn loop_visits(pass: usize) -> impl Iterator<Item = Visit> {
         })
 }
 
-#[cfg(any(test, all(target_os = "macos", feature = "metal")))]
-pub(crate) fn execution_slots() -> impl Iterator<Item = usize> {
+pub fn execution_slots() -> impl Iterator<Item = usize> {
     (0..LOOP_START)
         .chain((0..N_PASS).flat_map(loop_visits).map(|v| v.slot))
         .chain(LOOP_END..N_PHYS)
 }
 
-pub(crate) fn execute<E>(
+pub fn execute<E>(
     mut dispatch: impl FnMut(
         Visit,
         usize,

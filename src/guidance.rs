@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Guidance {
+pub enum Guidance {
     Off,
     Hidden,
 }
@@ -18,7 +18,7 @@ impl FromStr for Guidance {
     }
 }
 
-pub(crate) fn select(
+pub fn select(
     request: Option<Guidance>,
     rocm: bool,
     command: &str,

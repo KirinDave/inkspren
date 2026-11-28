@@ -154,7 +154,7 @@ fn prof_pf(o: &Opts) {
     let p0 = o.n.min(eng.position_limit() - t);
     eng.reserve(p0 + t, false);
     eng.ensure_batch(t);
-    eng.set_tokens(0, &(0..p0+t).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
+    eng.set_tokens(0, &(0..p0+t).map(|i| 1000 + ((i * 7) % 5000) as u32).collect::<Vec<u32>>());
     if o.prompt.len() > 500 {
         let tk = Tokenizer::load(&eng.g);
         let pt = tk.encode(&first_turn(o, &o.prompt), true);
@@ -225,7 +225,7 @@ fn vcost(o: &Opts) {
     let pos = 300.min(eng.position_limit() - 16);
     eng.reserve(pos + 16, false);
     eng.ensure_batch(16);
-    eng.set_tokens(0, &(0..pos+16).map(|i| 1000 + (i * 7) % 5000).collect::<Vec<u32>>());
+    eng.set_tokens(0, &(0..pos+16).map(|i| 1000 + ((i * 7) % 5000) as u32).collect::<Vec<u32>>());
     let time = |f: &dyn Fn(&crate::metal::CmdBuf)| -> f64 {
         let mut ts = Vec::new();
         for _ in 0..12 { let cb = eng.gpu.cmd(); f(&cb); cb.commit(); cb.waitUntilCompleted(); ts.push(cb.GPUEndTime() - cb.GPUStartTime()); }

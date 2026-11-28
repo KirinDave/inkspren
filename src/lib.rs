@@ -1,0 +1,35 @@
+//! Inkling model metadata and portable text utilities, plus the Apple Metal engine API.
+
+pub mod gguf;
+pub mod guidance;
+pub mod policy;
+pub mod renderer;
+pub mod sampler;
+pub mod tokenizer;
+pub mod traversal;
+pub mod unicode_tables;
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod batch;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod context;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod engine;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod kv256k;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod kv_probe;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod kv_share;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod metal;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod multistream;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod offload;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod persona;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod session;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod webui;

@@ -9,7 +9,7 @@ use std::fmt;
 const MAX_DOMAIN: usize = 26;
 const MAX_FIELDS: usize = 256;
 const MAX_RULES: usize = 256;
-pub(crate) const MAX_JSON_BYTES: usize = 1024 * 1024;
+pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Error(String);

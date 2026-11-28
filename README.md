@@ -171,6 +171,10 @@ cache precision. `--kv8` halves KV storage by quantizing it and can change
 output. See [Metal implementation and benchmarks](docs/metal.md) for the
 kernel design, measurements, and profiling commands.
 
+The upstream Metal release also includes sparse KV, sharing, batching, expert
+offload, and two opt-in loopback WebUIs. See the [Metal release commands and
+backend map](docs/metal-upstream.md) and [upstream technical report](docs/technical_report.html).
+
 ## License
 
 Licensed under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** — Copyright (C) 2026 Eris. See [LICENSE](LICENSE) for the full text.
