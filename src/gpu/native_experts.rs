@@ -224,6 +224,7 @@ pub(super) struct NativeExperts {
     stream: Arc<Stream>,
     gu: [Projection; 4],
     down: [Projection; 2],
+    mixed: Option<(Projection, Projection)>,
     reduce: Function,
     reduce_post: Function,
     route_group: Function,
@@ -243,6 +244,19 @@ pub(super) struct NativeExperts {
 
 impl NativeExperts {
     pub fn new(stream: &Arc<Stream>, capacity: usize, fast_defaults: bool) -> Result<Self> {
+        Self::load(stream, capacity, fast_defaults, false)
+    }
+
+    pub(super) fn mixed(stream: &Arc<Stream>, capacity: usize) -> Result<Self> {
+        Self::load(stream, capacity, false, true)
+    }
+
+    fn load(
+        stream: &Arc<Stream>,
+        capacity: usize,
+        fast_defaults: bool,
+        mixed: bool,
+    ) -> Result<Self> {
         let ctx = stream.context();
         let module = crate::gpu::driver::load_module(
             &ctx,
@@ -256,7 +270,7 @@ impl NativeExperts {
                 grouped_indirect: module.load_function(&format!("k_grouped_{name}_indirect"))?,
             })
         };
-        let matrix = if capacity >= MATRIX_MIN {
+        let matrix = if !mixed && capacity >= MATRIX_MIN {
             let bounded = capacity == FAST_PREFILL_WIDTH;
             let suffix = if bounded { "_bounded" } else { "" };
             let projection = |family: &str, name: &str| -> Result<MatrixProjection> {
@@ -355,9 +369,13 @@ impl NativeExperts {
         } else {
             None
         };
-        let mmvq = mmvq_full(std::env::var_os("INK_IQ3_MMVQ").as_deref(), fast_defaults)?
-            .map(|full| -> Result<_> { Ok((RoutedMmvq::new(stream)?, full)) })
-            .transpose()?;
+        let mmvq = if mixed {
+            None
+        } else {
+            mmvq_full(std::env::var_os("INK_IQ3_MMVQ").as_deref(), fast_defaults)?
+        }
+        .map(|full| -> Result<_> { Ok((RoutedMmvq::new(stream)?, full)) })
+        .transpose()?;
         let slots = capacity * TOPK;
         Ok(Self {
             stream: stream.clone(),
@@ -368,6 +386,9 @@ impl NativeExperts {
                 projection("gu_iq3_xxs")?,
             ],
             down: [projection("down_nvfp4")?, projection("down_iq4_nl")?],
+            mixed: mixed
+                .then(|| -> Result<_> { Ok((projection("gu_iq1_s")?, projection("down_q2_0")?)) })
+                .transpose()?,
             reduce: module.load_function("k_routed_reduce")?,
             reduce_post: module.load_function("k_routed_reduce_post")?,
             route_group: module.load_function("k_routed_group")?,
@@ -383,7 +404,10 @@ impl NativeExperts {
             q8_scratch: None,
             failed: stream.alloc_zeros(1)?,
             mmvq,
-            wsp: super::wsp_sparse::WspState::new(stream, super::wsp_sparse::WspConfig::from_env()?)?,
+            wsp: super::wsp_sparse::WspState::new(
+                stream,
+                super::wsp_sparse::WspConfig::from_env()?,
+            )?,
             capacity,
         })
     }
@@ -529,6 +553,22 @@ impl NativeExperts {
                 )
             }
             Iq3Experts::Unscaled { gu, down } => (gu.matrix(), down.matrix(), 3, 1, None, None),
+            Iq3Experts::Mixed { gu, down, scales } => {
+                use crate::gguf::{T_IQ1_S, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_NVFP4, T_Q2_0};
+                let gi = match gu.ty {
+                    T_IQ2_XXS => 0,
+                    T_IQ2_XS => 1,
+                    T_IQ2_S => 2,
+                    T_IQ1_S => 4,
+                    _ => unreachable!(),
+                };
+                let di = match down.ty {
+                    T_NVFP4 => 0,
+                    T_Q2_0 => 2,
+                    _ => unreachable!(),
+                };
+                (gu, down, gi, di, scales.map(|s| s[0]), scales.map(|s| s[1]))
+            }
         };
         let mut gu_ptr = 0u64;
         let mut down_ptr = 0u64;
@@ -669,7 +709,10 @@ impl NativeExperts {
                 )?;
             } else {
                 let gu = sparse.map_or_else(
-                    || self.gu[gi].kernel(grouped, indirect),
+                    || match self.gu.get(gi) {
+                        Some(gu) => gu.kernel(grouped, indirect),
+                        None => self.mixed.as_ref().unwrap().0.kernel(grouped, indirect),
+                    },
                     |p| p.gu[gi].kernel(indirect),
                 );
                 let mut call = stream.launch_builder(gu);
@@ -773,7 +816,10 @@ impl NativeExperts {
                 )?;
             } else {
                 let down = sparse.map_or_else(
-                    || self.down[di].kernel(grouped, indirect),
+                    || match self.down.get(di) {
+                        Some(down) => down.kernel(grouped, indirect),
+                        None => self.mixed.as_ref().unwrap().1.kernel(grouped, indirect),
+                    },
                     |p| p.down[di].kernel(indirect),
                 );
                 let mut call = stream.launch_builder(down);
@@ -883,24 +929,10 @@ impl NativeExperts {
                 )?;
             }
             if generation && tokens == 1 {
-                implants.run_moe_sensors_decode(
-                    stream,
-                    arena,
-                    act_buf,
-                    layer,
-                    slot,
-                    row.routes,
-                    0,
-                )?;
-                implants.run_moe_persona_decode(
-                    stream,
-                    arena,
-                    act_buf,
-                    layer,
-                    row.routes,
-                    0,
-                    row.y,
-                )?;
+                implants
+                    .run_moe_sensors_decode(stream, arena, act_buf, layer, slot, row.routes, 0)?;
+                implants
+                    .run_moe_persona_decode(stream, arena, act_buf, layer, row.routes, 0, row.y)?;
             }
             implants.run_moe_writers(
                 stream,
@@ -988,6 +1020,7 @@ mod tests {
             use crate::gguf::{T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_XXS};
             let family = match experts {
                 Iq3Experts::Unscaled { .. } => 4,
+                Iq3Experts::Mixed { .. } => unreachable!("expected IQ3 checkpoint"),
                 Iq3Experts::Scaled { gu, .. } => match gu.matrix().ty {
                     T_IQ2_XXS => 0,
                     T_IQ2_XS => 1,

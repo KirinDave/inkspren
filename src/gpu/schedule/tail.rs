@@ -10,7 +10,7 @@ impl Step<'_> {
         first_readout: Option<usize>,
     ) -> usize {
         // IQ3 routing must still see every row to preserve expert arithmetic.
-        if !self.model.is_iq3() && self.final_dense_fast(visit, positions.end) {
+        if !self.model.uses_packed_iq() && self.final_dense_fast(visit, positions.end) {
             first_query(positions, first_readout)
         } else {
             positions.start

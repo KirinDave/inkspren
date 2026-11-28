@@ -62,7 +62,7 @@ fn exact_iq3_binding() {
     #[cfg(feature = "iq3")]
     {
         let runtime = RuntimeModel::load_runtime(&path).unwrap();
-        assert!(runtime.is_iq3());
+        assert!(runtime.uses_packed_iq());
         assert_eq!(runtime.pb, model.pb);
         assert_eq!(runtime.output.off, model.output.matrix().off);
         assert!(runtime
@@ -117,6 +117,7 @@ fn exact_iq3_binding() {
                 assert!(i >= 20);
                 assert_eq!((gu.matrix().ty, down.matrix().ty), (T_IQ3_XXS, T_IQ4_NL));
             }
+            Iq3Experts::Mixed { .. } => unreachable!("expected IQ3 checkpoint"),
         }
     }
 }
@@ -162,5 +163,52 @@ fn rejects_wrong_or_missing_iq3_roles() {
     assert_eq!(
         bind::<Iq3>(g).err().unwrap().to_string(),
         "IQ3 binding: unexpected tensor unexpected.weight"
+    );
+}
+
+#[cfg(feature = "iq3")]
+#[test]
+#[ignore = "requires verified INK_TEST_IQ2_MODEL; CPU-only"]
+fn exact_mixed_iq_binding() {
+    use crate::gguf::{T_IQ1_S, T_IQ4_XS, T_Q2_0};
+    let path = std::env::var("INK_TEST_IQ2_MODEL").unwrap();
+    let model = RuntimeModel::load_runtime(&path).unwrap();
+    assert!(model.uses_mixed_iq() && model.uses_packed_iq());
+    assert_eq!((model.g.tensors.len(), model.n_vocab), (744, 200058));
+    assert_eq!((model.tok_embd.ty, model.output.ty), (T_IQ4_XS, T_IQ4_XS));
+    assert_eq!(model.tok_embd.row_bytes, 1224);
+    check_sets(&model, 128, true);
+    let mut gu_types = std::collections::BTreeMap::new();
+    let mut down_types = std::collections::BTreeMap::new();
+    let mut scaled = 0;
+    for (i, layer) in model.layers.iter().enumerate() {
+        let RuntimeExperts::Iq3(Iq3Experts::Mixed { gu, down, scales }) = layer.experts else {
+            panic!("expected mixed IQ expert operands");
+        };
+        *gu_types.entry(gu.ty).or_insert(0) += 1;
+        *down_types.entry(down.ty).or_insert(0) += 1;
+        if let Some(scales) = scales {
+            scaled += 1;
+            for (kind, scale) in ["gate_up", "down"].into_iter().zip(scales) {
+                let tensor = model.g.tensor(&format!("blk.{i}.ffn_{kind}_exps.scale"));
+                let at = scale.pb_offset() as usize;
+                let bytes = &model.pb[at..at + NEXP * 4];
+                assert_eq!(bytes, model.g.bytes(tensor));
+                assert!(bytes.as_chunks::<4>().0.iter().all(|&word| {
+                    let value = f32::from_le_bytes(word);
+                    value.is_finite() && value > 0.0
+                }));
+            }
+        }
+    }
+    assert_eq!(
+        gu_types,
+        [(T_IQ1_S, 6), (T_IQ2_XXS, 7), (T_IQ2_XS, 6), (T_IQ2_S, 5)].into()
+    );
+    assert_eq!(down_types, [(T_Q2_0, 17), (T_NVFP4, 7)].into());
+    assert_eq!(scaled, 20);
+    assert_eq!(
+        model.layers.iter().filter(|l| l.wq.ty == T_IQ3_XXS).count(),
+        3
     );
 }

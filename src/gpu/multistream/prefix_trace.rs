@@ -479,7 +479,7 @@ fn capture(learned: bool) -> Result<()> {
     let readout_path = std::env::var_os("INK_MS_LORA_READOUT").map(std::path::PathBuf::from);
     let adapter = readout(readout_path.as_deref(), learned)?;
     let model = RuntimeModel::load_runtime(&model_path)?;
-    if !model.is_iq3() || model.layers[TARGET_LAYER].wo.k as usize != 3072 {
+    if !model.uses_packed_iq() || model.layers[TARGET_LAYER].wo.k as usize != 3072 {
         return Err("prefix trace requires the native Inkling IQ3 3072x2304 WO".into());
     }
     let episode = episode(Path::new(&episode_path), model.n_vocab)?;

@@ -23,6 +23,8 @@ mod local_chat;
 pub(crate) mod local_fork;
 mod local_slots;
 mod model;
+#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+mod mixed_iq_witness;
 #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
 mod multistream;
 #[cfg(feature = "rocm")]
@@ -509,7 +511,7 @@ impl Engine {
     }
 
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize) -> Result<bool> {
-        let iq3 = self.model.is_iq3();
+        let iq3 = self.model.uses_packed_iq();
         if !prefill::wide_prefill_eligible(self.prefill, new_ids)
             || (iq3 && !self.device.supports_wide_iq3())
         {
@@ -730,7 +732,7 @@ impl Session<'_> {
                     .install_hot_pairs(&self.engine.model, reserve)?;
             }
             #[cfg(feature = "iq3")]
-            if i == 0 && self.engine.model.is_iq3() {
+            if i == 0 && self.engine.model.uses_packed_iq() {
                 if let Some(pager) = &mut self.engine.pager {
                     pager.promote_for_decode(&self.engine.device)?;
                 }
@@ -1077,7 +1079,10 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     engine.attach_patches(cmd, &options.patches, options.no_patch, options.quiet)?;
     #[cfg(feature = "rocm")]
     if options.kv4.is_some() {
-        if engine.model.is_iq3() && !engine.device.uses_native_iq3_prefill() {
+        if engine.model.uses_mixed_iq() {
+            return Err("mixed IQ with KV4 is not supported".into());
+        }
+        if engine.model.uses_packed_iq() && !engine.device.uses_native_iq3_prefill() {
             return Err("--kv4 requires the native IQ3 backend".into());
         }
         engine.pager_policy.kv4 = options.kv4;
@@ -1183,7 +1188,7 @@ fn ordinary_chat(
         engine.attach_patches("chat", &options.patches, options.no_patch, options.quiet)?;
         report_policy(&engine);
         let tk = Tokenizer::load(&engine.model.g);
-        let allow_reload = !engine.model.is_iq3();
+        let allow_reload = !engine.model.uses_packed_iq();
         let session = fresh_session(&mut engine, tk.eos);
         let mut chat = local_chat::LocalChat::new(session);
         eprintln!("[inkling] /new starts a chat keeping input checkpoints; /reset forgets them");

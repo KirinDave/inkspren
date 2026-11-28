@@ -260,7 +260,7 @@ impl<'a> Step<'a> {
         act: std::ops::Range<usize>,
     ) -> Result<()> {
         use super::cache::pager::wht::{
-            FetchArgs, FoldArgs, PAGE_ROWS, Page, QUERY_GROUP, SparseArgs, WhtArgs, fold_shape,
+            fold_shape, FetchArgs, FoldArgs, Page, SparseArgs, WhtArgs, PAGE_ROWS, QUERY_GROUP,
         };
         use super::driver::Buffer;
         use super::driver::{DevicePtr, DevicePtrMut};
@@ -467,7 +467,12 @@ impl<'a> Step<'a> {
             tok_index: pos as u32,
             eps: model.eps,
         };
-        self.go("k_embed", &embed, (1, 1, 1), 256)
+        let kernel = if model.tok_embd.ty == crate::gguf::T_IQ4_XS {
+            "k_embed_iq4_xs"
+        } else {
+            "k_embed"
+        };
+        self.go(kernel, &embed, (1, 1, 1), 256)
     }
 
     pub(super) fn decode(
@@ -1096,7 +1101,7 @@ impl<'a> Step<'a> {
         let ar = self.ar;
         let tstride = self.act_rows(tokens).1;
         #[cfg(feature = "iq3")]
-        let iq3 = model.is_iq3();
+        let iq3 = model.uses_packed_iq();
         #[cfg(not(feature = "iq3"))]
         let iq3 = false;
         let mix = if controller::iq3_bundle(self.prefill, self.generation, tokens, iq3) {
@@ -1225,7 +1230,7 @@ impl<'a> Step<'a> {
         }
         let (qk, fallback): (Vec<_>, Vec<_>) = other
             .into_iter()
-            .partition(|s| matches!(s.wtype, T_Q5_K | T_Q6_K));
+            .partition(|s| matches!(s.wtype, T_Q5_K | T_Q6_K | crate::gguf::T_IQ3_XXS));
         if !qk.is_empty() {
             self.mv_qk_projection(&qk, tokens, Projection::Input)?;
         }
@@ -1935,7 +1940,7 @@ impl<'a> Step<'a> {
 
     fn experts(&mut self, _slot: usize, moe: &MoeArgs) -> Result<()> {
         #[cfg(feature = "iq3")]
-        if self.model.is_iq3() {
+        if self.model.uses_packed_iq() {
             return self.iq3_experts(_slot, std::slice::from_ref(moe), 1);
         }
         let route = self.act_range().start + moe.sel_off as usize;
@@ -1972,9 +1977,14 @@ impl<'a> Step<'a> {
         self.go("k_moe_down", moe, (E / 4, 1, 1), 64)
     }
 
-    fn grouped_experts(&mut self, _slot: usize, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
+    fn grouped_experts(
+        &mut self,
+        _slot: usize,
+        routed: &[MoeArgs],
+        post_rows: usize,
+    ) -> Result<()> {
         #[cfg(feature = "iq3")]
-        if self.model.is_iq3() {
+        if self.model.uses_packed_iq() {
             return self.iq3_experts(_slot, routed, post_rows);
         }
         let count = routed.len();
@@ -2072,7 +2082,9 @@ impl<'a> Step<'a> {
         };
         let oldest = first_arena * stride;
         let first = routed[0];
-        let wsp_active = self.device.moe_hook_active(self.weight, slot, self.generation);
+        let wsp_active = self
+            .device
+            .moe_hook_active(self.weight, slot, self.generation);
         let post = (!wsp_active
             && controller::iq3_bundle(self.prefill, self.generation, count, true))
         .then_some(PostOffsets {

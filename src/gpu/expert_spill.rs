@@ -26,10 +26,7 @@ struct Stack {
 
 impl Bank {
     fn bind(weights: &Iq3Experts, size: usize) -> Result<Self> {
-        let (gu, down) = match *weights {
-            Iq3Experts::Scaled { gu, down, .. } => (gu.matrix(), down.matrix()),
-            Iq3Experts::Unscaled { gu, down } => (gu.matrix(), down.matrix()),
-        };
+        let (gu, down) = weights.matrices();
         let gu = (stack_span(gu, E, size)?, gu.expert_bytes as usize);
         let down = (stack_span(down, FF, size)?, down.expert_bytes as usize);
         if gu.0.end > down.0.start || down.0.end.next_multiple_of(128) != size {
@@ -304,7 +301,7 @@ mod tests {
     #[ignore = "requires INK_TEST_IQ3_MODEL; CPU-only"]
     fn physical_spill_layout_matches_gguf() -> Result<()> {
         let model = RuntimeModel::load_runtime(&std::env::var("INK_TEST_IQ3_MODEL")?)?;
-        assert!(model.is_iq3());
+        assert!(model.uses_packed_iq());
         let full: usize = model
             .weights
             .iter()

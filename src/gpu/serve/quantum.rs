@@ -96,7 +96,7 @@ pub(super) fn decode(
             .install_hot_pairs(&session.engine.model, reserve)
             .map_err(internal)?;
     }
-    if session.stats.gen_tokens == 1 && session.engine.model.is_iq3() {
+    if session.stats.gen_tokens == 1 && session.engine.model.uses_packed_iq() {
         #[cfg(feature = "iq3")]
         if let Some(pager) = &mut session.engine.pager {
             pager

@@ -49,7 +49,7 @@ impl Native {
                     .into(),
             );
         }
-        if engine.model.is_iq3() && !engine.device.uses_native_iq3_prefill() {
+        if engine.model.uses_packed_iq() && !engine.device.uses_native_iq3_prefill() {
             return Err("IQ3 cartridge path requires native experts".into());
         }
         Ok(Self {

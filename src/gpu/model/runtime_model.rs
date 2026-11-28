@@ -1,5 +1,5 @@
 use super::*;
-use crate::gguf::T_IQ2_XXS;
+use crate::gguf::{T_IQ4_XS, T_Q5_K};
 
 /// Registration is explicit; the discriminator chooses a binder, not a fallback.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -7,6 +7,8 @@ pub enum RuntimeFormat {
     Q4,
     #[cfg(feature = "iq3")]
     Iq3,
+    #[cfg(feature = "iq3")]
+    MixedIq,
 }
 
 pub enum RuntimeExperts {
@@ -18,19 +20,41 @@ pub enum RuntimeExperts {
 pub type RuntimeModel = BoundModel<RuntimeFormat>;
 
 impl RuntimeModel {
-    pub fn is_iq3(&self) -> bool {
-        self.layers[0].experts.q4().is_none()
+    pub fn uses_packed_iq(&self) -> bool {
+        matches!(self.output.ty, T_Q5_K | T_IQ4_XS)
+    }
+
+    pub fn uses_mixed_iq(&self) -> bool {
+        self.output.ty == T_IQ4_XS
     }
 
     pub(in crate::gpu) fn load_runtime(path: &str) -> Result<Self, Er> {
         let g = Gguf::open(path)?;
-        if !matches!(g.opt("blk.0.ffn_gate_up_exps.weight"), Some(t) if t.ty == T_IQ2_XXS) {
-            return bind_format(g, RuntimeFormat::Q4);
-        }
-        #[cfg(feature = "iq3")]
-        return bind_format(g, RuntimeFormat::Iq3);
-        #[cfg(not(feature = "iq3"))]
-        Err(crate::gpu::driver::IQ3_FEATURE_ERROR.into())
+        let embedding = tensor(&g, "token_embd.weight")?.ty;
+        let output = tensor(&g, "output.weight")?.ty;
+        let format = match (embedding, output) {
+            (T_Q4_K, T_Q6_K) => RuntimeFormat::Q4,
+            (T_Q4_K, T_Q5_K) | (T_IQ4_XS, T_IQ4_XS) => {
+                #[cfg(feature = "iq3")]
+                {
+                    if output == T_IQ4_XS {
+                        RuntimeFormat::MixedIq
+                    } else {
+                        RuntimeFormat::Iq3
+                    }
+                }
+                #[cfg(not(feature = "iq3"))]
+                return Err(crate::gpu::driver::IQ3_FEATURE_ERROR.into());
+            }
+            _ => {
+                return Err(fail(format!(
+                    "unsupported native embedding/output formats {}/{}",
+                    type_name(embedding),
+                    type_name(output)
+                )))
+            }
+        };
+        bind_format(g, format)
     }
 }
 
@@ -56,7 +80,7 @@ impl BindFormat for RuntimeFormat {
         match self {
             Self::Q4 => Q4.alignment(),
             #[cfg(feature = "iq3")]
-            Self::Iq3 => Iq3.alignment(),
+            Self::Iq3 | Self::MixedIq => Iq3.alignment(),
         }
     }
 
@@ -64,7 +88,7 @@ impl BindFormat for RuntimeFormat {
         match self {
             Self::Q4 => Q4.metadata(g),
             #[cfg(feature = "iq3")]
-            Self::Iq3 => Iq3.metadata(g),
+            Self::Iq3 | Self::MixedIq => Iq3.metadata(g),
         }
     }
 
@@ -72,7 +96,7 @@ impl BindFormat for RuntimeFormat {
         match self {
             Self::Q4 => Q4.layer_geometry(layer, swa, rows),
             #[cfg(feature = "iq3")]
-            Self::Iq3 => Iq3.layer_geometry(layer, swa, rows),
+            Self::Iq3 | Self::MixedIq => Iq3.layer_geometry(layer, swa, rows),
         }
     }
 
@@ -81,7 +105,7 @@ impl BindFormat for RuntimeFormat {
         match self {
             Self::Q4 => Q4.check_roles(g, pb, sets),
             #[cfg(feature = "iq3")]
-            Self::Iq3 => Iq3.check_roles(g, pb, sets),
+            Self::Iq3 | Self::MixedIq => Iq3.check_roles(g, pb, sets),
         }
     }
 
@@ -90,6 +114,8 @@ impl BindFormat for RuntimeFormat {
             Self::Q4 => Q4.dense(set, g, name, role),
             #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.dense(set, g, name, role).map(DenseProjection::matrix),
+            #[cfg(feature = "iq3")]
+            Self::MixedIq => iq3::mixed_dense(set, g, name, role),
         }
     }
 
@@ -97,7 +123,7 @@ impl BindFormat for RuntimeFormat {
         match self {
             Self::Q4 => Q4.small(set, g, name, rows),
             #[cfg(feature = "iq3")]
-            Self::Iq3 => Iq3.small(set, g, name, rows).map(Bf16Projection::matrix),
+            Self::Iq3 | Self::MixedIq => Iq3.small(set, g, name, rows).map(Bf16Projection::matrix),
         }
     }
 
@@ -112,7 +138,18 @@ impl BindFormat for RuntimeFormat {
             Self::Q4 => Q4.experts(set, pb, g, layer).map(RuntimeExperts::Q4),
             #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.experts(set, pb, g, layer).map(RuntimeExperts::Iq3),
+            #[cfg(feature = "iq3")]
+            Self::MixedIq => iq3::mixed_experts(set, pb, g, layer).map(RuntimeExperts::Iq3),
         }
+    }
+
+    fn embedding(&self, set: &mut SetPlanner, g: &Gguf, rows: u64) -> Result<QW, Er> {
+        let ty = match self {
+            #[cfg(feature = "iq3")]
+            Self::MixedIq => T_IQ4_XS,
+            _ => T_Q4_K,
+        };
+        qw(set, g, "token_embd.weight", &[ty], &[E as u64, rows])
     }
 
     fn head(&self, set: &mut SetPlanner, g: &Gguf, rows: u64) -> Result<QW, Er> {
@@ -120,6 +157,8 @@ impl BindFormat for RuntimeFormat {
             Self::Q4 => Q4.head(set, g, rows),
             #[cfg(feature = "iq3")]
             Self::Iq3 => Iq3.head(set, g, rows).map(Q5KOutput::matrix),
+            #[cfg(feature = "iq3")]
+            Self::MixedIq => iq3::mixed_head(set, g, rows),
         }
     }
 }

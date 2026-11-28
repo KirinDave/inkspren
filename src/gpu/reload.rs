@@ -51,7 +51,7 @@ pub(super) enum Placement<'a> {
 impl<'a> Placement<'a> {
     pub(super) fn plan(self, model: &RuntimeModel, pci: &Path) -> Result<Option<PlacementKey>> {
         match self {
-            Self::Chat(_) if !model.is_iq3() => Ok(Some(PlacementKey::new(model, pci)?)),
+            Self::Chat(_) if !model.uses_packed_iq() => Ok(Some(PlacementKey::new(model, pci)?)),
             _ => Ok(None),
         }
     }

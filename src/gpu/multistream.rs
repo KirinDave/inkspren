@@ -150,6 +150,9 @@ impl Multistream {
         explicit_patches: &[String],
         no_patch: bool,
     ) -> Result<Self> {
+        if model.uses_mixed_iq() {
+            return Err("mixed IQ multistream is not supported".into());
+        }
         let silence = adapter
             .as_ref()
             .map_or(INKLING_SILENCE, |(_, raw)| raw.silence_id);
@@ -186,7 +189,7 @@ impl Multistream {
             reload::Placement::Untracked,
         )?;
         #[cfg(feature = "iq3")]
-        if model.is_iq3() && !device.uses_native_iq3_prefill() {
+        if model.uses_packed_iq() && !device.uses_native_iq3_prefill() {
             return Err("multistream requires native IQ3 experts".into());
         }
         device.load_multistream_attention()?;

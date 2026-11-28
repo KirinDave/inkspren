@@ -497,13 +497,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
     let output_norm = pb.f32(&g, "output_norm.weight", &[E as u64])?;
     let output_res_query = pb.f32(&g, "output_res_query.weight", &[E as u64])?;
     let mut embed = SetPlanner::new(format.alignment());
-    let tok_embd = qw(
-        &mut embed,
-        &g,
-        "token_embd.weight",
-        &[T_Q4_K],
-        &[E as u64, vocab_pad as u64],
-    )?;
+    let tok_embd = format.embedding(&mut embed, &g, vocab_pad as u64)?;
     weights.push(embed.finish());
     let mut head = SetPlanner::new(format.alignment());
     let output = format.head(&mut head, &g, vocab_pad as u64)?;
@@ -582,6 +576,9 @@ trait BindFormat: WeightFormat {
         g: &Gguf,
         layer: usize,
     ) -> Result<Self::Experts, Er>;
+    fn embedding(&self, set: &mut SetPlanner, g: &Gguf, rows: u64) -> Result<QW, Er> {
+        qw(set, g, "token_embd.weight", &[T_Q4_K], &[E as u64, rows])
+    }
     fn head(&self, set: &mut SetPlanner, g: &Gguf, rows: u64) -> Result<Self::Head, Er>;
 }
 

@@ -234,6 +234,7 @@ impl Bridge {
                 down_scale,
             } => (gu.matrix(), down.matrix(), Some((gu_scale, down_scale))),
             Iq3Experts::Unscaled { gu, down } => (gu.matrix(), down.matrix(), None),
+            Iq3Experts::Mixed { .. } => return Err("mixed IQ requires native experts".into()),
         };
         if !matches!(gu.ty, T_IQ2_XXS | T_IQ2_XS | T_IQ2_S | T_IQ3_XXS)
             || !matches!(down.ty, T_NVFP4 | T_IQ4_NL)

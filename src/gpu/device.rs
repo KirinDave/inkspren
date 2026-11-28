@@ -36,6 +36,7 @@ const MODULES: &[(&[u8], &[&str])] = &[
         include_bytes!(concat!(env!("OUT_DIR"), "/state.module")),
         &[
             "k_embed",
+            "k_embed_iq4_xs",
             "k_mix",
             "k_ctrl_apply",
             "k_norm",
@@ -412,6 +413,9 @@ fn load_iq3(
 ) -> Result<WeightStorage> {
     let width = prefill.width();
     let backend = Box::new(match mode {
+        Iq3Mode::Native if model.uses_mixed_iq() => {
+            Iq3Backend::Native(NativeExperts::mixed(stream, width)?)
+        }
         Iq3Mode::Native => Iq3Backend::Native(NativeExperts::new(
             stream,
             width,
@@ -601,13 +605,17 @@ impl Device {
         placement: reload::Placement<'_>,
     ) -> Result<Self> {
         #[cfg(feature = "iq3")]
-        let iq3_mode = if model.is_iq3() {
+        let iq3_mode = if model.uses_packed_iq() {
             Iq3Mode::parse(std::env::var_os("INK_IQ3_EXPERTS").as_deref())?
         } else {
             Iq3Mode::Native
         };
+        #[cfg(feature = "iq3")]
+        if model.uses_mixed_iq() && iq3_mode != Iq3Mode::Native {
+            return Err("mixed IQ requires native experts".into());
+        }
         #[cfg(feature = "rocm-iq3")]
-        let iq3_api = (model.is_iq3() && iq3_mode != Iq3Mode::Native)
+        let iq3_api = (model.uses_packed_iq() && iq3_mode != Iq3Mode::Native)
             .then(|| {
                 let path = std::env::var_os("INK_IQ3_BRIDGE").ok_or(
                 "IQ3 requires INK_IQ3_BRIDGE pointing to a locally built, pinned expert companion",
@@ -628,14 +636,14 @@ impl Device {
             &[]
         };
         #[cfg(feature = "iq3")]
-        let mix_b1 = (prefill_width == 256 && model.is_iq3()).then_some((
+        let mix_b1 = (prefill_width == 256 && model.uses_packed_iq()).then_some((
             include_bytes!(concat!(env!("OUT_DIR"), "/mix_b1.module")).as_slice(),
             ["k_mix_b1_attn"].as_slice(),
         ));
         #[cfg(not(feature = "iq3"))]
         let mix_b1 = None;
         #[cfg(feature = "iq3")]
-        let packed_dense = (model.is_iq3()
+        let packed_dense = (model.uses_packed_iq()
             && iq3_mode.packed_dense(prefill, std::env::var_os("INK_IQ3_PACKED_DENSE").as_deref()))
         .then_some((
             include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.module")).as_slice(),
@@ -673,7 +681,7 @@ impl Device {
             for &name in names {
                 functions.insert(name, module.load_function(name)?);
             }
-            if prefill.is_fast() && !model.is_iq3() && names.contains(&"k_moe_gu") {
+            if prefill.is_fast() && !model.uses_packed_iq() && names.contains(&"k_moe_gu") {
                 for name in [
                     "k_moe_gu_hot",
                     "k_moe_down_hot",
@@ -694,7 +702,7 @@ impl Device {
             }
         }
         let q4_integer = q4_integer_enabled(
-            model.is_iq3(),
+            model.uses_packed_iq(),
             prefill,
             std::env::var_os("INK_Q4_INTEGER_GU").as_deref(),
         )
@@ -722,7 +730,7 @@ impl Device {
                 Ok((Some(embedding), weights))
             };
             #[cfg(feature = "iq3")]
-            let (embedding, weights) = if model.is_iq3() {
+            let (embedding, weights) = if model.uses_packed_iq() {
                 let headroom = || -> Result<usize> {
                     let workspace = model.pb.len()
                         + (act + cs + token_capacity) * 4
@@ -1611,13 +1619,7 @@ impl Device {
         let stream = Arc::clone(&self.stream);
         unsafe {
             self.implants.run_moe_sensors_decode(
-                &stream,
-                &self.act,
-                &self.act,
-                layer,
-                slot,
-                routes_off,
-                act_off,
+                &stream, &self.act, &self.act, layer, slot, routes_off, act_off,
             )
         }
     }
@@ -2091,9 +2093,11 @@ impl Device {
     #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
     pub(super) fn load_multistream_attention(&mut self) -> Result<()> {
         let module = crate::gpu::driver::load_module(
-            &self.ctx, include_bytes!(concat!(env!("OUT_DIR"), "/attention.module")),
+            &self.ctx,
+            include_bytes!(concat!(env!("OUT_DIR"), "/attention.module")),
         )?;
-        self.functions.insert("k_ms_attn", module.load_function("k_ms_attn")?);
+        self.functions
+            .insert("k_ms_attn", module.load_function("k_ms_attn")?);
         Ok(())
     }
 

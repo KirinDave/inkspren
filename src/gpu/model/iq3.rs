@@ -1,6 +1,7 @@
 use super::*;
 use crate::gguf::{
-    type_block, T_BF16, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_XXS, T_IQ4_NL, T_NVFP4, T_Q5_K,
+    type_block, T_BF16, T_IQ1_S, T_IQ2_S, T_IQ2_XS, T_IQ2_XXS, T_IQ3_XXS, T_IQ4_NL, T_IQ4_XS,
+    T_NVFP4, T_Q2_0, T_Q5_K,
 };
 use std::collections::HashSet;
 
@@ -101,6 +102,11 @@ pub enum Iq3Experts {
     },
     /// Neither stack has an external scale. Quant-block scales remain part of the packed weights.
     Unscaled { gu: Iq3XxsGateUp, down: Iq4NlDown },
+    Mixed {
+        gu: QW,
+        down: QW,
+        scales: Option<[ExpertScale; 2]>,
+    },
 }
 
 impl WeightFormat for Iq3 {
@@ -124,7 +130,6 @@ impl BindFormat for Iq3 {
 
     fn metadata(&self, g: &Gguf) -> Result<(), Er> {
         for (key, expected) in [
-            ("general.file_type", 23),
             ("inkling2_loop.vocab_size", 201024),
             ("inkling2_loop.vocab_size_unpadded", 200058),
             ("inkling2_loop.loop.gate_rank", LOOP_RANK as u64),
@@ -268,4 +273,74 @@ fn mmq(set: &mut SetPlanner, g: &Gguf, name: &str, tys: &[u32], ne: &[u64]) -> R
     let (bytes, elements) = type_block(t.ty);
     assert!(extra.is_multiple_of(elements));
     Ok(set.place(t, extra / elements * bytes))
+}
+
+#[cfg(feature = "iq3")]
+impl Iq3Experts {
+    pub(in crate::gpu) fn matrices(&self) -> (QW, QW) {
+        match *self {
+            Self::Scaled { gu, down, .. } => (gu.matrix(), down.matrix()),
+            Self::Unscaled { gu, down } => (gu.matrix(), down.matrix()),
+            Self::Mixed { gu, down, .. } => (gu, down),
+        }
+    }
+}
+
+#[cfg(feature = "iq3")]
+pub(super) fn mixed_experts(
+    set: &mut SetPlanner,
+    pb: &mut Pb,
+    g: &Gguf,
+    layer: usize,
+) -> Result<Iq3Experts, Er> {
+    let prefix = format!("blk.{layer}.ffn_");
+    let gu = mmq(
+        set,
+        g,
+        &format!("{prefix}gate_up_exps.weight"),
+        &[T_IQ1_S, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S],
+        &GU_SHAPE,
+    )?;
+    let down = mmq(
+        set,
+        g,
+        &format!("{prefix}down_exps.weight"),
+        &[T_NVFP4, T_Q2_0],
+        &DOWN_SHAPE,
+    )?;
+    let gate_scale = format!("{prefix}gate_up_exps.scale");
+    let down_scale = format!("{prefix}down_exps.scale");
+    let scales = match (g.opt(&gate_scale), g.opt(&down_scale)) {
+        (Some(_), Some(_)) => Some([
+            ExpertScale(pb.f32(g, &gate_scale, &[NEXP as u64])?),
+            ExpertScale(pb.f32(g, &down_scale, &[NEXP as u64])?),
+        ]),
+        (None, None) => None,
+        _ => {
+            return Err(fail(format!(
+                "blk.{layer}: both expert scale tables must be present or absent"
+            )))
+        }
+    };
+    Ok(Iq3Experts::Mixed { gu, down, scales })
+}
+
+#[cfg(feature = "iq3")]
+pub(super) fn mixed_dense(
+    set: &mut SetPlanner,
+    g: &Gguf,
+    name: &str,
+    role: DenseRole,
+) -> Result<QW, Er> {
+    let types: &[u32] = match role {
+        DenseRole::Q => &[T_Q8_0, T_Q4_K, T_Q5_K, T_Q6_K, T_IQ3_XXS],
+        DenseRole::Gate | DenseRole::K | DenseRole::Rel => &[T_Q8_0, T_Q4_K, T_Q5_K, T_Q6_K],
+        DenseRole::V | DenseRole::Out => &[T_Q8_0, T_Q5_K, T_Q6_K],
+    };
+    mmq(set, g, name, types, &role.shape())
+}
+
+#[cfg(feature = "iq3")]
+pub(super) fn mixed_head(set: &mut SetPlanner, g: &Gguf, rows: u64) -> Result<QW, Er> {
+    mmq(set, g, "output.weight", &[T_IQ4_XS], &[E as u64, rows])
 }

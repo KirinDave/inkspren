@@ -1,5 +1,5 @@
 use super::{Range, Seg, Step};
-use crate::gguf::{T_Q5_K, T_Q6_K};
+use crate::gguf::{T_IQ3_XXS, T_Q5_K, T_Q6_K};
 use crate::Result;
 
 #[derive(Clone, Copy)]
@@ -10,6 +10,7 @@ pub(super) enum Projection {
 
 fn eligible(s: &Seg) -> bool {
     let block_bytes = match s.wtype {
+        T_IQ3_XXS => 98,
         T_Q5_K => 176,
         T_Q6_K => 210,
         _ => return false,
