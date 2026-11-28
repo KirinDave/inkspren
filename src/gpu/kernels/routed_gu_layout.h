@@ -14,11 +14,11 @@ constexpr uint32_t width = 2304;
 constexpr uint32_t experts = 128;
 constexpr uint32_t slots = 8;
 
-enum class Format { iq2_xxs, iq2_xs, iq2_s, iq3_xxs };
+enum class Format { iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq1_s };
 
 template <Format F>
 constexpr uint32_t block_bytes = F == Format::iq2_xxs ? 66 :
-    F == Format::iq2_xs ? 74 : F == Format::iq2_s ? 82 : 98;
+    F == Format::iq2_xs ? 74 : F == Format::iq2_s ? 82 : F == Format::iq3_xxs ? 98 : 50;
 
 template <Format F>
 constexpr uint32_t row_bytes = width / block_cols * block_bytes<F>;
@@ -87,10 +87,10 @@ INK_LAYOUT int level(uint32_t grid_half, uint32_t signs, uint32_t lane) {
 }
 constexpr uint32_t hidden = width / 2;
 
-enum class Down { nvfp4, iq4_nl };
+enum class Down { nvfp4, iq4_nl, q2_0 };
 
 template <Down F>
-constexpr uint32_t down_block_cols = F == Down::nvfp4 ? 64 : 32;
+constexpr uint32_t down_block_cols = F == Down::iq4_nl ? 32 : 64;
 
 template <Down F>
 constexpr uint32_t down_block_bytes = F == Down::nvfp4 ? 36 : 18;

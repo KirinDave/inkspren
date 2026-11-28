@@ -28,6 +28,13 @@ __device__ __forceinline__ uint32_t dequant_pair(const ink_quant::block_q6_K &b,
     return pair(get(l0 + frag), get(l0 + frag + 1));
 }
 
+template<class Block>
+__device__ __forceinline__ uint32_t dequant_pair(const Block &b, uint k16, uint frag, float d, float) {
+    float w[2];
+    ink_quant::lowbit_weights(b, k16 * 16 + frag, d, w);
+    return pair(w[0], w[1]);
+}
+
 template<bool TwoTiles, class Block>
 __device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, uint token,
                                        uint lane_id, const uchar *base, float *A) {
@@ -89,6 +96,16 @@ __device__ __forceinline__ F16x8 fragment(const ink_quant::block_q6_K &b, uint f
     return ink_f32x8_to_f16x8(fq * scale);
 }
 
+template<uint K16, class Block>
+__device__ __forceinline__ F16x8 fragment(const Block &b, uint frag, float d, float) {
+    float w[8];
+    ink_quant::lowbit_weights(b, K16 * 16 + frag, d, w);
+    F32x8 v;
+    #pragma unroll
+    for (uint i = 0; i < 8; ++i) v[i] = w[i];
+    return ink_f32x8_to_f16x8(v);
+}
+
 __device__ __forceinline__ F16x8 activation(const float *x) {
     const auto *p = reinterpret_cast<const float4 *>(x);
     const float4 lo = p[0], hi = p[1];
@@ -148,5 +165,7 @@ INK_KERNEL(k_mv_qk_wmma) {
     const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
     const uint token = blockIdx.y * 32, lane = threadIdx.x % 32;
     if (s.wtype == 13) project<ink_quant::block_q5_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
+    else if (s.wtype == 18) project<ink_quant::block_iq3_xxs>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
+    else if (s.wtype == 23) project<ink_quant::block_iq4_xs>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
     else project<ink_quant::block_q6_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
 }

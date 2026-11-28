@@ -1,8 +1,29 @@
 #pragma once
 
 #include "decode_common.h"
+#include "lowbit_quant.h"
 
 namespace ink_quant {
+
+struct block_iq3_xxs { half d; uchar data[96]; };
+struct block_iq4_xs { half d; uchar data[134]; };
+static_assert(sizeof(block_iq3_xxs) == ink_routed_gu::block_bytes<ink_routed_gu::Format::iq3_xxs>);
+static_assert(sizeof(block_iq4_xs) == iq4_xs_bytes);
+
+template <class Block, uint N>
+__device__ __forceinline__ void lowbit_weights(const Block &b, uint start, float d, float (&w)[N]) {
+    const auto *raw = reinterpret_cast<const uint8_t *>(&b);
+    if constexpr (std::is_same_v<Block, block_iq3_xxs>) {
+        const auto q = iq3_xxs_octet(raw, start / 8, d);
+        #pragma unroll
+        for (uint i = 0; i < N; ++i) w[i] = q.scale * iq3_xxs_level(q, start % 8 + i);
+    } else {
+        static_assert(std::is_same_v<Block, block_iq4_xs>);
+        const float scale = iq4_xs_scale(raw, start / 32, d);
+        #pragma unroll
+        for (uint i = 0; i < N; ++i) w[i] = scale * iq4_xs_level(raw, start + i);
+    }
+}
 
 __device__ __forceinline__ float2 load_q8_pair(const uchar *w, uint block, uint i) {
     const auto &b = reinterpret_cast<const block_q8_0 *>(w)[block];

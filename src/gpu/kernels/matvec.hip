@@ -35,6 +35,8 @@
 
 namespace {
 
+using ink_quant::block_iq3_xxs;
+using ink_quant::block_iq4_xs;
 using ink_quant::block_q4_K;
 using ink_quant::block_q5_0;
 using ink_quant::block_q5_K;
@@ -139,6 +141,33 @@ __device__ void dot_q5k(const uchar *const *w, int nb, const float *x, uint lane
 
 #endif
 
+template <class Block, int RHS>
+__device__ __forceinline__ void lowbit_rhs(const uchar *row, int nb, const float *x, uint stride,
+                                          uint lane, float (&acc)[RHS]) {
+    const auto *blocks = reinterpret_cast<const Block *>(row);
+    for (int b = 0; b < nb; ++b) {
+        float w[8];
+        ink_quant::lowbit_weights(blocks[b], lane * 8, __half2float(blocks[b].d), w);
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) {
+            const float *v = x + b * QK_K + lane * 8 + t * stride;
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) acc[t] = fmaf(w[i], v[i], acc[t]);
+        }
+    }
+}
+
+template <class Block, int NR>
+__device__ __forceinline__ void dot_lowbit(const uchar *const *w, int nb, const float *x,
+                                           uint lane, float *sum) {
+    #pragma unroll
+    for (int row = 0; row < NR; ++row) {
+        float acc[1]{};
+        lowbit_rhs<Block>(w[row], nb, x, 0, lane, acc);
+        sum[row] = acc[0];
+    }
+}
+
 template <int NR>
 __device__ void dot_q8_0(const uchar *const *w, int nb, const float *x, uint lane, float *sumf) {
     const int pair = lane % 16;
@@ -242,6 +271,8 @@ static __device__ __forceinline__ void mv(const MvArgs &args, const uchar *W, co
         else if (S.wtype == 13) dot_q5k<MV_NR>(wp, S.K / QK_K, x, lane, quant_tiles + sg * QK_K, sumf);
 #endif
         else if (S.wtype == 14) dot_q6k<MV_NR>(wp, S.K / 256, x, lane, sumf);
+        else if (S.wtype == 18) dot_lowbit<block_iq3_xxs, MV_NR>(wp, S.K / QK_K, x, lane, sumf);
+        else if (S.wtype == 23) dot_lowbit<block_iq4_xs, MV_NR>(wp, S.K / QK_K, x, lane, sumf);
         else if (S.wtype == 8) dot_q8_0<MV_NR>(wp, S.K / QK8_0, x, lane, sumf);
         else if (S.wtype == 30) dot_bf16<MV_NR>(wp, S.K, x, lane, sumf);
         else ink_trap();
@@ -422,7 +453,9 @@ __device__ __forceinline__ void mv_qk_tile(const Seg &s, uint row0, uint stride,
         if (s.wtype == 13) q5k_rhs(w, s.K / QK_K, x, stride, lane, tile, acc);
         else
         #endif
-        q6k_rhs(w, s.K / QK_K, x, stride, lane, acc);
+        if (s.wtype == 18) lowbit_rhs<block_iq3_xxs>(w, s.K / QK_K, x, stride, lane, acc);
+        else if (s.wtype == 23) lowbit_rhs<block_iq4_xs>(w, s.K / QK_K, x, stride, lane, acc);
+        else q6k_rhs(w, s.K / QK_K, x, stride, lane, acc);
         #pragma unroll
         for (int t = 0; t < RHS; ++t) {
             const float y = simd_sum(acc[t]);

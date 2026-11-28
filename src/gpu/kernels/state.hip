@@ -6,6 +6,7 @@
 // "simdgroup" = 32 lanes (wave32): sg = threadIdx.x / 32, lane = threadIdx.x % 32.
 
 #include "decode_common.h"
+#include "dense_dequant.h"
 
 struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index; float eps; };
 
@@ -68,6 +69,31 @@ INK_KERNEL(k_embed) {
 }
 
 // ---------------------------------------------------------------------------------------------
+INK_KERNEL(k_embed_iq4_xs) {
+    const EmbedArgs a = arg<EmbedArgs>(packed_args);
+    const uint tok = blockIdx.x, tid = threadIdx.x, sg = tid / 32, lane = tid % 32;
+    __shared__ float sh[32];
+    const int t = toks[a.tok_index + tok];
+    const ulong off = ((ulong) a.emb_hi << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
+    const auto *row = reinterpret_cast<const ink_quant::block_iq4_xs *>(W + off);
+    float values[E / 256];
+    float ss = 0.0f;
+    for (uint k = 0; k < E / 256; ++k) {
+        const auto *block = reinterpret_cast<const uint8_t *>(row + k);
+        const float scale = ink_quant::iq4_xs_scale(block, tid / 32, __half2float(row[k].d));
+        values[k] = scale * ink_quant::iq4_xs_level(block, tid);
+        ss += values[k] * values[k];
+    }
+    const float r = rsqrtf(tg_sum(ss, sh, sg, lane, 8) / E + a.eps);
+    const float *norm = reinterpret_cast<const float *>(PB + a.norm_off);
+    for (uint k = 0; k < E / 256; ++k) {
+        const uint i = k * 256 + tid;
+        const float value = values[k] * r * norm[i];
+        A[a.out0 + tok * E + i] = value;
+        A[a.out1 + tok * E + i] = value;
+    }
+}
+
 // depth attention ("block attention residuals"): out_q = sum_i softmax_i(q . n_i / sqrt(E)) n_i, n_i = rmsnorm(s_i)
 // optionally followed by RMSNorm with a weight. q_off < 0: identity (out = raw s_0). One TG per job, 768 threads.
 

@@ -1,6 +1,6 @@
 #include "decode_common.h"
 #include "routed_gu_layout.h"
-#include "routed_codebooks.h"
+#include "lowbit_quant.h"
 #include "routed_q8.h"
 #include "cuda_routed_s8.h"
 #include "routed_iq2_q8.h"
@@ -21,10 +21,21 @@ __device__ __forceinline__ void gu_rows(const uint8_t *weight, const float *cons
     uint32_t count, uint32_t lane, float (&sum)[Tile]) {
     for (uint32_t b = 0; b < width / block_cols; ++b) {
         const auto *block = weight + b * block_bytes<F>;
-        const auto code = unpack<F>(block, lane);
         const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
-        const float ds = scale<F>(d, code.twice_scale);
-        const uint64_t packed = grid<F>(code.grid);
+        float ds;
+        int levels[8];
+        if constexpr (F == Format::iq1_s) {
+            const auto code = ink_quant::iq1_s_octet(block, lane, d);
+            ds = code.scale;
+            #pragma unroll
+            for (uint32_t i = 0; i < 8; ++i) levels[i] = ink_quant::iq1_s_level(code, i);
+        } else {
+            const auto code = unpack<F>(block, lane);
+            ds = scale<F>(d, code.twice_scale);
+            const uint64_t packed = grid<F>(code.grid);
+            #pragma unroll
+            for (uint32_t i = 0; i < 8; ++i) levels[i] = level(uint32_t(packed >> (i / 4 * 32)), code.signs, i);
+        }
         #pragma unroll
         for (uint32_t token = 0; token < Tile; ++token) {
             if (token >= count) break;
@@ -32,8 +43,7 @@ __device__ __forceinline__ void gu_rows(const uint8_t *weight, const float *cons
             float partial = 0.0f;
             #pragma unroll
             for (uint32_t i = 0; i < 8; ++i) {
-                const uint32_t word = uint32_t(packed >> (i / 4 * 32));
-                partial = fmaf(float(level(word, code.signs, i)), input[i], partial);
+                partial = fmaf(float(levels[i]), input[i], partial);
             }
             sum[token] = fmaf(ds, partial, sum[token]);
         }
@@ -115,6 +125,8 @@ __device__ __forceinline__ float down_value(const uint8_t *row, uint32_t col) {
     const uint32_t i = col % down_block_cols<F>;
     if constexpr (F == Down::nvfp4) {
         return nvfp4_scale(b[i / 16]) * nvfp4_level(nvfp4_code(b, i));
+    } else if constexpr (F == Down::q2_0) {
+        return __half2float(__ushort_as_half(uint16_t(le16(b)))) * ink_quant::q2_0_level(b, i);
     } else {
         return __half2float(__ushort_as_half(uint16_t(le16(b)))) * levels_iq4_nl[iq4_nl_code(b, i)];
     }
@@ -229,13 +241,19 @@ __device__ __forceinline__ F16x8 half_fragment(const float *input) {
 template <Format F>
 __device__ __forceinline__ F16x8 gu_fragment(const uint8_t *row, uint32_t col) {
     const auto *block = row + col / block_cols * block_bytes<F>;
-    const auto code = unpack<F>(block, (col % block_cols) / 8);
-    const auto bits = grid<F>(code.grid);
-    const float ds = scale<F>(__half2float(__ushort_as_half(uint16_t(le16(block)))), code.twice_scale);
+    const uint32_t octet = (col % block_cols) / 8;
+    const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
     F32x8 weight;
-    #pragma unroll
-    for (uint32_t i = 0; i < 8; ++i) {
-        weight[i] = ds * float(level(uint32_t(bits >> (i / 4 * 32)), code.signs, i));
+    if constexpr (F == Format::iq1_s) {
+        const auto code = ink_quant::iq1_s_octet(block, octet, d);
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) weight[i] = code.scale * ink_quant::iq1_s_level(code, i);
+    } else {
+        const auto code = unpack<F>(block, octet);
+        const auto bits = grid<F>(code.grid);
+        const float ds = scale<F>(d, code.twice_scale);
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) weight[i] = ds * float(level(uint32_t(bits >> (i / 4 * 32)), code.signs, i));
     }
     return ink_f32x8_to_f16x8(weight);
 }
@@ -253,7 +271,10 @@ __device__ __forceinline__ F16x8 down_fragment(const uint8_t *row, uint32_t col)
     } else {
         const float scale = __half2float(__ushort_as_half(uint16_t(le16(b))));
         #pragma unroll
-        for (uint32_t i = 0; i < 8; ++i) weight[i] = scale * levels_iq4_nl[iq4_nl_code(b, start + i)];
+        for (uint32_t i = 0; i < 8; ++i) {
+            if constexpr (F == Down::q2_0) weight[i] = scale * ink_quant::q2_0_level(b, start + i);
+            else weight[i] = scale * levels_iq4_nl[iq4_nl_code(b, start + i)];
+        }
     }
     return ink_f32x8_to_f16x8(weight);
 }
@@ -485,6 +506,7 @@ GU_FORMAT(iq2_xxs)
 GU_FORMAT(iq2_xs)
 GU_FORMAT(iq2_s)
 GU_FORMAT(iq3_xxs)
+GU_FORMAT(iq1_s)
 #undef GU_FORMAT
 #undef GROUPED_GU
 #undef GU
@@ -510,6 +532,7 @@ GU_FORMAT(iq3_xxs)
     GROUPED_DOWN(format, direct, false, _bounded, true) GROUPED_DOWN(format, indirect, true, _bounded, true)
 DOWN_FORMAT(nvfp4)
 DOWN_FORMAT(iq4_nl)
+DOWN_FORMAT(q2_0)
 #undef DOWN_FORMAT
 #undef GROUPED_DOWN
 #undef DOWN
@@ -532,6 +555,7 @@ MATRIX_GU_FORMAT(iq2_xxs)
 MATRIX_GU_FORMAT(iq2_xs)
 MATRIX_GU_FORMAT(iq2_s)
 MATRIX_GU_FORMAT(iq3_xxs)
+MATRIX_GU_FORMAT(iq1_s)
 #undef MATRIX_GU_FORMAT
 #undef MATRIX_GU
 
@@ -881,6 +905,7 @@ MATRIX_Q8_PAIR_FORMAT(iq3_xxs)
     MATRIX_DOWN(format, direct, false, _bounded, true) MATRIX_DOWN(format, indirect, true, _bounded, true)
 MATRIX_DOWN_FORMAT(nvfp4)
 MATRIX_DOWN_FORMAT(iq4_nl)
+MATRIX_DOWN_FORMAT(q2_0)
 #undef MATRIX_DOWN_FORMAT
 #undef MATRIX_DOWN
 
