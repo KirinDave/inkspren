@@ -1,4 +1,11 @@
 #[cfg(target_os = "macos")]
+mod harness;
+#[cfg(target_os = "macos")]
+mod ikv;
+#[cfg(target_os = "macos")]
+mod task_bench;
+
+#[cfg(target_os = "macos")]
 include!("metal_main.rs");
 
 #[cfg(not(target_os = "macos"))]

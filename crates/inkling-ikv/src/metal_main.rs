@@ -1,10 +1,3 @@
-#[path = "harness.rs"]
-mod harness;
-#[path = "ikv.rs"]
-mod ikv;
-#[path = "task_bench.rs"]
-mod task_bench;
-
 use inkling::engine::Engine;
 use inkling::tokenizer::Tokenizer;
 
