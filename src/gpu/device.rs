@@ -462,13 +462,14 @@ fn load_iq3(
         .map(|layout| super::expert_spill::Spill::new(stream, layout))
         .transpose()?
         .map(Box::new);
+    let quant = if model.uses_mixed_iq() { "IQ2" } else { "IQ3" };
     if let Some(spill) = &spill {
         let cold: Vec<_> = (0..super::model::N_PHYS)
             .filter(|&id| spill.cold(id))
             .collect();
-        eprintln!("[inkling] {total} packed IQ3 weight bytes resident, cold expert banks {cold:?}, {} shared stage bytes; input embedding in RAM", spill.bytes());
+        eprintln!("[inkling] {total} packed {quant} weight bytes resident, cold expert banks {cold:?}, {} shared stage bytes; input embedding in RAM", spill.bytes());
     } else {
-        eprintln!("[inkling] {total} packed IQ3 weight bytes resident, no staging; input embedding in RAM");
+        eprintln!("[inkling] {total} packed {quant} weight bytes resident, no staging; input embedding in RAM");
     }
     Ok(WeightStorage::Iq3 {
         backend,

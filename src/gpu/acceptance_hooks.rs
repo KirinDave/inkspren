@@ -46,8 +46,15 @@ impl Session<'_> {
             let [gpu,host,disk]=e.pager.as_ref().map_or([0;3], |p|p.rows_by_tier(slot));
             json!({"slot":slot,"contiguous":origin.unwrap_or(self.pos),"gpu":gpu,"host":host,"disk":disk})
         }).collect::<Vec<_>>();
+        let (backend, quant) = if e.model.uses_mixed_iq() {
+            ("rocm-gfx1201-native-iq2", "IQ2")
+        } else if e.model.uses_packed_iq() {
+            ("rocm-gfx1201-iq3-bridge", "IQ3")
+        } else {
+            ("rocm-gfx1201-native-q4", "Q4_K")
+        };
         json!({"position":self.pos,"contiguous_capacity_rows":e.cache.capacities_now()[1],
-            "backend":if e.model.uses_packed_iq(){"rocm-gfx1201-iq3-bridge"}else{"rocm-gfx1201-native-q4"},"quant":if e.model.uses_packed_iq(){"IQ3"}else{"Q4_K"},"guidance":if e.guidance()==Guidance::Hidden{"Hidden"}else{"Off"},"kv_format":"FP16",
+            "backend":backend,"quant":quant,"guidance":if e.guidance()==Guidance::Hidden{"Hidden"}else{"Off"},"kv_format":"FP16",
             "resident_weight_sets":ids,"resident_weight_bytes":resident,"staging_weight_bytes":staging,
             "embedding_device_bytes":embedding,"prefill_width":e.prefill_width,"query_slice":e.prefill_width,
             "page_rows":TILE_ROWS,"bytes_per_visit_row":2*ROW_WORDS,"slots":slots,"page_origin":origin,

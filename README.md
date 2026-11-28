@@ -38,6 +38,10 @@ for the CPU interpreter and native GPU commands.
 `--loopcd off` for unguided generation. `INK_ROCM_DEVICE` selects the device
 ordinal (default `0`). For IQ3 weights, build with `--features rocm-iq3`;
 the default native backend needs no GGML installation. See [IQ3 setup](docs/iq3.md).
+The same build supports the pinned Unsloth `Inkling-2-Mini-UD-IQ2_XXS.gguf`
+for ordinary Fast/Hidden FP16-cache inference through the native backend.
+Mixed IQ does not support the GGML expert bridge, multistream, or KV4.
+CUDA builds this path, but CUDA execution is not qualified.
 
 ROCm inference uses the Fast profile for both sampled and greedy generation.
 Use `--greedy` when you want the highest-scoring token at every step, or
