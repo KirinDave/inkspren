@@ -6,7 +6,6 @@ from math import prod
 from pathlib import Path
 
 import torch
-
 from suffix import FrozenLinear
 from weights import _TYPES
 
@@ -120,9 +119,12 @@ class Module:
 
 
 class PackedStore:
-    def __init__(self, reader, device, cache_bytes, module):
+    def __init__(self, reader, device, cache_bytes, module, *, residency=None):
         self.reader, self.device = reader, torch.device(device)
         self.ops = Module(module, self.device)
+        self.residency = residency
+        if residency is not None:
+            residency.bind_store(self._trim, self._recycle)
         self.limit = cache_bytes
         self.cache = OrderedDict()
         self.cache_bytes = 0
@@ -132,6 +134,24 @@ class PackedStore:
         self.encoded = None
         self.decoded = None
         self.uploaded = self.decodes = self.hits = self.misses = self.waits = 0
+        self.evicted = self.evicted_bytes = 0
+
+    def _trim(self, remove):
+        while remove > 0 and self.cache:
+            _, old = self.cache.popitem(last=False)
+            size = old.numel()
+            self.cache_bytes -= size
+            self.evicted += 1
+            self.evicted_bytes += size
+            remove -= size
+
+    def _recycle(self):
+        self._trim(self.cache_bytes)
+        self.encoded = self.decoded = None
+
+    def prepare_required(self, size):
+        if self.residency is not None:
+            self.residency.prepare_required(size)
 
     @staticmethod
     def _capacity(size, maximum):
@@ -184,30 +204,35 @@ class PackedStore:
         else:
             self.misses += 1
             size = len(raw)
-            if size <= self.limit:
-                while self.cache_bytes + size > self.limit:
-                    _, old = self.cache.popitem(last=False)
-                    self.cache_bytes -= old.numel()
-                    del old
+            keep = size <= self.limit and (
+                self.residency is None or self.residency.keep_packed(size)
+            )
+            if keep:
+                self._trim(self.cache_bytes + size - self.limit)
                 encoded = torch.empty(size, dtype=torch.uint8, device=self.device)
-                self.cache[key] = encoded
-                self.cache_bytes += size
             else:
                 if self.encoded is None or self.encoded.numel() < size:
+                    self.encoded = None
+                    packed_capacity = self._capacity(size, MAX_PACKED_BYTES)
+                    self.prepare_required(packed_capacity)
                     self.encoded = torch.empty(
-                        self._capacity(size, MAX_PACKED_BYTES),
-                        dtype=torch.uint8,
-                        device=self.device,
+                        packed_capacity, dtype=torch.uint8, device=self.device
                     )
                 encoded = self.encoded[:size]
             self._upload(raw, encoded)
+            if keep:
+                self.cache[key] = encoded
+                self.cache_bytes += size
         if scratch:
             if self.decoded is None or self.decoded.numel() < elements:
+                self.decoded = None
+                self.prepare_required(capacity * 4)
                 self.decoded = torch.empty(
                     capacity, dtype=torch.float32, device=self.device
                 )
             out = self.decoded[:elements].view(shape)
         else:
+            self.prepare_required(elements * 4)
             out = torch.empty(shape, dtype=torch.float32, device=self.device)
         self.ops.decode(typ, encoded, out)
         self.decodes += 1
@@ -231,11 +256,19 @@ class PackedStore:
             scratch=True,
         )
 
+    def _projection(self, x, weight, adjoint):
+        n, k = weight.shape
+        if adjoint:
+            n, k = k, n
+        extra = (0 if x.is_contiguous() else x.numel()) + x.numel() // k * n
+        self.prepare_required(extra * 4)
+        return self.ops.project(x, weight, adjoint=adjoint)
+
     def project(self, x, weight):
-        return self.ops.project(x, weight)
+        return self._projection(x, weight, False)
 
     def input_grad(self, dy, weight):
-        return self.ops.project(dy, weight, adjoint=True)
+        return self._projection(dy, weight, True)
 
     def linear(self, x, name, index=None):
         return FrozenLinear.apply(x, self, name, index)
@@ -254,7 +287,14 @@ class PackedStore:
             "weight_cache_misses": self.misses,
             "packed_decode_dispatches": self.decodes,
             "packed_staging_waits": self.waits,
+            "packed_evictions": self.evicted,
+            "packed_evicted_bytes": self.evicted_bytes,
+            **(self.residency.counters() if self.residency else {}),
         }
 
     def close(self):
-        self.ops.close()
+        try:
+            self.ops.close()
+        finally:
+            if self.residency is not None:
+                self.residency.unbind_store()

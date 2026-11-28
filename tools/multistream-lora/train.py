@@ -7,12 +7,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import torch
-
 from attention import attention
 from export import export_imsa
 from native_trace import load_trace
 from objective import loss
 from packed_store import PackedStore
+from residency import Residency
 from suffix import LateWo, Store, project, suffix
 from weights import Weights
 
@@ -73,6 +73,12 @@ def phase(log, name, device, *, store=None, **extra):
                         "packed_scratch_bytes",
                         "decoded_scratch_bytes",
                         "pinned_staging_bytes",
+                        "device_budget_bytes",
+                        "resident_head_bytes",
+                        "resident_head_peak_bytes",
+                        "saved_host_bytes",
+                        "saved_host_peak_bytes",
+                        "required_request_peak_bytes",
                     }
                     else v - counters[k]
                     for k, v in store.counters().items()
@@ -141,6 +147,17 @@ def main():
     p.add_argument("--device", default="cpu")
     p.add_argument("--expect-gcn-arch")
     p.add_argument("--cache-gib", type=int, default=0, choices=range(9), metavar="0..8")
+    p.add_argument(
+        "--device-budget-mib",
+        type=int,
+        help="advisory target for live Torch allocations; required allocations still attempted",
+    )
+    p.add_argument(
+        "--saved-host-mib",
+        type=int,
+        default=0,
+        help="cap on CPU payload for saved tensors under device pressure",
+    )
     args = p.parse_args()
     device = torch.device(args.device)
     gpu = device.type == "cuda"
@@ -151,6 +168,16 @@ def main():
     packed = args.weight_store == "packed"
     if packed and (not gpu or args.packed_module is None):
         p.error("packed Store requires --device cuda:N and --packed-module")
+    if (
+        args.device_budget_mib is not None
+        and (not packed or args.device_budget_mib <= 0)
+    ) or (
+        args.saved_host_mib < 0
+        or (args.saved_host_mib and args.device_budget_mib is None)
+    ):
+        p.error(
+            "residency requires packed GPU training, a positive device target and a nonnegative saved-host cap"
+        )
     if packed and (args.ggml_library or args.ggml_sha256):
         p.error("packed Store does not accept a CPU GGML decoder")
     if not packed and (
@@ -213,8 +240,23 @@ def main():
             reader = Weights(
                 args.model, ggml_library=args.ggml_library, ggml_sha256=args.ggml_sha256
             )
+            residency = (
+                Residency(
+                    device,
+                    args.device_budget_mib * 2**20,
+                    saved_host_bytes=args.saved_host_mib * 2**20,
+                )
+                if args.device_budget_mib is not None
+                else None
+            )
             store = (
-                PackedStore(reader, device, args.cache_gib * 2**30, args.packed_module)
+                PackedStore(
+                    reader,
+                    device,
+                    args.cache_gib * 2**30,
+                    args.packed_module,
+                    residency=residency,
+                )
                 if packed
                 else Store(reader, device, args.cache_gib * 2**30)
             )
@@ -239,6 +281,8 @@ def main():
                         "alpha": alpha,
                         **counts,
                         "cache_budget_gib": args.cache_gib,
+                        "device_budget_mib": args.device_budget_mib,
+                        "saved_host_mib": args.saved_host_mib,
                         "seed": seed,
                         "objective": "per-supervised-row 200058-way softcapped CE",
                         "weights": "mmap packed GGUF; per-tensor/expert dequant rematerialized in backward",
@@ -272,8 +316,8 @@ def main():
                 )
         initial = [p.detach().clone() for p in adapter.parameters()]
         updates = []
-        for step in range(args.steps):
-            opt.zero_grad(set_to_none=True)
+
+        def compute_grad(step):
             with phase(log, "forward", device, store=store, step=step):
                 features = suffix(store, rows, cut, adapter, attention)
                 objective = loss(features, rows, store, readout)
@@ -293,7 +337,43 @@ def main():
                     raise ValueError(
                         f"missing or nonfinite trainable gradient: {grads}"
                     )
-            with phase(log, "optimizer", device, store=store, step=step):
+            return objective.detach(), grads
+
+        for step in range(args.steps):
+            if residency is None:
+                opt.zero_grad(set_to_none=True)
+                objective, grads = compute_grad(step)
+            else:
+                objective, grads = residency.run_attempt(
+                    opt, lambda step=step: compute_grad(step)
+                )
+            param_bytes = sum(
+                p.numel() * p.element_size() for p in adapter.parameters()
+            )
+            grad_bytes = sum(
+                p.grad.numel() * p.grad.element_size() for p in adapter.parameters()
+            )
+            state_bytes = sum(
+                v.numel() * v.element_size()
+                for state in opt.state.values()
+                for v in state.values()
+            )
+            if residency is not None:
+                # Two lazy Adam moment tensors per parameter; foreach intermediates
+                # may also need roughly another parameter-sized list.
+                residency.prepare_required(
+                    max(0, 2 * param_bytes - state_bytes) + param_bytes
+                )
+            with phase(
+                log,
+                "optimizer",
+                device,
+                store=store,
+                step=step,
+                trainable_bytes=param_bytes,
+                gradient_bytes=grad_bytes,
+                optimizer_before_bytes=state_bytes,
+            ):
                 opt.step()
                 if gpu:
                     assert all(
@@ -313,6 +393,11 @@ def main():
                     "step": step,
                     "loss": float(objective.detach()),
                     "gradient_l2": grads,
+                    "optimizer_state_bytes": sum(
+                        v.numel() * v.element_size()
+                        for state in opt.state.values()
+                        for v in state.values()
+                    ),
                     "update_l2": [
                         float((p.detach() - v).norm())
                         for p, v in zip(adapter.parameters(), initial, strict=True)
