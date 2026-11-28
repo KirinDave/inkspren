@@ -125,6 +125,8 @@ struct PagerPolicy {
     page_device_cap: Option<usize>,
     contiguous_only: bool,
     v8_on_spill: bool,
+    #[cfg(feature = "rocm")]
+    kv4: Option<Kv4Selection>,
 }
 
 impl Engine {
@@ -275,6 +277,11 @@ impl Engine {
 
     fn prepare_range(&mut self, start: usize, end: usize) -> Result<()> {
         self.check_position(end)?;
+        #[cfg(feature = "rocm")]
+        if self.pager.is_none() && self.pager_policy.kv4.is_some() {
+            assert_eq!(start, 0);
+            self.pager = Some(self.start_pager(0)?);
+        }
         if self.pager.is_some() {
             return self.cache.reserve_swa(end, &mut self.device);
         }
@@ -315,6 +322,24 @@ impl Engine {
             |slot| self.cache.is_full(slot),
             self.pager_policy.page_device_cap,
         )?;
+        #[cfg(feature = "rocm")]
+        if let Some(selection) = self.pager_policy.kv4 {
+            assert_eq!(start, 0);
+            use cache::pager::wht::{Mode, Pool, Selection};
+            self.device.load_wht()?;
+            let mut pager = pager;
+            let mut pool = Pool::new(Mode::Kv4);
+            if selection == Kv4Selection::Sparse {
+                pool.selection = Some(Selection::new(
+                    &self.device,
+                    Some(24),
+                    self.position_limit(),
+                    &[],
+                )?);
+            }
+            pager.wht = Some(pool);
+            return Ok(pager);
+        }
         eprintln!(
             "[inkling] {} paging from logical row {start}, immutable dense stride {}",
             if encoding.is_kv8() { "KV8" } else { "FP16" },
@@ -750,6 +775,14 @@ impl InferenceSession for Session<'_> {
         };
         let mut note = format!("K/V cache{encoding} {:.1} MiB dense", mib(bytes));
         if let Some(pager) = &self.engine.pager {
+            #[cfg(feature = "rocm")]
+            if let Some(pool) = &pager.wht {
+                return format!(
+                    "{note} | KV4 {:.1} MiB GPU payload, {:.1} MiB pager total",
+                    mib(pool.bytes()),
+                    mib(pager.allocated_device_bytes())
+                );
+            }
             let t = &pager.traffic;
             note.push_str(&format!(
                 " | paged origin {}: {} GPU, {} RAM, {} disk tiles",
@@ -903,19 +936,23 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         return Err("--kv-disk is a Metal-only option".into());
     }
     let encoding = cache_encoding(cmd, options.kv8, options.kv_v8_on_spill)?;
+    let profile = Profile::select(cmd, options.gpu_profile);
+    #[cfg(feature = "rocm")]
+    let context_cap = kv4_context(cmd, options, profile)?;
+    #[cfg(not(feature = "rocm"))]
+    let context_cap = options.ctx;
     let device = driver::device_ordinal()?;
     let kind = match cmd {
         "serve" => SessionKind::Messages,
         "chat" if options.reuse_prefix_tokens.is_some() => SessionKind::PrivateChat,
         _ => SessionKind::Command,
     };
-    let profile = Profile::select(cmd, options.gpu_profile);
     if cmd == "chat" && options.reuse_prefix_tokens.is_none() && !options.local_slots {
         return ordinary_chat(options, device, profile, encoding);
     }
     let mut engine = Engine::load_encoded(
         &options.model,
-        options.ctx,
+        context_cap,
         device,
         kind,
         options.guidance,
@@ -924,6 +961,13 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         encoding,
     )?;
     engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
+    #[cfg(feature = "rocm")]
+    if options.kv4.is_some() {
+        if engine.model.is_iq3() && !engine.device.uses_native_iq3_prefill() {
+            return Err("--kv4 requires the native IQ3 backend".into());
+        }
+        engine.pager_policy.kv4 = options.kv4;
+    }
     report_policy(&engine);
     if cmd == "check" {
         return check(&mut engine, &options.reference);
@@ -945,6 +989,52 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         return serve::run(options, &tk, &mut session);
     }
     cli_runtime::command(cmd, options, &tk, &mut session)
+}
+
+#[cfg(feature = "rocm")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kv4Selection {
+    Full,
+    Sparse,
+}
+
+#[cfg(feature = "rocm")]
+impl std::str::FromStr for Kv4Selection {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "full" => Ok(Self::Full),
+            "sparse" => Ok(Self::Sparse),
+            _ => Err("--kv4 expects full or sparse"),
+        }
+    }
+}
+
+#[cfg(feature = "rocm")]
+fn kv4_context(cmd: &str, options: &Opts, profile: Profile) -> Result<Option<usize>> {
+    let Some(selection) = options.kv4 else {
+        return Ok(options.ctx);
+    };
+    if cmd != "run" || options.local_slots || options.reuse_prefix_tokens.is_some() {
+        return Err("--kv4 is available only for ROCm run without slots or prefix reuse".into());
+    }
+    if options.kv8 || options.kv_v8_on_spill {
+        return Err("--kv4 is mutually exclusive with --kv8 and --kv-v8-on-spill".into());
+    }
+    if profile != Profile::Fast {
+        return Err("--kv4 requires --profile fast".into());
+    }
+    // Bound scratch for the sparse selector; full and ordinary modes keep their own limits.
+    if selection == Kv4Selection::Sparse {
+        const LIMIT: usize = 256 * 1024;
+        if options.ctx.is_some_and(|n| n > LIMIT) {
+            return Err("--kv4 sparse supports up to 262144 configured context rows".into());
+        }
+        Ok(Some(options.ctx.unwrap_or(LIMIT)))
+    } else {
+        Ok(options.ctx)
+    }
 }
 
 fn cache_encoding(cmd: &str, kv8: bool, v8_on_spill: bool) -> Result<cache::Encoding> {
@@ -1025,6 +1115,14 @@ fn report_policy(engine: &Engine) {
     );
     if engine.cache.encoding().is_kv8() {
         eprintln!("[inkling] cache: KV8 (keys and values)");
+    }
+    #[cfg(feature = "rocm")]
+    if let Some(mode) = engine.pager_policy.kv4 {
+        let selection = match mode {
+            Kv4Selection::Full => "full scan",
+            Kv4Selection::Sparse => "WHT2 (24 far pages per head and query group)",
+        };
+        eprintln!("[inkling] cache: KV4 full-attention K/V, FP16 sliding; selection: {selection}");
     }
     if engine.guidance() == Guidance::Hidden {
         eprintln!("[inkling] generation: LoopCD-Hidden (alpha=0.30, passes=3)");

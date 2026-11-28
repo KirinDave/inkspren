@@ -103,6 +103,10 @@ impl<'a> Step<'a> {
         let pos = base.pos as usize;
         let tau: Vec<_> = (pos..pos + rows).map(tau).collect();
         let args = PagedArgs::new(base, arena_base, arena_stride, &tau);
+        #[cfg(feature = "rocm")]
+        if self.pager.as_ref().is_some_and(|p| p.wht.is_some()) {
+            return self.wht_attention(slot, args, pos, rows, act);
+        }
         let pager = self.pager.as_deref_mut().expect("paged full attention");
         let issue = |device: &mut Device,
                      name: &str,
@@ -228,6 +232,155 @@ impl<'a> Step<'a> {
             )?;
         }
         pager.commit(self.device, slot, pos..pos + rows)
+    }
+
+    #[cfg(feature = "rocm")]
+    fn wht_attention(
+        &mut self,
+        slot: usize,
+        base: super::paged_attention::PagedArgs,
+        pos: usize,
+        rows: usize,
+        act: std::ops::Range<usize>,
+    ) -> Result<()> {
+        use super::cache::pager::wht::{SparseArgs, WhtArgs, PAGE_ROWS, QUERY_GROUP};
+        use super::driver::Buffer;
+        let pager = self.pager.as_deref_mut().unwrap();
+        let overhead = pager.allocated_workspace().0;
+        let pool = pager.wht.as_mut().unwrap();
+        let end = pos + rows;
+        assert_eq!(pool.visits[slot].rows, pos);
+        pool.reserve(self.device, overhead, slot, end)?;
+        let launch = |device: &mut Device,
+                      name,
+                      args: &ArgPack,
+                      grid,
+                      block,
+                      kv: Option<&mut Buffer<u16>>| {
+            device.dispatch_kv(
+                name,
+                args,
+                LaunchConfig {
+                    grid_dim: grid,
+                    block_dim: (block, 1, 1),
+                    shared_mem_bytes: 0,
+                },
+                self.weight,
+                false,
+                act.clone(),
+                kv,
+            )
+        };
+        let issue =
+            |device: &mut Device, name, args: &ArgPack, grid, kv: Option<&mut Buffer<u16>>| {
+                launch(device, name, args, grid, 128, kv)
+            };
+        let prepared = WhtArgs {
+            chunk: base,
+            visit: slot as u32,
+            mode: pool.mode,
+            page_start: 0,
+            valid_rows: 0,
+            first_row: 0,
+            row_count: 0,
+        };
+        let packed = |a| ArgPack::new(&[a]);
+        issue(
+            self.device,
+            "k_paged_kv_prepare",
+            &ArgPack::new(&[base]),
+            (NKV as u32, 1, 1),
+            None,
+        )?;
+        let head_grid = (rows as u32, NKV as u32, 1);
+        issue(
+            self.device,
+            "k_wht_query",
+            &packed(prepared),
+            head_grid,
+            None,
+        )?;
+        let visit = &mut pool.visits[slot];
+        let mut attend = |device: &mut Device, sparse: Option<SparseArgs>| -> Result<()> {
+            let groups = rows.div_ceil(QUERY_GROUP);
+            if let Some(a) = sparse {
+                if a.top > 0 && a.top < a.far {
+                    launch(
+                        device,
+                        "k_wht_select",
+                        &ArgPack::new(&[a]),
+                        (groups as u32, NKV as u32, 1),
+                        256,
+                        None,
+                    )?;
+                }
+            }
+            for (index, page) in visit.pages.iter_mut().enumerate() {
+                let page_start = index * PAGE_ROWS;
+                let valid_rows = (end - page_start).min(PAGE_ROWS);
+                let read = WhtArgs {
+                    page_start: page_start as u32,
+                    valid_rows: valid_rows as u32,
+                    ..prepared
+                };
+                if page_start + valid_rows > pos {
+                    let first = page_start.max(pos);
+                    let n = page_start + valid_rows - first;
+                    let write = WhtArgs {
+                        first_row: (first - pos) as u32,
+                        row_count: n as u32,
+                        ..read
+                    };
+                    issue(
+                        device,
+                        "k_wht_append",
+                        &packed(write),
+                        (n as u32, NKV as u32, 1),
+                        Some(page.buffer_mut()),
+                    )?;
+                    if let Some(mut a) = sparse.filter(|_| valid_rows == PAGE_ROWS) {
+                        a.base = read;
+                        issue(
+                            device,
+                            "k_wht_summary",
+                            &ArgPack::new(&[a]),
+                            (NKV as u32, 1, 1),
+                            Some(page.buffer_mut()),
+                        )?;
+                    }
+                }
+                let args = if let Some(mut a) = sparse {
+                    a.base = read;
+                    ArgPack::new(&[a])
+                } else {
+                    packed(read)
+                };
+                issue(
+                    device,
+                    "k_wht_fold",
+                    &args,
+                    head_grid,
+                    Some(page.buffer_mut()),
+                )?;
+            }
+            Ok(())
+        };
+        if let Some(s) = &mut pool.selection {
+            s.dispatch(self.device, slot, pos, prepared, |device, args| {
+                attend(device, Some(args))
+            })?;
+        } else {
+            attend(self.device, None)?;
+        }
+        issue(
+            self.device,
+            "k_wht_finish",
+            &packed(prepared),
+            (rows as u32, NH as u32, 1),
+            None,
+        )?;
+        visit.rows = end;
+        Ok(())
     }
 
     fn embed(&mut self, pos: usize, tile_row: usize) -> Result<()> {

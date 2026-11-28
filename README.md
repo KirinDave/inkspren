@@ -67,6 +67,23 @@ and full attention, including pages that spill. It cannot be combined with
 inkling run -m /path/to/model.gguf --kv8 -f prompt.txt
 ```
 
+### ROCm KV4 (opt-in)
+
+```sh
+inkling run -m /path/to/model.gguf --kv4 full -f prompt.txt
+inkling run -m /path/to/model.gguf --kv4 sparse -f prompt.txt
+```
+
+Both store lossy 4-bit keys and values for full attention from the first token;
+sliding-window attention stays FP16. `full` scans every page. `sparse` uses WHT2
+summaries to select up to 24 older pages per KV head and query group. Recent
+pages are always read. Sparse mode caps its selector workspace at 262,144
+context rows; that cap does not apply to other modes.
+
+KV4 currently requires native ROCm `run` with the Fast profile. Its KV4 pages
+must fit on the GPU. It cannot be combined with `--kv8`, `--kv-v8-on-spill`,
+checkpoints, slots, cartridges, or exact forks. The default remains FP16.
+
 ### Local chat
 
 For follow-up questions, just keep typing in `chat`: it retains the preceding

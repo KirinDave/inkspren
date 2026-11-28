@@ -38,6 +38,7 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ("ctrl_row", "ctrl_row", &[]),
     ("mix_b1", "mix_b1", &[]),
     ("paged_attention", "paged_attention", &[]),
+    ("wht_attention", "wht_attention", &[]),
     ("kv8_paged_attention", "paged_attention", &["-DINK_KV8"]),
     ("paged_tensor", "paged_tensor", &[]),
     ("kv8_paged_tensor", "paged_tensor", &["-DINK_KV8"]),
@@ -205,6 +206,9 @@ fn main() {
 
     let mut jobs = Vec::new();
     for &(module, stem, defines) in KERNELS {
+        if module == "wht_attention" && !rocm {
+            continue;
+        }
         let source = format!("src/gpu/kernels/{stem}.hip");
         if matches!(
             module,

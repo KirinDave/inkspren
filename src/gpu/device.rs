@@ -1400,6 +1400,25 @@ impl Device {
         (ids, resident, stage, self.embedding.tile().len())
     }
 
+    #[cfg(feature = "rocm")]
+    pub(super) fn load_wht(&mut self) -> Result<()> {
+        if !self.functions.contains_key("k_wht_append") {
+            let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/wht_attention.module"));
+            let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
+            for name in [
+                "k_wht_query",
+                "k_wht_append",
+                "k_wht_fold",
+                "k_wht_finish",
+                "k_wht_summary",
+                "k_wht_select",
+            ] {
+                self.functions.insert(name, module.load_function(name)?);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn load_paged(&mut self, encoding: Encoding, v8: bool) -> Result<()> {
         if self.functions.contains_key("k_paged_kv_prepare") {
             return Ok(());
@@ -1772,7 +1791,9 @@ impl Device {
 
     #[cfg(feature = "cartridge")]
     pub(super) fn cartridge_set_conv(&mut self, words: &[f32]) -> Result<()> {
-        if words.len() != self.cs.len() { return Err("bad cartridge convolution geometry".into()); }
+        if words.len() != self.cs.len() {
+            return Err("bad cartridge convolution geometry".into());
+        }
         self.stream.memcpy_htod(words, &mut self.cs)?;
         Ok(())
     }

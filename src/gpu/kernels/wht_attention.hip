@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Full-scan attention adapted from Eris, Inkling Engine batch_opt.metal
+// 4be5bed685e937e4cb6f0143bb17afa5cb51a763, 2026-11-28.
+#include "paged_attention.h"
+#include "wht_sparse.h"
+
+namespace {
+namespace pool = ink_wht_pool;
+static_assert(NKV == pool::kv_heads && HD == pool::width);
+namespace sp = ink_wht_sparse;
+constexpr uint page_rows = sp::page_rows;
+
+struct WhtArgs {
+    PagedArgs chunk;
+    uint visit, mode, page_start, valid_rows, first_row, row_count;
+};
+static_assert(sizeof(WhtArgs) == 724 && alignof(WhtArgs) == 4);
+
+struct SparseArgs {
+    WhtArgs base;
+    WideWords summary, work, pins, counters;
+    uint style, far, top, words;
+};
+static_assert(sizeof(SparseArgs) == 772 && alignof(SparseArgs) == 4);
+
+__device__ inline uint *mask_for(SparseArgs a, uint group, uint g) {
+    return reinterpret_cast<uint *>(a.work.value()) +
+        (size_t(group) * NKV + g) * (a.far + a.words) + a.far;
+}
+
+template<class Summary>
+__device__ void make_summary(const SparseArgs a, const half *kv, float *scratch) {
+    const auto l = pool::Layout{page_rows, 1, pool::Mode(a.base.mode)};
+    const auto *code = reinterpret_cast<const uint *>(kv);
+    const auto *scale = reinterpret_cast<const ink_f16 *>(code + l.words_per_page());
+    const uint pg = a.base.page_start / page_rows, g = blockIdx.x;
+    const auto sums = reinterpret_cast<Summary *>(a.summary.value());
+    sp::summarize(sums[pg*NKV+g], code, scale, l, a.base.valid_rows, pg, g, threadIdx.x, scratch);
+}
+
+__device__ inline pool::Layout layout(uint mode) { return {page_rows, 1, pool::Mode(mode)}; }
+
+__device__ inline ink_f16 *scales(half *page, pool::Layout l) {
+    return reinterpret_cast<ink_f16 *>(reinterpret_cast<uint32_t *>(page) + l.words_per_page());
+}
+
+__device__ inline float4 read4(half *page, pool::Layout l, uint row, uint head, uint dim, bool value) {
+    const auto bits = value ? pool::value_bits(l.mode) : pool::key_bits(l.mode);
+    const auto *words = reinterpret_cast<const uint32_t *>(page) + l.word(0, 0, head, value, row);
+    const float sc = ink_from_f16(scales(page, l)[l.scale(0, 0, head, value, row)]);
+    return make_float4(pool::unpack(words, sc, bits, dim), pool::unpack(words, sc, bits, dim + 1),
+                       pool::unpack(words, sc, bits, dim + 2), pool::unpack(words, sc, bits, dim + 3));
+}
+
+struct Fold {
+    float4 q[3][HD / 4];
+    float4 rel[3][NREL / 4];
+    float m[4][3], l[4][3];
+    float4 o[4][3][HD / 4];
+};
+} // namespace
+
+// Normalize Q and relative projections exactly once per query. K/V inputs have
+// already been normalized by the native convolution and cache prepare pass.
+INK_KERNEL(k_wht_query) {
+    const auto a = arg<WhtArgs>(packed_args);
+    const auto &c = a.chunk;
+    const auto &d = c.attn;
+    const uint tid = threadIdx.x, g = blockIdx.y, row = blockIdx.x;
+    const uint lane = tid & 31u, sg = tid >> 5;
+    const float *qc = reinterpret_cast<const float *>(PB + d.qclip_w);
+    const float *rc = reinterpret_cast<const float *>(PB + d.relclip_w);
+    float *act = c.arena(A, row);
+    __shared__ float reduce[4], scratch[HD];
+    pool::Wave32 wave;
+    for (uint h = 0; h < 3; ++h) {
+        const uint qi = (g * 3 + h) * HD + tid;
+        const float q = act[d.q_off + qi] * qc[qi];
+        const float ss = tg_sum(q * q, reduce, sg, lane, 4);
+        const float f = clamp(QK_CLIP / (sqrtf(ss) + 1e-6f), 0.0f, 1.0f) * c.tau[row] * 0.08838834764831845f;
+        const float qr = pool::transform(wave, pool::sign(a.visit, g, tid) * (q * f), tid, scratch);
+        act[d.q_off + qi] = ink_from_f16(ink_to_f16(qr));
+    }
+    const uint h = tid / NREL, i = tid % NREL;
+    const uint ci = (g * 3 + h) * NREL + i;
+    const float r = h < 3 ? act[d.r_off + ci] * rc[ci] : 0.0f;
+    float ss = r * r;
+    for (uint s = 1; s < NREL; s <<= 1) ss += simd_shuffle_xor(ss, s);
+    if (h < 3) act[d.r_off + ci] = r * clamp(REL_CLIP / (sqrtf(ss) + 1e-6f), 0.0f, 1.0f) * c.tau[row];
+}
+
+// A new native row is written in the same rotated representation as history.
+INK_KERNEL(k_wht_append) {
+    const auto a = arg<WhtArgs>(packed_args);
+    const uint tid = threadIdx.x, g = blockIdx.y, i = blockIdx.x;
+    if (i >= a.row_count) return;
+    const auto l = layout(a.mode);
+    const uint row = a.chunk.attn.pos + a.first_row + i - a.page_start;
+    const float *act = a.chunk.arena(A, a.first_row + i);
+    auto *codes = reinterpret_cast<uint32_t *>(KV);
+    auto *sc = scales(KV, l);
+    __shared__ float scratch[HD], reduce[4];
+    pool::Wave32 wave;
+    for (bool value : {false, true}) {
+        const uint offset = value ? a.chunk.attn.v_off : a.chunk.attn.k_off;
+        const uint bits = value ? pool::value_bits(l.mode) : pool::key_bits(l.mode);
+        const float x = act[offset + g * HD + tid] * pool::sign(a.visit, g, tid);
+        const float rot = pool::transform(wave, x, tid, scratch);
+        pool::pack(wave, rot, bits, tid, reduce, codes + l.word(0, 0, g, value, row),
+                   sc + l.scale(0, 0, g, value, row));
+    }
+}
+
+INK_KERNEL(k_wht_summary) {
+    const auto a = arg<SparseArgs>(packed_args);
+    __shared__ float scratch[4];
+    if (a.style == 1) make_summary<sp::Wht2>(a, KV, scratch);
+    else make_summary<sp::Quest>(a, KV, scratch);
+}
+
+// This stage scores up to sixteen chronological queries together, sharing a retrieval mask.
+// Four radix passes keep the complete threshold bucket; ties choose lower logical page IDs.
+INK_KERNEL(k_wht_select) {
+    const auto a = arg<SparseArgs>(packed_args);
+    const auto &c = a.base.chunk;
+    const uint tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+    const uint group = blockIdx.x, g = blockIdx.y;
+    const uint first = group*sp::subgroup, end = min(first+sp::subgroup,c.tokens);
+    auto *mask = mask_for(a,group,g);
+    auto *score = mask - a.far;
+    const auto *pins = reinterpret_cast<const uint *>(a.pins.value());
+    const auto *wht = reinterpret_cast<const sp::Wht2 *>(a.summary.value());
+    const auto *quest = reinterpret_cast<const sp::Quest *>(a.summary.value());
+    __shared__ float q[sp::subgroup][3 * HD], sink[sp::subgroup][3];
+    __shared__ uint hist[256], prefix, remaining, equal_base;
+    __shared__ uint counts[8];
+
+    for (uint i = tid; i < a.words; i += 256) mask[i] = 0;
+    for (uint i = tid; i < (end-first)*3*HD; i += 256) {
+        const uint row = i / (3*HD), d = i % (3*HD);
+        q[row][d] = c.arena(A, first+row)[c.attn.q_off + g*3*HD + d];
+    }
+    for (uint i = tid; i < (end-first)*3; i += 256)
+        sink[i/3][i%3] = c.arena(A, first+i/3)[c.attn.sink_off + g*3+i%3];
+    __syncthreads();
+    for (uint p = wave; p < a.far; p += 8) {
+        const bool pinned = pins && ((pins[p/32] >> (p%32)) & 1u);
+        float best = pinned ? sp::pin_score : -INFINITY;
+        if (!pinned) for (uint r = 0; r < end-first; ++r) {
+            const uint at = p*NKV+g;
+            best = max(best, a.style == 1 ? sp::sketch_score(wht[at],q[r],sink[r],lane)
+                                          : sp::quest_score(quest[at],q[r],sink[r],lane));
+        }
+        if (lane == 0) score[p] = sp::order(best);
+    }
+    if (tid == 0) { prefix = 0; remaining = a.top; }
+    __syncthreads();
+    uint known = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0;
+        __syncthreads();
+        for (uint p = tid; p < a.far; p += 256) {
+            const uint v = score[p];
+            if ((v & known) == prefix) atomicAdd(hist + ((v>>shift)&255u),1u);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint cut = 255;
+            while (hist[cut] < remaining) { remaining -= hist[cut]; --cut; }
+            prefix |= cut << shift;
+        }
+        known |= 255u << shift;
+        __syncthreads();
+    }
+    if (tid == 0) equal_base = 0;
+    __syncthreads();
+    for (uint start = 0; start < a.far; start += 256) {
+        const uint p = start+tid;
+        const uint v = p < a.far ? score[p] : 0;
+        const bool equal = p < a.far && v == prefix;
+        const uint bits = uint(ink_ballot32(equal));
+        if (lane == 0) counts[wave] = __popc(bits);
+        __syncthreads();
+        uint rank = equal_base + __popc(bits & ((1u<<lane)-1u));
+        for (uint i = 0; i < wave; ++i) rank += counts[i];
+        if (p < a.far && (v > prefix || (equal && rank < remaining))) atomicOr(mask+p/32,1u<<(p%32));
+        __syncthreads();
+        if (tid == 0) for (uint i = 0; i < 8; ++i) equal_base += counts[i];
+        __syncthreads();
+    }
+}
+
+template<class Summary>
+__device__ void fold_centroid(const SparseArgs a, float *act, uint pg, uint g, uint d, float *sync) {
+    const auto &c = a.base.chunk.attn;
+    const auto &s = reinterpret_cast<const Summary *>(a.summary.value())[pg*NKV+g];
+    const float k = sp::centroid(s,d,false), v = sp::centroid(s,d,true);
+    const float log_mass = logf(float(s.count));
+    for (uint h = 3*g; h < 3*g+3; ++h) {
+        const float dot = tg_sum(act[c.q_off + h*HD+d]*k,sync,d>>5,d&31,4);
+        const float logit = dot + log_mass - act[c.sink_off+h];
+        float *out = act + c.part_off + h*(HD+2);
+        const float before = pg == 0 ? -INFINITY : out[0];
+        const float mass = pg == 0 ? 0.f : out[1];
+        const float old = pg == 0 ? 0.f : out[2+d];
+        __syncthreads();
+        const float high = max(before,logit);
+        const float old_w = expf(before-high), new_w = expf(logit-high);
+        if (d==0) { out[0]=high; out[1]=mass*old_w+new_w; }
+        out[2+d] = old*old_w+v*new_w;
+    }
+}
+
+// Oldest-to-newest page fold. The numerator stays rotated across all pages;
+// including the newly appended page uses the same causal score and V decoder.
+INK_KERNEL(k_wht_fold) {
+    const auto a = arg<WhtArgs>(packed_args);
+    const auto &c = a.chunk;
+    const auto &d = c.attn;
+    const auto l = layout(a.mode);
+    const uint g = blockIdx.y, row = blockIdx.x, tid = threadIdx.x;
+    const uint lane = tid & 31u, sg = tid >> 5, kk = lane >> 2, pp = lane & 3u;
+    const uint pos = d.pos + row;
+    const uint count = pos >= a.page_start ? min(a.valid_rows, pos - a.page_start + 1u) : 0u;
+    if (!count) return;
+    const auto sparse = arg<SparseArgs>(packed_args);
+    if (sparse.style != 0) {
+        const uint page = a.page_start/page_rows;
+        const bool far = page < sparse.far;
+        const bool exact = !far || sparse.top >= sparse.far || (sparse.top &&
+            ((mask_for(sparse,row/sp::subgroup,g)[page/32] >> (page%32)) & 1u));
+        // Per-dispatch read accounting by query/KV head, not memory-bus bandwidth.
+        if (tid == 0 && sparse.counters.value() != 0) {
+            auto *counter = reinterpret_cast<unsigned long long *>(sparse.counters.value());
+            atomicAdd(counter + (exact ? (far ? 0 : 1) : 2), 1ull);
+            if (exact) atomicAdd(counter + 3, (unsigned long long)count);
+        }
+        if (!exact) {
+            __shared__ float sync[4];
+            if (sparse.style == 1) fold_centroid<sp::Wht2>(sparse,c.arena(A,row),page,g,tid,sync);
+            else fold_centroid<sp::Quest>(sparse,c.arena(A,row),page,g,tid,sync);
+            return;
+        }
+    }
+
+    __shared__ Fold tile;
+    float *act = c.arena(A, row);
+    float sink[3];
+    for (uint h = 0; h < 3; ++h) {
+        const uint head = g * 3 + h;
+        reinterpret_cast<float *>(tile.q[h])[tid] = act[d.q_off + head * HD + tid];
+        sink[h] = act[d.sink_off + head];
+    }
+    if (tid < 3 * NREL) {
+        reinterpret_cast<float *>(tile.rel)[tid] = act[d.r_off + g * 3 * NREL + tid];
+    }
+    __syncthreads();
+
+    const float4 *relb = reinterpret_cast<const float4 *>(PB + d.relbias_w);
+    float m[3] = {-INFINITY, -INFINITY, -INFINITY}, z[3] = {};
+    float4 val[3] = {};
+    for (uint j = 8 * sg; j < count; j += 32u) {
+        const uint i = j + kk;
+        const bool valid = i < count;
+        float acc[3] = {};
+        if (valid) {
+            for (uint k = 0; k < HD / 16; ++k) {
+                const uint at = pp * (HD / 16) + k;
+                const float4 key = read4(KV, l, i, g, at * 4, false);
+                for (uint h = 0; h < 3; ++h) acc[h] += dot(tile.q[h][at], key);
+            }
+            const uint dist = pos - a.page_start - i;
+            if (dist < EXT) {
+                for (uint h = 0; h < 3; ++h) acc[h] += dot(tile.rel[h][pp], relb[dist * 4 + pp]);
+            }
+            if (dist == 0) for (auto &x : acc) x += d.lastbias * 0.25f;
+        }
+        float p[3];
+        for (uint h = 0; h < 3; ++h) {
+            float logit = acc[h];
+            logit += simd_shuffle_xor(logit, 1);
+            logit += simd_shuffle_xor(logit, 2);
+            logit = valid ? logit - sink[h] : -INFINITY;
+            const float high = max(m[h], simd_max(logit));
+            const float w = expf(m[h] - high);
+            p[h] = expf(logit - high);
+            z[h] = z[h] * w + simd_sum(p[h]) * 0.25f;
+            val[h] = make_float4(val[h].x * w, val[h].y * w, val[h].z * w, val[h].w * w);
+            m[h] = high;
+        }
+        for (uint k = 0; k < 8 && j + k < count; ++k) {
+            const float4 v = read4(KV, l, j + k, g, lane * 4, true);
+            for (uint h = 0; h < 3; ++h) {
+                const float w = simd_shuffle(p[h], int(k * 4));
+                val[h] = make_float4(val[h].x + v.x * w, val[h].y + v.y * w,
+                                     val[h].z + v.z * w, val[h].w + v.w * w);
+            }
+        }
+    }
+    for (uint h = 0; h < 3; ++h) {
+        if (lane == 0) { tile.m[sg][h] = m[h]; tile.l[sg][h] = z[h]; }
+        tile.o[sg][h][lane] = val[h];
+    }
+    __syncthreads();
+    for (uint h = 0; h < 3; ++h) {
+        float *out = act + d.part_off + (g * 3 + h) * (HD + 2);
+        const bool first = a.page_start == 0;
+        const float old_m = first ? -INFINITY : out[0];
+        const float old_n = first ? 0.0f : out[1];
+        const float old_o = first ? 0.0f : out[2 + tid];
+        __syncthreads();
+        float high = old_m;
+        for (uint s = 0; s < 4; ++s) high = max(high, tile.m[s][h]);
+        const float w0 = expf(old_m - high);
+        float o = old_o * w0, n = old_n * w0;
+        for (uint s = 0; s < 4; ++s) {
+            const float w = expf(tile.m[s][h] - high);
+            n += tile.l[s][h] * w;
+            o += reinterpret_cast<const float *>(tile.o[s][h])[tid] * w;
+        }
+        if (tid == 0) { out[0] = high; out[1] = n; }
+        out[2 + tid] = o;
+    }
+}
+
+INK_KERNEL(k_wht_finish) {
+    const auto a = arg<WhtArgs>(packed_args);
+    const auto &d = a.chunk.attn;
+    const uint tid = threadIdx.x, h = blockIdx.y;
+    float *act = a.chunk.arena(A, blockIdx.x);
+    const float *part = act + d.part_off + h * (HD + 2);
+    const float high = max(0.0f, part[0]);
+    const float w = expf(part[0] - high);
+    const float norm = expf(-high) + part[1] * w;
+    const uint i = h * HD + tid;
+    __shared__ float scratch[HD];
+    pool::Wave32 wave;
+    const float o = pool::transform(wave, part[2 + tid] * w / norm, tid, scratch) * pool::sign(a.visit, h / 3, tid);
+    act[d.out_off + i] = o * sigm(act[d.gate_off + i]);
+}

@@ -88,6 +88,8 @@ pub(crate) struct Opts {
         any(feature = "rocm", feature = "cuda")
     ))]
     pub(crate) kv_v8_on_spill: bool,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    pub(crate) kv4: Option<gpu::Kv4Selection>,
     pub(crate) reuse_prefix_tokens: Option<usize>,
     pub(crate) local_slots: bool,
     #[cfg(all(
@@ -138,6 +140,10 @@ fn print_usage(command: &str) {
         if gpu::Profile::selectable(command) || matches!(command, "help" | "--help" | "-h") {
             println!("  --profile fast|reference  ROCm/CUDA inference profile (default: fast)");
         }
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    if matches!(command, "run" | "help" | "--help" | "-h") {
+        println!("  --kv4 full|sparse    ROCm run: lossy Full-attention K/V, FP16 sliding window");
     }
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     if command == "serve" {
@@ -193,6 +199,8 @@ fn parse() -> (String, Opts) {
             any(feature = "rocm", feature = "cuda")
         ))]
         kv_v8_on_spill: false,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        kv4: None,
         kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
@@ -311,6 +319,17 @@ fn parse() -> (String, Opts) {
             ))]
             "--kv-v8-on-spill" if matches!(cmd.as_str(), "run" | "chat" | "serve") => {
                 o.kv_v8_on_spill = true;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+            "--kv4" => {
+                if o.kv4.is_some() {
+                    eprintln!("--kv4 may be specified only once");
+                    std::process::exit(2);
+                }
+                o.kv4 = Some(v().parse().unwrap_or_else(|error| {
+                    eprintln!("{error}");
+                    std::process::exit(2);
+                }));
             }
             "--kv8" => o.kv8 = true,
             "--kv-disk" => o.kv_disk = true,
