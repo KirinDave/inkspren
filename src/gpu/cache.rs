@@ -455,7 +455,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "serve", feature = "iq3"))]
+    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
     #[test]
     fn fork_tail_allocates_only_private_rows_and_preserves_visit_order() {
         let master = Geometry::for_layers(Encoding::Fp16, |i| i % 2 == 0);
