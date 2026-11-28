@@ -413,9 +413,6 @@ fn load_iq3(
 ) -> Result<WeightStorage> {
     let width = prefill.width();
     let backend = Box::new(match mode {
-        Iq3Mode::Native if model.uses_mixed_iq() => {
-            Iq3Backend::Native(NativeExperts::mixed(stream, width)?)
-        }
         Iq3Mode::Native => Iq3Backend::Native(NativeExperts::new(
             stream,
             width,
@@ -841,11 +838,11 @@ impl Device {
         ))
     }
 
-    pub(super) fn supports_wide_iq3(&self) -> bool {
+    pub(super) fn supports_wide_iq3(&self, _model: &RuntimeModel) -> bool {
         #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
             return match backend.as_ref() {
-                Iq3Backend::Native(native) => self.packed_dense() && native.supports_wide_prefill(),
+                Iq3Backend::Native(native) => self.packed_dense() && native.supports_wide_prefill(_model),
                 #[cfg(feature = "rocm-iq3")]
                 _ => false,
             };

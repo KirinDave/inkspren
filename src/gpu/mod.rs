@@ -513,7 +513,7 @@ impl Engine {
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize) -> Result<bool> {
         let iq3 = self.model.uses_packed_iq();
         if !prefill::wide_prefill_eligible(self.prefill, new_ids)
-            || (iq3 && !self.device.supports_wide_iq3())
+            || (iq3 && !self.device.supports_wide_iq3(&self.model))
         {
             return Ok(false);
         }
