@@ -350,6 +350,19 @@ impl Geometry {
         Ok(before - device.swa.buffer().num_bytes() - device.full.buffer().num_bytes())
     }
 
+    // Multistream key indices count non-silent rows, not ticks. Use non-ring
+    // dense storage for both banks; the schedule bounds SWA by the key's tick.
+    #[cfg(feature = "rocm")]
+    pub(super) fn reserve_multistream(&mut self, required: usize, cap: usize, device: &mut Device) -> Result<()> {
+        if self.cap[1] < required {
+            let target = required.next_multiple_of(MIN_CAP).min(cap);
+            if !self.resize(device, [target; 2])? {
+                return Err("multistream FP16 KV allocation failed".into());
+            }
+        }
+        Ok(())
+    }
+
     fn resize(&mut self, device: &mut Device, new: [usize; 2]) -> Result<bool> {
         let stream = &device.stream;
         let words = self.encoding.vector_words();

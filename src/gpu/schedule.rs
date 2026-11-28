@@ -16,6 +16,8 @@ use std::ops::Range;
 
 mod controller;
 mod loopcd;
+#[cfg(feature = "rocm")]
+mod multistream;
 mod packed_dense;
 mod tail;
 
@@ -43,6 +45,12 @@ pub(super) struct Step<'a> {
     generation: bool,
     recording: Option<(GraphBuilder, DecodeBindings)>,
     prefill: PrefillPolicy,
+    #[cfg(feature = "rocm")]
+    ms_rows: Option<&'a [inkling::multistream_tick::Row]>,
+    #[cfg(feature = "rocm")]
+    ms_adapter: Option<&'a super::multistream::NativeAdapter>,
+    #[cfg(feature = "rocm")]
+    ms_visit: Option<Visit>,
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
     shared_history: Option<&'a super::concurrent_state::sharing::Master>,
 }
@@ -69,6 +77,12 @@ impl<'a> Step<'a> {
             generation: false,
             recording: None,
             prefill,
+            #[cfg(feature = "rocm")]
+            ms_rows: None,
+            #[cfg(feature = "rocm")]
+            ms_adapter: None,
+            #[cfg(feature = "rocm")]
+            ms_visit: None,
             #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
             shared_history: None,
         }
@@ -882,6 +896,10 @@ impl<'a> Step<'a> {
     }
 
     fn ctrl_norm(&mut self, jobs: &[CtrlJob], tokens: usize, site: controller::Site) -> Result<()> {
+        #[cfg(feature = "rocm")]
+        if self.ms_adapter.is_some() {
+            return self.ms_controllers(jobs,tokens);
+        }
         let fused = match controller::select(self.prefill, self.generation, tokens, site) {
             controller::Norm::Split => None,
             controller::Norm::LastArrival => Some(("k_ctrl_norm_b1", (E / 32, jobs.len(), 1), 256)),
@@ -1961,6 +1979,18 @@ impl<'a> Step<'a> {
         Ok(())
     }
     fn post_expert_rows(&mut self, args: &MoeBatchArgs) -> Result<()> {
+        #[cfg(feature = "rocm")]
+        if let Some(rows) = self.ms_rows {
+            for (i, row) in rows.iter().enumerate() {
+                self.arena_index = rows.len() - i - 1;
+                let mut local = *args;
+                local.arena_base = 0;
+                local.token_count = 1;
+                local.moe.cs_off += Self::ms_channel_cs(row.channel);
+                self.go("k_moe_post_batch", &local, (E / 128, 1, 1), 128)?;
+            }
+            return Ok(());
+        }
         self.arena_index = 0;
         self.go_in(
             "k_moe_post_chunk",

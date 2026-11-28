@@ -430,6 +430,13 @@ pub(crate) fn first_turn(o: &Opts, user: &str) -> String {
 pub(crate) fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
 pub(crate) fn main() -> Result<()> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    {
+        let mut args = std::env::args().skip(1);
+        if args.next().as_deref() == Some("multistream") {
+            return gpu::run_multistream(args);
+        }
+    }
     let mut args = std::env::args_os().skip(1);
     match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("policy") => return policy_cli::run(args),

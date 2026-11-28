@@ -1,0 +1,221 @@
+use super::super::model::{E, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
+use super::*;
+use inkling::multistream_imsa::{Adapter, Dtype, LoraPass};
+
+pub(in crate::gpu) struct BoundAdapter {
+    pub(crate) raw: Adapter,
+    deltas: [Option<(Vec<f32>, f32)>; 3],
+}
+
+pub(in crate::gpu) fn adapter_pass(slot: usize) -> usize {
+    if slot < N_PHYS {
+        0
+    } else {
+        1 + (slot - N_PHYS) / (LOOP_END - LOOP_START)
+    }
+}
+
+impl BoundAdapter {
+    pub(super) fn bind(raw: Adapter, model: &mut RuntimeModel) -> Result<Self> {
+        let mut controls = [raw.silence_id, raw.tool_id, raw.peer_id, raw.eom_id];
+        controls.sort_unstable();
+        if controls.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("IMSA control IDs must be distinct".into());
+        }
+        for id in controls {
+            if id as usize >= model.n_vocab {
+                return Err(format!("IMSA control id {id} outside model vocabulary").into());
+            }
+        }
+        let rank = raw.out_head_rank as usize;
+        let shapes: [(&str, &[usize]); 11] = [
+            ("channel_embedding.weight", &[7, E]),
+            ("output_channel_embedding.weight", &[7, E]),
+            ("output_channel_head.w1", &[4, rank, E]),
+            ("output_channel_head.b1", &[4, rank]),
+            ("output_channel_head.w2", &[4, E, rank]),
+            ("silence_adapter.embed_delta", &[E]),
+            ("tool_adapter.embed_delta", &[E]),
+            ("peer_adapter.embed_delta", &[E]),
+            ("silence_adapter.unembed_delta", &[E]),
+            ("tool_adapter.unembed_delta", &[E]),
+            ("peer_adapter.unembed_delta", &[E]),
+        ];
+        for (name, shape) in shapes {
+            if let Some(t) = raw.tensor(name) {
+                if t.shape != shape {
+                    return Err(format!(
+                        "IMSA {name} must match Inkling width: expected {shape:?}, got {:?}",
+                        t.shape
+                    )
+                    .into());
+                }
+            }
+        }
+        let mut patch = |name: &str, offset: u32, shape: &[usize]| -> Result<()> {
+            if let Some(t) = raw.tensor(name) {
+                if t.dtype != Dtype::F32 || t.shape != shape {
+                    return Err(
+                        format!("IMSA {name} must be f32 {shape:?}, got {:?}", t.shape).into(),
+                    );
+                }
+                let start = t.offset as usize;
+                model.pb[offset as usize..offset as usize + t.nbytes]
+                    .copy_from_slice(&raw.payload[start..start + t.nbytes]);
+            }
+            Ok(())
+        };
+        let validate_lora = |name: &str, input: u32, output: u32| -> Result<()> {
+            if let Some(l) = raw.lora(name, 0) {
+                if l.rank > 64 {
+                    return Err(format!(
+                        "IMSA {name} rank {} exceeds the native limit of 64",
+                        l.rank
+                    )
+                    .into());
+                }
+                if l.in_dim != input || l.out_dim != output {
+                    return Err(format!(
+                        "IMSA {name}: expected {input} → {output}, got {} → {}",
+                        l.in_dim, l.out_dim
+                    )
+                    .into());
+                }
+            }
+            Ok(())
+        };
+        for (ip, layer) in model.layers.iter().enumerate() {
+            let p = format!("layers.{ip}");
+            for (name, dst, dim) in [
+                ("k_sconv", layer.k_conv, NKV * HD),
+                ("v_sconv", layer.v_conv, NKV * HD),
+                ("attn_sconv", layer.attn_post_conv, E),
+                ("mlp_sconv", layer.ffn_post_conv, E),
+            ] {
+                patch(&format!("{p}.{name}.weight"), dst, &[dim, 4])?;
+            }
+            patch(
+                &format!("attn_res_mlp_queries.{ip}"),
+                layer.ffn_res_query,
+                &[E],
+            )?;
+            if ip > 0 && layer.attn_res_query >= 0 {
+                patch(
+                    &format!("attn_res_attn_queries.{}", ip - 1),
+                    layer.attn_res_query as u32,
+                    if layer.n_attn_q == 1 {
+                        &[E][..]
+                    } else {
+                        &[3, E][..]
+                    },
+                )?;
+            }
+            for (name, w) in [
+                ("wq", &layer.wq),
+                ("wk", &layer.wk),
+                ("wv", &layer.wv),
+                ("wo", &layer.wo),
+                ("gate_attn", &layer.wgate),
+                ("wr", &layer.wrel),
+                ("attn_sink_proj", &layer.wsink),
+            ] {
+                validate_lora(&format!("{p}.{name}"), w.k, w.rows)?;
+            }
+            if (LOOP_START..LOOP_END).contains(&ip) {
+                for name in ["ctrl_q", "ctrl_k", "ctrl_v", "ctrl_mlp"] {
+                    let prefix = format!("{p}.{name}");
+                    validate_lora(&format!("{prefix}.down"), (2 * E) as u32, 64)?;
+                    validate_lora(&format!("{prefix}.gain"), 64, E as u32)?;
+                    validate_lora(&format!("{prefix}.forget"), 64, E as u32)?;
+                    let gain = raw.lora(&format!("{prefix}.gain"), 0);
+                    let forget = raw.lora(&format!("{prefix}.forget"), 0);
+                    if gain.map(|p| p.rank) != forget.map(|p| p.rank) {
+                        return Err(format!("IMSA {prefix}: controller gain and forget must have matching rank and presence").into());
+                    }
+                }
+            }
+        }
+        patch("attn_res_output_query", model.output_res_query, &[E])?;
+        let q = raw.tensor("middle_cycle_cross_pass_queries");
+        let kv = raw.tensor("middle_cycle_cross_pass_kv_queries");
+        match (q, kv) {
+            (None, None) => {}
+            (Some(q), Some(kv)) => {
+                if [q, kv].iter().any(|t| {
+                    t.dtype != Dtype::F32 || t.nbytes != 2 * (LOOP_END - LOOP_START) * E * 4
+                }) {
+                    return Err("invalid IMSA cross-pass message query shape".into());
+                }
+                for (i, w) in model.loops.iter().enumerate() {
+                    for (j, (t, lane)) in [(q, 0), (kv, 0), (kv, 1), (q, 1)].into_iter().enumerate()
+                    {
+                        let start = t.offset as usize + (2 * i + lane) * E * 4;
+                        let dst = w.msg_query as usize + j * E * 4;
+                        model.pb[dst..dst + E * 4]
+                            .copy_from_slice(&raw.payload[start..start + E * 4]);
+                    }
+                }
+            }
+            _ => return Err("IMSA must supply paired cross-pass message query tensors".into()),
+        }
+        let values = |name: &str| -> Option<Vec<f32>> {
+            let t = raw.tensor(name)?;
+            let start = t.offset as usize;
+            Some(
+                raw.payload[start..start + t.nbytes]
+                    .chunks_exact(4)
+                    .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
+                    .collect(),
+            )
+        };
+        let deltas = ["silence", "tool", "peer"].map(|name| {
+            let delta = values(&format!("{name}_adapter.unembed_delta"))?;
+            let bias = values(&format!("{name}_adapter.unembed_bias")).map_or(0.0, |v| v[0]);
+            Some((delta, bias))
+        });
+        Ok(Self { raw, deltas })
+    }
+
+    pub(in crate::gpu) fn offset(&self, name: &str) -> u32 {
+        self.raw.tensor(name).map_or(u32::MAX, |t| t.offset)
+    }
+
+    pub(in crate::gpu) fn embed_delta(&self, token: u32) -> u32 {
+        for (id, name) in [
+            (self.raw.silence_id, "silence"),
+            (self.raw.tool_id, "tool"),
+            (self.raw.peer_id, "peer"),
+        ] {
+            if id == token {
+                return self.offset(&format!("{name}_adapter.embed_delta"));
+            }
+        }
+        u32::MAX
+    }
+
+    pub(in crate::gpu) fn lora(
+        &self,
+        visit: crate::traversal::Visit,
+        name: &str,
+    ) -> Option<LoraPass> {
+        self.raw.lora(
+            &format!("layers.{}.{name}", visit.layer),
+            adapter_pass(visit.slot),
+        )
+    }
+
+    pub(in crate::gpu) fn patch_logits(&self, hidden: &[f32], logits: &mut [f32]) {
+        for (&id, d) in [self.raw.silence_id, self.raw.tool_id, self.raw.peer_id]
+            .iter()
+            .zip(&self.deltas)
+        {
+            if let Some((delta, bias)) = d {
+                let dot = hidden
+                    .iter()
+                    .zip(delta)
+                    .fold(*bias, |acc, (a, b)| acc + a * b);
+                logits[id as usize] += dot;
+            }
+        }
+    }
+}

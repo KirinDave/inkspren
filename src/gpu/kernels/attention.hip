@@ -263,10 +263,17 @@ __device__ __forceinline__ float4 load_history4(const half *base, uint d) {
 #endif
 }
 
-template<bool Prepared, bool Sliding = false, bool Shared = false>
+struct MsAttnArgs {
+    AttnArgs attn;
+    uint key_write, tick, ticks_off;
+};
+static_assert(sizeof(MsAttnArgs) == 148);
+
+template<bool Prepared, bool Sliding = false, bool Shared = false, bool Multistream = false>
 __device__ __forceinline__ void attn_partial(
     const AttnArgs &a, uint sp, uint g, const uchar *PB, float *A, half *KV, float *CS,
-    AttentionLds &lds, SlidingHistory history = {}, MasterHistory master = {}
+    AttentionLds &lds, SlidingHistory history = {}, MasterHistory master = {},
+    const MsAttnArgs *ms = nullptr, const int *ticks = nullptr
 ) {
     const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
     auto &[qs4, rs, kc, vc, red, ms_, ls_, os_] = lds;
@@ -277,7 +284,12 @@ __device__ __forceinline__ void attn_partial(
 
     // ---- phase 1: raw values + partial norms
     float q[3];
-    for (int h = 0; h < 3; h++) { const uint H = g * 3 + h; q[h] = A[a.q_off + H * HD + tid] * qclip[H * HD + tid]; }
+    for (int h = 0; h < 3; h++) {
+        const uint H = g * 3 + h;
+        float x = A[a.q_off + H * HD + tid];
+        if constexpr (Multistream) x = __half2float(__float2half_rn(x));
+        q[h] = x * qclip[H * HD + tid];
+    }
     float kx = 0.0f, vx = 0.0f;
     if constexpr (!Prepared) {
         if (owns) {
@@ -314,6 +326,19 @@ __device__ __forceinline__ void attn_partial(
         if constexpr (Prepared) {
             kc[tid] = A[a.k_off + g * HD + tid];
             vc[tid] = A[a.v_off + g * HD + tid];
+        } else if constexpr (Multistream) {
+            for (int h = 0; h < 3; h++) {
+                float &gate = A[a.gate_off + (g * 3 + h) * HD + tid];
+                gate = __half2float(__float2half_rn(gate));
+            }
+            const auto [k, v] = normalize_kv(kx, vx, red);
+            kc[tid] = k;
+            vc[tid] = v;
+            if (ms->key_write != UINT32_MAX) {
+                const uint at = KVROW(g, KVIDX(ms->key_write)) + tid;
+                KV[a.k_base + at] = __float2half_rn(k);
+                KV[a.v_base + at] = __float2half_rn(v);
+            }
         } else {
             store_kv(a, KV, g, tid, kx, vx, red, kc, vc);
         }
@@ -347,7 +372,9 @@ __device__ __forceinline__ void attn_partial(
                 for (int h = 0; h < 3; h++) acc[h] += dot(qs4[h][pp * 8 + c], kf);
             }
         }
-        const uint d = a.pos - p;
+        const uint d = Multistream
+            ? (p == a.pos ? 0u : ms->tick - uint(ticks[ms->ticks_off + p]))
+            : a.pos - p;
         if (d < EXT) {
             const float4 bb = *reinterpret_cast<const float4 *>(relb + d * NREL + pp * 4);
             for (int h = 0; h < 3; h++) acc[h] += dot(rl[h], bb);
@@ -453,6 +480,15 @@ INK_KERNEL(k_attn) {
     __shared__ AttentionLds lds;
     attn_partial<false>(arg<AttnArgs>(packed_args), blockIdx.x, blockIdx.y, PB, A, KV, CS, lds);
 }
+
+#if !defined(INK_KV8) && !defined(INK_TENSOR_ATTN_ONLY)
+INK_KERNEL(k_ms_attn) {
+    const auto args = arg<MsAttnArgs>(packed_args);
+    __shared__ AttentionLds lds;
+    attn_partial<false, false, false, true>(args.attn, blockIdx.x, blockIdx.y,
+        PB, A, KV, CS, lds, {}, {}, &args, toks);
+}
+#endif
 
 struct SharedAttentionArgs {
     AttnArgs private_tail;

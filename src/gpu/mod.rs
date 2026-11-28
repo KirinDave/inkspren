@@ -22,6 +22,14 @@ mod local_chat;
 pub(crate) mod local_fork;
 mod local_slots;
 mod model;
+#[cfg(feature = "rocm")]
+mod multistream;
+#[cfg(feature = "rocm")]
+pub(crate) fn run_multistream(args: impl Iterator<Item = String>) -> Result<()> {
+    multistream_cli::run(args)
+}
+#[cfg(feature = "rocm")]
+mod multistream_cli;
 #[cfg(feature = "iq3")]
 mod native_experts;
 mod paged_attention;
