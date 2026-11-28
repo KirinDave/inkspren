@@ -469,6 +469,7 @@ impl<'a> Step<'a> {
         );
         let fout = input.start as u32 + ar.fout;
         self.mix_in("k_mix", &[job], 1, input)?;
+        self.device.project_policy(fout as usize)?;
         self.mv_in(
             &[Self::seg(&model.output, fout, ar.logits)],
             1,

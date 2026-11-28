@@ -497,6 +497,7 @@ pub(super) struct Device {
     embedding: EmbeddingStage,
     pb: Buffer<u8>,
     pub act: Buffer<f32>,
+    pub(super) policy_head: Option<Box<super::policy_head::Head>>,
     wide: Option<WideScratch>,
     q4_integer: Option<Q4Integer>,
     pub(super) swa: DenseKv,
@@ -750,6 +751,7 @@ impl Device {
                     .then(|| Box::new(std::array::from_fn(|_| None))),
                 pb: stream.clone_htod(&model.pb)?,
                 act: stream.alloc_zeros(act)?,
+                policy_head: None,
                 wide: None,
                 q4_integer,
                 swa: DenseKv::allocate(&stream, kv[0])?
@@ -964,6 +966,34 @@ impl Device {
         experts?;
         q4?;
         embed
+    }
+
+    pub(super) fn project_policy(&mut self, offset: usize) -> Result<()> {
+        if let Some(head) = &mut self.policy_head {
+            let act = self
+                .wide
+                .as_mut()
+                .map_or(&mut self.act, |wide| wide.act.buffer_mut());
+            head.project(&self.stream, act, offset)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_policy(
+        &mut self,
+        arena: Arena,
+        n_vocab: usize,
+        winner: u32,
+    ) -> Result<()> {
+        let head = self.policy_head.as_mut().unwrap();
+        debug_assert!(self.wide.is_none());
+        head.verify(
+            &self.stream,
+            &self.act,
+            arena.logits as usize,
+            n_vocab,
+            winner,
+        )
     }
 
     fn active_act(&self) -> &Buffer<f32> {

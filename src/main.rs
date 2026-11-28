@@ -14,6 +14,8 @@ mod metal_cli;
     any(feature = "rocm", feature = "cuda")
 ))]
 mod gpu;
+mod policy;
+mod policy_cli;
 mod renderer;
 mod sampler;
 #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -55,6 +57,7 @@ commands:
   serve             loopback Messages endpoint (Linux ROCm/CUDA, --features serve)
   bench             greedy prefill + decode benchmark
   check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
+  policy            typed policy JSONL (see inkling policy --help)
 
 options:
   -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
@@ -385,6 +388,10 @@ fn first_turn(o: &Opts, user: &str) -> String {
 fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
 fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("policy")) {
+        return policy_cli::run(args);
+    }
     let (command, options) = parse();
     if matches!(command.as_str(), "help" | "--help" | "-h") {
         print_usage(&command);

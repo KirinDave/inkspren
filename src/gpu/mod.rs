@@ -23,6 +23,7 @@ mod native_experts;
 mod paged_attention;
 #[cfg(feature = "serve")]
 mod paged_prefix;
+pub(crate) mod policy_head;
 mod prefill;
 mod private_chat;
 mod prompt_prefix;

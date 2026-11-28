@@ -9,6 +9,7 @@ use std::{
 
 const KERNELS: &[(&str, &str, &[&str])] = &[
     ("state", "state", &[]),
+    ("typed_policy", "typed_policy", &[]),
     ("matvec", "matvec", &[]),
     ("routed_q4", "routed_q4", &[]),
     ("routed_gu", "routed_gu", &[]),
