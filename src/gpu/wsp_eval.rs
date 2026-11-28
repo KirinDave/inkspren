@@ -319,6 +319,10 @@ mod tests {
         let jobs: Vec<Value> = serde_json::from_str(&fs::read_to_string(&jobs_path)?)?;
         let ordinal = crate::gpu::driver::device_ordinal()?;
         let kv_mode = std::env::var("INK_WSP_KV").unwrap_or_default();
+        #[cfg(not(feature = "rocm"))]
+        if matches!(kv_mode.as_str(), "kv4_full" | "kv4_sparse") {
+            return Err("INK_WSP_KV packed KV4 modes require ROCm".into());
+        }
         let kv_encoding = match kv_mode.as_str() {
             "kv8" => cache::Encoding::Kv8,
             _ => cache::Encoding::Fp16,
@@ -333,6 +337,7 @@ mod tests {
             reload::Placement::Untracked,
             kv_encoding,
         )?;
+        #[cfg(feature = "rocm")]
         match kv_mode.as_str() {
             "kv4_full" => engine.pager_policy.kv4 = Some(crate::gpu::Kv4Selection::Full),
             "kv4_sparse" => engine.pager_policy.kv4 = Some(crate::gpu::Kv4Selection::Sparse),

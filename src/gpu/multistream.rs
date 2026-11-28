@@ -304,7 +304,7 @@ impl Multistream {
         Ok(())
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", test))]
     pub(super) fn step(&mut self, inputs: &[Option<u32>]) -> Result<TickReceipt> {
         Ok(self.step_inner(inputs, None, true)?.0)
     }
