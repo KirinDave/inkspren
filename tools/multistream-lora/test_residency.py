@@ -15,7 +15,7 @@ class ResidencyTest(unittest.TestCase):
             nonlocal live
             live -= min(120, want)
 
-        planner.bind_store(trim, lambda: None)
+        planner.bind_store(trim, lambda: None, lambda: min(120, live))
         with patch.object(planner, "_live", side_effect=lambda: live):
             lease = planner.try_retain(200)
             self.assertIsNotNone(lease)

@@ -45,33 +45,35 @@ class Residency:
         self.device = torch.device(device)
         self.budget = device_budget_bytes
         self.host_cap = saved_host_bytes
-        self._trim = None
+        self._packed_bytes = self._trim = None
         self._recycle = None
         self.degraded = False
         self.head_bytes = self.head_peak = self.head_misses = 0
         self.saved_bytes = self.saved_peak = self.saved_d2h = self.saved_h2d = 0
         self.saved_full_bytes = self.retry_count = self.required_peak = 0
 
-    def bind_store(self, trim, recycle):
+    def bind_store(self, trim, recycle, packed_bytes):
         assert self._trim is None
-        self._trim, self._recycle = trim, recycle
+        self._trim, self._recycle, self._packed_bytes = trim, recycle, packed_bytes
 
     def unbind_store(self):
-        self._trim = self._recycle = None
+        self._trim = self._recycle = self._packed_bytes = None
 
     def _live(self):
         return torch.cuda.memory_allocated(self.device)
 
-    def _trim_to_fit(self, extra):
+    def _trim_to_fit(self, extra, *, optional=False):
         live = self._live()
         over = live + extra - self.budget
+        if optional and over > (self._packed_bytes() if self._packed_bytes else 0):
+            return False
         if over > 0 and self._trim is not None:
             self._trim(over)
             live = self._live()
         return live + extra <= self.budget
 
     def keep_packed(self, size):
-        return not self.degraded and self._trim_to_fit(size)
+        return not self.degraded and self._trim_to_fit(size, optional=True)
 
     def prepare_required(self, size):
         if size:
@@ -84,7 +86,7 @@ class Residency:
         A lease records category occupancy, not a second charge: the already
         materialized claims are included in ``memory_allocated``.
         """
-        if self.degraded or not self._trim_to_fit(size):
+        if self.degraded or not self._trim_to_fit(size, optional=True):
             self.head_misses += 1
             return None
         self.head_bytes += size
@@ -140,6 +142,9 @@ class Residency:
                     return compute_grad()
             except torch.OutOfMemoryError:
                 if attempt or self.degraded:
+                    optimizer.zero_grad(set_to_none=True)
+                    torch.set_rng_state(cpu_rng)
+                    torch.cuda.set_rng_state(gpu_rng, self.device)
                     raise
             optimizer.zero_grad(set_to_none=True)
             self._reaction()

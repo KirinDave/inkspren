@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 from attention import attention
+from cpu_projection import CpuProjection
 from export import export_imsa
 from native_trace import load_trace
 from objective import loss
@@ -158,6 +159,11 @@ def main():
         default=0,
         help="cap on CPU payload for saved tensors under device pressure",
     )
+    p.add_argument(
+        "--cpu-projection",
+        choices=("controller", "expert"),
+        help="route only cold projections in this qualified candidate class through CPU BLAS",
+    )
     args = p.parse_args()
     device = torch.device(args.device)
     gpu = device.type == "cuda"
@@ -178,8 +184,14 @@ def main():
         p.error(
             "residency requires packed GPU training, a positive device target and a nonnegative saved-host cap"
         )
-    if packed and (args.ggml_library or args.ggml_sha256):
-        p.error("packed Store does not accept a CPU GGML decoder")
+    if args.cpu_projection and (
+        not packed or not args.ggml_library or not args.ggml_sha256
+    ):
+        p.error("CPU projections require packed training and a pinned GGML library")
+    if packed and not args.cpu_projection and (args.ggml_library or args.ggml_sha256):
+        p.error(
+            "packed Store without CPU projections does not accept a CPU GGML decoder"
+        )
     if not packed and (
         args.packed_module or not args.ggml_library or not args.ggml_sha256
     ):
@@ -256,6 +268,9 @@ def main():
                     args.cache_gib * 2**30,
                     args.packed_module,
                     residency=residency,
+                    cpu_projection=CpuProjection(reader, args.cpu_projection)
+                    if args.cpu_projection
+                    else None,
                 )
                 if packed
                 else Store(reader, device, args.cache_gib * 2**30)
@@ -283,6 +298,7 @@ def main():
                         "cache_budget_gib": args.cache_gib,
                         "device_budget_mib": args.device_budget_mib,
                         "saved_host_mib": args.saved_host_mib,
+                        "cpu_projection": args.cpu_projection,
                         "seed": seed,
                         "objective": "per-supervised-row 200058-way softcapped CE",
                         "weights": "mmap packed GGUF; per-tensor/expert dequant rematerialized in backward",
