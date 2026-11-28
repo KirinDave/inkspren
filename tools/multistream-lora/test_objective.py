@@ -43,7 +43,7 @@ class ReadoutStore:
         self.residency = residency
         self.projections = self.adjoints = 0
 
-    def head_rows(self, ids):
+    def head_matrix(self, ids):
         return self.weight[ids.start : ids.stop]
 
     def project(self, x, weight):

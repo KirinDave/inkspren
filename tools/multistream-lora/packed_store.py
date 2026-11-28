@@ -2,10 +2,12 @@
 
 import ctypes as ct
 from collections import OrderedDict
+from dataclasses import dataclass
 from math import prod
 from pathlib import Path
 
 import torch
+
 from suffix import FrozenLinear
 from weights import _TYPES
 
@@ -14,7 +16,15 @@ _UINT = ct.c_uint32
 _PARAMS = ct.POINTER(_POINTER)
 MAX_ELEMENTS = 16 * 1024 * 1024
 MAX_PACKED_BYTES = MAX_ELEMENTS * 4
-TYPES = frozenset({0, 1, 8, 12, 13, 14, 16, 17, 18, 20, 22, 30, 40})
+FUSED_TYPES = frozenset({8, 12, 13, 14, 16, 17, 18, 20, 22, 40})
+TYPES = FUSED_TYPES | {0, 1, 30}
+
+
+@dataclass(frozen=True)
+class PackedMatrix:
+    encoded: torch.Tensor
+    typ: int
+    shape: tuple[int, int]
 
 
 def _check(status, operation):
@@ -51,9 +61,12 @@ class Module:
                 load(ct.byref(self.module), bytes(Path(path).resolve())), "load module"
             )
 
-    def submit(self, name, grid, block, *args):
+    def check_stream(self):
         if torch.cuda.current_stream(self.device) != self.stream:
             raise RuntimeError("packed Store must stay on its original training stream")
+
+    def submit(self, name, grid, block, *args):
+        self.check_stream()
         if name not in self.functions:
             function = _POINTER()
             _check(
@@ -99,6 +112,9 @@ class Module:
         out = x.new_empty((*x.shape[:-1], n))
         if rows:
             entry = "ink_packed_input_grad" if adjoint else "ink_packed_forward"
+            if isinstance(weight, PackedMatrix):
+                entry += f"_{weight.typ}"
+                weight = weight.encoded
             self.submit(
                 entry,
                 ((n + 15) // 16, (rows + 15) // 16, 1),
@@ -120,19 +136,12 @@ class Module:
 
 class PackedStore:
     def __init__(
-        self,
-        reader,
-        device,
-        cache_bytes,
-        module,
-        *,
-        residency=None,
+        self, reader, device, cache_bytes, module, *, fused=False, residency=None
     ):
         self.reader, self.device = reader, torch.device(device)
         self.ops = Module(module, self.device)
+        self.fused = fused
         self.residency = residency
-        if residency is not None:
-            residency.bind_store(self._trim, self._recycle, lambda: self.cache_bytes)
         self.limit = cache_bytes
         self.cache = OrderedDict()
         self.cache_bytes = 0
@@ -142,7 +151,13 @@ class PackedStore:
         self.encoded = None
         self.decoded = None
         self.uploaded = self.decodes = self.hits = self.misses = self.waits = 0
+        self.fused_forward = self.fused_adjoint = self.staged_forward = (
+            self.staged_adjoint
+        ) = 0
+        self.decoded_bytes = self.staged_operand_bytes = self.fused_operand_bytes = 0
         self.evicted = self.evicted_bytes = 0
+        if residency is not None:
+            residency.bind_store(self._trim, self._recycle, lambda: self.cache_bytes)
 
     def _trim(self, remove):
         while remove > 0 and self.cache:
@@ -189,22 +204,7 @@ class PackedStore:
         event.record(self.ops.stream)
         self.uploaded += count
 
-    def _load(self, key, read, *, scratch):
-        # Only raw device weights are cached. A mutable decoded matrix never escapes
-        # into the autograd graph; direct small operands have independent ownership.
-        typ, raw, shape = read()
-        elements = prod(shape)
-        label, block_bytes, block_values = _TYPES[typ]
-        if typ not in TYPES:
-            raise ValueError(f"packed GPU Store has no native {label} decoder")
-        if (
-            elements % block_values
-            or len(raw) != elements // block_values * block_bytes
-        ):
-            raise ValueError(f"malformed packed {label} operand {key}")
-        capacity = self._capacity(elements, MAX_ELEMENTS)
-        if not elements:
-            return torch.empty(shape, dtype=torch.float32, device=self.device)
+    def _encode(self, key, raw):
         if key in self.cache:
             encoded = self.cache[key]
             self.cache.move_to_end(key)
@@ -221,16 +221,46 @@ class PackedStore:
             else:
                 if self.encoded is None or self.encoded.numel() < size:
                     self.encoded = None
-                    packed_capacity = self._capacity(size, MAX_PACKED_BYTES)
-                    self.prepare_required(packed_capacity)
+                    capacity = self._capacity(size, MAX_PACKED_BYTES)
+                    self.prepare_required(capacity)
                     self.encoded = torch.empty(
-                        packed_capacity, dtype=torch.uint8, device=self.device
+                        capacity,
+                        dtype=torch.uint8,
+                        device=self.device,
                     )
                 encoded = self.encoded[:size]
             self._upload(raw, encoded)
             if keep:
                 self.cache[key] = encoded
                 self.cache_bytes += size
+        return encoded
+
+    def _load(self, key, read, *, scratch, project=False):
+        self.ops.check_stream()
+        # Only raw device weights are cached. A mutable decoded matrix never escapes
+        # into the autograd graph; direct small operands have independent ownership.
+        typ, raw, shape = read()
+        elements = prod(shape)
+        label, block_bytes, block_values = _TYPES[typ]
+        if typ not in TYPES:
+            raise ValueError(f"packed GPU Store has no native {label} decoder")
+        if (
+            elements % block_values
+            or len(raw) != elements // block_values * block_bytes
+        ):
+            raise ValueError(f"malformed packed {label} operand {key}")
+        capacity = self._capacity(elements, MAX_ELEMENTS)
+        if not elements:
+            return torch.empty(shape, dtype=torch.float32, device=self.device)
+        encoded = self._encode(key, raw)
+        if (
+            project
+            and self.fused
+            and typ in FUSED_TYPES
+            and len(shape) == 2
+            and shape[1] % block_values == 0
+        ):
+            return PackedMatrix(encoded, typ, shape)
         if scratch:
             if self.decoded is None or self.decoded.numel() < elements:
                 self.decoded = None
@@ -244,6 +274,7 @@ class PackedStore:
             out = torch.empty(shape, dtype=torch.float32, device=self.device)
         self.ops.decode(typ, encoded, out)
         self.decodes += 1
+        self.decoded_bytes += elements * 4
         return out
 
     def __call__(self, name, index=None):
@@ -253,30 +284,50 @@ class PackedStore:
 
     def matrix(self, name, index):
         return self._load(
-            (name, index), lambda: self.reader.packed_tensor(name, index), scratch=True
+            (name, index),
+            lambda: self.reader.packed_tensor(name, index),
+            scratch=True,
+            project=True,
         )
 
-    def head_rows(self, ids):
+    def _head(self, ids, *, project):
         key = ids if isinstance(ids, range) else tuple(ids)
         return self._load(
             ("output.weight", key),
             lambda: self.reader.packed_rows("output.weight", ids),
             scratch=True,
+            project=project,
         )
 
-    def _projection(self, x, weight, adjoint):
+    def head_rows(self, ids):
+        return self._head(ids, project=False)
+
+    def head_matrix(self, ids):
+        return self._head(ids, project=True)
+
+    def _project(self, x, weight, *, adjoint):
         n, k = weight.shape
         if adjoint:
             n, k = k, n
         extra = (0 if x.is_contiguous() else x.numel()) + x.numel() // k * n
         self.prepare_required(extra * 4)
-        return self.ops.project(x, weight, adjoint=adjoint)
+        out = self.ops.project(x, weight, adjoint=adjoint)
+        if out.numel():
+            if isinstance(weight, PackedMatrix):
+                self.fused_forward += not adjoint
+                self.fused_adjoint += adjoint
+                self.fused_operand_bytes += weight.encoded.numel()
+            else:
+                self.staged_forward += not adjoint
+                self.staged_adjoint += adjoint
+                self.staged_operand_bytes += weight.numel() * weight.element_size()
+        return out
 
     def project(self, x, weight):
-        return self._projection(x, weight, False)
+        return self._project(x, weight, adjoint=False)
 
     def input_grad(self, dy, weight):
-        return self._projection(dy, weight, True)
+        return self._project(dy, weight, adjoint=True)
 
     def linear(self, x, name, index=None):
         return FrozenLinear.apply(x, self, name, index)
@@ -295,6 +346,13 @@ class PackedStore:
             "weight_cache_misses": self.misses,
             "packed_decode_dispatches": self.decodes,
             "packed_staging_waits": self.waits,
+            "fused_forward_dispatches": self.fused_forward,
+            "fused_adjoint_dispatches": self.fused_adjoint,
+            "staged_forward_dispatches": self.staged_forward,
+            "staged_adjoint_dispatches": self.staged_adjoint,
+            "decoded_bytes_written": self.decoded_bytes,
+            "staged_operand_bytes": self.staged_operand_bytes,
+            "fused_operand_bytes": self.fused_operand_bytes,
             "packed_evictions": self.evicted,
             "packed_evicted_bytes": self.evicted_bytes,
             **(self.residency.counters() if self.residency else {}),

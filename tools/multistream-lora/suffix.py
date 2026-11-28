@@ -155,6 +155,7 @@ class Store:
         }
 
     matrix = __call__
+    head_matrix = head_rows
 
     @staticmethod
     def project(x, weight):

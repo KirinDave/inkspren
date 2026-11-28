@@ -107,7 +107,7 @@ def zero_gate(store, rows, cut, native, adapter, config):
                 "relative_rms": float(err.square().mean().sqrt() / scale),
             }
         ids = sorted({token for r in native["logits"] for token, _ in r})
-        weight = store.head_rows(ids)
+        weight = store.head_matrix(ids)
         selected = hidden[rows.supervised]
         logits = project(
             selected,
@@ -284,6 +284,7 @@ def main():
     p.add_argument("--ggml-sha256")
     p.add_argument("--weight-store", choices=("decoded", "packed"), default="decoded")
     p.add_argument("--packed-module", type=Path)
+    p.add_argument("--packed-projection", choices=("staged", "fused"))
     p.add_argument("--rank", type=int, default=2, choices=(1, 2, 4, 8))
     p.add_argument("--steps", type=int, choices=range(1, 5), action="append")
     p.add_argument("--threads", type=int, default=4, choices=(2, 4, 8))
@@ -328,6 +329,9 @@ def main():
         args.packed_module or not args.ggml_library or not args.ggml_sha256
     ):
         p.error("decoded Store requires pinned --ggml-library and --ggml-sha256 only")
+    if not packed and args.packed_projection:
+        p.error("--packed-projection requires --weight-store packed")
+    fused = args.packed_projection == "fused"
     runtime = torch.version.hip or torch.version.cuda
     kind = "ROCm" if torch.version.hip else "CUDA" if torch.version.cuda else None
     args.out.mkdir()
@@ -339,6 +343,9 @@ def main():
                 "runtime": runtime,
                 "backend": kind if gpu else "CPU",
                 "weight_store": args.weight_store,
+                "packed_projection": ("fused" if fused else "staged")
+                if packed
+                else None,
             },
             indent=2,
         )
@@ -399,6 +406,7 @@ def main():
                     args.cache_gib * 2**30,
                     args.packed_module,
                     residency=residency,
+                    fused=fused,
                 )
                 if packed
                 else Store(reader, device, args.cache_gib * 2**30)

@@ -88,22 +88,30 @@ __device__ __forceinline__ void decode(const uint8_t *src, float *out, uint coun
 
 // X is [rows, depth]; W is [outputs, inputs] in GGUF row order. Both cases
 // stage one coalesced tile from W and use FP32 accumulation.
-template<bool InputGrad>
-__device__ __forceinline__ void project(const float *x, const float *w, float *out,
-                                        uint rows, uint inputs, uint outputs) {
-    constexpr uint Tile = 16;
+template<int Type>
+__device__ __forceinline__ float tile_weight(const void *w, uint index) {
+    if constexpr (Type < 0) return static_cast<const float *>(w)[index];
+    else return value_at<Type>(static_cast<const uint8_t *>(w), index);
+}
+
+constexpr uint PROJECT_TILE = 16;
+
+template<bool InputGrad, int Type = -1>
+__device__ __forceinline__ void project_tile(const float *x, const void *w, float *out,
+                                             uint first, uint rows, uint inputs, uint outputs) {
+    constexpr uint Tile = PROJECT_TILE;
     __shared__ float a[Tile][Tile], b[Tile][Tile + 1];
     const uint tx = threadIdx.x, ty = threadIdx.y;
-    const uint row = blockIdx.y * Tile + ty, col = blockIdx.x * Tile + tx;
+    const uint row = first + ty, col = blockIdx.x * Tile + tx;
     const uint depth = InputGrad ? outputs : inputs, width = InputGrad ? inputs : outputs;
     float sum = 0.0f, error = 0.0f;
     for (uint k = 0; k < depth; k += Tile) {
         a[ty][tx] = row < rows && k + tx < depth ? x[size_t(row) * depth + k + tx] : 0.0f;
         if constexpr (InputGrad) {
-            b[ty][tx] = k + ty < depth && col < width ? w[size_t(k + ty) * inputs + col] : 0.0f;
+            b[ty][tx] = k + ty < depth && col < width ? tile_weight<Type>(w, (k + ty) * inputs + col) : 0.0f;
         } else {
             const uint wrow = blockIdx.x * Tile + ty;
-            b[tx][ty] = wrow < width && k + tx < depth ? w[size_t(wrow) * inputs + k + tx] : 0.0f;
+            b[tx][ty] = wrow < width && k + tx < depth ? tile_weight<Type>(w, wrow * inputs + k + tx) : 0.0f;
         }
         __syncthreads();
 #pragma unroll
@@ -119,6 +127,11 @@ __device__ __forceinline__ void project(const float *x, const float *w, float *o
         __syncthreads();
     }
     if (row < rows && col < width) out[size_t(row) * width + col] = sum + error;
+}
+template<bool InputGrad, int Type = -1>
+__device__ __forceinline__ void project(const float *x, const void *w, float *out,
+                                        uint rows, uint inputs, uint outputs) {
+    project_tile<InputGrad, Type>(x, w, out, blockIdx.y * PROJECT_TILE, rows, inputs, outputs);
 }
 } // namespace
 
@@ -150,3 +163,25 @@ extern "C" __global__ void ink_packed_input_grad(const float *dy, const float *w
                                                  uint rows, uint inputs, uint outputs) {
     project<true>(dy, w, dx, rows, inputs, outputs);
 }
+
+
+#define INK_FUSED(Type) \
+extern "C" __global__ void ink_packed_forward_##Type(const float *x, const uint8_t *w, float *y, \
+                                                     uint rows, uint inputs, uint outputs) { \
+    project<false, Type>(x, w, y, rows, inputs, outputs); \
+} \
+extern "C" __global__ void ink_packed_input_grad_##Type(const float *dy, const uint8_t *w, float *dx, \
+                                                        uint rows, uint inputs, uint outputs) { \
+    project<true, Type>(dy, w, dx, rows, inputs, outputs); \
+}
+INK_FUSED(8)
+INK_FUSED(12)
+INK_FUSED(13)
+INK_FUSED(14)
+INK_FUSED(16)
+INK_FUSED(17)
+INK_FUSED(18)
+INK_FUSED(20)
+INK_FUSED(22)
+INK_FUSED(40)
+#undef INK_FUSED

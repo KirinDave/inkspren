@@ -47,7 +47,7 @@ class QuantHeadLoss(torch.autograd.Function):
         target_logits = x.new_zeros((len(x), 1))
         for first in range(0, VOCAB, chunk):
             end = min(VOCAB, first + chunk)
-            weight = store.head_rows(range(first, end))
+            weight = store.head_matrix(range(first, end))
             capped = _project(store, half, weight, pred_silence, first, end, cap)
             if tape is not None:
                 _chunk(tape, len(x), first, end).copy_(capped)
@@ -74,7 +74,7 @@ class QuantHeadLoss(torch.autograd.Function):
         dx = torch.zeros_like(half)
         for first in range(0, VOCAB, ctx.chunk):
             end = min(VOCAB, first + ctx.chunk)
-            weight = ctx.store.head_rows(range(first, end))
+            weight = ctx.store.head_matrix(range(first, end))
             if tape is None:
                 capped = _project(
                     ctx.store, half, weight, pred_silence, first, end, ctx.cap
