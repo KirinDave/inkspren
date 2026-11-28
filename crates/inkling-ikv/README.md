@@ -1,10 +1,42 @@
 # inkling-ikv
 
-Pre-compiled `.ikv` KV-cache cartridges, instant multi-file stitching, and a live coding/document-search agent harness for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`), built on top of [`erisinky` (`../inkling-engine`)](https://github.com/Eriskii/erisinky).
+Pre-compiled `.ikv` KV-cache cartridges, instant multi-file stitching, and a live coding/document-search agent harness for **Thinking Machines' Inkling 2 Mini** (`inkling2_loop`), built on top of [`erisinky`](https://github.com/Eriskii/erisinky).
 
 - **Full write-up, interactive diagrams, and timelapse benchmarks:** [Pre-Processed KV Cartridges & Sparse Paging (`eriskii.net/research/inkling-ikv`)](https://eriskii.net/research/inkling-ikv)
 
 Compile source files or document archives **once** (offline or while the GPU is idle) into content-hashed, 4 KiB-aligned `IKV1` cartridges on disk, then stitch whole files or arbitrary `sed`/`head`/`tail`/`cat` line ranges directly into live KV context in milliseconds — skipping full prompt prefill.
+
+## ROCm (explicit opt-in)
+
+The Linux companion uses the same native ROCm runtime as `inkling`. Build from this
+repository in the ROCm development shell:
+
+```sh
+cargo build --locked --offline --release --features native --manifest-path crates/inkling-ikv/Cargo.toml
+inkling-ikv pack -m MODEL --loopcd hidden -i west.txt -o west.ikv --kv-bits 16
+inkling-ikv read -m MODEL --loopcd hidden --source west.txt --ikv west.ikv \
+  --import-known-cartridge --question 'What is the relay key?'
+```
+
+`read` accepts `--lines FIRST:LAST` (1-based, inclusive; needs a matching `--source`)
+and repeated `--ikv` for multi-file reads. `--raw-source` reads the specified source
+without mounting. `inspect FILE` needs neither ROCm nor a model. The native path
+uses dense FP16 live state; `pack` uses FP16 wire storage unless `--kv-bits 4` or
+`--kv-bits 3` is set explicitly.
+
+`--import-known-cartridge` means you trust the artifact and know that its weights,
+cache traversal and guidance match the runtime. IKV1 does not authenticate them.
+If provided, `--source` must still match the current framed hash and canonical
+token tape. Incompatible source input is refused; use `--raw-source` to read it
+without the cache. Same-prefix FP16 copy is lossless, but attaching raw states to a
+different history is approximate. A middle slice mounts only Full KV, clearing its
+SWA rows and conv state; no state from file EOF is substituted. Linux `tui` and the
+upstream automated shadow cache are not enabled by this feature.
+
+## Upstream Apple Silicon usage and results
+
+The TUI, task-bench results and tuning recommendations below are upstream Apple
+Silicon results, not measurements or defaults for ROCm.
 
 ## When to Use What
 
@@ -31,7 +63,7 @@ Compile source files or document archives **once** (offline or while the GPU is 
 
 ## Build & Usage
 
-Requires macOS on Apple Silicon with Metal 4 and a sibling checkout of `../inkling-engine`.
+The commands below require macOS on Apple Silicon with Metal 4. The engine is the root crate of this repository.
 
 ```sh
 cargo build --release
