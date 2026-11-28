@@ -28,6 +28,10 @@ Use `--effort low` for a shorter reasoning pass.
 
 For CUDA smoke testing on T4 or L4, see [Colab qualification](docs/cuda-colab.md).
 
+Use `inkling policy` to evaluate a designer-authored policy from JSONL game state
+and observations. See the [shopkeeper and lift examples](examples/policies/README.md)
+for the CPU interpreter and native GPU commands.
+
 ## Linux (ROCm)
 
 `run`, `chat`, and `serve` use LoopCD-Hidden guidance by default. Pass
