@@ -1,9 +1,9 @@
 use super::*;
 use rocmrc::hip::{result, sys};
 pub(in crate::gpu) use rocmrc::{
-    DevicePtr, DeviceRepr, HipContext as Context, HipError as Error, HipFunction as Function,
-    HipModule as Module, HipSlice as Buffer, HipStream as Stream, LaunchConfig,
-    PinnedHostSlice as HostBuffer, PushKernelArg,
+    DevicePtr, DevicePtrMut, DeviceRepr, HipContext as Context, HipError as Error,
+    HipFunction as Function, HipModule as Module, HipSlice as Buffer, HipStream as Stream,
+    LaunchConfig, PinnedHostSlice as HostBuffer, PushKernelArg,
 };
 
 pub(in crate::gpu) const BACKEND_NAME: &str = "ROCm";
@@ -204,9 +204,6 @@ pub(in crate::gpu) unsafe fn destroy_graph_exec(exec: RawGraphExec) -> Result<()
     unsafe { result::graph::exec_destroy(exec) }
 }
 
-#[cfg(feature = "rocm-iq3")]
-pub(in crate::gpu) use rocmrc::DevicePtrMut;
-
 #[cfg(any(test, feature = "rocm-iq3"))]
 pub(in crate::gpu) use rocmrc::HipEvent as Event;
 
@@ -214,7 +211,6 @@ pub(in crate::gpu) fn new_context(ordinal: usize) -> Result<Arc<Context>, Error>
     let ctx = Context::new(ordinal)?;
     Ok(ctx)
 }
-
 
 #[cfg(not(feature = "iq3"))]
 pub(in crate::gpu) const IQ3_FEATURE_ERROR: &str = "IQ3 requires a build with --features rocm-iq3";

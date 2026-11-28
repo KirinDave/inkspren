@@ -983,9 +983,7 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     let encoding = cache_encoding(cmd, options.kv8, options.kv_v8_on_spill)?;
     let profile = Profile::select(cmd, options.gpu_profile);
     #[cfg(feature = "rocm")]
-    let context_cap = kv4_context(cmd, options, profile)?;
-    #[cfg(not(feature = "rocm"))]
-    let context_cap = options.ctx;
+    validate_kv4_options(cmd, options, profile)?;
     let device = driver::device_ordinal()?;
     let kind = match cmd {
         "serve" => SessionKind::Messages,
@@ -997,7 +995,7 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     }
     let mut engine = Engine::load_encoded(
         &options.model,
-        context_cap,
+        options.ctx,
         device,
         kind,
         options.guidance,
@@ -1057,10 +1055,10 @@ impl std::str::FromStr for Kv4Selection {
 }
 
 #[cfg(feature = "rocm")]
-fn kv4_context(cmd: &str, options: &Opts, profile: Profile) -> Result<Option<usize>> {
-    let Some(selection) = options.kv4 else {
-        return Ok(options.ctx);
-    };
+fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<()> {
+    if options.kv4.is_none() {
+        return Ok(());
+    }
     if cmd != "run" || options.local_slots || options.reuse_prefix_tokens.is_some() {
         return Err("--kv4 is available only for ROCm run without slots or prefix reuse".into());
     }
@@ -1070,16 +1068,7 @@ fn kv4_context(cmd: &str, options: &Opts, profile: Profile) -> Result<Option<usi
     if profile != Profile::Fast {
         return Err("--kv4 requires --profile fast".into());
     }
-    // Bound scratch for the sparse selector; full and ordinary modes keep their own limits.
-    if selection == Kv4Selection::Sparse {
-        const LIMIT: usize = 256 * 1024;
-        if options.ctx.is_some_and(|n| n > LIMIT) {
-            return Err("--kv4 sparse supports up to 262144 configured context rows".into());
-        }
-        Ok(Some(options.ctx.unwrap_or(LIMIT)))
-    } else {
-        Ok(options.ctx)
-    }
+    Ok(())
 }
 
 fn cache_encoding(cmd: &str, kv8: bool, v8_on_spill: bool) -> Result<cache::Encoding> {

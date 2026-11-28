@@ -1,7 +1,7 @@
 use super::{table_capacity, Device, DevicePage, Result};
 use crate::gpu::abi::Argument;
 use crate::gpu::cache::DedicatedBuffer;
-use crate::gpu::driver::{Buffer, DevicePtr, DevicePtrMut};
+use crate::gpu::driver::{Buffer, DevicePtrMut};
 use crate::gpu::model::{EXT, HD, NH, NKV, N_SLOT};
 use crate::gpu::paged_attention::PagedArgs;
 
@@ -97,106 +97,188 @@ fn address(p: usize) -> [u32; 2] {
     [p as u32, (p >> 32) as u32]
 }
 
+const SUMMARY_WORDS: usize = SUMMARY_PAGE_BYTES / size_of::<u32>();
+const SELECT_GROUPS: usize =
+    super::super::super::paged_attention::MAX_QUERIES.div_ceil(QUERY_GROUP);
+
+fn allocation_pages(need: usize, capacity: usize) -> usize {
+    assert!(need <= capacity);
+    need.next_power_of_two().min(capacity)
+}
+
+fn summary_prefix(rows: usize) -> std::ops::Range<usize> {
+    0..rows / PAGE_ROWS * SUMMARY_WORDS
+}
+
+struct ScratchLayout {
+    work: usize,
+    pins: usize,
+}
+
+impl ScratchLayout {
+    fn new(pages: usize, has_anchors: bool) -> Self {
+        let mask = pages.div_ceil(32);
+        Self {
+            work: NKV * SELECT_GROUPS * (pages + mask),
+            pins: if has_anchors { mask } else { 0 },
+        }
+    }
+
+    fn words(&self) -> usize {
+        self.work + self.pins
+    }
+
+    fn pin_words(&self, pages: usize, anchors: &[usize]) -> Vec<u32> {
+        let mut mask = vec![0; self.pins];
+        for &page in anchors.iter().take_while(|&&page| page < pages) {
+            mask[page / 32] |= 1 << (page % 32);
+        }
+        mask
+    }
+}
+
+struct Scratch {
+    buffer: DedicatedBuffer<u32>,
+    pages: usize,
+    layout: ScratchLayout,
+}
+
 pub(in crate::gpu) struct Selection {
     top: usize,
     capacity: usize,
+    anchors: Box<[usize]>,
     summaries: [Option<DedicatedBuffer<u32>>; N_SLOT],
-    work: DedicatedBuffer<u32>,
-    pins: DedicatedBuffer<u32>,
+    scratch: Option<Scratch>,
 }
 
 impl Selection {
     pub fn new(
-        device: &Device,
+        _device: &Device,
         top: Option<usize>,
         limit: usize,
         anchors: &[usize],
     ) -> Result<Self> {
         let capacity = limit.div_ceil(PAGE_ROWS);
-        if capacity == 0 || limit > 256 * 1024 || top.is_some_and(|k| k > 128 || anchors.len() > k)
+        if !(1..=super::super::super::MAX_POSITION_ROWS).contains(&limit)
+            || top.is_some_and(|k| k > 128 || anchors.len() > k)
         {
             return Err("invalid WHT sparse cap, retrieval budget or anchor count".into());
         }
-        let mut pin = vec![0u32; capacity.div_ceil(32)];
-        for &page in anchors {
-            if page >= capacity || (pin[page / 32] & (1 << (page % 32))) != 0 {
-                return Err("duplicate or out-of-range WHT anchor page".into());
-            }
-            pin[page / 32] |= 1 << (page % 32);
+        let mut anchors = anchors.to_vec();
+        anchors.sort_unstable();
+        if anchors.last().is_some_and(|&page| page >= capacity)
+            || anchors.windows(2).any(|pages| pages[0] == pages[1])
+        {
+            return Err("duplicate or out-of-range WHT anchor page".into());
         }
-        let work_words = NKV
-            * (super::super::super::paged_attention::MAX_QUERIES / QUERY_GROUP)
-            * (capacity + capacity.div_ceil(32));
-        let charge = (work_words + pin.len()) * size_of::<u32>();
-        device.check_required_kv(0, charge)?;
-        let alloc = |n| -> Result<DedicatedBuffer<u32>> {
-            Ok(DedicatedBuffer::allocate_words(
-                &device.stream,
-                n,
-                #[cfg(test)]
-                false,
-            )?
-            .ok_or("WHT selector allocation failed")?)
-        };
-        let mut pins = alloc(pin.len())?;
-        device.stream.memcpy_htod(&pin, pins.buffer_mut())?;
         Ok(Self {
             top: top.unwrap_or(capacity),
             capacity,
+            anchors: anchors.into_boxed_slice(),
             summaries: std::array::from_fn(|_| None),
-            work: alloc(work_words)?,
-            pins,
+            scratch: None,
         })
     }
 
     fn bytes(&self) -> usize {
-        (self.work.buffer().len()
-            + self.pins.buffer().len()
+        self.scratch
+            .as_ref()
+            .map_or(0, |s| s.buffer.buffer().num_bytes())
             + self
                 .summaries
                 .iter()
                 .flatten()
-                .map(|b| b.buffer().len())
-                .sum::<usize>())
-            * size_of::<u32>()
+                .map(|b| b.buffer().num_bytes())
+                .sum::<usize>()
     }
 
-    fn grow(&mut self, device: &Device, overhead: usize, slot: usize, pages: usize) -> Result<()> {
-        let words = SUMMARY_PAGE_BYTES / size_of::<u32>();
-        let need = pages.max(1);
-        assert!(need <= self.capacity);
-        let bound = need.next_power_of_two().min(self.capacity) * words;
-        let owner = &mut self.summaries[slot];
-        if owner
-            .as_ref()
-            .is_some_and(|a| a.buffer().len() >= need * words)
-        {
-            return Ok(());
-        }
-        device.check_required_kv(overhead, bound * size_of::<u32>())?;
-        let mut next = DedicatedBuffer::allocate_words(
+    fn allocate(
+        device: &Device,
+        words: usize,
+        error: &'static str,
+    ) -> Result<DedicatedBuffer<u32>> {
+        Ok(DedicatedBuffer::allocate_words(
             &device.stream,
-            bound,
+            words,
             #[cfg(test)]
             false,
         )?
-        .ok_or("WHT summary allocation failed")?;
-        if let Some(old) = owner.take() {
-            let len = old.buffer().len();
-            let copied = device
-                .stream
-                .memcpy_dtod(old.buffer(), &mut next.buffer_mut().slice_mut(..len));
-            let drained = device.stream.synchronize();
-            // Both summary readers and copy share this stream. Retire only after the drain.
-            if copied.is_err() || drained.is_err() {
-                *owner = Some(old);
-                copied?;
+        .ok_or(error)?)
+    }
+
+    fn grow(
+        &mut self,
+        device: &Device,
+        mut occupied: usize,
+        slot: usize,
+        previous_rows: usize,
+        end: usize,
+    ) -> Result<()> {
+        let logical = end.div_ceil(PAGE_ROWS);
+        assert!(logical <= self.capacity);
+        if self.top > 0
+            && logical > self.top
+            && self.scratch.as_ref().is_none_or(|s| s.pages < logical)
+        {
+            let pages = allocation_pages(logical, self.capacity);
+            let layout = ScratchLayout::new(pages, !self.anchors.is_empty());
+            let bytes = layout.words() * size_of::<u32>();
+            device.check_required_kv(occupied, bytes)?;
+            let mut buffer =
+                Self::allocate(device, layout.words(), "WHT selector allocation failed")?;
+            if layout.pins != 0 {
+                let mask = layout.pin_words(pages, &self.anchors);
+                let uploaded = device
+                    .stream
+                    .memcpy_htod(&mask, &mut buffer.buffer_mut().slice_mut(layout.work..));
+                let drained = device.stream.synchronize();
+                uploaded?;
                 drained?;
-            } else {
-                old.retire()?;
+            } else if self.scratch.is_some() {
+                device.stream.synchronize()?;
             }
+            if let Some(old) = self.scratch.replace(Scratch {
+                buffer,
+                pages,
+                layout,
+            }) {
+                occupied -= old.buffer.buffer().num_bytes();
+                old.buffer.retire()?;
+            }
+            occupied += bytes;
         }
-        *owner = Some(next);
+
+        let complete = end / PAGE_ROWS;
+        if complete == 0 {
+            return Ok(());
+        }
+        let owner = &mut self.summaries[slot];
+        if owner
+            .as_ref()
+            .is_some_and(|a| a.buffer().len() >= complete * SUMMARY_WORDS)
+        {
+            return Ok(());
+        }
+        let bound = allocation_pages(complete, self.capacity) * SUMMARY_WORDS;
+        device.check_required_kv(occupied, bound * size_of::<u32>())?;
+        let mut next = Self::allocate(device, bound, "WHT summary allocation failed")?;
+        if let Some(old) = owner.as_ref() {
+            let prefix = summary_prefix(previous_rows);
+            let copied = if prefix.is_empty() {
+                Ok(())
+            } else {
+                device.stream.memcpy_dtod(
+                    &old.buffer().slice(prefix.clone()),
+                    &mut next.buffer_mut().slice_mut(prefix),
+                )
+            };
+            let drained = device.stream.synchronize();
+            copied?;
+            drained?;
+        }
+        if let Some(old) = owner.replace(next) {
+            old.retire()?;
+        }
         Ok(())
     }
 
@@ -210,17 +292,32 @@ impl Selection {
     ) -> Result<T> {
         let far = first.saturating_add(1).saturating_sub(EXT) / PAGE_ROWS;
         let stream = device.stream.clone();
-        let summary = self.summaries[slot]
-            .as_mut()
-            .expect("reserved sparse summary owner");
-        let (summary, sw) = summary.buffer_mut().device_ptr_mut(&stream);
-        let (work, ww) = self.work.buffer_mut().device_ptr_mut(&stream);
-        let (pins, pr) = self.pins.buffer().device_ptr(&stream);
+        let (summary, sw) = self.summaries[slot].as_mut().map_or((0, None), |owner| {
+            let (ptr, guard) = owner.buffer_mut().device_ptr_mut(&stream);
+            (ptr as usize, Some(guard))
+        });
+        let (work, pins, ww) = if self.top > 0 && self.top < far {
+            let scratch = self
+                .scratch
+                .as_mut()
+                .expect("reserved sparse selector scratch");
+            assert!(far <= scratch.pages);
+            let (ptr, guard) = scratch.buffer.buffer_mut().device_ptr_mut(&stream);
+            let work = ptr as usize;
+            let pins = if scratch.layout.pins == 0 {
+                0
+            } else {
+                work + scratch.layout.work * size_of::<u32>()
+            };
+            (work, pins, Some(guard))
+        } else {
+            (0, 0, None)
+        };
         let args = SparseArgs {
             base,
-            summary: address(summary as usize),
-            work: address(work as usize),
-            pins: address(pins as usize),
+            summary: address(summary),
+            work: address(work),
+            pins: address(pins),
             counters: [0, 0],
             style: 1,
             far: far as u32,
@@ -228,7 +325,7 @@ impl Selection {
             words: far.div_ceil(32) as u32,
         };
         let result = issue(device, args);
-        drop((sw, ww, pr));
+        drop((sw, ww));
         result
     }
 }
@@ -343,7 +440,7 @@ impl Pool {
         }
         let occupied = overhead + self.allocation();
         if let Some(s) = &mut self.selection {
-            s.grow(device, occupied, slot, end / PAGE_ROWS)?;
+            s.grow(device, occupied, slot, self.visits[slot].rows, end)?;
         }
         let logical = end.div_ceil(PAGE_ROWS);
         let count = logical.saturating_sub(self.visits[slot].pages.len());
@@ -399,4 +496,48 @@ fn payload_matches_pinned_pool_without_shared_slab_padding() {
     assert_eq!(Mode::K3V2.page_bytes(), 86_016);
     assert_eq!(Mode::Kv4.page_bytes(), 135_168);
     assert_eq!(Mode::K3V2.page_bytes() * 16, 1_376_256);
+}
+
+#[test]
+fn selector_workspace_tracks_reserved_pages_across_old_cap() {
+    let limit = super::super::super::MAX_POSITION_ROWS.div_ceil(PAGE_ROWS);
+    let anchors = [0, 31, 2047, 2048, 8593, 16384];
+    let mut previous = Vec::new();
+    for (rows, logical, pages, work, pins) in [
+        (262_144usize, 2048, 2048, 135_168, 64),
+        (262_145, 2049, 4096, 270_336, 128),
+        (1_099_999, 8594, 16384, 1_081_344, 512),
+    ] {
+        assert_eq!(rows.div_ceil(PAGE_ROWS), logical);
+        assert_eq!(allocation_pages(logical, limit), pages);
+        let layout = ScratchLayout::new(pages, true);
+        assert_eq!((layout.work, layout.pins), (work, pins));
+        assert_eq!(ScratchLayout::new(pages, false).words(), work);
+        let mask = layout.pin_words(pages, &anchors);
+        assert_eq!(&mask[..previous.len()], &previous);
+        for p in 0..pages {
+            assert_eq!(mask[p / 32] & (1 << (p % 32)) != 0, anchors.contains(&p));
+        }
+        previous = mask;
+    }
+    assert_eq!(allocation_pages(2049, 2049), 2049);
+}
+
+#[test]
+fn summary_growth_copies_only_initialized_complete_pages() {
+    let limit = super::super::super::MAX_POSITION_ROWS.div_ceil(PAGE_ROWS);
+    for (old_rows, new_rows, sealed, allocated) in [
+        (262_143, 262_144, 2047, 2048),
+        (262_144, 262_145, 2048, 2048),
+        (524_289, 1_099_999, 4096, 16384),
+    ] {
+        let prefix = summary_prefix(old_rows);
+        assert_eq!(prefix, 0..sealed * SUMMARY_WORDS);
+        assert_eq!(allocation_pages(new_rows / PAGE_ROWS, limit), allocated);
+        let previous: Vec<_> = (0..prefix.end).map(|i| i as u32).collect();
+        let mut next = vec![u32::MAX; allocated * SUMMARY_WORDS];
+        next[prefix.clone()].copy_from_slice(&previous[prefix.clone()]);
+        assert_eq!(&next[..prefix.end], &previous);
+        assert!(next[prefix.end..].iter().all(|&v| v == u32::MAX));
+    }
 }

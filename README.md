@@ -77,8 +77,8 @@ inkling run -m /path/to/model.gguf --kv4 sparse -f prompt.txt
 Both store lossy 4-bit keys and values for full attention from the first token;
 sliding-window attention stays FP16. `full` scans every page. `sparse` uses WHT2
 summaries to select up to 24 older pages per KV head and query group. Recent
-pages are always read. Sparse mode caps its selector workspace at 262,144
-context rows; that cap does not apply to other modes.
+pages are always read. Both modes grow with the input; pass `-c` to set an
+explicit context limit.
 
 KV4 requires native ROCm `run` with the Fast profile. Long prompts use wider
 prefill batches when there is room after allocating the KV cache. The KV4 pages
