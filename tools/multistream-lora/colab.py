@@ -35,6 +35,7 @@ def main():
     parser.add_argument("--ggml-library", type=Path)
     parser.add_argument("--packed-module", type=Path)
     parser.add_argument("--packed-projection", choices=("staged", "fused"))
+    parser.add_argument("--routed-dispatch", choices=("serial", "grouped", "auto"))
     parser.add_argument("--packed-sha256")
     parser.add_argument("--ggml-sha256")
     parser.add_argument("--out", required=True, type=Path)
@@ -69,6 +70,8 @@ def main():
         provenance["packed_module_sha256"] = verify(module, args.packed_sha256)
         mode = args.packed_projection or "staged"
         provenance["packed_projection"] = mode
+        dispatch = args.routed_dispatch or "serial"
+        provenance["routed_dispatch"] = dispatch
         weight_args = [
             "--weight-store",
             "packed",
@@ -76,6 +79,8 @@ def main():
             str(module),
             "--packed-projection",
             mode,
+            "--routed-dispatch",
+            dispatch,
         ]
     else:
         if (
@@ -83,6 +88,7 @@ def main():
             or not args.ggml_sha256
             or args.packed_sha256
             or args.packed_projection
+            or args.routed_dispatch
         ):
             parser.error("decoded launch requires --ggml-library and --ggml-sha256")
         lib = args.ggml_library.resolve()

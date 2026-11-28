@@ -72,8 +72,12 @@ class Residency:
             live = self._live()
         return live + extra <= self.budget
 
-    def keep_packed(self, size):
-        return not self.degraded and self._trim_to_fit(size, optional=True)
+    def keep_packed(self, size, *, allow_trim=True):
+        if self.degraded:
+            return False
+        if not allow_trim:
+            return self._live() + size <= self.budget
+        return self._trim_to_fit(size, optional=True)
 
     def prepare_required(self, size):
         if size:

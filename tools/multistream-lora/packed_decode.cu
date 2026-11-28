@@ -185,3 +185,5 @@ INK_FUSED(20)
 INK_FUSED(22)
 INK_FUSED(40)
 #undef INK_FUSED
+
+#include "routed_train_tiles.h"

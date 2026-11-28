@@ -1,13 +1,13 @@
 """Frozen packed-weight projection on the trainer's existing GPU stream."""
 
 import ctypes as ct
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from math import prod
 from pathlib import Path
 
 import torch
-
 from suffix import FrozenLinear
 from weights import _TYPES
 
@@ -156,17 +156,24 @@ class PackedStore:
         ) = 0
         self.decoded_bytes = self.staged_operand_bytes = self.fused_operand_bytes = 0
         self.evicted = self.evicted_bytes = 0
+        self.upload_submit_seconds = 0.0
         if residency is not None:
             residency.bind_store(self._trim, self._recycle, lambda: self.cache_bytes)
 
+    def _on_evict(self, key):
+        pass
+
+    def _evict(self, key):
+        size = self.cache.pop(key).numel()
+        self.cache_bytes -= size
+        self.evicted += 1
+        self.evicted_bytes += size
+        self._on_evict(key)
+        return size
+
     def _trim(self, remove):
         while remove > 0 and self.cache:
-            _, old = self.cache.popitem(last=False)
-            size = old.numel()
-            self.cache_bytes -= size
-            self.evicted += 1
-            self.evicted_bytes += size
-            remove -= size
+            remove -= self._evict(next(iter(self.cache)))
 
     def _recycle(self):
         self._trim(self.cache_bytes)
@@ -185,6 +192,7 @@ class PackedStore:
         return 1 << (max(1, size) - 1).bit_length()
 
     def _upload(self, raw, dest):
+        started = time.monotonic()
         i = self.host_index
         self.host_index = 1 - i
         if self.retire[i] is not None and not self.retire[i].query():
@@ -203,36 +211,55 @@ class PackedStore:
         event = self.retire[i] = self.retire[i] or torch.cuda.Event()
         event.record(self.ops.stream)
         self.uploaded += count
+        self.upload_submit_seconds += time.monotonic() - started
 
-    def _encode(self, key, raw):
+    def _encode(
+        self,
+        key,
+        raw,
+        *,
+        resident_only=False,
+        allow_trim=True,
+        upload_chunk=MAX_PACKED_BYTES,
+    ):
         if key in self.cache:
-            encoded = self.cache[key]
             self.cache.move_to_end(key)
             self.hits += 1
-        else:
-            self.misses += 1
-            size = len(raw)
-            keep = size <= self.limit and (
-                self.residency is None or self.residency.keep_packed(size)
-            )
-            if keep:
-                self._trim(self.cache_bytes + size - self.limit)
+            return self.cache[key]
+        self.misses += 1
+        size = len(raw)
+        cache_fits = (
+            size <= self.limit if allow_trim else self.cache_bytes + size <= self.limit
+        )
+        keep = cache_fits and (
+            self.residency is None
+            or self.residency.keep_packed(size, allow_trim=allow_trim)
+        )
+        if keep:
+            self._trim(self.cache_bytes + size - self.limit)
+            try:
                 encoded = torch.empty(size, dtype=torch.uint8, device=self.device)
-            else:
-                if self.encoded is None or self.encoded.numel() < size:
-                    self.encoded = None
-                    capacity = self._capacity(size, MAX_PACKED_BYTES)
-                    self.prepare_required(capacity)
-                    self.encoded = torch.empty(
-                        capacity,
-                        dtype=torch.uint8,
-                        device=self.device,
-                    )
-                encoded = self.encoded[:size]
-            self._upload(raw, encoded)
-            if keep:
-                self.cache[key] = encoded
-                self.cache_bytes += size
+            except torch.OutOfMemoryError:
+                if not resident_only:
+                    raise
+                return None
+        elif resident_only:
+            return None
+        else:
+            if self.encoded is None or self.encoded.numel() < size:
+                self.encoded = None
+                capacity = self._capacity(size, MAX_PACKED_BYTES)
+                self.prepare_required(capacity)
+                self.encoded = torch.empty(
+                    capacity, dtype=torch.uint8, device=self.device
+                )
+            encoded = self.encoded[:size]
+        for first in range(0, size, upload_chunk):
+            end = min(first + upload_chunk, size)
+            self._upload(raw[first:end], encoded[first:end])
+        if keep:
+            self.cache[key] = encoded
+            self.cache_bytes += size
         return encoded
 
     def _load(self, key, read, *, scratch, project=False):
@@ -342,6 +369,7 @@ class PackedStore:
             "pinned_staging_bytes": sum(x.numel() for x in self.host if x is not None),
             "decode_cpu_seconds": 0.0,
             "weight_transfer_bytes": self.uploaded,
+            "packed_upload_submit_seconds": self.upload_submit_seconds,
             "weight_cache_hits": self.hits,
             "weight_cache_misses": self.misses,
             "packed_decode_dispatches": self.decodes,

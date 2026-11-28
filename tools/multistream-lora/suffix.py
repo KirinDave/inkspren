@@ -9,11 +9,11 @@ import time
 from collections import OrderedDict
 
 import torch
+from precision import round_half
+from routed_training import ordered_sum, routed_projections
+from rows import SILENCE, conv4
 from torch import nn
 from torch.nn import functional as F
-
-from precision import round_half
-from rows import SILENCE, conv4
 
 
 class FrozenLinear(torch.autograd.Function):
@@ -57,7 +57,9 @@ def post(raw, residual, weights, rows):
     return residual + (raw + conv4(raw, weights, rows.prev)) * (1 / math.sqrt(5))
 
 
-def routed_ffn(store, layer, x, scale=8.0, beta=4.0, linear_beta=25.0):
+def routed_ffn(
+    store, layer, x, scale=8.0, beta=4.0, linear_beta=25.0, *, observe_mixture=None
+):
     p = f"blk.{layer}.ffn"
     scores = store.linear(x, f"{p}_gate_inp.weight").sigmoid()
     order = (scores + store(f"blk.{layer}.exp_probs_b.bias")).argsort(
@@ -70,30 +72,51 @@ def routed_ffn(store, layer, x, scale=8.0, beta=4.0, linear_beta=25.0):
     coeff = scale * selected / (total[:, None] + 1e-20)
     # An expert selection is discrete; gradients flow through the selected sigmoid
     # scores and all chosen projection/activation operations, not the indices.
-    slots = torch.zeros((*order.shape, x.shape[-1]), dtype=x.dtype, device=x.device)
     scaled = layer < 20
     gu_scale = store(f"{p}_gate_up_exps.scale") if scaled else None
     down_scale = store(f"{p}_down_exps.scale") if scaled else None
-    for expert in order.detach().unique(sorted=True).tolist():
-        indices, route_slot = (order == expert).nonzero(as_tuple=True)
-        gu = store.linear(x[indices], f"{p}_gate_up_exps.weight", expert)
-        if gu_scale is not None:
-            gu = gu * gu_scale[expert]
+
+    def activate(gu):
         g, u = gu.chunk(2, dim=-1)
-        h = (
+        return (
             beta
             * (g / beta).tanh()
             * g.sigmoid()
             * (linear_beta * (u / linear_beta).tanh())
         )
-        v = store.linear(h, f"{p}_down_exps.weight", expert)
+
+    prefer = getattr(store, "prefer_grouped", None)
+    if getattr(store, "project_expert_tiles", None) is not None and (
+        prefer is None or prefer(p, order.numel())
+    ):
+        return routed_projections(
+            store,
+            p,
+            x,
+            order,
+            coeff,
+            scores.shape[-1],
+            gu_scale,
+            down_scale,
+            activate,
+            observe_mixture,
+        )
+    slots = torch.zeros((*order.shape, x.shape[-1]), dtype=x.dtype, device=x.device)
+    operands = torch.empty_like(slots) if observe_mixture is not None else None
+    for expert in order.detach().unique(sorted=True).tolist():
+        indices, route_slot = (order == expert).nonzero(as_tuple=True)
+        gu = store.linear(x[indices], f"{p}_gate_up_exps.weight", expert)
+        if gu_scale is not None:
+            gu = gu * gu_scale[expert]
+        v = store.linear(activate(gu), f"{p}_down_exps.weight", expert)
         if down_scale is not None:
             v = v * down_scale[expert]
         slots[indices, route_slot] = v * coeff[indices, route_slot, None]
-    combined = slots[:, 0]
-    for ordinal in range(1, 8):
-        combined = combined + slots[:, ordinal]
-    return combined
+        if operands is not None:
+            operands[indices, route_slot] = v.detach()
+    if observe_mixture is not None:
+        observe_mixture(order, coeff, operands)
+    return ordered_sum(slots)
 
 
 class Store:

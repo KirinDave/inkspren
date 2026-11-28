@@ -11,6 +11,7 @@ from typing import NamedTuple
 import torch
 from attention import attention
 from export import export_imsa
+from grouped_store import GroupedPackedStore
 from native_trace import load_trace
 from objective import loss
 from packed_store import PackedStore
@@ -285,6 +286,7 @@ def main():
     p.add_argument("--weight-store", choices=("decoded", "packed"), default="decoded")
     p.add_argument("--packed-module", type=Path)
     p.add_argument("--packed-projection", choices=("staged", "fused"))
+    p.add_argument("--routed-dispatch", choices=("serial", "grouped", "auto"))
     p.add_argument("--rank", type=int, default=2, choices=(1, 2, 4, 8))
     p.add_argument("--steps", type=int, choices=range(1, 5), action="append")
     p.add_argument("--threads", type=int, default=4, choices=(2, 4, 8))
@@ -329,8 +331,9 @@ def main():
         args.packed_module or not args.ggml_library or not args.ggml_sha256
     ):
         p.error("decoded Store requires pinned --ggml-library and --ggml-sha256 only")
-    if not packed and args.packed_projection:
-        p.error("--packed-projection requires --weight-store packed")
+    if not packed and (args.packed_projection or args.routed_dispatch):
+        p.error("packed projection and routed dispatch require --weight-store packed")
+    dispatch = args.routed_dispatch or "serial"
     fused = args.packed_projection == "fused"
     runtime = torch.version.hip or torch.version.cuda
     kind = "ROCm" if torch.version.hip else "CUDA" if torch.version.cuda else None
@@ -343,6 +346,7 @@ def main():
                 "runtime": runtime,
                 "backend": kind if gpu else "CPU",
                 "weight_store": args.weight_store,
+                "routed_dispatch": dispatch if packed else None,
                 "packed_projection": ("fused" if fused else "staged")
                 if packed
                 else None,
@@ -399,18 +403,18 @@ def main():
                 if args.device_budget_mib is not None
                 else None
             )
-            store = (
-                PackedStore(
-                    reader,
-                    device,
-                    args.cache_gib * 2**30,
-                    args.packed_module,
+            packed_args = (reader, device, args.cache_gib * 2**30, args.packed_module)
+            if not packed:
+                store = Store(reader, device, args.cache_gib * 2**30)
+            elif dispatch == "serial":
+                store = PackedStore(*packed_args, residency=residency, fused=fused)
+            else:
+                store = GroupedPackedStore(
+                    *packed_args,
                     residency=residency,
                     fused=fused,
+                    automatic=dispatch == "auto",
                 )
-                if packed
-                else Store(reader, device, args.cache_gib * 2**30)
-            )
         try:
             with phase(log, "optimizer-init", device):
                 adapter = LateWo(

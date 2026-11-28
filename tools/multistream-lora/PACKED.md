@@ -2,6 +2,8 @@
 
 `train.py --weight-store packed --packed-module PATH --device cuda:N` keeps the shared differentiable suffix and FP32 LoRA optimizer. It reads packed tensor or expert ranges from the GGUF, uploads only the requested packed bytes, decodes FP32 on the active Torch stream, and runs native GPU projections `Y = X Wᵀ` and `dX = dY W`. A/B and the rest of the suffix use the existing autograd graph. These operators consume arbitrary activation rows and have no channel or visit semantics. This is not a complete native model backward pass.
 
+`--packed-projection fused` selects on-the-fly packed projections. Routed experts can independently use `--routed-dispatch serial`, `grouped`, or `auto`. Grouped banks use the same packed cache budget; unavailable banks use selected per-expert slices. `auto` promotes only reused banks that fit without evicting unrelated weights.
+
 Build from the repo root. Only the resulting device module is loaded: CUDA uses `libcuda`, while ROCm loads symbols from Torch’s own installed HIP runtime. No separate linked GPU runtime is carried in the module.
 
 ```sh
