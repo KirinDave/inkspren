@@ -511,9 +511,11 @@ impl Engine {
     }
 
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize) -> Result<bool> {
+        #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+        if !mixed_iq_witness::wide_enabled() { return Ok(false); }
         let iq3 = self.model.uses_packed_iq();
         if !prefill::wide_prefill_eligible(self.prefill, new_ids)
-            || (iq3 && !self.device.supports_wide_iq3(&self.model))
+            || (iq3 && !self.device.supports_wide_iq3())
         {
             return Ok(false);
         }
@@ -645,6 +647,8 @@ impl Engine {
             let stop = (start + width).min(end);
             let emit = emit_last && stop == end;
             let ids = &tokens[start - pos..stop - pos];
+            #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+            mixed_iq_witness::chunk(start, stop, width);
             if let [id] = ids {
                 let readout = readout.as_mut().filter(|r| start >= r.first);
                 self.step(start, *id, emit || readout.is_some(), emit)?;

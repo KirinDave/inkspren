@@ -21,7 +21,8 @@ template <Down F, bool Indirect, uint32_t NTiles>
 __device__ __forceinline__ void project_cuda(const uint8_t *stack, const ExpertAddress *addresses,
     const Q8Group *q8, float *out, const uint32_t *perm, const Tile (&tiles)[NTiles]) {
     constexpr uint32_t bytes = down_block_bytes<F>;
-    constexpr bool iq4 = F == Down::iq4_nl;
+    constexpr bool block_scale = F != Down::nvfp4;
+    constexpr uint32_t groups_per_block = down_block_cols<F> / q8_group_width;
     const ink_routed_s8::Layout lane{threadIdx.x & 31};
     const uint32_t first_row = (blockIdx.x * waves + threadIdx.x / 32) * matrix_width;
     const auto *base = Indirect
@@ -52,16 +53,16 @@ __device__ __forceinline__ void project_cuda(const uint8_t *stack, const ExpertA
         const uint8_t *weights[2]{base + (first_row + lane.row(0)) * down_row_bytes<F>,
                                   base + (first_row + lane.row(1)) * down_row_bytes<F>};
         for (uint32_t k = 0; k < q8_groups; ++k) {
-            const uint8_t *blocks[2]{weights[0] + (iq4 ? k : k / 2) * bytes,
-                                     weights[1] + (iq4 ? k : k / 2) * bytes};
-            constexpr uint32_t steps = iq4 ? 2 : 1;
+            const uint8_t *blocks[2]{weights[0] + (k / groups_per_block) * bytes,
+                                     weights[1] + (k / groups_per_block) * bytes};
+            constexpr uint32_t steps = block_scale ? 2 : 1;
             #pragma unroll
             for (uint32_t first = 0; first < 2; first += steps) {
                 I32x8 dots[NTiles]{};
                 #pragma unroll
                 for (uint32_t step = first; step < first + steps; ++step) {
                     const uint32_t xword = 4 * step + lane.k_word();
-                    const uint32_t wword = iq4 ? xword : (k % 2) * 8 + xword;
+                    const uint32_t wword = (k % groups_per_block) * 8 + xword;
                     const uint32_t a0 = down_q8_word<F>(blocks[0], wword);
                     const uint32_t a1 = down_q8_word<F>(blocks[1], wword);
                     #pragma unroll
@@ -75,7 +76,7 @@ __device__ __forceinline__ void project_cuda(const uint8_t *stack, const ExpertA
                 float dw[2];
                 #pragma unroll
                 for (uint32_t r = 0; r < 2; ++r) {
-                    dw[r] = iq4 ? __half2float(__ushort_as_half(uint16_t(le16(blocks[r]))))
+                    dw[r] = block_scale ? __half2float(__ushort_as_half(uint16_t(le16(blocks[r]))))
                                 : nvfp4_scale(blocks[r][sub]);
                 }
                 #pragma unroll
@@ -125,25 +126,25 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
         const auto *output_rows = base + (first_row + plane * 8) * down_row_bytes<F>;
         const auto *x = q8 + assignment * q8_groups;
         for (uint32_t k = 0; k < q8_groups; ++k) {
-            // IQ4_NL has one scale per K32; NVFP4 has two K16 scales per Q8 scale.
-            constexpr uint32_t iq4_bytes = down_block_bytes<Down::iq4_nl>;
-            constexpr uint32_t nvfp4_bytes = down_block_bytes<Down::nvfp4>;
+            constexpr uint32_t bytes = down_block_bytes<F>;
+            constexpr uint32_t groups_per_block = down_block_cols<F> / q8_group_width;
             const float d = live ? x[k].d : 0.0f;
-            if constexpr (F == Down::iq4_nl) {
-                const auto *block = w + k * iq4_bytes;
-                const auto a0 = down_fragment<F>(block, plane * 2);
-                const auto a1 = down_fragment<F>(block, 4 + plane * 2);
+            if constexpr (F != Down::nvfp4) {
+                const auto *block = w + (k / groups_per_block) * bytes;
+                const uint32_t word = (k % groups_per_block) * 8 + plane * 2;
+                const auto a0 = down_fragment<F>(block, word);
+                const auto a1 = down_fragment<F>(block, word + 4);
                 const auto b0 = live ? q8_words(x[k], plane) : I32x2{};
                 const auto b1 = live ? q8_words(x[k], 2 + plane) : I32x2{};
                 const auto dots = integer_wmma(a1, b1, integer_wmma(a0, b0, I32x8{}));
                 #pragma unroll
                 for (uint32_t i = 0; i < 8; ++i) {
-                    const auto *scale = output_rows + i * down_row_bytes<F> + k * iq4_bytes;
+                    const auto *scale = output_rows + i * down_row_bytes<F> + (k / groups_per_block) * bytes;
                     const float dw = __half2float(__ushort_as_half(uint16_t(le16(scale))));
                     values[i] += (float(dots[i]) * dw) * d;
                 }
             } else {
-                const auto *block = w + (k / 2) * nvfp4_bytes;
+                const auto *block = w + (k / 2) * bytes;
                 #pragma unroll
                 for (uint32_t half = 0; half < 2; ++half) {
                     const uint32_t sub = (k % 2) * 2 + half;
@@ -152,7 +153,7 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
                     const auto dots = integer_wmma(a, b, I32x8{});
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) {
-                        const auto *scale = output_rows + i * down_row_bytes<F> + (k / 2) * nvfp4_bytes;
+                        const auto *scale = output_rows + i * down_row_bytes<F> + (k / 2) * bytes;
                         const float dw = nvfp4_scale(scale[sub]);
                         values[i] += (float(dots[i]) * dw) * d;
                     }
@@ -192,17 +193,19 @@ __device__ __forceinline__ void project_pair(const uint8_t *stack, const ExpertA
             const Q8Group &x0 = q8[assignments[0] * q8_groups + k];
             const Q8Group &x1 = q8[assignments[1] * q8_groups + k];
             constexpr uint32_t bytes = down_block_bytes<F>;
-            if constexpr (F == Down::iq4_nl) {
-                const auto *block = w + k * bytes;
-                const auto a0 = down_fragment<F>(block, plane * 2);
-                const auto a1 = down_fragment<F>(block, 4 + plane * 2);
+            if constexpr (F != Down::nvfp4) {
+                constexpr uint32_t groups_per_block = down_block_cols<F> / q8_group_width;
+                const auto *block = w + (k / groups_per_block) * bytes;
+                const uint32_t word = (k % groups_per_block) * 8 + plane * 2;
+                const auto a0 = down_fragment<F>(block, word);
+                const auto a1 = down_fragment<F>(block, word + 4);
                 const auto dots0 = integer_wmma(a1, q8_words(x0, 2 + plane),
                     integer_wmma(a0, q8_words(x0, plane), I32x8{}));
                 const auto dots1 = integer_wmma(a1, q8_words(x1, 2 + plane),
                     integer_wmma(a0, q8_words(x1, plane), I32x8{}));
                 #pragma unroll
                 for (uint32_t i = 0; i < 8; ++i) {
-                    const auto *scale = output_rows + i * down_row_bytes<F> + k * bytes;
+                    const auto *scale = output_rows + i * down_row_bytes<F> + (k / groups_per_block) * bytes;
                     const float dw = __half2float(__ushort_as_half(uint16_t(le16(scale))));
                     values[0][i] += (float(dots0[i]) * dw) * x0.d;
                     values[1][i] += (float(dots1[i]) * dw) * x1.d;
@@ -267,6 +270,8 @@ DOWN_MMQ(iq4_nl, direct, false)
 DOWN_MMQ(iq4_nl, indirect, true)
 DOWN_MMQ(nvfp4, direct, false)
 DOWN_MMQ(nvfp4, indirect, true)
+DOWN_MMQ(q2_0, direct, false)
+DOWN_MMQ(q2_0, indirect, true)
 #undef DOWN_MMQ
 
 #define DOWN_PAIR(format, mode, indirect) \
@@ -289,4 +294,6 @@ DOWN_PAIR(iq4_nl, direct, false)
 DOWN_PAIR(iq4_nl, indirect, true)
 DOWN_PAIR(nvfp4, direct, false)
 DOWN_PAIR(nvfp4, indirect, true)
+DOWN_PAIR(q2_0, direct, false)
+DOWN_PAIR(q2_0, indirect, true)
 #undef DOWN_PAIR

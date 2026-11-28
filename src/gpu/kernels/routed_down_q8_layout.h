@@ -19,6 +19,8 @@ INK_DOWN_LAYOUT uint32_t down_q8_word(const uint8_t *block, uint32_t word) {
         int level;
         if constexpr (F == Down::nvfp4) {
             level = nvfp4_level(nvfp4_code(block, col));
+        } else if constexpr (F == Down::q2_0) {
+            level = q2_0_level(block, col);
         } else {
             level = levels_iq4_nl[iq4_nl_code(block, col)];
         }

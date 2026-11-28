@@ -2,8 +2,79 @@
 use super::*;
 use crate::{gguf::Gguf, renderer::Renderer};
 use serde_json::{json, Value};
-use std::io::Write;
 use std::path::Path;
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    io::Write,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Arm {
+    Old,
+    Matrix,
+    Wide,
+}
+
+#[derive(Default)]
+struct Dispatch {
+    chunks: Vec<[usize; 3]>,
+    experts: BTreeMap<
+        (
+            bool,
+            usize,
+            bool,
+            bool,
+            &'static str,
+            &'static str,
+            bool,
+            bool,
+        ),
+        usize,
+    >,
+}
+
+thread_local! {
+    static ARM: Cell<Arm> = const { Cell::new(Arm::Wide) };
+    static DISPATCH: RefCell<Option<Dispatch>> = const { RefCell::new(None) };
+}
+
+pub(super) fn matrix_enabled() -> bool {
+    ARM.with(Cell::get) != Arm::Old
+}
+pub(super) fn wide_enabled() -> bool {
+    ARM.with(Cell::get) == Arm::Wide
+}
+pub(super) fn chunk(start: usize, end: usize, width: usize) {
+    DISPATCH.with_borrow_mut(|d| {
+        if let Some(d) = d {
+            d.chunks.push([start, end, width]);
+        }
+    });
+}
+pub(super) fn expert(
+    layer: usize,
+    gu: &'static str,
+    down: &'static str,
+    plan: [&'static str; 2],
+    rows: usize,
+    indirect: bool,
+    paired: bool,
+    scales: [bool; 2],
+) {
+    DISPATCH.with_borrow_mut(|d| {
+        if let Some(d) = d {
+            for (gate, fmt, path, scale) in [
+                (true, gu, plan[0], scales[0]),
+                (false, down, plan[1], scales[1]),
+            ] {
+                *d.experts
+                    .entry((rows == 1, layer, indirect, gate, fmt, path, paired, scale))
+                    .or_default() += 1;
+            }
+        }
+    });
+}
 
 fn frame(tk: &Tokenizer, ids: &mut Vec<u32>, role: &str, body: &str) {
     ids.extend(tk.encode(role, true));
@@ -11,7 +82,7 @@ fn frame(tk: &Tokenizer, ids: &mut Vec<u32>, role: &str, body: &str) {
     ids.extend(tk.encode("<|end_message|>", true));
 }
 
-fn prompts(tk: &Tokenizer, medium: bool) -> Result<[Vec<u32>; 2]> {
+fn prompts(tk: &Tokenizer, context: usize) -> Result<[Vec<u32>; 2]> {
     let root = Path::new("eval");
     let source = fs::read_to_string(root.join("workspace/archive.txt"))?;
     let tasks: Vec<Value> = serde_json::from_slice(&fs::read(root.join("tasks.json"))?)?;
@@ -22,11 +93,13 @@ fn prompts(tk: &Tokenizer, medium: bool) -> Result<[Vec<u32>; 2]> {
     let mut doc = String::from("// === FILE: archive.txt ===\n");
     for (i, line) in source.split_inclusive('\n').enumerate() {
         let i = i + 1;
-        if if medium {
-            (1..=125).contains(&i) || (925..=960).contains(&i)
-        } else {
-            (64..=67).contains(&i) || (941..=945).contains(&i)
-        } {
+        let selected = match context {
+            0 => (64..=67).contains(&i) || (941..=945).contains(&i),
+            1 => (1..=125).contains(&i) || (925..=960).contains(&i),
+            2 => (1..=425).contains(&i) || (925..=960).contains(&i),
+            _ => unreachable!(),
+        };
+        if selected {
             doc.push_str(line);
         }
     }
@@ -57,10 +130,11 @@ fn prompts(tk: &Tokenizer, medium: bool) -> Result<[Vec<u32>; 2]> {
         task["steps"][1]["prompt"].as_str().unwrap(),
     );
     assert_eq!(follow.len(), 34);
-    if medium {
-        assert!((2000..5000).contains(&fresh.len()));
-    } else {
-        assert_eq!(fresh.len(), 216);
+    match context {
+        0 => assert_eq!(fresh.len(), 216),
+        1 => assert_eq!(fresh.len(), 2691),
+        2 => assert!((7000..9000).contains(&fresh.len())),
+        _ => unreachable!(),
     }
     Ok([fresh, follow])
 }
@@ -68,6 +142,7 @@ fn prompts(tk: &Tokenizer, medium: bool) -> Result<[Vec<u32>; 2]> {
 fn turn(s: &mut Session<'_>, tk: &Tokenizer, input: &[u32], label: &str) -> Result<Value> {
     let prior = s.pos;
     let pending_before = s.pending;
+    DISPATCH.with_borrow_mut(|d| *d = Some(Dispatch::default()));
     let start = Instant::now();
     let first = s.prefill(input)?;
     let prefilled = s.pos;
@@ -98,6 +173,10 @@ fn turn(s: &mut Session<'_>, tk: &Tokenizer, input: &[u32], label: &str) -> Resu
     renderer.end(&mut visible);
     let visible = visible.strip_prefix(NOTE).unwrap_or(&visible);
     let wall_ns = start.elapsed().as_nanos();
+    let dispatch = DISPATCH.with_borrow_mut(|d| d.take().unwrap());
+    let expert_dispatch: Vec<_> = dispatch.experts.into_iter().map(|((b1,layer,indirect,gate,format,path,paired,scaled),calls)| {
+        json!({"b1":b1,"layer":layer,"indirect":indirect,"gate":gate,"format":format,"path":path,"paired":paired,"scaled":scaled,"calls":calls})
+    }).collect();
     fs::write(format!("{label}.visible.txt"), visible)?;
     let logits = s.engine.logits()?;
     assert_eq!(logits.len(), 200058);
@@ -112,7 +191,7 @@ fn turn(s: &mut Session<'_>, tk: &Tokenizer, input: &[u32], label: &str) -> Resu
         "prefilled":prefilled,"end":s.pos,"b1":s.pos-prefilled,"selected":chosen,"selected_at_ns":at_ns,
         "eos":eos,"pending":s.pending,"first_visible_ns":first_visible,"wall_ns":wall_ns,
         "prefill_ns":decode_start.duration_since(start).as_nanos(),"decode_ns":decode_ns,
-        "cache":s.engine.cache.capacities_now()}),
+        "cache":s.engine.cache.capacities_now(),"chunks":dispatch.chunks,"expert_dispatch":expert_dispatch}),
     )
 }
 
@@ -120,10 +199,17 @@ fn turn(s: &mut Session<'_>, tk: &Tokenizer, input: &[u32], label: &str) -> Resu
 #[ignore = "requires pinned model and guarded ROCm custody"]
 fn paired_retained() -> Result<()> {
     let model = std::env::var("INK_TEST_MODEL")?;
+    let arm = match std::env::var("INK_TEST_IQ2_ARM")?.as_str() {
+        "old" => Arm::Old,
+        "matrix" => Arm::Matrix,
+        "wide" => Arm::Wide,
+        _ => return Err("unexpected Work173 arm".into()),
+    };
+    ARM.set(arm);
     let load = Instant::now();
     let mut engine = Engine::load_encoded(
         &model,
-        8192,
+        12288,
         0,
         SessionKind::Command,
         Guidance::Hidden,
@@ -144,11 +230,11 @@ fn paired_retained() -> Result<()> {
         json!({"kind":"placement","mixed_iq":engine.model.uses_mixed_iq(),
         "head_type":engine.model.output.ty,"embedding_type":engine.model.tok_embd.ty,
         "resident":weight.1,"weight_stage":weight.2,"embedding_tile":weight.3,"load_ns":load_ns,
-        "profile":"fast","guidance":"hidden","patches":[],"loop_escape":false,"eos":tk.eos})
+        "arm":format!("{arm:?}"),"profile":"fast","guidance":"hidden","patches":[],"loop_escape":false,"eos":tk.eos})
     )?;
     out.flush()?;
-    for (context, medium) in [("short", false), ("medium", true)] {
-        let [fresh, follow] = prompts(&tk, medium)?;
+    for (i, context) in ["short", "medium", "long"].into_iter().enumerate() {
+        let [fresh, follow] = prompts(&tk, i)?;
         let mut s = fresh_session(&mut engine, tk.eos);
         s.reset()?;
         let a = turn(&mut s, &tk, &fresh, &format!("{context}-fresh"))?;
@@ -171,11 +257,11 @@ fn paired_prompt_ids() -> Result<()> {
     let iq2 = Tokenizer::load(&iq2);
     let iq3 = Tokenizer::load(&iq3);
     assert_eq!(iq2.eos, iq3.eos);
-    for medium in [false, true] {
-        let a = prompts(&iq2, medium)?;
-        assert_eq!(a, prompts(&iq3, medium)?);
+    for context in 0..3 {
+        let a = prompts(&iq2, context)?;
+        assert_eq!(a, prompts(&iq3, context)?);
         println!(
-            "medium={medium}: fresh={} follow={} plus actual pending token",
+            "case={context}: fresh={} follow={} plus actual pending token",
             a[0].len(),
             a[1].len()
         );

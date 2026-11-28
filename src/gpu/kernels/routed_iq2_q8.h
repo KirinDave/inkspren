@@ -17,7 +17,7 @@ using I32x2 = std::array<int32_t, 2>;
 #endif
 
 template <Format F>
-constexpr uint32_t iq2_q8_scale_cols = F == Format::iq2_xxs ? 32 : 16;
+constexpr uint32_t iq2_q8_scale_cols = (F == Format::iq2_xxs || F == Format::iq1_s) ? 32 : 16;
 
 template <Format F>
 INK_IQ2_Q8 I32x2 decode_iq2_octet(const uint8_t *block, uint32_t octet) {

@@ -838,11 +838,11 @@ impl Device {
         ))
     }
 
-    pub(super) fn supports_wide_iq3(&self, _model: &RuntimeModel) -> bool {
+    pub(super) fn supports_wide_iq3(&self) -> bool {
         #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
             return match backend.as_ref() {
-                Iq3Backend::Native(native) => self.packed_dense() && native.supports_wide_prefill(_model),
+                Iq3Backend::Native(native) => self.packed_dense() && native.supports_wide_prefill(),
                 #[cfg(feature = "rocm-iq3")]
                 _ => false,
             };

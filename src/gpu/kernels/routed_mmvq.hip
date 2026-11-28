@@ -1,6 +1,7 @@
 #include "decode_common.h"
 #include "routed_mmvq.h"
-#include "routed_codebooks.h"
+#include "lowbit_quant.h"
+#include "routed_down_q8_layout.h"
 #include "routed_q8.h"
 
 namespace {
@@ -100,28 +101,39 @@ __device__ __forceinline__ uint64_t grid(uint32_t code) {
 
 template <Format F>
 __device__ __forceinline__ float contribution(const uint8_t *block, const Q8_1 &q, uint32_t lane) {
-    const auto code = unpack<F>(block, lane);
-    const uint64_t packed = grid<F>(code.grid);
-    const auto w0 = signed_codebook_word(uint32_t(packed), code.signs);
-    const auto w1 = signed_codebook_word(uint32_t(packed >> 32), code.signs >> 4);
-    const uint32_t part = lane % 4;
-    int sum = dot4(w1, q.q[2 * part + 1], dot4(w0, q.q[2 * part]));
-    sum += ink_subwarp_xor<4>(sum, 1);
-    const int other = ink_subwarp_xor<4>(sum, 2);
-    if (part != 0) return 0.0f;
-    const int ls = int(code.twice_scale / 2);
-    int adjusted;
-    if constexpr (F == Format::iq2_xxs) {
-        adjusted = (sum + other) * (2 * ls + 1) / 8;
-    } else if constexpr (F == Format::iq3_xxs) {
-        const int combined = sum + other;
-        adjusted = (ls * combined + combined / 2) / 2;
+    if constexpr (F == Format::iq1_s) {
+        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
+        const auto code = ink_quant::iq1_s_octet(block, lane, d);
+        const uint32_t part = lane % 4;
+        int sum = dot4(ink_quant::iq1_s_word(code, 1), q.q[2 * part + 1],
+            dot4(ink_quant::iq1_s_word(code, 0), q.q[2 * part]));
+        sum += ink_subwarp_xor<4>(sum, 1);
+        const int other = ink_subwarp_xor<4>(sum, 2);
+        return part == 0 ? (code.scale * q8_d(q)) * float(sum + other) : 0.0f;
     } else {
-        const int ls1 = int(unpack<F>(block, lane + 2).twice_scale / 2);
-        adjusted = (sum * ls + other * ls1 + (sum + other) / 2) / 4;
+        const auto code = unpack<F>(block, lane);
+        const uint64_t packed = grid<F>(code.grid);
+        const auto w0 = signed_codebook_word(uint32_t(packed), code.signs);
+        const auto w1 = signed_codebook_word(uint32_t(packed >> 32), code.signs >> 4);
+        const uint32_t part = lane % 4;
+        int sum = dot4(w1, q.q[2 * part + 1], dot4(w0, q.q[2 * part]));
+        sum += ink_subwarp_xor<4>(sum, 1);
+        const int other = ink_subwarp_xor<4>(sum, 2);
+        if (part != 0) return 0.0f;
+        const int ls = int(code.twice_scale / 2);
+        int adjusted;
+        if constexpr (F == Format::iq2_xxs) {
+            adjusted = (sum + other) * (2 * ls + 1) / 8;
+        } else if constexpr (F == Format::iq3_xxs) {
+            const int combined = sum + other;
+            adjusted = (ls * combined + combined / 2) / 2;
+        } else {
+            const int ls1 = int(unpack<F>(block, lane + 2).twice_scale / 2);
+            adjusted = (sum * ls + other * ls1 + (sum + other) / 2) / 4;
+        }
+        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
+        return (d * q8_d(q)) * float(adjusted);
     }
-    const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
-    return (d * q8_d(q)) * float(adjusted);
 }
 
 template <Format F>
@@ -181,6 +193,7 @@ GU(iq3_xxs)
 GU(iq2_xxs)
 GU(iq2_xs)
 GU(iq2_s)
+GU(iq1_s)
 
 
 namespace {
@@ -191,14 +204,7 @@ __device__ __forceinline__ float down_group(const uint8_t *w, const Q8_1 &q, uin
     int low = 0, high = 0;
     #pragma unroll
     for (uint32_t part = 0; part < 8; ++part) {
-        uint32_t packed = 0;
-        #pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-            const uint32_t col = first + part * 4 + i;
-            const int level = F == Down::nvfp4 ? nvfp4_level(nvfp4_code(block, col))
-                                              : levels_iq4_nl[iq4_nl_code(block, col)];
-            packed = insert_byte(packed, level, i);
-        }
+        const uint32_t packed = down_q8_word<F>(block, first / 4 + part);
         if (part < 4) low = dot4(packed, q.q[part], low);
         else high = dot4(packed, q.q[part], high);
     }
@@ -295,6 +301,7 @@ extern "C" __global__ __launch_bounds__(128) void k_mmvq_down_##F( \
 
 DOWN(iq4_nl)
 DOWN(nvfp4)
+DOWN(q2_0)
 
 #define DOWN_POST(F) \
 extern "C" __global__ __launch_bounds__(256) void k_mmvq_down_post_##F( \
@@ -306,4 +313,5 @@ extern "C" __global__ __launch_bounds__(256) void k_mmvq_down_post_##F( \
 
 DOWN_POST(iq4_nl)
 DOWN_POST(nvfp4)
+DOWN_POST(q2_0)
 #undef DOWN_POST

@@ -117,6 +117,10 @@ INK_LAYOUT int nvfp4_level(uint32_t code) {
     return (code & 8) ? -value : value;
 }
 
+INK_LAYOUT int q2_0_level(const uint8_t *b, uint32_t i) {
+    return int((b[2 + i / 4] >> (2 * (i % 4))) & 3) - 1;
+}
+
 INK_LAYOUT uint32_t iq4_nl_code(const uint8_t *b, uint32_t col) {
     return (b[2 + col % 16] >> (col / 16 * 4)) & 15;
 }

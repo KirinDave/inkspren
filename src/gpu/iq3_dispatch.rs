@@ -5,6 +5,84 @@ use std::ops::Range;
 
 const GUARD_WIDTH: usize = 512;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum GuFormat {
+    Iq2Xxs,
+    Iq2Xs,
+    Iq2S,
+    Iq3Xxs,
+    Iq1S,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum DownFormat {
+    Nvfp4,
+    Iq4Nl,
+    Q2_0,
+}
+
+impl GuFormat {
+    pub(super) const ALL: [Self; 5] = [
+        Self::Iq2Xxs,
+        Self::Iq2Xs,
+        Self::Iq2S,
+        Self::Iq3Xxs,
+        Self::Iq1S,
+    ];
+
+    pub(super) fn suffix(self) -> &'static str {
+        match self {
+            Self::Iq2Xxs => "iq2_xxs",
+            Self::Iq2Xs => "iq2_xs",
+            Self::Iq2S => "iq2_s",
+            Self::Iq3Xxs => "iq3_xxs",
+            Self::Iq1S => "iq1_s",
+        }
+    }
+
+    pub(super) fn bound(ty: u32) -> Self {
+        use crate::gguf::*;
+        match ty {
+            T_IQ2_XXS => Self::Iq2Xxs,
+            T_IQ2_XS => Self::Iq2Xs,
+            T_IQ2_S => Self::Iq2S,
+            T_IQ3_XXS => Self::Iq3Xxs,
+            T_IQ1_S => Self::Iq1S,
+            _ => unreachable!("bound routed gate/up format {ty}"),
+        }
+    }
+}
+
+impl DownFormat {
+    pub(super) const ALL: [Self; 3] = [Self::Nvfp4, Self::Iq4Nl, Self::Q2_0];
+
+    pub(super) fn suffix(self) -> &'static str {
+        match self {
+            Self::Nvfp4 => "nvfp4",
+            Self::Iq4Nl => "iq4_nl",
+            Self::Q2_0 => "q2_0",
+        }
+    }
+
+    pub(super) fn bound(ty: u32) -> Self {
+        use crate::gguf::*;
+        match ty {
+            T_NVFP4 => Self::Nvfp4,
+            T_IQ4_NL => Self::Iq4Nl,
+            T_Q2_0 => Self::Q2_0,
+            _ => unreachable!("bound routed down format {ty}"),
+        }
+    }
+}
+
+pub(super) fn load_formats<F: Copy, T, const N: usize>(
+    formats: [F; N],
+    load: impl FnMut(F) -> Result<T>,
+) -> Result<[T; N]> {
+    let values = formats.into_iter().map(load).collect::<Result<Vec<_>>>()?;
+    Ok(values.try_into().ok().unwrap())
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct PostOffsets {

@@ -11,6 +11,7 @@
 
 namespace ink_quant {
 using ink_routed_gu::le16;
+using ink_routed_gu::q2_0_level;
 
 constexpr uint32_t iq4_xs_bytes = 136;
 
@@ -20,19 +21,30 @@ struct Iq1Octet {
     float scale;
 };
 
+INK_LOWBIT uint32_t iq1_s_meta(const uint8_t *b, uint32_t octet) {
+    return le16(b + 34 + 2 * (octet / 4));
+}
+
+INK_LOWBIT float iq1_s_scale(uint32_t meta, float d) {
+    return d * float(1 + 2 * ((meta >> 12) & 7)) * 0.125f;
+}
+
 INK_LOWBIT Iq1Octet iq1_s_octet(const uint8_t *b, uint32_t octet, float d) {
-    const uint32_t meta = le16(b + 34 + 2 * (octet / 4));
+    const uint32_t meta = iq1_s_meta(b, octet);
     const uint32_t code = b[2 + octet] | (((meta >> (3 * (octet % 4))) & 7) << 8);
     return {ink_routed_gu::grid_iq1_s[code], (meta & 0x8000) ? -1 : 1,
-            d * float(1 + 2 * ((meta >> 12) & 7)) * 0.125f};
+            iq1_s_scale(meta, d)};
 }
 
 INK_LOWBIT int iq1_s_level(Iq1Octet q, uint32_t i) {
     return (int((q.grid >> (2 * i)) & 3) - 1) * 8 + q.delta8;
 }
 
-INK_LOWBIT int q2_0_level(const uint8_t *b, uint32_t i) {
-    return int((b[2 + i / 4] >> (2 * (i % 4))) & 3) - 1;
+INK_LOWBIT uint32_t iq1_s_word(Iq1Octet q, uint32_t word) {
+    uint32_t packed = 0;
+    for (uint32_t i = 0; i < 4; ++i)
+        packed |= uint32_t(uint8_t(iq1_s_level(q, 4 * word + i))) << (8 * i);
+    return packed;
 }
 
 INK_LOWBIT float iq4_xs_scale(const uint8_t *b, uint32_t group, float d) {

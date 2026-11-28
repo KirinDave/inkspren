@@ -1,4 +1,4 @@
-use super::iq3_dispatch::PostOffsets;
+use super::iq3_dispatch::{load_formats, DownFormat, GuFormat, PostOffsets};
 use super::model::{E, FF, TOPK};
 use super::Result;
 use crate::gpu::driver::{Buffer, Function, LaunchConfig, PushKernelArg, Stream};
@@ -10,9 +10,9 @@ const GROUP_WORDS: usize = 9;
 pub(super) struct RoutedMmvq {
     quantize_x: Function,
     quantize_situ: Function,
-    gu: [Function; 4],
-    down: [Function; 2],
-    down_post: [Function; 2],
+    gu: [Function; 5],
+    down: [Function; 3],
+    down_post: [Function; 3],
     // GU finishes reading before down replaces the groups on the same stream.
     scratch: Buffer<u32>,
     stream: Arc<Stream>,
@@ -36,17 +36,15 @@ impl RoutedMmvq {
         Ok(Self {
             quantize_x: load("k_mmvq_quantize_x")?,
             quantize_situ: load("k_mmvq_quantize_situ")?,
-            gu: [
-                load("k_mmvq_gu_iq2_xxs")?,
-                load("k_mmvq_gu_iq2_xs")?,
-                load("k_mmvq_gu_iq2_s")?,
-                load("k_mmvq_gu_iq3_xxs")?,
-            ],
-            down: [load("k_mmvq_down_nvfp4")?, load("k_mmvq_down_iq4_nl")?],
-            down_post: [
-                load("k_mmvq_down_post_nvfp4")?,
-                load("k_mmvq_down_post_iq4_nl")?,
-            ],
+            gu: load_formats(GuFormat::ALL, |f| {
+                load(&format!("k_mmvq_gu_{}", f.suffix()))
+            })?,
+            down: load_formats(DownFormat::ALL, |f| {
+                load(&format!("k_mmvq_down_{}", f.suffix()))
+            })?,
+            down_post: load_formats(DownFormat::ALL, |f| {
+                load(&format!("k_mmvq_down_post_{}", f.suffix()))
+            })?,
             scratch: stream.alloc_zeros(TOPK * FF / GROUP_COLS * GROUP_WORDS)?,
             stream: stream.clone(),
         })

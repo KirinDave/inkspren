@@ -1,4 +1,6 @@
-use super::iq3_dispatch::{stack_span, ExpertRows, PostOffsets};
+use super::iq3_dispatch::{
+    load_formats, stack_span, DownFormat, ExpertRows, GuFormat, PostOffsets,
+};
 use super::model::{ExpertScale, Iq3Experts, E, FF, TOPK};
 use super::prefill::{iq3_switch, FAST_PREFILL_WIDTH};
 use super::routed_mmvq::{MmvqWeights, RoutedMmvq};
@@ -104,99 +106,21 @@ fn mmvq_full(value: Option<&OsStr>, fast_defaults: bool) -> Result<Option<bool>>
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum GuFormat {
-    Iq2Xxs,
-    Iq2Xs,
-    Iq2S,
-    Iq3Xxs,
-    Iq1S,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum DownFormat {
-    Nvfp4,
-    Iq4Nl,
-    Q2_0,
-}
-
-impl GuFormat {
-    const ALL: [Self; 5] = [
-        Self::Iq2Xxs,
-        Self::Iq2Xs,
-        Self::Iq2S,
-        Self::Iq3Xxs,
-        Self::Iq1S,
-    ];
-
-    fn suffix(self) -> &'static str {
-        match self {
-            Self::Iq2Xxs => "iq2_xxs",
-            Self::Iq2Xs => "iq2_xs",
-            Self::Iq2S => "iq2_s",
-            Self::Iq3Xxs => "iq3_xxs",
-            Self::Iq1S => "iq1_s",
-        }
-    }
-
-    fn bound(ty: u32) -> Self {
-        use crate::gguf::*;
-        match ty {
-            T_IQ2_XXS => Self::Iq2Xxs,
-            T_IQ2_XS => Self::Iq2Xs,
-            T_IQ2_S => Self::Iq2S,
-            T_IQ3_XXS => Self::Iq3Xxs,
-            T_IQ1_S => Self::Iq1S,
-            _ => unreachable!("bound routed gate/up format {ty}"),
-        }
-    }
-}
-
-impl DownFormat {
-    const ALL: [Self; 3] = [Self::Nvfp4, Self::Iq4Nl, Self::Q2_0];
-
-    fn suffix(self) -> &'static str {
-        match self {
-            Self::Nvfp4 => "nvfp4",
-            Self::Iq4Nl => "iq4_nl",
-            Self::Q2_0 => "q2_0",
-        }
-    }
-
-    fn bound(ty: u32) -> Self {
-        use crate::gguf::*;
-        match ty {
-            T_NVFP4 => Self::Nvfp4,
-            T_IQ4_NL => Self::Iq4Nl,
-            T_Q2_0 => Self::Q2_0,
-            _ => unreachable!("bound routed down format {ty}"),
-        }
-    }
-}
-
-fn load_formats<F: Copy, T, const N: usize>(
-    formats: [F; N],
-    load: impl FnMut(F) -> Result<T>,
-) -> Result<[T; N]> {
-    let values = formats.into_iter().map(load).collect::<Result<Vec<_>>>()?;
-    Ok(values.try_into().ok().unwrap())
-}
-
 struct Q8Gu {
     all_formats: bool,
     quantize: Function,
-    projection: [Option<MatrixProjection>; 5],
+    projection: [MatrixProjection; 5],
 }
 
 struct PairGu {
     group: Function,
-    projection: [Option<MatrixProjection>; 5],
+    projection: [MatrixProjection; 5],
 }
 
 struct Q8Down {
     quantize: Function,
-    projection: [Option<MatrixProjection>; 3],
-    pair: [Option<MatrixProjection>; 3],
+    projection: [MatrixProjection; 3],
+    pair: [MatrixProjection; 3],
 }
 
 struct Matrix {
@@ -334,7 +258,11 @@ impl NativeExperts {
                 grouped_indirect: module.load_function(&format!("k_grouped_{name}_indirect"))?,
             })
         };
-        let matrix = if capacity >= MATRIX_MIN {
+        #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+        let fast_paths = super::mixed_iq_witness::matrix_enabled();
+        #[cfg(not(all(test, feature = "serve", feature = "rocm-iq3")))]
+        let fast_paths = true;
+        let matrix = if fast_paths && capacity >= MATRIX_MIN {
             let bounded = capacity == FAST_PREFILL_WIDTH;
             let suffix = if bounded { "_bounded" } else { "" };
             let projection = |family: &str, name: &str| -> Result<MatrixProjection> {
@@ -368,11 +296,7 @@ impl NativeExperts {
                     };
                     Ok(PairGu {
                         group: module.load_function("k_wmma_group_pair")?,
-                        projection: load_formats(GuFormat::ALL, |f| {
-                            (f != GuFormat::Iq1S)
-                                .then(|| projection(f.suffix()))
-                                .transpose()
-                        })?,
+                        projection: load_formats(GuFormat::ALL, |f| projection(f.suffix()))?,
                     })
                 })
                 .transpose()?;
@@ -388,9 +312,7 @@ impl NativeExperts {
                             all_formats,
                             quantize: module.load_function("k_route_quantize_q8")?,
                             projection: load_formats(GuFormat::ALL, |f| {
-                                (f != GuFormat::Iq1S)
-                                    .then(|| projection("wmma_q8", &format!("gu_{}", f.suffix())))
-                                    .transpose()
+                                projection("wmma_q8", &format!("gu_{}", f.suffix()))
                             })?,
                         })
                     })
@@ -415,16 +337,8 @@ impl NativeExperts {
                     };
                     Ok(Q8Down {
                         quantize: module.load_function("k_routed_down_quant_q8")?,
-                        projection: load_formats(DownFormat::ALL, |f| {
-                            (f != DownFormat::Q2_0)
-                                .then(|| load(f.suffix(), ""))
-                                .transpose()
-                        })?,
-                        pair: load_formats(DownFormat::ALL, |f| {
-                            (f != DownFormat::Q2_0)
-                                .then(|| load(f.suffix(), "_pair"))
-                                .transpose()
-                        })?,
+                        projection: load_formats(DownFormat::ALL, |f| load(f.suffix(), ""))?,
+                        pair: load_formats(DownFormat::ALL, |f| load(f.suffix(), "_pair"))?,
                     })
                 })
                 .transpose()?,
@@ -441,6 +355,7 @@ impl NativeExperts {
             None
         };
         let mmvq = mmvq_full(std::env::var_os("INK_IQ3_MMVQ").as_deref(), fast_defaults)?
+            .filter(|_| fast_paths)
             .map(|full| -> Result<_> { Ok((RoutedMmvq::new(stream)?, full)) })
             .transpose()?;
         let slots = capacity * TOPK;
@@ -508,20 +423,9 @@ impl NativeExperts {
         })
     }
 
-    pub(super) fn supports_wide_prefill(&self, model: &super::model::RuntimeModel) -> bool {
+    pub(super) fn supports_wide_prefill(&self) -> bool {
         self.matrix.as_ref().is_some_and(|matrix| {
-            let (Some(gu), Some(down)) = (&matrix.q8_gu, &matrix.q8_down) else {
-                return false;
-            };
-            gu.all_formats
-                && model.layers.iter().all(|layer| {
-                    let super::model::RuntimeExperts::Iq3(ref weights) = layer.experts else {
-                        return false;
-                    };
-                    let (g, d) = weights.matrices();
-                    gu.projection[GuFormat::bound(g.ty) as usize].is_some()
-                        && down.projection[DownFormat::bound(d.ty) as usize].is_some()
-                })
+            matrix.q8_gu.as_ref().is_some_and(|gu| gu.all_formats) && matrix.q8_down.is_some()
         })
     }
 
@@ -663,16 +567,11 @@ impl NativeExperts {
         super::multistream::tests::observe_expert_dispatch(matrix_enabled, indirect);
         let q8 = matrix
             .and_then(|m| m.q8_gu.as_ref())
-            .filter(|q| (q.all_formats || gf == GuFormat::Iq3Xxs) && q.projection[gi].is_some());
-        let q8_down = matrix
-            .and_then(|m| m.q8_down.as_ref())
-            .filter(|q| q.projection[di].is_some());
-        let pair = matrix.and_then(|m| m.pair.as_ref()).filter(|p| {
-            leased
-                && post_rows >= 32
-                && p.projection[gi].is_some()
-                && q8_down.is_none_or(|d| d.pair[di].is_some())
-        });
+            .filter(|q| q.all_formats || gf == GuFormat::Iq3Xxs);
+        let q8_down = matrix.and_then(|m| m.q8_down.as_ref());
+        let pair = matrix
+            .and_then(|m| m.pair.as_ref())
+            .filter(|_| leased && post_rows >= 32);
         if (q8.is_some() || q8_down.is_some()) && wide_q8.is_none() && self.q8_scratch.is_none() {
             // GU and down issue in order on this stream; down reuses the same backing.
             let words = if matrix.is_some_and(|m| m.q8_down.is_some()) {
@@ -708,6 +607,46 @@ impl NativeExperts {
         } else {
             proj_y
         };
+        let mmvq_gu = self.mmvq.is_some() && generation && !grouped;
+        let mmvq_down = self.mmvq.as_ref().is_some_and(|(_, full)| *full) && generation && !grouped;
+        #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+        super::mixed_iq_witness::expert(
+            layer,
+            gf.suffix(),
+            df.suffix(),
+            [
+                if mmvq_gu {
+                    "mmvq"
+                } else if q8.is_some() {
+                    "q8_mixed"
+                } else if matrix.is_some() {
+                    "fp16_mixed"
+                } else if grouped {
+                    "grouped_vector"
+                } else {
+                    "vector"
+                },
+                if mmvq_down {
+                    if post.is_some() {
+                        "mmvq_post"
+                    } else {
+                        "mmvq"
+                    }
+                } else if q8_down.is_some() {
+                    "q8_mixed"
+                } else if matrix.is_some() {
+                    "fp16_mixed"
+                } else if grouped {
+                    "grouped_vector"
+                } else {
+                    "vector"
+                },
+            ],
+            rows.tokens,
+            indirect,
+            pair.is_some(),
+            [gscale != 0, dscale != 0],
+        );
         // All scratch belongs to this stream. Each valid reduction operand is published in its original slot.
         unsafe {
             if grouped {
@@ -741,11 +680,7 @@ impl NativeExperts {
                     shared_mem_bytes: 0,
                 })?;
             }
-            if let Some((mmvq, _)) = self
-                .mmvq
-                .as_mut()
-                .filter(|_| generation && !grouped && gf != GuFormat::Iq1S)
-            {
+            if let Some((mmvq, _)) = self.mmvq.as_mut().filter(|_| generation && !grouped) {
                 mmvq.gate_up(
                     gi,
                     MmvqWeights {
@@ -796,10 +731,7 @@ impl NativeExperts {
                         .arg(&*count_buf)
                         .arg(&mut *scratch)
                         .launch(grid(Q8_GROUPS.div_ceil(16) as u32, post_rows as u32, 1))?;
-                    let projection = pair
-                        .map_or(&q8.projection[gi], |pair| &pair.projection[gi])
-                        .as_ref()
-                        .unwrap();
+                    let projection = pair.map_or(&q8.projection[gi], |pair| &pair.projection[gi]);
                     let mut call = stream.launch_builder(projection.kernel(indirect));
                     call.arg(&gu_ptr)
                         .arg(&table)
@@ -832,11 +764,7 @@ impl NativeExperts {
                 call.launch(grid((FF / 64) as u32, wide_matrix_y, 1))?;
             }
 
-            if let Some((mmvq, _)) = self
-                .mmvq
-                .as_mut()
-                .filter(|(_, full)| generation && !grouped && *full && df != DownFormat::Q2_0)
-            {
+            if let Some((mmvq, _)) = self.mmvq.as_mut().filter(|_| mmvq_down) {
                 if let Some((cs, offsets)) = post {
                     return mmvq.down_post(
                         di,
@@ -902,8 +830,7 @@ impl NativeExperts {
                         .launch(grid((FF / 128) as u32, matrix_y, 1))?;
                     let paired = pair.is_some();
                     let projection = if paired { &q8.pair } else { &q8.projection };
-                    let mut call =
-                        stream.launch_builder(projection[di].as_ref().unwrap().kernel(indirect));
+                    let mut call = stream.launch_builder(projection[di].kernel(indirect));
                     call.arg(&down_ptr)
                         .arg(&table)
                         .arg(&*scratch)

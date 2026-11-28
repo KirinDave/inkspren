@@ -575,7 +575,17 @@ template <Format F>
 __device__ __forceinline__ I32x2 quant_words(const uint8_t *block, uint32_t group, uint32_t octet,
                                            uint32_t meta) {
     if constexpr (F == Format::iq3_xxs) return iq3_words(block, group, octet, meta);
-    else return decode_iq2_octet<F>(block, group * 4 + octet);
+    else if constexpr (F == Format::iq1_s) {
+        const auto q = ink_quant::iq1_s_octet(block, group * 4 + octet, 1.0f);
+        return {int32_t(ink_quant::iq1_s_word(q, 0)), int32_t(ink_quant::iq1_s_word(q, 1))};
+    } else return decode_iq2_octet<F>(block, group * 4 + octet);
+}
+
+template <Format F>
+__device__ __forceinline__ float quant_scale(const uint8_t *block, uint32_t octet, uint32_t meta, float d) {
+    if constexpr (F == Format::iq1_s) return ink_quant::iq1_s_scale(ink_quant::iq1_s_meta(block, octet), d);
+    else if constexpr (F == Format::iq3_xxs) return scale<F>(d, 1 + 2 * (meta >> 28));
+    else return scale<F>(d, unpack<F>(block, octet).twice_scale);
 }
 
 #if defined(INK_CUDA_ROUTED_S8)
@@ -643,8 +653,8 @@ __device__ __forceinline__ void tensor_gu_q8_cuda(const uint8_t *stack, const Ex
                     float sg[2], su[2];
                     #pragma unroll
                     for (uint32_t j = 0; j < 2; ++j) {
-                        sg[j] = scale<F>(dg[j], iq3 ? 1 + 2 * (mg[j] >> 28) : unpack<F>(wg[j], octet).twice_scale);
-                        su[j] = scale<F>(du[j], iq3 ? 1 + 2 * (mu[j] >> 28) : unpack<F>(wu[j], octet).twice_scale);
+                        sg[j] = quant_scale<F>(wg[j], octet, mg[j], dg[j]);
+                        su[j] = quant_scale<F>(wu[j], octet, mu[j], du[j]);
                     }
                     #pragma unroll
                     for (uint32_t t = 0; t < NTiles; ++t) {
@@ -727,8 +737,8 @@ __device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertA
                         nu = integer_wmma(quant_words<F>(wu, g, octet, mu), v, nu);
                     }
                     const uint32_t octet = g * 4 + 2 * first_step;
-                    const float sg = scale<F>(dg, iq3 ? 1 + 2 * (mg >> 28) : unpack<F>(wg, octet).twice_scale);
-                    const float su = scale<F>(du, iq3 ? 1 + 2 * (mu >> 28) : unpack<F>(wu, octet).twice_scale);
+                    const float sg = quant_scale<F>(wg, octet, mg, dg);
+                    const float su = quant_scale<F>(wu, octet, mu, du);
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) {
                         gate[i] = fmaf(ink_shfl32(sg, int(frag + i)) * x.d, float(ng[i]), gate[i]);
@@ -804,8 +814,8 @@ __device__ __forceinline__ void tensor_gu_q8_pair(const uint8_t *stack, const Ex
                         nu[1] = integer_wmma(wu_i8, v1, nu[1]);
                     }
                     const uint32_t octet = g * 4 + 2 * first_step;
-                    const float sg = scale<F>(dg, iq3 ? 1 + 2 * (mg >> 28) : unpack<F>(wg, octet).twice_scale);
-                    const float su = scale<F>(du, iq3 ? 1 + 2 * (mu >> 28) : unpack<F>(wu, octet).twice_scale);
+                    const float sg = quant_scale<F>(wg, octet, mg, dg);
+                    const float su = quant_scale<F>(wu, octet, mu, du);
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) {
                         const float gscale = ink_shfl32(sg, int(frag + i));
@@ -862,6 +872,7 @@ MATRIX_Q8_FORMAT(iq2_xxs)
 MATRIX_Q8_FORMAT(iq2_xs)
 MATRIX_Q8_FORMAT(iq2_s)
 MATRIX_Q8_FORMAT(iq3_xxs)
+MATRIX_Q8_FORMAT(iq1_s)
 #undef MATRIX_Q8_FORMAT
 #undef MATRIX_Q8
 
@@ -889,6 +900,7 @@ MATRIX_Q8_PAIR_FORMAT(iq2_xxs)
 MATRIX_Q8_PAIR_FORMAT(iq2_xs)
 MATRIX_Q8_PAIR_FORMAT(iq2_s)
 MATRIX_Q8_PAIR_FORMAT(iq3_xxs)
+MATRIX_Q8_PAIR_FORMAT(iq1_s)
 #undef MATRIX_Q8_PAIR_FORMAT
 #undef MATRIX_Q8_PAIR
 
