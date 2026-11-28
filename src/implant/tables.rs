@@ -1,3 +1,4 @@
+#![allow(clippy::excessive_precision)]
 // Auto-generated from experiments/wsp-loop-escape/wsp_tables_lam4.json
 // Fit strictly on the 4 authored discovery pairs (161), lambda = 4.0 dormant-selectivity mask.
 

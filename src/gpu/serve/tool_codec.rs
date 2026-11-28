@@ -66,7 +66,7 @@ fn json_value(out: &mut String, value: &Value) {
         }
         Value::Object(fields) => {
             let mut fields: Vec<_> = fields.iter().collect();
-            fields.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            fields.sort_unstable_by_key(|(key, _)| *key);
             out.push('{');
             for (i, (key, field)) in fields.into_iter().enumerate() {
                 if i != 0 {
@@ -134,12 +134,12 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    pub(super) fn push(
+    pub(super) fn push<'t>(
         &mut self,
         protocol: &Protocol,
         token: u32,
         special: bool,
-        decode: impl FnOnce() -> Vec<u8>,
+        decode: impl FnOnce() -> &'t [u8],
         emit: impl FnOnce(&str) -> bool,
     ) -> Result<bool, Failure> {
         if !special {
@@ -148,7 +148,7 @@ impl<'a> Decoder<'a> {
                 Frame::Between if !self.tools.is_empty() => {
                     self.frame = Frame::Header {
                         explicit: false,
-                        name: decode(),
+                        name: decode().to_vec(),
                     };
                 }
                 Frame::Header { name, .. } => name.extend(decode()),
@@ -290,7 +290,7 @@ mod tests {
                     &mut emit
                 )?),
                 Bytes(bytes) => {
-                    assert!(decoder.push(&PROTOCOL, 0, false, || bytes.to_vec(), &mut emit)?)
+                    assert!(decoder.push(&PROTOCOL, 0, false, || &bytes[..], &mut emit)?)
                 }
             }
         }

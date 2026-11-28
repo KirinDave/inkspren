@@ -3,7 +3,7 @@ use super::{
     model::{RuntimeModel, EMBED_SET},
     Result,
 };
-use crate::gpu::driver::{Buffer, HostBuffer, Stream};
+use crate::gpu::driver::{Buffer, HostBuffer, HostPrefix, Stream};
 use std::sync::Arc;
 
 enum Tile {
@@ -89,7 +89,8 @@ impl EmbeddingStage {
             Tile::Ordinary(tile) => tile,
             Tile::Dedicated(tile) => tile.buffer_mut(),
         };
-        stream.memcpy_htod(&*host, tile)?;
+        // Only the gathered rows travel; no kernel reads the tile past this chunk.
+        stream.memcpy_htod(&HostPrefix(host, ids.len() * stride), tile)?;
         Ok(())
     }
 }

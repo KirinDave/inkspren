@@ -101,7 +101,7 @@ impl BindFormat for RuntimeFormat {
     }
 
     #[cfg(any(test, feature = "iq3"))]
-    fn check_roles(&self, g: &Gguf, pb: &[String], sets: &[WeightSet]) -> Result<(), Er> {
+    fn check_roles(&self, g: &Gguf, pb: &[SmolStr], sets: &[WeightSet]) -> Result<(), Er> {
         match self {
             Self::Q4 => Q4.check_roles(g, pb, sets),
             #[cfg(feature = "iq3")]

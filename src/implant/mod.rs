@@ -12,6 +12,7 @@ pub mod presets;
 pub mod tables;
 
 use crate::gguf::{Gguf, Value, T_Q4_K, T_Q5_K, T_Q6_K};
+use smol_str::SmolStr;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -79,12 +80,12 @@ pub struct ModelFingerprint {
 impl ModelFingerprint {
     pub fn from_gguf(g: &Gguf) -> Self {
         let arch = match g.kv.get("general.architecture") {
-            Some(Value::S(s)) => s.clone(),
+            Some(Value::S(s)) => s.to_string(),
             _ => String::new(),
         };
         let get_u = |suffix: &str| -> usize {
             let key = format!("{arch}.{suffix}");
-            match g.kv.get(&key) {
+            match g.kv.get(key.as_str()) {
                 Some(Value::U(v)) => *v as usize,
                 Some(Value::I(v)) if *v >= 0 => *v as usize,
                 Some(Value::AI(v)) if !v.is_empty() && v.iter().all(|&x| x == v[0] && x >= 0) => {
@@ -257,14 +258,19 @@ pub enum PersonaPartMask {
     Attention,
 }
 
-impl PersonaPartMask {
-    pub fn from_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
+impl std::str::FromStr for PersonaPartMask {
+    type Err = std::convert::Infallible;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s.trim().to_ascii_lowercase().as_str() {
             "mlp" => Self::Mlp,
             "attention" | "attn" => Self::Attention,
             _ => Self::All,
-        }
+        })
     }
+}
+
+impl PersonaPartMask {
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -634,9 +640,9 @@ impl PatchPlan {
 /// Diagnostic trace returned after a turn whenever one or more implants fired.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FireTrace {
-    pub signals: BTreeMap<String, f32>,
-    pub sensor_triggers: BTreeMap<String, u32>,
-    pub actuator_fires: BTreeMap<String, u32>,
+    pub signals: BTreeMap<SmolStr, f32>,
+    pub sensor_triggers: BTreeMap<SmolStr, u32>,
+    pub actuator_fires: BTreeMap<SmolStr, u32>,
     pub writer_triggers: [u32; 2],
 }
 

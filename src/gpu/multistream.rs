@@ -259,7 +259,7 @@ impl Multistream {
 
     #[cfg(feature = "rocm")]
     pub(super) fn clone_tokenizer(&self) -> Tokenizer {
-        Tokenizer::load(&self.model.g)
+        self.tokenizer.clone()
     }
 
     pub(super) fn report_config(&self) -> Value {
@@ -390,10 +390,9 @@ impl Multistream {
             (None, Some(s)) => {
                 let mut next = vec![sil; logits.len()];
                 for (i, row) in logits.iter_mut().enumerate() {
-                    if row.iter().any(|v| !v.is_finite()) {
-                        return Err("non-finite multistream logits".into());
-                    }
-                    let (tok, sp) = s.sample_one(row, self.model.softcap, sil);
+                    let (tok, sp) = s
+                        .sample_one(row, self.model.softcap, sil)
+                        .ok_or("non-finite multistream logits")?;
                     next[i] = tok;
                     sil_probs[i] = sp;
                 }
@@ -402,7 +401,7 @@ impl Multistream {
             (None, None) => sample_heads(&logits, self.model.softcap)?,
         };
         self.broken = false;
-        self.clock.commit(plan.clone(), &emitted);
+        self.clock.commit(&plan, &emitted);
         let receipt = TickReceipt {
             tick: plan.tick,
             n_kv: plan.key_count,
@@ -537,15 +536,20 @@ impl MultistreamBackend for Multistream {
 fn sample_heads(logits: &[Vec<f32>], softcap_value: f32) -> Result<Vec<u32>> {
     let mut next = vec![0; logits.len()];
     for (row, out) in logits.iter().zip(&mut next) {
+        // The cap is monotonic: only a raw record can win, and it is capped once.
+        let mut best_raw = f32::NEG_INFINITY;
         let mut best = f32::NEG_INFINITY;
         for (i, &v) in row.iter().enumerate() {
             if !v.is_finite() {
                 return Err("non-finite multistream logits".into());
             }
-            let value = softcap(v, softcap_value);
-            if value > best {
-                best = value;
-                *out = i as u32;
+            if v > best_raw {
+                best_raw = v;
+                let value = softcap(v, softcap_value);
+                if value > best {
+                    best = value;
+                    *out = i as u32;
+                }
             }
         }
     }

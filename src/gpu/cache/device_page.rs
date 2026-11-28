@@ -1,4 +1,3 @@
-use super::pager::TILE_WORDS;
 use crate::gpu::driver::{self, Buffer, Error, Stream, OOM_STATUS as OOM};
 use std::sync::Arc;
 
@@ -33,40 +32,15 @@ fn adopt<T>(
 pub(in crate::gpu) struct DedicatedBuffer<T>(Option<Buffer<T>>);
 pub(super) type DevicePage = DedicatedBuffer<u16>;
 
-impl DevicePage {
-    pub(super) fn allocate(
-        stream: &Arc<Stream>,
-        #[cfg(test)] inject: bool,
-    ) -> Result<Option<Self>, Error> {
-        Self::allocate_words(
-            stream,
-            TILE_WORDS,
-            #[cfg(test)]
-            inject,
-        )
-    }
-}
-
 impl<T> DedicatedBuffer<T> {
     pub(in crate::gpu) fn allocate_words(
         stream: &Arc<Stream>,
         words: usize,
-        #[cfg(test)] inject: bool,
     ) -> Result<Option<Self>, Error> {
         stream.context().bind_to_thread()?;
         let check_prior = || driver::check_before_alloc(stream.context());
         let request = || driver::malloc_sync(words * size_of::<T>());
         let acknowledge = || driver::acknowledge_oom(stream.context());
-        #[cfg(test)]
-        let request = || {
-            if inject {
-                Err(Error(OOM))
-            } else {
-                request()
-            }
-        };
-        #[cfg(test)]
-        let acknowledge = || if inject { Ok(()) } else { acknowledge() };
         let Some(raw) =
             optional_allocation(check_prior, request, acknowledge, || stream.synchronize())?
         else {
@@ -100,9 +74,7 @@ impl DenseKv {
         let Some(page) = DevicePage::allocate_words(
             stream,
             words,
-            #[cfg(test)]
-            false,
-        )?
+                    )?
         else {
             return Ok(None);
         };

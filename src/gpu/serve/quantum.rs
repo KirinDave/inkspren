@@ -52,12 +52,7 @@ pub(super) fn prefill(
         return Err(Failure::Cancelled);
     }
     if emit {
-        let first = session.engine.next_token(end).map_err(internal)?;
-        session.pending = Some(if sampler.greedy() {
-            first
-        } else {
-            sampler.sample(&session.engine.logits().map_err(internal)?)
-        });
+        session.pending = Some(session.choose(sampler).map_err(internal)?);
         session.stats.prompt_tokens = full.len();
     }
     session.pos = end;
@@ -85,42 +80,9 @@ pub(super) fn decode(
     if begin_solo {
         session.engine.device.begin_hot_turn();
     }
-    if begin_solo && session.engine.pager.is_none() {
-        let reserve = super::super::Engine::pager_workspace(
-            session.engine.prefill_width,
-            session.engine.cache.encoding(),
-        );
-        session
-            .engine
-            .device
-            .install_hot_pairs(&session.engine.model, reserve)
-            .map_err(internal)?;
-    }
-    if session.stats.gen_tokens == 1 && session.engine.model.uses_packed_iq() {
-        #[cfg(feature = "iq3")]
-        if let Some(pager) = &mut session.engine.pager {
-            pager
-                .promote_for_decode(&session.engine.device)
-                .map_err(internal)?;
-        }
-    }
-    let greedy = sampler.greedy();
-    if !greedy {
-        session
-            .engine
-            .set_tokens(session.pos, &[token])
-            .map_err(internal)?;
-    }
     session
-        .engine
-        .step_inner(session.pos, token, true, greedy, true)
+        .decode_forward(session.stats.gen_tokens == 1, begin_solo, sampler)
         .map_err(internal)?;
-    session.pos += 1;
-    session.pending = Some(if greedy {
-        session.engine.next_token(session.pos).map_err(internal)?
-    } else {
-        sampler.sample(&session.engine.logits().map_err(internal)?)
-    });
     session.stats.gen_time += started.elapsed();
     Ok(false)
 }

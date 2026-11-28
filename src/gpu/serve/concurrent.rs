@@ -197,7 +197,7 @@ impl Active {
                         capture_at,
                         plan_wide,
                         &mut self.sampler,
-                        &cancel,
+                        cancel,
                     )
                 })?;
                 if let Some(plan) = capture.filter(|plan| plan.at == self.live.pos) {
@@ -332,6 +332,9 @@ struct Scheduler<'a> {
     origin: Instant,
     requests: VecDeque<Active>,
     waiting: Option<Waiting>,
+    /// Per-quantum telemetry is opt-in (`INK_CONCURRENCY_TRACE`): it costs a formatted
+    /// line on the critical path of every decode step.
+    trace: bool,
 }
 
 impl Scheduler<'_> {
@@ -462,62 +465,64 @@ impl Scheduler<'_> {
                         solo,
                     );
                     self.engine.device.set_live_device_capacity(None, 0);
-                    let (device, host) = request.live.bytes();
-                    let (total_device, total_host) = self
-                        .requests
-                        .iter()
-                        .map(|p| p.live.bytes())
-                        .fold((device, host), |(a, b), (c, d)| (a + c, b + d));
-                    let path = if request.live.pager.is_some() {
-                        "paged"
-                    } else {
-                        "dense"
-                    };
-                    let encoding = if self.engine.cache.encoding().is_kv8() {
-                        "kv8"
-                    } else {
-                        "fp16"
-                    };
-                    let (
-                        encoding,
-                        page_origin,
-                        gpu_pages,
-                        ram_pages,
-                        disk_pages,
-                        gpu_page_bytes,
-                        ram_page_bytes,
-                        disk_page_bytes,
-                        populated_rows,
-                        h2d_bytes,
-                        d2h_bytes,
-                        packed_pages,
-                    ) = request.live.pager.as_ref().map_or(
-                        (encoding, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-                        |pager| {
-                            let (gpu, ram, disk, rows) = pager.serving_memory();
-                            let packed = pager.total_packed_pages();
-                            (
-                                if packed > 0 { "v8" } else { encoding },
-                                pager.resident_rows,
-                                pager.traffic.gpu_pages,
-                                pager.traffic.ram_pages,
-                                pager.traffic.disk_pages,
-                                gpu,
-                                ram,
-                                disk,
-                                rows,
-                                pager.traffic.h2d,
-                                pager.traffic.d2h,
-                                packed,
-                            )
-                        },
-                    );
-                    let (parked_ram, parked_disk) =
-                        (self.cache.ram_bytes(), self.cache.disk_bytes());
-                    let width = request.width;
-                    let graphs = request.live.graph_count();
-                    eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk} width={width} solo={} graphs={graphs}",
-                        request.request(), self.budget.active, request.live.pos, started.elapsed().as_micros(), self.origin.elapsed().as_micros(), usize::from(phase == "decode" && request.live.pos > before), usize::from(solo));
+                    if self.trace {
+                        let (device, host) = request.live.bytes();
+                        let (total_device, total_host) = self
+                            .requests
+                            .iter()
+                            .map(|p| p.live.bytes())
+                            .fold((device, host), |(a, b), (c, d)| (a + c, b + d));
+                        let path = if request.live.pager.is_some() {
+                            "paged"
+                        } else {
+                            "dense"
+                        };
+                        let encoding = if self.engine.cache.encoding().is_kv8() {
+                            "kv8"
+                        } else {
+                            "fp16"
+                        };
+                        let (
+                            encoding,
+                            page_origin,
+                            gpu_pages,
+                            ram_pages,
+                            disk_pages,
+                            gpu_page_bytes,
+                            ram_page_bytes,
+                            disk_page_bytes,
+                            populated_rows,
+                            h2d_bytes,
+                            d2h_bytes,
+                            packed_pages,
+                        ) = request.live.pager.as_ref().map_or(
+                            (encoding, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                            |pager| {
+                                let (gpu, ram, disk, rows) = pager.serving_memory();
+                                let packed = pager.total_packed_pages();
+                                (
+                                    if packed > 0 { "v8" } else { encoding },
+                                    pager.resident_rows,
+                                    pager.traffic.gpu_pages,
+                                    pager.traffic.ram_pages,
+                                    pager.traffic.disk_pages,
+                                    gpu,
+                                    ram,
+                                    disk,
+                                    rows,
+                                    pager.traffic.h2d,
+                                    pager.traffic.d2h,
+                                    packed,
+                                )
+                            },
+                        );
+                        let (parked_ram, parked_disk) =
+                            (self.cache.ram_bytes(), self.cache.disk_bytes());
+                        let width = request.width;
+                        let graphs = request.live.graph_count();
+                        eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk} width={width} solo={} graphs={graphs}",
+                            request.request(), self.budget.active, request.live.pos, started.elapsed().as_micros(), self.origin.elapsed().as_micros(), usize::from(phase == "decode" && request.live.pos > before), usize::from(solo));
+                    }
                     match step {
                         Ok(false) => {
                             self.requests.push_back(request);
@@ -602,6 +607,7 @@ pub(super) fn run(
         origin: Instant::now(),
         requests: VecDeque::new(),
         waiting: None,
+        trace: std::env::var_os("INK_CONCURRENCY_TRACE").is_some(),
     };
     crate::serve::run_worker(opts.port, limits, |worker| scheduler.drive(worker))
 }

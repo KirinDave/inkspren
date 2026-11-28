@@ -5,7 +5,7 @@ use crate::gpu::cache::Encoding;
 use crate::gpu::driver::Buffer;
 use crate::gpu::schedule::Step;
 use crate::Result;
-use std::{num::NonZeroUsize, sync::Arc, time::Instant};
+use std::{num::NonZeroUsize, rc::Rc, time::Instant};
 
 #[cfg(test)]
 mod witness;
@@ -37,7 +37,7 @@ impl Master {
 
 struct Branch {
     live: Live,
-    master: Arc<Master>,
+    master: Rc<Master>,
     end: usize,
 }
 
@@ -231,7 +231,7 @@ impl Engine {
         {
             return Err("fork-exact master tape does not match the canonical prefix".into());
         }
-        let master = Arc::new(Master(seed));
+        let master = Rc::new(Master(seed));
         let make_branch = |cache, index: usize| -> Result<Option<Branch>> {
             let mut buffers = self
                 .device
@@ -246,7 +246,7 @@ impl Engine {
                     pending: None,
                     stats: Stats::default(),
                 },
-                master: Arc::clone(&master),
+                master: Rc::clone(&master),
                 end: ends[index],
             }))
         };

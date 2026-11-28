@@ -79,9 +79,7 @@ impl Pager {
         let Some(mut packed) = DevicePage::allocate_words(
             &device.stream,
             V8_WORDS,
-            #[cfg(test)]
-            false,
-        )?
+                    )?
         else {
             return Ok(false);
         };

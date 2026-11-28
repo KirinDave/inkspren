@@ -6,7 +6,7 @@ use crate::engine::{
     Engine, MoeGemmHArgs, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
 };
 use crate::metal::{Buf, Enc};
-use crate::multistream::{json_escape, parse_json, JVal};
+use serde_json::Value;
 use crate::sampler::Sampler;
 use crate::session::Session;
 use crate::tokenizer::Tokenizer;
@@ -880,7 +880,12 @@ fn format_effort_str(raw: &str) -> (String, bool) {
     }
 }
 
-fn build_prompt_from_req(req: &JVal) -> (String, bool) {
+/// A JSON string literal, for the hand-built envelopes this local server answers with.
+fn json_string(s: &str) -> String {
+    serde_json::to_string(s).expect("a string serializes")
+}
+
+fn build_prompt_from_req(req: &Value) -> (String, bool) {
     let kind = req.get("kind").and_then(|v| v.as_str()).unwrap_or("discord");
     let date = req.get("date").and_then(|v| v.as_str()).unwrap_or("");
     let date_s = if date.is_empty() { today_ymd() } else { date.to_string() };
@@ -925,7 +930,7 @@ fn build_prompt_from_req(req: &JVal) -> (String, bool) {
     let (eff_s, thinking_enabled) = format_effort_str(effort_raw);
 
     let mut events: Vec<(String, String, bool)> = Vec::new();
-    if let Some(arr) = req.get("events").and_then(|v| v.as_arr()) {
+    if let Some(arr) = req.get("events").and_then(|v| v.as_array().map(Vec::as_slice)) {
         for item in arr {
             let txt_raw = item.get("text").and_then(|v| v.as_str()).unwrap_or("");
             let txt = sanitize_special(&txt_raw.replace('\0', ""));
@@ -1200,10 +1205,10 @@ pub fn run_persona_serve(
                 let meta = format!(
                     "{{\"contexts\":{},\"eris\":{},\"ziz\":{},\"model\":{},\"format\":\"inkling2\",\"today\":{}}}",
                     contexts_json,
-                    json_escape(&eris_short),
-                    json_escape(&ziz_short),
-                    json_escape(&model_name),
-                    json_escape(&today_ymd()),
+                    json_string(&eris_short),
+                    json_string(&ziz_short),
+                    json_string(&model_name),
+                    json_string(&today_ymd()),
                 );
                 send_http(&mut stream, "200 OK", "application/json", meta.as_bytes());
             }
@@ -1212,13 +1217,13 @@ pub fn run_persona_serve(
                     send_http(&mut stream, "400 Bad Request", "text/plain", b"invalid utf8");
                     continue;
                 };
-                let Ok(req) = parse_json(s) else {
+                let Ok(req) = serde_json::from_str::<Value>(s) else {
                     send_http(&mut stream, "400 Bad Request", "text/plain", b"invalid json");
                     continue;
                 };
                 let (prompt, _) = build_prompt_from_req(&req);
                 let n = tk.encode(&prompt, true).len();
-                let resp = format!("{{\"prompt\":{},\"tokens\":{}}}", json_escape(&prompt), n);
+                let resp = format!("{{\"prompt\":{},\"tokens\":{}}}", json_string(&prompt), n);
                 send_http(&mut stream, "200 OK", "application/json", resp.as_bytes());
             }
             ("POST", "/api/generate") => {
@@ -1226,18 +1231,18 @@ pub fn run_persona_serve(
                     send_http(&mut stream, "400 Bad Request", "text/plain", b"invalid utf8");
                     continue;
                 };
-                let Ok(req) = parse_json(s) else {
+                let Ok(req) = serde_json::from_str::<Value>(s) else {
                     send_http(&mut stream, "400 Bad Request", "text/plain", b"invalid json");
                     continue;
                 };
 
                 let mix = req.get("mix").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
                 let strength = req.get("lora_strength").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
-                let parts = PersonaParts::from_str(req.get("parts").and_then(|v| v.as_str()).unwrap_or("all"));
+                let parts = req.get("parts").and_then(|v| v.as_str()).unwrap_or("all").parse().unwrap();
                 let temp = (req.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.8) as f32).clamp(0.0, 2.0);
                 let top_p = (req.get("top_p").and_then(|v| v.as_f64()).unwrap_or(0.95) as f32).clamp(0.01, 1.0);
-                let top_k = req.get("top_k").and_then(|v| v.as_u64()).unwrap_or(64).clamp(1, 512) as usize;
-                let max_tok = req.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(250).clamp(1, 4096) as usize;
+                let top_k = req.get("top_k").and_then(|v| v.as_f64()).map(|n| n as u64).unwrap_or(64).clamp(1, 512) as usize;
+                let max_tok = req.get("max_tokens").and_then(|v| v.as_f64()).map(|n| n as u64).unwrap_or(250).clamp(1, 4096) as usize;
 
                 let t_blend = Instant::now();
                 eng.set_persona_blend(mix, strength, parts);

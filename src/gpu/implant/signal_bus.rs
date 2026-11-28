@@ -4,15 +4,19 @@
 
 use crate::gpu::driver::{Buffer, Stream};
 use crate::Result;
+use smol_str::SmolStr;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const MAX_SLOTS: usize = 64;
 
+/// Named values, triggers and fires read back after a turn.
+pub(crate) type Snapshot = (BTreeMap<SmolStr, f32>, BTreeMap<SmolStr, u32>, BTreeMap<SmolStr, u32>);
+
 pub(crate) struct SignalBus {
-    signal_slots: BTreeMap<String, u32>,
-    sensor_slots: BTreeMap<String, u32>,
-    actuator_slots: BTreeMap<String, u32>,
+    signal_slots: BTreeMap<SmolStr, u32>,
+    sensor_slots: BTreeMap<SmolStr, u32>,
+    actuator_slots: BTreeMap<SmolStr, u32>,
     pub(crate) values: Buffer<f32>,
     pub(crate) sensor_triggers: Buffer<u32>,
     pub(crate) actuator_fires: Buffer<u32>,
@@ -45,7 +49,7 @@ impl SignalBus {
         if id >= MAX_SLOTS {
             return Err(format!("SignalBus exceeded {MAX_SLOTS} signal slots").into());
         }
-        self.signal_slots.insert(name.to_string(), id as u32);
+        self.signal_slots.insert(name.into(), id as u32);
         Ok(id as u32)
     }
 
@@ -57,7 +61,7 @@ impl SignalBus {
         if id >= MAX_SLOTS {
             return Err(format!("SignalBus exceeded {MAX_SLOTS} sensor slots").into());
         }
-        self.sensor_slots.insert(name.to_string(), id as u32);
+        self.sensor_slots.insert(name.into(), id as u32);
         Ok(id as u32)
     }
 
@@ -69,7 +73,7 @@ impl SignalBus {
         if id >= MAX_SLOTS {
             return Err(format!("SignalBus exceeded {MAX_SLOTS} actuator slots").into());
         }
-        self.actuator_slots.insert(name.to_string(), id as u32);
+        self.actuator_slots.insert(name.into(), id as u32);
         Ok(id as u32)
     }
 
@@ -92,11 +96,7 @@ impl SignalBus {
     pub fn snapshot(
         &self,
         stream: &Arc<Stream>,
-    ) -> Result<(
-        BTreeMap<String, f32>,
-        BTreeMap<String, u32>,
-        BTreeMap<String, u32>,
-    )> {
+    ) -> Result<Snapshot> {
         let mut vals = vec![0.0f32; MAX_SLOTS];
         let mut strig = vec![0u32; MAX_SLOTS];
         let mut afires = vec![0u32; MAX_SLOTS];

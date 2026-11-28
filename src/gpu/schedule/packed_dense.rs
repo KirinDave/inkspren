@@ -1,3 +1,4 @@
+use crate::gpu::KernelId;
 use super::{Range, Seg, Step};
 use crate::gguf::{T_IQ3_XXS, T_Q5_K, T_Q6_K};
 use crate::Result;
@@ -62,7 +63,7 @@ impl Step<'_> {
         };
         // Arena rows run newest-first; the vector tail starts at the first uncovered address.
         let split = arenas.start + covered * stride as usize;
-        self.mv_matrix_in("k_mv_qk_wmma", segs, covered, arenas.start..split, stride)?;
+        self.mv_matrix_in(KernelId::MvQkWmma, segs, covered, arenas.start..split, stride)?;
         if covered != tokens {
             self.mv_qk_vector(segs, tokens - covered, split..arenas.end, stride, kind)?;
         }
@@ -85,7 +86,7 @@ impl Step<'_> {
                     0
                 };
                 self.mv_projection_tile_in::<4>(
-                    "k_mv_qk_proj",
+                    KernelId::MvQkProj,
                     segs,
                     tokens,
                     shared,

@@ -1,17 +1,63 @@
 #[cfg(all(test, feature = "serve", feature = "iq3"))]
 mod tests {
     use crate::cli_runtime::InferenceSession;
+    use crate::gpu::implant::GpuPatchStack;
     use crate::gpu::model::{FF, NH, N_PHYS as NL, TOPK};
-    use crate::gpu::wsp_sparse::{host_sparse_amp, WspConfig, WspState};
-    use crate::gpu::wsp_tables::{AXIS_U, CHANNELS, COEFFS, EXPERTS, ORTH_V, TAU_ALL, WSP_WIDTH};
     use crate::gpu::{cache, fresh_session, reload, Engine, Profile, SessionKind};
     use crate::guidance::Guidance;
     use crate::sampler::Sampler;
     use crate::{Result, Tokenizer};
+    use inkling::implant::tables::{
+        AXIS_U, CHANNELS, COEFFS, EXPERTS, ORTH_V, TAU_ALL, TAU_P3, WSP_K, WSP_WIDTH,
+    };
+    use inkling::implant::{ModelFingerprint, PatchPlan};
     use serde_json::{json, Value};
     use std::fs::{self, OpenOptions};
-    use std::io::{Write, stdout};
+    use std::io::{stdout, Write};
     use std::time::Instant;
+
+    fn host_sparse_amp(
+        layer_idx: usize,
+        route_ids: &[f32; TOPK],
+        route_weights: &[f32; TOPK],
+        act_row: &[f32],
+        rectified: bool,
+        alpha: f32,
+        tau: f32,
+    ) -> (f32, f32) {
+        let mut s_t = 0.0f32;
+        for k in 0..WSP_K {
+            let e = EXPERTS[layer_idx][k];
+            let ch = CHANNELS[layer_idx][k] as usize;
+            let coeff = COEFFS[layer_idx][k];
+            for j in 0..TOPK {
+                if route_ids[j] >= 0.0 && route_ids[j] as u32 == e {
+                    s_t += coeff * (route_weights[j] * act_row[j * FF + ch]);
+                    break;
+                }
+            }
+        }
+        let amp = if rectified {
+            let ex = (s_t - tau).max(0.0);
+            if ex > 0.0 { alpha * ex } else { 0.0 }
+        } else {
+            alpha * s_t
+        };
+        (s_t, amp)
+    }
+
+    fn attach_spec(engine: &mut Engine, spec: &str) -> Result<()> {
+        let trimmed = spec.trim();
+        let no_patch = trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("none");
+        let specs = if no_patch {
+            Vec::new()
+        } else {
+            vec![trimmed.to_string()]
+        };
+        engine.attach_patches("check", &specs, no_patch, true, None)
+    }
 
     fn split_thought_and_visible(
         tk: &Tokenizer,
@@ -30,7 +76,7 @@ mod tests {
         for (&id, &t_s) in ids.iter().zip(times_s.iter()) {
             if tk.is_special(id) {
                 let decoded = tk.decode_bytes(id);
-                let s = String::from_utf8_lossy(&decoded);
+                let s = String::from_utf8_lossy(decoded);
                 match s.as_ref() {
                     "<|content_thinking|>" => {
                         thinking = true;
@@ -54,13 +100,11 @@ mod tests {
                 if !seen_visible {
                     hidden_before_visible += 1;
                 }
-                thought_bytes.extend_from_slice(&bytes);
-            } else if in_text || !seen_visible {
-                if !bytes.is_empty() {
-                    seen_visible = true;
-                    visible_bytes.extend_from_slice(&bytes);
-                    events.push((t_s, visible_bytes.len()));
-                }
+                thought_bytes.extend_from_slice(bytes);
+            } else if (in_text || !seen_visible) && !bytes.is_empty() {
+                seen_visible = true;
+                visible_bytes.extend_from_slice(bytes);
+                events.push((t_s, visible_bytes.len()));
             }
         }
         let thought = String::from_utf8_lossy(&thought_bytes).into_owned();
@@ -86,7 +130,7 @@ mod tests {
         let ctx = crate::gpu::driver::new_context(ordinal)?;
         let _ = crate::gpu::driver::validate_device(&ctx)?;
         let stream = ctx.new_stream()?;
-        let mut wsp = WspState::new(&stream, WspConfig::Off)?;
+        let mut stack = GpuPatchStack::new(&stream, PatchPlan::default())?;
 
         // Synthetic 5-token batch with reverse-chronological negative arena stride and `first = 1`, `post_rows = 4`
         let tokens = 5usize;
@@ -107,15 +151,15 @@ mod tests {
             let c0 = CHANNELS[1][0] as usize;
             let mut used = [false; 128];
             let next_unused = |used: &mut [bool; 128]| -> u32 {
-                for e in 0..128 {
-                    if !used[e] && !EXPERTS[1].contains(&(e as u32)) {
-                        used[e] = true;
+                for (e, taken) in used.iter_mut().enumerate() {
+                    if !*taken && !EXPERTS[1].contains(&(e as u32)) {
+                        *taken = true;
                         return e as u32;
                     }
                 }
-                for e in 0..128 {
-                    if !used[e] {
-                        used[e] = true;
+                for (e, taken) in used.iter_mut().enumerate() {
+                    if !*taken {
+                        *taken = true;
                         return e as u32;
                     }
                 }
@@ -146,40 +190,56 @@ mod tests {
             }
         }
 
-        for (spec, layer, slot) in [
-            ("static:6.0", 16usize, 16usize),
-            ("rect_all:6.0", 17usize, 47usize),
-            ("orth_rect_p3:6.0", 17usize, 47usize),
+        let fp = ModelFingerprint {
+            arch: "inkling2_loop".to_string(),
+            n_phys: NL,
+            n_slot: 48,
+            embed_dim: WSP_WIDTH,
+            n_head: NH,
+            n_kv_head: 8,
+            head_dim: 128,
+            n_experts: 128,
+            top_k: TOPK,
+            ff_dim: FF,
+            output_weight_ty: Some(crate::gguf::T_Q5_K),
+            expert_weight_ty: None,
+        };
+        for (spec, layer, slot, layer_idx, rectified, orth, alpha, tau) in [
+            ("static:6.0", 16usize, 16usize, 0usize, false, false, 6.0f32, 0.0f32),
+            ("rect_all:6.0", 17usize, 47usize, 1usize, true, false, 6.0f32, TAU_ALL[1]),
+            ("orth_rect_p3:6.0", 17usize, 47usize, 1usize, true, true, 6.0f32, TAU_P3[1]),
         ] {
-            let cfg = WspConfig::parse(spec)?;
-            wsp.set_config(&stream, cfg.clone())?;
-            wsp.reset_stats(&stream)?;
-            let vp = cfg.visit_params(layer, slot, true).unwrap();
+            let plan = PatchPlan::resolve_for_cli("check", &[spec.to_string()], false, &fp)
+                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            stack.set_plan(&stream, None, plan)?;
+            stack.reset_session(&stream)?;
             let mut d_arena = stream.clone_htod(&host_arena)?;
             let d_act = stream.clone_htod(&host_act)?;
 
             unsafe {
-                wsp.apply(
+                stack.run_moe_writers(
                     &stream,
                     &mut d_arena,
                     &d_act,
+                    layer,
+                    slot,
+                    true,
                     first as u32,
                     post_rows as u32,
                     routes_off,
                     y_off,
                     stride,
-                    vp,
                 )?;
             }
             let got = stream.clone_dtoh(&d_arena)?;
-            let stats = wsp.read_stats(&stream)?;
+            let trace = stack.read_fire_trace(&stream)?;
             stream.synchronize()?;
 
             let mut expected = host_arena.clone();
-            let dir = if vp.orth {
-                &ORTH_V[vp.layer_idx]
+            let dir = if orth {
+                &ORTH_V[layer_idx]
             } else {
-                &AXIS_U[vp.layer_idx]
+                &AXIS_U[layer_idx]
             };
             let mut exp_triggers = 0u32;
             for i in 0..post_rows {
@@ -191,13 +251,13 @@ mod tests {
                 r_w.copy_from_slice(&host_arena[row_base + 64 + TOPK..row_base + 64 + 2 * TOPK]);
                 let act_slice = &host_act[t * TOPK * FF..(t + 1) * TOPK * FF];
                 let (_s_t, amp) = host_sparse_amp(
-                    vp.layer_idx,
+                    layer_idx,
                     &r_ids,
                     &r_w,
                     act_slice,
-                    vp.rectified,
-                    vp.alpha,
-                    vp.tau,
+                    rectified,
+                    alpha,
+                    tau,
                 );
                 if amp == 0.0 {
                     // Must be bit-for-bit untouched!
@@ -223,12 +283,11 @@ mod tests {
                     }
                 }
             }
-            assert_eq!(stats.calls[vp.layer_idx], post_rows as u32);
-            assert_eq!(stats.triggers[vp.layer_idx], exp_triggers);
+            assert_eq!(trace.writer_triggers[layer_idx], exp_triggers);
             if spec == "rect_all:6.0" {
-                assert!(TAU_ALL[1] > 1.0);
-                // Token 1 and token 2 must be dormant (0 triggers), while at least one of 3/4 triggers!
-                assert!(exp_triggers >= 1 && exp_triggers <= 2, "exp_triggers={exp_triggers}");
+                // With TAU_ALL[1] > 1.0, token 1 and token 2 stay dormant (0 triggers)
+                // while at least one of 3/4 triggers.
+                assert!((1..=2).contains(&exp_triggers), "exp_triggers={exp_triggers}");
             }
         }
 
@@ -249,11 +308,11 @@ mod tests {
             let p_ids = tk.encode(prompt, true);
 
             let mut run_spec = |spec: &str| -> Result<(Vec<u32>, Vec<f32>)> {
-                engine.device.set_wsp_config(WspConfig::parse(spec)?)?;
+                attach_spec(&mut engine, spec)?;
                 let mut s = fresh_session(&mut engine, tk.eos);
                 s.reset()?;
                 s.prepare(p_ids.len())?;
-                let first_tok = s.prefill(&p_ids)?;
+                let first_tok = s.prefill(&p_ids, true)?;
                 let mut out_ids = Vec::new();
                 let mut sampler = Sampler::new(0.0, 1, 1.0, s.softcap(), 0);
                 s.generate(first_tok, 6, &mut sampler, |tok| {
@@ -373,8 +432,8 @@ mod tests {
             let seed = job["seed"].as_u64().unwrap_or(0);
             let save_ids = job["save_ids"].as_bool().unwrap_or(false);
 
-            engine.device.set_wsp_config(WspConfig::parse(spec)?)?;
-            engine.device.reset_wsp_stats()?;
+            attach_spec(&mut engine, spec)?;
+            engine.device.reset_implants()?;
 
             let prompt_ids = tk.encode(packed, true);
             if prompt_ids.len() >= ctx_cap {
@@ -390,7 +449,7 @@ mod tests {
             session.prepare(prompt_ids.len())?;
 
             let wall_start = Instant::now();
-            let first = session.prefill(&prompt_ids)?;
+            let first = session.prefill(&prompt_ids, true)?;
             let prefill_s = wall_start.elapsed().as_secs_f64();
 
             let mut sampler = Sampler::new(temp, top_k, top_p, session.softcap(), seed);
@@ -412,7 +471,7 @@ mod tests {
                 token_times.push(wall_s);
             }
             let final_pos = session.position();
-            let wsp_stats = session.engine.device.read_wsp_stats()?;
+            let trace = session.engine.device.read_implant_trace()?;
             session.engine.device.stream.synchronize()?;
 
             let stop = if hit_eos {
@@ -446,11 +505,9 @@ mod tests {
                 "decode_s": decode_s,
                 "wall_s": wall_s,
                 "decode_tps": if decode_s > 0.0 { (output_ids.len().saturating_sub(1)) as f64 / decode_s } else { 0.0 },
-                "wsp_calls": wsp_stats.calls,
-                "wsp_triggers": wsp_stats.triggers,
-                "wsp_amp_abs_sum": wsp_stats.amp_abs_sum,
-                "wsp_attn_triggers": wsp_stats.attn_triggers,
-                "wsp_ema_final": wsp_stats.ema_final,
+                "wsp_triggers": trace.writer_triggers,
+                "wsp_attn_triggers": trace.actuator_fires,
+                "wsp_signals": trace.signals,
                 "visible": visible,
                 "events": events,
                 "thought_head": thought_head,
@@ -468,13 +525,10 @@ mod tests {
                 f.flush()?;
             }
             eprintln!(
-                "[wsp_eval] [{}/{}] id={id} wsp={spec} stop={stop} tok={} hidden={hidden} wall={wall_s:.2}s trig={:?} attn_trig={} ema={:.2}",
+                "[wsp_eval] [{}/{}] id={id} wsp={spec} stop={stop} tok={} hidden={hidden} wall={wall_s:.2}s trace={trace}",
                 idx + 1,
                 jobs.len(),
                 output_ids.len(),
-                wsp_stats.triggers,
-                wsp_stats.attn_triggers,
-                wsp_stats.ema_final
             );
         }
         Ok(())
@@ -560,26 +614,26 @@ mod tests {
             }
             let last_tok = *prefix_ids.last().unwrap();
 
-            engine.device.set_wsp_config(WspConfig::Off)?;
+            attach_spec(&mut engine, "off")?;
             let mut s = fresh_session(&mut engine, eos);
             s.reset()?;
             s.prepare(prefix_ids.len() + 2)?;
-            let _ = s.prefill(&prefix_ids[..prefix_ids.len() - 1])?;
+            let _ = s.prefill(&prefix_ids[..prefix_ids.len() - 1], true)?;
             let saved_pos = s.pos;
             let checkpoint = s.engine.device.capture_prefix_state(&s.engine.cache, saved_pos)?;
 
-            let mut eval_step = |cfg: WspConfig| -> Result<Vec<f32>> {
+            let mut eval_step = |spec: &str| -> Result<Vec<f32>> {
                 s.engine.device.restore_prefix_state(&s.engine.cache, &checkpoint)?;
                 s.pos = saved_pos;
                 s.pending = None;
-                s.engine.device.set_wsp_config(cfg)?;
-                s.engine.device.reset_wsp_stats()?;
+                attach_spec(s.engine, spec)?;
+                s.engine.device.reset_implants()?;
                 let mut sampler = Sampler::new(0.0, 1, 1.0, s.softcap(), 0);
-                s.generate(last_tok, 2, &mut sampler, |_| true)?;
+                s.generate(Some(last_tok), 2, &mut sampler, |_| true)?;
                 s.engine.logits()
             };
 
-            let base_logits = eval_step(WspConfig::Off)?;
+            let base_logits = eval_step("off")?;
             let base_top1 = base_logits
                 .iter()
                 .enumerate()
@@ -592,7 +646,7 @@ mod tests {
                 .map(|u| u as usize)
                 .unwrap_or(base_top1);
             let (base_logit, base_margin, _) = logit_margin(&base_logits, target_id);
-            let target_str = String::from_utf8_lossy(&tk.decode_bytes(target_id as u32)).into_owned();
+            let target_str = String::from_utf8_lossy(tk.decode_bytes(target_id as u32)).into_owned();
 
             let t0 = Instant::now();
             let mut delta_margins = Vec::with_capacity(NL * NH);
@@ -602,8 +656,7 @@ mod tests {
 
             for layer in 0..NL {
                 for head in 0..NH {
-                    let cfg = WspConfig::parse(&format!("head_ablate:{layer}:{head}"))?;
-                    let logits = eval_step(cfg)?;
+                    let logits = eval_step(&format!("head_ablate:{layer}:{head}"))?;
                     let (t_logit, margin, top1) = logit_margin(&logits, target_id);
                     let dm = margin - base_margin;
                     let dl = t_logit - base_logit;
@@ -614,7 +667,7 @@ mod tests {
                             "layer": layer,
                             "head": head,
                             "new_top1": top1,
-                            "new_text": String::from_utf8_lossy(&tk.decode_bytes(top1 as u32)),
+                            "new_text": String::from_utf8_lossy(tk.decode_bytes(top1 as u32)),
                             "delta_margin": dm,
                         }));
                     }

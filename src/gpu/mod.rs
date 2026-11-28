@@ -35,6 +35,8 @@ pub(crate) fn run_multistream(args: impl Iterator<Item = String>) -> Result<()> 
 mod multistream_cli;
 #[cfg(feature = "iq3")]
 mod native_experts;
+mod kernel;
+use kernel::KernelId;
 mod paged_attention;
 #[cfg(feature = "serve")]
 mod paged_prefix;
@@ -52,9 +54,6 @@ mod schedule;
 mod serve;
 #[cfg(all(test, feature = "serve", feature = "iq3"))]
 mod wsp_eval;
-#[cfg(feature = "iq3")]
-mod wsp_sparse;
-mod wsp_tables;
 
 use self::arena::Arena;
 use self::cache::{Geometry, Layout};
@@ -187,6 +186,7 @@ impl Engine {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn load_encoded(
         path: &str,
         context_cap: impl Into<Option<usize>>,
@@ -389,6 +389,9 @@ impl Engine {
         explicit: &[String],
         no_patch: bool,
         quiet: bool,
+        // A policy circuit reads the tokenizer. Callers that already loaded one pass it;
+        // `None` parses it only when such a circuit is actually active.
+        tk: Option<&Tokenizer>,
     ) -> Result<()> {
         let fp = inkling::implant::ModelFingerprint::from_gguf(&self.model.g);
         let plan = inkling::implant::PatchPlan::resolve_for_cli(cmd, explicit, no_patch, &fp)
@@ -411,11 +414,18 @@ impl Engine {
             _ => None,
         });
         if let Some(path) = policy_path {
-            let tk = Tokenizer::load(&self.model.g);
+            let parsed;
+            let tk = match tk {
+                Some(tk) => tk,
+                None => {
+                    parsed = Tokenizer::load(&self.model.g);
+                    &parsed
+                }
+            };
             let head = policy_head::Head::attach_from_json(
                 &self.device.stream,
                 &self.model,
-                &tk,
+                tk,
                 &path,
             )?;
             self.device.policy_head = Some(head);
@@ -454,10 +464,18 @@ impl Engine {
             .checked_add(tokens.len())
             .ok_or("token positions overflow")?;
         self.reserve_token_tape(end)?;
-        let signed: Vec<_> = tokens.iter().map(|&token| token as i32).collect();
+        // The sampled decode path feeds exactly one id at a time.
+        let [token] = tokens else {
+            let signed: Vec<_> = tokens.iter().map(|&token| token as i32).collect();
+            return self
+                .device
+                .stream
+                .memcpy_htod(&signed, &mut self.device.toks.slice_mut(pos..end))
+                .map_err(Into::into);
+        };
         self.device
             .stream
-            .memcpy_htod(&signed, &mut self.device.toks.slice_mut(pos..end))?;
+            .memcpy_htod(&[*token as i32], &mut self.device.toks.slice_mut(pos..pos + 1))?;
         Ok(())
     }
 
@@ -497,15 +515,20 @@ impl Engine {
         step.decode(pos, token, logits, argmax, generation)
     }
 
-    fn next_token(&self, pos: usize) -> Result<u32> {
-        let mut token = [0i32];
-        self.device
-            .stream
-            .memcpy_dtoh(&self.device.toks.slice(pos..pos + 1), &mut token[..])?;
-        self.device.check_experts()?;
-        Ok(token[0] as u32)
+    /// Greedy choice after the forward at `pos`: one wait for the id and the expert receipt.
+    fn next_token(&mut self, pos: usize) -> Result<u32> {
+        Ok(self.device.select(pos, self.arena, None)?.token)
     }
 
+    /// Sampled choice: the valid logits row lands in the device's pinned area and is
+    /// scanned there, so no owned copy is made per token.
+    fn sample(&mut self, pos: usize, sampler: &mut Sampler) -> Result<u32> {
+        let selected = self.device.select(pos, self.arena, Some(self.model.n_vocab))?;
+        Ok(sampler.sample(selected.logits))
+    }
+
+    /// Owned logits for tests and witnesses; the sampled hot path reads the pinned row.
+    #[cfg(any(test, feature = "cartridge"))]
     fn logits(&self) -> Result<Vec<f32>> {
         self.device.read_logits(self.arena, self.model.n_vocab)
     }
@@ -706,7 +729,7 @@ struct Session<'a> {
 impl Session<'_> {
     fn generate_turn(
         &mut self,
-        first: u32,
+        first: Option<u32>,
         max: usize,
         sampler: &mut Sampler,
         mut on_token: impl FnMut(u32) -> bool,
@@ -714,45 +737,56 @@ impl Session<'_> {
         if max == 0 || self.pos >= self.engine.position_limit() {
             return Ok(());
         }
-        let greedy = sampler.greedy();
-        let mut token = if greedy {
-            first
-        } else {
-            sampler.sample(&self.engine.logits()?)
+        let mut token = match first {
+            Some(token) => token,
+            None => self.choose(sampler)?,
         };
         for i in 0..max {
             self.stats.gen_tokens += 1;
+            self.pending = Some(token);
             if token == self.eos || !on_token(token) || i + 1 == max || self.ctx_left() == 0 {
-                self.pending = Some(token);
                 break;
             }
-            if i == 0 && self.engine.pager.is_none() {
-                let reserve = Engine::pager_workspace(
-                    self.engine.prefill_width,
-                    self.engine.cache.encoding(),
-                );
-                self.engine
-                    .device
-                    .install_hot_pairs(&self.engine.model, reserve)?;
-            }
-            #[cfg(feature = "iq3")]
-            if i == 0 && self.engine.model.uses_packed_iq() {
-                if let Some(pager) = &mut self.engine.pager {
-                    pager.promote_for_decode(&self.engine.device)?;
-                }
-            }
-            if !greedy {
-                self.engine.set_tokens(self.pos, &[token])?;
-            }
-            self.engine
-                .step_inner(self.pos, token, true, greedy, true)?;
-            self.pos += 1;
-            token = if greedy {
-                self.engine.next_token(self.pos)?
-            } else {
-                sampler.sample(&self.engine.logits()?)
-            };
+            self.decode_forward(i == 0, true, sampler)?;
+            token = self.pending.expect("decode selects the next id");
         }
+        Ok(())
+    }
+
+    /// Draws the id that follows the forward at the current position from what is still
+    /// live on the device: one wait either way.
+    fn choose(&mut self, sampler: &mut Sampler) -> Result<u32> {
+        if sampler.greedy() {
+            self.engine.next_token(self.pos)
+        } else {
+            self.engine.sample(self.pos, sampler)
+        }
+    }
+
+    /// Feeds the pending id through one decode forward and leaves the next id in `pending`.
+    /// `first` promotes a packed pager once per turn; `hot_pairs` installs the solo decode
+    /// staging a turn needs, which a paged session does not use.
+    fn decode_forward(&mut self, first: bool, hot_pairs: bool, sampler: &mut Sampler) -> Result<()> {
+        let token = self.pending.expect("prefill or previous decode selected a token");
+        if first && hot_pairs && self.engine.pager.is_none() {
+            let reserve = Engine::pager_workspace(self.engine.prefill_width, self.engine.cache.encoding());
+            self.engine
+                .device
+                .install_hot_pairs(&self.engine.model, reserve)?;
+        }
+        #[cfg(feature = "iq3")]
+        if first && self.engine.model.uses_packed_iq() {
+            if let Some(pager) = &mut self.engine.pager {
+                pager.promote_for_decode(&self.engine.device)?;
+            }
+        }
+        let greedy = sampler.greedy();
+        if !greedy {
+            self.engine.set_tokens(self.pos, &[token])?;
+        }
+        self.engine.step_inner(self.pos, token, true, greedy, true)?;
+        self.pos += 1;
+        self.pending = Some(self.choose(sampler)?);
         Ok(())
     }
 
@@ -760,7 +794,8 @@ impl Session<'_> {
         &mut self,
         tokens: &[u32],
         cancelled: Option<impl Fn() -> bool>,
-    ) -> Result<Option<u32>> {
+        greedy: bool,
+    ) -> Result<Option<Option<u32>>> {
         let is_cancelled = || cancelled.as_ref().is_some_and(|check| check());
         if is_cancelled() {
             return Ok(None);
@@ -785,7 +820,9 @@ impl Session<'_> {
         {
             return Ok(None);
         }
-        let first = self.engine.next_token(end)?;
+        // A sampled turn draws from the logits that are still live, so the argmax id
+        // is only read back when it is the id to emit.
+        let first = if greedy { Some(self.engine.next_token(end)?) } else { None };
         if is_cancelled() {
             return Ok(None);
         }
@@ -845,15 +882,15 @@ impl InferenceSession for Session<'_> {
         )
     }
 
-    fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
+    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
         Ok(self
-            .prefill_inner(tokens, None::<fn() -> bool>)?
+            .prefill_inner(tokens, None::<fn() -> bool>, greedy)?
             .expect("prefill cannot stop without a cancellation check"))
     }
 
     fn generate(
         &mut self,
-        first: u32,
+        first: Option<u32>,
         max: usize,
         sampler: &mut Sampler,
         on_token: impl FnMut(u32) -> bool,
@@ -945,8 +982,8 @@ fn check(engine: &mut Engine, prefix: &str) -> Result<()> {
         let token = tokens[pos];
         reference.read_exact(&mut raw)?;
         let expected: Vec<f32> = raw
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .as_chunks::<4>().0.iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect();
         for value in logits.iter_mut() {
             *value = softcap(*value, softcap_value);
@@ -1080,7 +1117,8 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         encoding,
     )?;
     engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
-    engine.attach_patches(cmd, &options.patches, options.no_patch, options.quiet)?;
+    let tk = Tokenizer::load(&engine.model.g);
+    engine.attach_patches(cmd, &options.patches, options.no_patch, options.quiet, Some(&tk))?;
     #[cfg(feature = "rocm")]
     if options.kv4.is_some() {
         if engine.model.uses_mixed_iq() {
@@ -1095,7 +1133,6 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     if cmd == "check" {
         return check(&mut engine, &options.reference);
     }
-    let tk = Tokenizer::load(&engine.model.g);
     let mut session = fresh_session(&mut engine, tk.eos);
     if options.local_slots {
         let mut slots = local_slots::LocalSlots::new(session, options.seed);
@@ -1189,9 +1226,9 @@ fn ordinary_chat(
             eprintln!("[model reloaded; context cleared]");
         }
         engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
-        engine.attach_patches("chat", &options.patches, options.no_patch, options.quiet)?;
-        report_policy(&engine);
         let tk = Tokenizer::load(&engine.model.g);
+        engine.attach_patches("chat", &options.patches, options.no_patch, options.quiet, Some(&tk))?;
+        report_policy(&engine);
         let allow_reload = !engine.model.uses_packed_iq();
         let session = fresh_session(&mut engine, tk.eos);
         let mut chat = local_chat::LocalChat::new(session);

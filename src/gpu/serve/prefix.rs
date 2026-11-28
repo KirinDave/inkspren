@@ -1,4 +1,4 @@
-use super::parking::{Parking, Payload, Residence, Turn};
+use super::parking::{Parking, Payload, Residence};
 use crate::guidance::Guidance;
 use crate::serve::cache_control::Ttl;
 use crate::serve::parking::Limits;
@@ -9,7 +9,7 @@ use super::super::prompt_prefix::{boundary, strict_match};
 use super::super::{
     cache::backing::PageBacking,
     paged_prefix::{Checkpoint, CheckpointShape, Restore, Restored},
-    Engine, Result, Session,
+    Engine, Result, Sampler, Session,
 };
 
 #[derive(Clone, Copy)]
@@ -64,7 +64,6 @@ impl Payload for Checkpoint {
 }
 
 pub(super) type Cache = Parking<Option<PrefixScope>, Metadata, Checkpoint>;
-type Lease<'a> = Turn<'a, Option<PrefixScope>, Metadata, Checkpoint>;
 
 pub(super) fn cache(limits: Limits) -> Cache {
     Parking::new(limits)
@@ -145,22 +144,18 @@ fn matches_anchor(saved: &Metadata, tip: &Metadata) -> bool {
     saved.anchor && saved.mode == tip.mode && strict_match(&saved.tokens, &tip.tokens)
 }
 
-pub(super) fn complete_turn(turn: Lease<'_>, at: Duration) {
-    turn.complete_with_anchor(at, matches_anchor);
-}
-
 pub(super) fn complete_claim(claim: RequestClaim, cache: &mut Cache, at: Duration) -> bool {
     claim.complete_with_anchor(cache, at, matches_anchor)
 }
 
-pub(super) fn turn<'a>(
-    cache: &'a mut Cache,
+pub(super) fn turn(
+    cache: &mut Cache,
     access: PrefixAccess,
     tokens: &[u32],
     bounds: &Boundaries,
     engine: &Engine,
     now: Duration,
-) -> Option<Lease<'a>> {
+) -> Option<RequestClaim> {
     cache.expire(now, |m| m.ttl.map(|ttl| ttl.duration()));
     let cap = bounds.marks.last().map_or(tokens.len(), |b| b.tokens);
     let hint = match access {
@@ -182,9 +177,9 @@ pub(super) fn turn<'a>(
         )
     };
     Some(if hint.is_some() {
-        cache.turn_by(hint.clone(), hint_bytes, score)
+        cache.claim_by(hint.clone(), hint_bytes, score)
     } else {
-        cache.turn_distinct(None, hint_bytes, score)
+        cache.claim_distinct(None, hint_bytes, score)
     })
 }
 
@@ -197,27 +192,30 @@ pub(super) fn match_score(
     (compatible && strict_match(saved, tokens)).then_some((saved.len(), exact_hint))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prefill(
     session: &mut Session<'_>,
-    mut turn: Option<&mut Lease<'_>>,
+    mut claim: Option<&mut RequestClaim>,
+    cache: &mut Cache,
     tokens: &[u32],
     bounds: &Boundaries,
     request_id: &str,
+    sampler: &mut Sampler,
     cancelled: impl Fn() -> bool,
-) -> Result<Option<u32>> {
+) -> Result<()> {
     assert!(session.pos == 0 && session.pending.is_none());
     let started = Instant::now();
     if cancelled() {
-        return Ok(None);
+        return Ok(());
     }
     let before = session.engine.cache.full_cap();
     let mode = session.engine.guidance();
     let time = Instant::now();
-    let Some((outcome, reused, mut bytes, restored_page_rows)) = (match turn.as_deref_mut() {
+    let Some((outcome, reused, mut bytes, restored_page_rows)) = (match claim.as_deref_mut() {
         None => Some((Outcome::Disabled, 0, 0, 0)),
-        Some(turn) => restore(session, turn, &cancelled)?,
+        Some(claim) => restore(session, claim, &cancelled)?,
     }) else {
-        return Ok(None);
+        return Ok(());
     };
     let restored_bytes = bytes - size_of_val(&tokens[..reused]) as u64;
     let restore = if reused == 0 {
@@ -226,7 +224,7 @@ pub(super) fn prefill(
         time.elapsed()
     };
     if cancelled() {
-        return Ok(None);
+        return Ok(());
     }
     let reserve_started = Instant::now();
     session.engine.reserve(tokens.len())?;
@@ -236,17 +234,17 @@ pub(super) fn prefill(
     let mut captured = 0;
     let mut captured_bytes = 0;
     let mut pos = reused;
-    let source_revision = turn
+    let source_revision = claim
         .as_ref()
-        .and_then(|turn| turn.source_revision())
+        .and_then(|claim| claim.source_revision())
         .filter(|_| reused != 0)
         .unwrap_or(0);
-    if let Some(turn) = turn {
+    if let Some(claim) = claim.as_mut() {
         let plan = plan_capture(
             tokens.len(),
             bounds,
             session.engine.prefill_width,
-            turn.payload_budget(),
+            claim.payload_budget(cache),
             |pos| session.engine.checkpoint_size(pos),
         );
         let end = plan.at;
@@ -258,12 +256,12 @@ pub(super) fn prefill(
                 Some(&cancelled),
             )? || cancelled()
             {
-                return Ok(None);
+                return Ok(());
             }
             let time = Instant::now();
             let token_bytes = size_of_val(&tokens[..end]) as u64;
             let payload = session.engine.checkpoint_size(end) as u64;
-            if turn.capture(token_bytes, payload, || -> Result<_> {
+            if claim.capture(cache, token_bytes, payload, || -> Result<_> {
                 let Some((shape, state)) = session.engine.capture_checkpoint(end, &cancelled)?
                 else {
                     return Ok(None);
@@ -283,39 +281,41 @@ pub(super) fn prefill(
                 bytes = token_bytes + payload;
             }
             if cancelled() {
-                return Ok(None);
+                return Ok(());
             }
             capture = time.elapsed();
             pos = end;
         }
     }
     if pos < tokens.len() && !session.prefill_range(pos, &tokens[pos..], true, Some(&cancelled))? {
-        return Ok(None);
+        return Ok(());
     }
-    let first = session.engine.next_token(tokens.len())?;
     if cancelled() {
-        return Ok(None);
+        return Ok(());
     }
     session.commit_prefill(tokens.len(), tokens.len(), started);
+    // Left in `pending` for the caller's `generate`: a sampled turn never waits for an
+    // argmax id it would throw away.
+    session.pending = Some(session.choose(sampler)?);
     let after = session.engine.cache.full_cap();
     eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} request={request_id} restored_page_rows={restored_page_rows} snapshot_page_rows={snapshot_page_rows} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} source_revision={source_revision} restored={reused} restored_bytes={restored_bytes} captured={captured} captured_bytes={captured_bytes} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
         outcome.label(), tokens.len(), tokens.len() - reused,
         capture.as_secs_f64() * 1000., restore.as_secs_f64() * 1000., started.elapsed().as_secs_f64() * 1000.);
-    Ok(Some(first))
+    Ok(())
 }
 
 fn restore(
     session: &mut Session<'_>,
-    turn: &mut Lease<'_>,
+    claim: &mut RequestClaim,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<(Outcome, usize, u64, usize)>> {
-    let Some((meta, snapshot)) = turn.checkpoint() else {
+    let Some((meta, snapshot)) = claim.checkpoint() else {
         return Ok(Some((Outcome::Miss, 0, 0, 0)));
     };
     let (read, status) = read_snapshot(session, meta, snapshot, cancelled)?;
     match status {
-        Restored::Ready => turn.used(),
-        Restored::Unreadable => turn.discard(),
+        Restored::Ready => claim.used(),
+        Restored::Unreadable => claim.discard(),
         _ => {}
     }
     Ok(read)

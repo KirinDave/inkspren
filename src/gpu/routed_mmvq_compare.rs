@@ -25,7 +25,7 @@ fn turn(session: &mut Session<'_>, tk: &Tokenizer, prompt: &[u32]) -> Result<Val
     let mut sample_offsets_s = Vec::new();
     let mut sampler = Sampler::new(0., 64, 1., session.softcap(), 1);
     let started = Instant::now();
-    let first = session.prefill(prompt)?;
+    let first = session.prefill(prompt, true)?;
     let prefill_s = started.elapsed().as_secs_f64();
     let cap = 1024.min(session.ctx_left().saturating_sub(4));
     let mut hidden = 0;
@@ -74,10 +74,10 @@ fn fixed(
 ) -> Result<Value> {
     session.reset()?;
     if !prefix.is_empty() {
-        session.prefill(prefix)?;
+        session.prefill(prefix, true)?;
     }
     session.pending = pending;
-    let first = session.prefill(prompt)?;
+    let first = session.prefill(prompt, true)?;
     let logits = session.engine.logits()?;
     assert!(logits.iter().all(|v| v.is_finite()));
     fs::write(

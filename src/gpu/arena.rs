@@ -45,7 +45,7 @@ impl Arena {
         let mut o = (N_VEC * E) as u32;
         let mut take = |n: usize| {
             let r = o;
-            o += ((n + 63) / 64 * 64) as u32;
+            o += n.div_ceil(64) as u32 * 64;
             r
         };
         let q = take(NH * HD);
@@ -123,18 +123,32 @@ impl Arena {
     }
 }
 
-// round-robin vector allocator that never hands out a live vector
+/// Round-robin vector allocator that never hands out a vector whose bit is live.
 #[derive(Clone, Copy)]
 pub(super) struct VecAlloc {
     pub(super) next: usize,
     pub(super) n: usize,
 }
+
+/// Bit `v` is set while vector `v` is still read by a residual block, a pin or the
+/// current input. Building it costs no allocation.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Live(pub(super) u32);
+
+impl Live {
+    #[inline]
+    pub(super) fn keep(&mut self, vector: usize) {
+        debug_assert!(vector < 32);
+        self.0 |= 1 << vector;
+    }
+}
+
 impl VecAlloc {
-    pub(super) fn alloc(&mut self, live: &[usize]) -> usize {
+    pub(super) fn alloc(&mut self, live: Live) -> usize {
         for _ in 0..self.n {
             let c = self.next;
             self.next = (self.next + 1) % self.n;
-            if c != 0 && !live.contains(&c) {
+            if c != 0 && live.0 & (1 << c) == 0 {
                 return c;
             }
         }

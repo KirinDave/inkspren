@@ -1,10 +1,16 @@
 use super::*;
 use rocmrc::hip::{result, sys};
+
+/// A device pointer as the integer address the launch ABI takes.
+pub(in crate::gpu) fn address(pointer: sys::hipDeviceptr_t) -> u64 {
+    pointer as u64
+}
 pub(in crate::gpu) use rocmrc::{
     DevicePtr, DevicePtrMut, DeviceRepr, HipContext as Context, HipError as Error,
     HipFunction as Function, HipModule as Module, HipSlice as Buffer, HipStream as Stream,
     LaunchConfig, PinnedHostSlice as HostBuffer, PushKernelArg,
 };
+pub(in crate::gpu) use rocmrc::{HostSlice, SyncOnDrop};
 
 pub(in crate::gpu) const BACKEND_NAME: &str = "ROCm";
 type RawStatus = sys::hipError_t;
@@ -96,6 +102,74 @@ pub(in crate::gpu) unsafe fn alloc_pinned<T: DeviceRepr>(
     len: usize,
 ) -> std::result::Result<HostBuffer<T>, Error> {
     unsafe { ctx.alloc_pinned(len) }
+}
+
+/// Page-locked host memory with the normal cached mapping, for rows the CPU reads back.
+/// rocmrc's [`HostBuffer`] is write-combined: fast to upload, slow to scan.
+pub(in crate::gpu) struct ReadBack<T> {
+    ptr: *mut T,
+    len: usize,
+    event: rocmrc::HipEvent,
+}
+
+unsafe impl<T: Send> Send for ReadBack<T> {}
+unsafe impl<T: Sync> Sync for ReadBack<T> {}
+
+impl<T> Drop for ReadBack<T> {
+    fn drop(&mut self) {
+        let ctx = rocmrc::HipEvent::context(&self.event).clone();
+        ctx.record_err(self.event.synchronize());
+        ctx.record_err(result::free_host(self.ptr.cast()));
+    }
+}
+
+impl<T: rocmrc::ValidAsZeroBits> ReadBack<T> {
+    /// Waits for the recorded copy, then lends the rows.
+    pub fn as_slice(&self) -> std::result::Result<&[T], Error> {
+        self.event.synchronize()?;
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
+    }
+}
+
+impl<T> rocmrc::HostSlice<T> for ReadBack<T> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    unsafe fn stream_synced_slice<'a>(&'a self, stream: &'a Stream) -> (&'a [T], SyncOnDrop<'a>) {
+        stream.context().record_err(stream.wait(&self.event));
+        (
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) },
+            SyncOnDrop::Record(Some((&self.event, stream))),
+        )
+    }
+
+    unsafe fn stream_synced_mut_slice<'a>(
+        &'a mut self,
+        stream: &'a Stream,
+    ) -> (&'a mut [T], SyncOnDrop<'a>) {
+        stream.context().record_err(stream.wait(&self.event));
+        (
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) },
+            SyncOnDrop::Record(Some((&self.event, stream))),
+        )
+    }
+}
+
+/// Zeroed [`ReadBack`] rows: what a selection lands in before its first copy.
+pub(in crate::gpu) fn read_back<T: rocmrc::DeviceRepr + rocmrc::ValidAsZeroBits>(
+    stream: &Stream,
+    len: usize,
+) -> std::result::Result<ReadBack<T>, Error> {
+    let ctx = stream.context();
+    ctx.bind_to_thread()?;
+    // hipHostMallocDefault: cached. hipEventBlockingSync: a host wait sleeps instead of spinning.
+    let ptr = result::malloc_host(len * std::mem::size_of::<T>(), 0)?.cast::<T>();
+    assert!(!ptr.is_null());
+    let event = ctx.new_event(Some(0x1))?;
+    let buffer = ReadBack { ptr, len, event };
+    unsafe { std::ptr::write_bytes(ptr, 0, len) };
+    Ok(buffer)
 }
 
 pub(in crate::gpu) fn device_ordinal() -> crate::Result<usize> {

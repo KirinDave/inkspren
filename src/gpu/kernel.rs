@@ -1,0 +1,160 @@
+//! The kernels the device binds by name. One list defines every id and the symbol it is
+//! loaded by; the module tables, the launch sites and the optional-backend slots all
+//! name these ids, so a kernel cannot be spelled one way at load and another at launch.
+
+use super::driver::Function;
+
+macro_rules! kernels {
+    ($($variant:ident => $name:literal),* $(,)?) => {
+        #[repr(usize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(super) enum KernelId {
+            $($variant,)*
+        }
+
+        impl KernelId {
+            /// Every kernel, whether or not this backend binds it.
+            pub(super) const ALL: &'static [Self] = &[$(Self::$variant),*];
+            pub(super) const COUNT: usize = Self::ALL.len();
+
+            /// The exported symbol.
+            pub(super) const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+kernels! {
+    // `state.module`
+    Embed => "k_embed",
+    EmbedIq4Xs => "k_embed_iq4_xs",
+    Mix => "k_mix",
+    CtrlApply => "k_ctrl_apply",
+    Norm => "k_norm",
+    Topk => "k_topk",
+    TopkBatch => "k_topk_batch",
+    GatherRoutes => "k_gather_routes",
+    Argmax1 => "k_argmax1",
+    Argmax2 => "k_argmax2",
+
+    // `matvec.module`
+    Mv => "k_mv",
+    FfnNormRouter => "k_ffn_norm_router",
+    MvFfnCtrl => "k_mv_ffn_ctrl",
+    MvQ8Proj => "k_mv_q8_proj",
+    MvQkProj => "k_mv_qk_proj",
+    MoePostChunk => "k_moe_post_chunk",
+    MoeGu => "k_moe_gu",
+    MoeDown => "k_moe_down",
+    MoeGuBatch => "k_moe_gu_batch",
+    Q4RouteSparse => "k_q4_route_sparse",
+    MoeDownBatch => "k_moe_down_batch",
+    MoePostBatch => "k_moe_post_batch",
+
+    // `attention.module`
+    Attn => "k_attn",
+    AttnCombine => "k_attn_combine",
+    AttnShared => "k_attn_shared",
+    MsAttn => "k_ms_attn",
+
+    // Fast generation modules
+    CtrlNormB1 => "k_ctrl_norm_b1",
+    CtrlNormRow => "k_ctrl_norm_row",
+    AttnPostChunk => "k_attn_post_chunk",
+    AttnCombineChunk => "k_attn_combine_chunk",
+    FullKvPrepare => "k_full_kv_prepare",
+    FullAttnChunk => "k_full_attn_chunk",
+    SwaKvPrepare => "k_swa_kv_prepare",
+    SwaAttnChunk => "k_swa_attn_chunk",
+    SwaKvCommit => "k_swa_kv_commit",
+    FullAttnTensor => "k_full_attn_tensor",
+    SwaAttnTensor => "k_swa_attn_tensor",
+    MvQ8Wmma => "k_mv_q8_wmma",
+    MvQkWmma => "k_mv_qk_wmma",
+    MixB1Attn => "k_mix_b1_attn",
+    LoopcdReference => "k_loopcd_reference",
+    LoopcdHidden => "k_loopcd_hidden",
+
+    // Hot expert staging (`matvec.module`, Fast Q4 only)
+    MoeGuHot => "k_moe_gu_hot",
+    MoeDownHot => "k_moe_down_hot",
+    MoeGuBatchHot => "k_moe_gu_batch_hot",
+    MoeDownBatchHot => "k_moe_down_batch_hot",
+
+    // `wht_attention.module`
+    WhtQuery => "k_wht_query",
+    WhtAppendChunk => "k_wht_append_chunk",
+    WhtFoldPages => "k_wht_fold_pages",
+    WhtFoldPagesKv4 => "k_wht_fold_pages_kv4",
+    WhtFetchUnion => "k_wht_fetch_union",
+    WhtMergePages => "k_wht_merge_pages",
+    WhtSealChunk => "k_wht_seal_chunk",
+    WhtSelect => "k_wht_select",
+
+    // Paged attention, FP16 and KV8
+    PagedKvPrepare => "k_paged_kv_prepare",
+    PagedAttnHistory => "k_paged_attn_history",
+    PagedAttnCurrent => "k_paged_attn_current",
+    PagedAttnFinish => "k_paged_attn_finish",
+    PagedKvPack => "k_paged_kv_pack",
+    PagedPublish => "k_paged_publish",
+    PagedAttnPages => "k_paged_attn_pages",
+    PagedAttnMerge => "k_paged_attn_merge",
+    PagedTensorHistory => "k_paged_tensor_history",
+    PagedTensorCurrent => "k_paged_tensor_current",
+    PagedAttnHistoryV8 => "k_paged_attn_history_v8",
+    PagedAttnPagesV8 => "k_paged_attn_pages_v8",
+    PagedSealV8 => "k_paged_seal_v8",
+    PagedPublishV8 => "k_paged_publish_v8",
+    PagedTensorHistoryV8 => "k_paged_tensor_history_v8",
+}
+
+impl KernelId {
+    /// Paged-attention launches, which the scheduler's conformance tests count by shape.
+    pub(super) const fn paged(self) -> bool {
+        matches!(
+            self,
+            Self::PagedKvPrepare
+                | Self::PagedAttnHistory
+                | Self::PagedAttnCurrent
+                | Self::PagedAttnFinish
+                | Self::PagedKvPack
+                | Self::PagedPublish
+                | Self::PagedAttnPages
+                | Self::PagedAttnMerge
+                | Self::PagedTensorHistory
+                | Self::PagedTensorCurrent
+                | Self::PagedAttnHistoryV8
+                | Self::PagedAttnPagesV8
+                | Self::PagedSealV8
+                | Self::PagedPublishV8
+                | Self::PagedTensorHistoryV8
+        )
+    }
+}
+
+/// Bound kernel handles. A slot stays empty while its backend, module or encoding is
+/// not loaded: `get` reports that, and `require` refuses to launch without it.
+pub(super) struct Kernels(Box<[Option<Function>; KernelId::COUNT]>);
+
+impl Kernels {
+    pub(super) fn new() -> Self {
+        Self(Box::new(std::array::from_fn(|_| None)))
+    }
+
+    pub(super) fn get(&self, id: KernelId) -> Option<&Function> {
+        self.0[id as usize].as_ref()
+    }
+
+    pub(super) fn require(&self, id: KernelId) -> &Function {
+        self.get(id)
+            .unwrap_or_else(|| panic!("kernel {} is not loaded", id.name()))
+    }
+
+    pub(super) fn bind(&mut self, id: KernelId, function: Function) {
+        self.0[id as usize] = Some(function);
+    }
+}

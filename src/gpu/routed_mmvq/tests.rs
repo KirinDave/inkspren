@@ -55,7 +55,9 @@ fn from_half(bits: u16) -> f64 {
 
 fn quantize(input: &[f32]) -> Vec<Group> {
     input
-        .chunks_exact(32)
+        .as_chunks::<32>()
+    .0
+    .iter()
         .map(|x| {
             let max = x.iter().fold(0.0f32, |a, b| a.max(b.abs()));
             let d = max / 127.0;
@@ -82,7 +84,7 @@ fn groups_words(g: &[Group]) -> Vec<u32> {
         .flat_map(|x| {
             let mut words = [0; 9];
             words[0] = x.ds;
-            for (n, y) in x.q.chunks_exact(4).enumerate() {
+            for (n, y) in x.q.as_chunks::<4>().0.iter().enumerate() {
                 words[n + 1] = u32::from_le_bytes(std::array::from_fn(|i| y[i] as u8));
             }
             words
@@ -98,7 +100,7 @@ fn tables() -> [Vec<u64>; 4] {
         values
             .split(',')
             .filter_map(|x| {
-                let x = x.trim().split_whitespace().next()?;
+                let x = x.split_whitespace().next()?;
                 Some(
                     u64::from_str_radix(
                         x.strip_prefix("0x")
@@ -120,7 +122,7 @@ fn half(b: &[u8]) -> f64 {
 fn gu_row(bytes: &[u8], q: &[Group], ty: usize, tables: &[Vec<u64>; 4]) -> f64 {
     let sizes = GU_BYTES[ty];
     let mut all = 0.0;
-    for (b, x) in bytes.chunks_exact(sizes).zip(q.chunks_exact(8)) {
+    for (b, x) in bytes.chunks_exact(sizes).zip(q.as_chunks::<8>().0.iter()) {
         for (g, rhs) in x.iter().enumerate() {
             let mut dot = [0; 2];
             let mut scale = [0; 2];
@@ -344,7 +346,9 @@ fn integer_oracle_on_device() -> Result<()> {
     let words = groups_words(&q);
     let words = if cfg!(feature = "cuda") {
         words
-            .chunks_exact(FF / GROUP_COLS * GROUP_WORDS)
+            .as_chunks::<{ FF / GROUP_COLS * GROUP_WORDS }>()
+        .0
+        .iter()
             .flat_map(|route| {
                 (0..GROUP_WORDS).flat_map(move |word| route.iter().skip(word).step_by(GROUP_WORDS))
             })

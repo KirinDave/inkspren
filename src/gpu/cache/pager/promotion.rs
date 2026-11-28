@@ -66,9 +66,7 @@ impl Pager {
             let Some(page) = DevicePage::allocate_words(
                 &device.stream,
                 self.tile_words(),
-                #[cfg(test)]
-                false,
-            )?
+                            )?
             else {
                 return Ok((promoted, PromotionStop::AllocationOom));
             };

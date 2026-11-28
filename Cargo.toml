@@ -17,9 +17,15 @@ cuda-iq3 = ["cuda", "iq3"]
 serve = ["dep:axum", "dep:futures-util", "dep:tokio"]
 
 [dependencies]
+arrayvec = "0.7"
+bytes = "1"
 libc = "0.2"
+memchr = "2"
+rustc-hash = "2"
 serde_core = "1"
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+smallvec = "1"
+smol_str = { version = "0.3", features = ["serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }

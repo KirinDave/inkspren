@@ -176,19 +176,6 @@ impl Pager {
         (table, &mut self.fold)
     }
 
-    #[cfg(all(test, feature = "serve"))]
-    pub fn rows_by_tier(&self, slot: usize) -> [usize; 3] {
-        let mut rows = [0; 3];
-        for p in &self.visit(slot).pages {
-            rows[match p.storage {
-                Storage::Device(_) | Storage::V8(_) => 0,
-                Storage::Ram(_) => 1,
-                Storage::Disk(_) => 2,
-            }] += p.rows;
-        }
-        rows
-    }
-
     pub fn allocated_workspace(&self) -> (usize, usize) {
         let tables = self
             .visits
@@ -356,20 +343,7 @@ impl Pager {
         {
             return Ok(None);
         }
-        if words == TILE_WORDS {
-            Ok(DevicePage::allocate(
-                &device.stream,
-                #[cfg(test)]
-                false,
-            )?)
-        } else {
-            Ok(DevicePage::allocate_words(
-                &device.stream,
-                words,
-                #[cfg(test)]
-                false,
-            )?)
-        }
+        Ok(DevicePage::allocate_words(&device.stream, words)?)
     }
 
     fn publish_new_page(

@@ -14,6 +14,7 @@
 
 use crate::multistream_tick::ChannelLayout;
 use serde_json::Value;
+use smol_str::SmolStr;
 use std::collections::BTreeMap;
 
 /// Channels in one multistream tick: three inputs plus four outputs.
@@ -88,7 +89,7 @@ struct LoraPair {
 /// A parsed, validated `.imsa` adapter.
 pub struct Adapter {
     /// Binary payload; every `Tensor::offset` indexes this buffer, never the file.
-    pub payload: Vec<u8>,
+    pub payload: bytes::Bytes,
     pub layout: ChannelLayout,
     pub preamble: String,
     pub native_framing: bool,
@@ -105,8 +106,8 @@ pub struct Adapter {
     pub has_tool_adapter: bool,
     /// Header flag or a present `peer_adapter.unembed_delta`, as upstream computes it.
     pub has_peer_adapter: bool,
-    tensors: BTreeMap<String, Tensor>,
-    loras: BTreeMap<String, LoraPair>,
+    tensors: BTreeMap<SmolStr, Tensor>,
+    loras: BTreeMap<SmolStr, LoraPair>,
 }
 
 impl std::fmt::Debug for Adapter {
@@ -137,7 +138,7 @@ pub fn parse(raw: Vec<u8>) -> Result<Adapter, String> {
 }
 
 impl Adapter {
-    pub fn parse(mut raw: Vec<u8>) -> Result<Adapter, String> {
+    pub fn parse(raw: Vec<u8>) -> Result<Adapter, String> {
         if raw.len() < HEADER_PREFIX {
             return Err("imsa: file shorter than the 12-byte magic+length prefix".into());
         }
@@ -158,7 +159,7 @@ impl Adapter {
             return Err("imsa: header must be a JSON object".into());
         }
 
-        let payload = raw.split_off(data_start);
+        let payload = bytes::Bytes::from(raw).slice(data_start..);
         // Offsets and the pass arithmetic over them are u32; keep the payload addressable.
         if payload.len() > u32::MAX as usize {
             return Err(format!(
@@ -304,7 +305,7 @@ fn opt_str(hdr: &Value, key: &str, default: &str) -> Result<String, String> {
 
 // ----------------------------------------------------------------------------- tensor directory
 
-fn tensor_map(hdr: &Value, payload: &[u8]) -> Result<BTreeMap<String, Tensor>, String> {
+fn tensor_map(hdr: &Value, payload: &[u8]) -> Result<BTreeMap<SmolStr, Tensor>, String> {
     let entries = match hdr.get("tensors") {
         None | Some(Value::Null) => return Ok(BTreeMap::new()),
         Some(v) => v
@@ -371,7 +372,7 @@ fn tensor_map(hdr: &Value, payload: &[u8]) -> Result<BTreeMap<String, Tensor>, S
         if nbytes == 0 {
             return Err(format!("tensor {name}: empty tensor"));
         }
-        if (offset as usize) % dtype.item_size() != 0 {
+        if !(offset as usize).is_multiple_of(dtype.item_size()) {
             return Err(format!(
                 "tensor {name}: offset {offset} is not {}-byte aligned",
                 dtype.item_size()
@@ -386,7 +387,7 @@ fn tensor_map(hdr: &Value, payload: &[u8]) -> Result<BTreeMap<String, Tensor>, S
         }
         if map
             .insert(
-                name.to_string(),
+                name.into(),
                 Tensor {
                     shape,
                     offset,
@@ -404,7 +405,7 @@ fn tensor_map(hdr: &Value, payload: &[u8]) -> Result<BTreeMap<String, Tensor>, S
 
 // ----------------------------------------------------------------------------- LoRA pairs
 
-fn lora_pairs(tensors: &BTreeMap<String, Tensor>) -> Result<BTreeMap<String, LoraPair>, String> {
+fn lora_pairs(tensors: &BTreeMap<SmolStr, Tensor>) -> Result<BTreeMap<SmolStr, LoraPair>, String> {
     let mut a_sides: BTreeMap<&str, &Tensor> = BTreeMap::new();
     let mut b_sides: BTreeMap<&str, &Tensor> = BTreeMap::new();
     for (name, t) in tensors {
@@ -457,7 +458,7 @@ fn lora_pairs(tensors: &BTreeMap<String, Tensor>) -> Result<BTreeMap<String, Lor
             ));
         }
         loras.insert(
-            prefix.to_string(),
+            (*prefix).into(),
             LoraPair {
                 a_off: a.offset,
                 b_off: b.offset,
@@ -480,7 +481,7 @@ fn lora_pairs(tensors: &BTreeMap<String, Tensor>) -> Result<BTreeMap<String, Lor
 
 /// Both embeddings have the full declared channel axis, indexed by the schema position.
 fn check_channel_embeddings(
-    tensors: &BTreeMap<String, Tensor>,
+    tensors: &BTreeMap<SmolStr, Tensor>,
     dims: &mut Vec<(String, usize)>,
     channels: usize,
 ) -> Result<(), String> {
@@ -511,7 +512,7 @@ fn embedding_dim(t: &Tensor, name: &str, channels: usize) -> Result<usize, Strin
 
 /// The gated output head is indexed by the packed output ordinal, not the full channel id.
 fn check_output_head(
-    tensors: &BTreeMap<String, Tensor>,
+    tensors: &BTreeMap<SmolStr, Tensor>,
     dims: &mut Vec<(String, usize)>,
     outputs: usize,
 ) -> Result<u32, String> {
@@ -569,14 +570,14 @@ fn check_output_head(
 /// of one model dim, a vocab-sized `unembed_delta` (equal across blocks), and a singleton
 /// `unembed_bias`.
 fn check_deltas(
-    tensors: &BTreeMap<String, Tensor>,
+    tensors: &BTreeMap<SmolStr, Tensor>,
     dims: &mut Vec<(String, usize)>,
 ) -> Result<(), String> {
     let mut unembed_len: Option<usize> = None;
     for kind in ["silence_adapter", "tool_adapter", "peer_adapter"] {
         for part in ["embed_delta", "unembed_delta", "unembed_bias"] {
             let name = format!("{kind}.{part}");
-            let Some(t) = tensors.get(&name) else {
+            let Some(t) = tensors.get(name.as_str()) else {
                 continue;
             };
             if t.dtype != Dtype::F32 {
@@ -627,7 +628,7 @@ fn check_deltas(
 /// Structural fp32 tensors the reader patches into the base parameter buffer: short-conv
 /// weights `layers.{i}.{k,v,attn,mlp}_sconv.weight` of shape `[dim, 4]`, the attention
 /// residual queries, and the looped-core cross-pass queries.
-fn check_structural(tensors: &BTreeMap<String, Tensor>) -> Result<(), String> {
+fn check_structural(tensors: &BTreeMap<SmolStr, Tensor>) -> Result<(), String> {
     for (name, t) in tensors {
         if name.ends_with(".lora_a") || name.ends_with(".lora_b") {
             continue;

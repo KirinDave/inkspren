@@ -227,9 +227,7 @@ impl Selection {
         Ok(DedicatedBuffer::allocate_words(
             &device.stream,
             words,
-            #[cfg(test)]
-            false,
-        )?
+                    )?
         .ok_or(error)?)
     }
 
@@ -697,9 +695,7 @@ impl Pool {
                 page = DevicePage::allocate_words(
                     &device.stream,
                     page_words,
-                    #[cfg(test)]
-                    false,
-                )?;
+                                    )?;
             }
             let page = match page {
                 Some(page) => page,
@@ -718,9 +714,7 @@ impl Pool {
                             DevicePage::allocate_words(
                                 &device.stream,
                                 page_words,
-                                #[cfg(test)]
-                                false,
-                            )?
+                                                            )?
                             .ok_or("HIP could not allocate a required recent WHT page")?
                         }
                         None => {

@@ -233,9 +233,10 @@ __device__ __forceinline__ uint16_t plora_f32_to_bf16(float v) {
 }
 
 // Merge dual linear LoRA into a BF16 parameter matrix in `pb_live` (router & loop controllers).
+// Each thread owns one element, so the matrix is read and written in place and whatever other
+// implants already put into that row is kept.
 // Grid: (in_dim.div_ceil(256), out_dim, 1), Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256) void k_plora_merge_pb(
-    const uint8_t *pb_base,
     uint8_t *pb_live,
     const uint8_t *ad0,
     const uint8_t *ad1,
@@ -273,9 +274,8 @@ extern "C" __global__ __launch_bounds__(256) void k_plora_merge_pb(
     const uint32_t k = blockIdx.x * 256u + tid;
     if (k >= in_dim) return;
 
-    const uint16_t *src = reinterpret_cast<const uint16_t *>(pb_base + size_t(pb_off));
     uint16_t *dst = reinterpret_cast<uint16_t *>(pb_live + size_t(pb_off));
-    float v = plora_bf16f(src[size_t(o) * size_t(in_dim) + size_t(k)]);
+    float v = plora_bf16f(dst[size_t(o) * size_t(in_dim) + size_t(k)]);
     if (use0) {
         const half *a0 = reinterpret_cast<const half *>(ad0 + size_t(a0_off));
         float d = 0.0f;

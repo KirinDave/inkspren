@@ -2,6 +2,7 @@
 
 use crate::gguf::*;
 use crate::metal::*;
+use crate::traversal::Blocks;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::cell::{Cell, RefCell};
 use std::os::unix::fs::FileExt;
@@ -429,7 +430,7 @@ impl Engine {
         assert!(context_cap.is_none_or(|cap| cap >= KV_CAP0));
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
-        let arch = match &g.kv["general.architecture"] { Value::S(s) => s.clone(), _ => String::new() };
+        let arch = match &g.kv["general.architecture"] { Value::S(s) => s.to_string(), _ => String::new() };
         assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch}");
         let a = |k: &str| format!("inkling2_loop.{k}");
         assert_eq!(g.u(&a("embedding_length")) as usize, E);
@@ -442,7 +443,7 @@ impl Engine {
         assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
         assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
         assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
-        let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
+        let swa_pat = match &g.kv[a("attention.sliding_window_pattern").as_str()] { Value::AB(v) => v.clone(), _ => panic!("swa pattern") };
 
         let mut pb = Pb { data: Vec::new() };
         let mut layers = Vec::new();
@@ -1957,7 +1958,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layer(&self, cx: &mut Cx, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+    fn layer(&self, cx: &mut Cx, pos: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Blocks,
              msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize]) -> usize {
         if self.done.get() >= self.stop.get() { return cur; }
         self.done.set(self.done.get() + 1);
@@ -2083,7 +2084,7 @@ impl Engine {
         self.encode_pre_attn_out_proj(e, ip, slot, true, ar.attn_g, 0, 1, false);
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
         let block_start = ip % BLOCK == 0;
-        let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
+        let mut live: Vec<usize> = blocks.iter().copied().collect(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         let wo_lora = self.persona.borrow().as_ref().is_some_and(|p| p.has_attn_lora());
         if wo_lora {
@@ -2125,7 +2126,7 @@ impl Engine {
         let sel = ar.sel_log + ((self.done.get() - 1) * 16) as u32;
         let rpost = MvArgs { post: (!self.sep_topk) as u32, ctr: 12, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
         self.mv_post(e, C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)], rpost);
-        let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
+        let mut live: Vec<usize> = blocks.iter().copied().collect(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let topk_args = MoeArgs { logits_off: ar.rlog, bias_off: l.exp_bias, sel_off: sel, wscale: self.wscale, ..Default::default() };
         if self.sep_topk { self.go(e, C_ROUTER, "k_topk", &topk_args, (1, 1, 1), 32); }
@@ -2289,7 +2290,7 @@ impl Engine {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Vec<usize>,
+    fn layer_b(&self, e: &Enc, p0: usize, t: usize, slot: usize, ip: usize, cur: usize, blocks: &mut Blocks,
                msg: Option<(usize, usize)>, va: &mut VecAlloc, pinned: &[usize], ts: usize) -> usize {
         let l = &self.layers[ip];
         let b = self.ba.get();
@@ -2455,7 +2456,7 @@ impl Engine {
             self.gemm(e, C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
         }
         let block_start = ip % BLOCK == 0;
-        let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
+        let mut live: Vec<usize> = blocks.iter().copied().collect(); live.push(cur); live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
         // (tail mode: the first 3 tail rows see the conv state instead of their real predecessors; they are never used)
         let cv = ConvBArgs { y_off: sh(b.wo_y, E), ldy: es, res_off: sh(vo(cur), E), out_off: sh(vo(mid), E), cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
@@ -2568,7 +2569,7 @@ impl Engine {
             }
         }
         else { self.go(e, C_DOWN, "k_moe_comb_b", &ca, (E / 256, t, 1), 256); }
-        let mut live: Vec<usize> = blocks.clone(); live.push(mid); live.extend_from_slice(pinned);
+        let mut live: Vec<usize> = blocks.iter().copied().collect(); live.push(mid); live.extend_from_slice(pinned);
         let out = va.alloc(&live);
         let cv = ConvBArgs { y_off: sh(b.ffn_y, E), ldy: es, res_off: sh(vo(mid), E), out_off: sh(vo(out), E), cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
                              convw_off: l.ffn_post_conv, has_res: 1, pad: 0 };

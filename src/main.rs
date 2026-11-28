@@ -52,7 +52,7 @@ use cli::USAGE;
 use cli::{cli_runtime, first_turn, softcap, Opts, Result, Tokenizer};
 #[cfg(all(target_os = "macos", feature = "metal"))]
 use inkling::{engine, metal, session};
-use inkling::{gguf, guidance, policy, renderer, sampler, tokenizer, traversal};
+use inkling::{gguf, guidance, policy, renderer, sampler, traversal};
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     #[cfg(any(

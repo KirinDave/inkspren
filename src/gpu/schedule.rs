@@ -1,5 +1,30 @@
+/// The residual inputs a mix job reads: every live block start, then the new vector.
+fn live_states(blocks: &[usize]) -> ArrayVec<usize, 6> {
+    blocks.iter().copied().collect()
+}
+
+/// Per-row expert operands of one grouped launch.
+#[derive(Clone, Copy)]
+enum Routed<'a> {
+    /// Every row addresses one token-local layout, shifted by the arena stride.
+    Uniform(&'a MoeArgs),
+    Rows(&'a [MoeArgs]),
+}
+
+impl Routed<'_> {
+    fn at(&self, row: usize) -> &MoeArgs {
+        match self {
+            Self::Uniform(moe) => moe,
+            Self::Rows(rows) => &rows[row],
+        }
+    }
+}
+
 use super::abi::*;
-use super::arena::{Arena, VecAlloc, ARGMAX_PARTS, N_VEC};
+use super::arena::{Arena, Live, VecAlloc, ARGMAX_PARTS, N_VEC};
+use super::KernelId;
+use crate::traversal::Blocks;
+use arrayvec::ArrayVec;
 use super::cache::Geometry;
 use super::decode_graph::GraphBuilder;
 use super::device::{DecodeBindings, Device};
@@ -115,17 +140,21 @@ impl<'a> Step<'a> {
         let (act, arena_stride) = self.act_rows(remaining);
         let arena_base = u32::try_from((remaining - 1) * stride)?;
         let weight = self.weight;
-        let tau = |pos| full_tau(self.model, pos);
         let pos = base.pos as usize;
-        let tau: Vec<_> = (pos..pos + rows).map(tau).collect();
-        let args = PagedArgs::new(base, arena_base, arena_stride, &tau);
+        // Positions are unbounded (a session may run past the GGUF metadata), so the
+        // scale is formed for the rows of this tile only.
+        let mut tau = [0.; super::paged_attention::MAX_QUERIES];
+        for (scale, at) in tau.iter_mut().zip(pos..pos + rows) {
+            *scale = full_tau(self.model, at);
+        }
+        let args = PagedArgs::new(base, arena_base, arena_stride, &tau[..rows]);
         #[cfg(feature = "rocm")]
         if self.pager.as_ref().is_some_and(|p| p.wht.is_some()) {
             return self.wht_attention(slot, args, pos, rows, act);
         }
         let pager = self.pager.as_deref_mut().expect("paged full attention");
         let issue = |device: &mut Device,
-                     name: &str,
+                     name: KernelId,
                      args: &PagedArgs,
                      (x, y, z): (usize, usize, usize),
                      kv: Option<&mut crate::gpu::driver::Buffer<u16>>| {
@@ -147,14 +176,14 @@ impl<'a> Step<'a> {
         let tensor = rows >= 16;
         let (history, current, grid) = if tensor {
             (
-                "k_paged_tensor_history",
-                "k_paged_tensor_current",
+                KernelId::PagedTensorHistory,
+                KernelId::PagedTensorCurrent,
                 (rows.div_ceil(16), NH, 1),
             )
         } else {
             (
-                "k_paged_attn_history",
-                "k_paged_attn_current",
+                KernelId::PagedAttnHistory,
+                KernelId::PagedAttnCurrent,
                 (rows, SPLITS, NKV),
             )
         };
@@ -162,7 +191,7 @@ impl<'a> Step<'a> {
         let kv8 = self.cache.encoding().is_kv8();
         issue(
             self.device,
-            "k_paged_kv_prepare",
+            KernelId::PagedKvPrepare,
             &args,
             (NKV, 1, 1),
             kv8.then_some(&mut pager.current),
@@ -214,8 +243,8 @@ impl<'a> Step<'a> {
         for i in page_index..pager.page_count(slot) {
             let (page, n, packed) = pager.page(self.device, slot, i, i % 2)?;
             let reader = match (packed, tensor) {
-                (true, true) => "k_paged_tensor_history_v8",
-                (true, false) => "k_paged_attn_history_v8",
+                (true, true) => KernelId::PagedTensorHistoryV8,
+                (true, false) => KernelId::PagedAttnHistoryV8,
                 (false, _) => history,
             };
             issue(
@@ -232,7 +261,7 @@ impl<'a> Step<'a> {
         if !tensor {
             issue(
                 self.device,
-                "k_paged_attn_finish",
+                KernelId::PagedAttnFinish,
                 &args,
                 (NH, rows, 1),
                 None,
@@ -241,7 +270,7 @@ impl<'a> Step<'a> {
         if !kv8 {
             issue(
                 self.device,
-                "k_paged_kv_pack",
+                KernelId::PagedKvPack,
                 &args.pack(0),
                 (rows, NKV, 1),
                 Some(&mut pager.current),
@@ -306,7 +335,7 @@ impl<'a> Step<'a> {
         let packed = |a| ArgPack::new(&[a]);
         issue(
             self.device,
-            "k_paged_kv_prepare",
+            KernelId::PagedKvPrepare,
             &ArgPack::new(&[base]),
             (NKV as u32, 1, 1),
             None,
@@ -314,16 +343,16 @@ impl<'a> Step<'a> {
         let head_grid = (rows as u32, NKV as u32, 1);
         issue(
             self.device,
-            "k_wht_query",
+            KernelId::WhtQuery,
             &packed(prepared),
             head_grid,
             None,
         )?;
         let stream = self.device.stream.clone();
         let fold_kernel = match pool.mode {
-            super::cache::pager::wht::Mode::Kv4 => "k_wht_fold_pages_kv4",
+            super::cache::pager::wht::Mode::Kv4 => KernelId::WhtFoldPagesKv4,
             #[cfg(test)]
-            super::cache::pager::wht::Mode::K3V2 => "k_wht_fold_pages",
+            super::cache::pager::wht::Mode::K3V2 => KernelId::WhtFoldPages,
         };
         let visit = &mut pool.visits[slot];
         let logical_pages = end.div_ceil(PAGE_ROWS);
@@ -343,7 +372,7 @@ impl<'a> Step<'a> {
             if let Some(a) = scored {
                 launch(
                     device,
-                    "k_wht_select",
+                    KernelId::WhtSelect,
                     &ArgPack::new(&[a]),
                     (groups as u32, NKV as u32, 1),
                     256,
@@ -359,12 +388,12 @@ impl<'a> Step<'a> {
                 rows,
                 true,
             )]);
-            issue(device, "k_wht_append_chunk", &append, head_grid, None)?;
+            issue(device, KernelId::WhtAppendChunk, &append, head_grid, None)?;
             let sealed = end / PAGE_ROWS - pos / PAGE_ROWS;
             if sparse.is_some() && sealed != 0 {
                 issue(
                     device,
-                    "k_wht_seal_chunk",
+                    KernelId::WhtSealChunk,
                     &append,
                     (NKV as u32, sealed as u32, 1),
                     None,
@@ -387,7 +416,7 @@ impl<'a> Step<'a> {
                     None,
                 )?;
                 if tiles > 1 {
-                    issue(device, "k_wht_merge_pages", &args, (1, NH as u32, 1), None)?;
+                    issue(device, KernelId::WhtMergePages, &args, (1, NH as u32, 1), None)?;
                 }
                 Ok(())
             };
@@ -401,7 +430,7 @@ impl<'a> Step<'a> {
                     let (ptr, guard) = fetch.device_ptr_mut(&stream);
                     issue(
                         device,
-                        "k_wht_fetch_union",
+                        KernelId::WhtFetchUnion,
                         &ArgPack::new(&[FetchArgs::new(a, ptr as usize, words)]),
                         (words.div_ceil(128) as u32, 1, 1),
                         None,
@@ -422,7 +451,7 @@ impl<'a> Step<'a> {
                     for logical in start..stop {
                         let selected = union
                             .as_ref()
-                            .map_or(sparse.map_or(true, |a| a.top >= a.far), |mask| {
+                            .map_or(sparse.is_none_or(|a| a.top >= a.far), |mask| {
                                 mask[logical / 32] & (1 << (logical % 32)) != 0
                             });
                         if selected {
@@ -468,9 +497,9 @@ impl<'a> Step<'a> {
             eps: model.eps,
         };
         let kernel = if model.tok_embd.ty == crate::gguf::T_IQ4_XS {
-            "k_embed_iq4_xs"
+            KernelId::EmbedIq4Xs
         } else {
-            "k_embed"
+            KernelId::Embed
         };
         self.go(kernel, &embed, (1, 1, 1), 256)
     }
@@ -483,6 +512,8 @@ impl<'a> Step<'a> {
         argmax: bool,
         generation: bool,
     ) -> Result<()> {
+        // Recorded graphs launch without rebinding; one bind covers the whole step.
+        self.device.stream.context().bind_to_thread()?;
         self.generation = generation;
         self.device.stage_embedding(self.model, &[token])?;
         self.embed(pos, 0)?;
@@ -527,7 +558,7 @@ impl<'a> Step<'a> {
         }
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let grouped = self.prefill.batches_experts();
-        let mut routed = Vec::with_capacity(if grouped { positions.len() } else { 0 });
+        let mut routed = Vec::with_capacity(if grouped && !group_ffn_prep { positions.len() } else { 0 });
         let (cur, mut blocks) =
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 self.loopcd_before(visit, positions.len(), blocks, cur)?;
@@ -540,7 +571,6 @@ impl<'a> Step<'a> {
                         blocks,
                         msg,
                         &mut va,
-                        &mut routed,
                         pinned,
                         cancel,
                     )?;
@@ -561,7 +591,7 @@ impl<'a> Step<'a> {
                 }
                 let mut issue = |step: &mut Self,
                                  pos,
-                                 blocks: &mut Vec<_>,
+                                 blocks: &mut Blocks,
                                  va: &mut VecAlloc|
                  -> Result<usize> {
                     step.arena_index = last - pos;
@@ -586,7 +616,7 @@ impl<'a> Step<'a> {
                 }
                 let out = issue(self, last, blocks, &mut va)?;
                 if grouped {
-                    self.grouped_experts(visit.slot, &routed, routed.len())?;
+                    self.grouped_experts(visit.slot, Routed::Rows(&routed), routed.len(), routed.len())?;
                     routed.clear();
                 }
                 self.loopcd_after(visit, positions.len(), blocks, out)?;
@@ -613,10 +643,9 @@ impl<'a> Step<'a> {
         first_readout: Option<usize>,
         visit: Visit,
         cur: usize,
-        blocks: &mut Vec<usize>,
+        blocks: &mut Blocks,
         msg: Option<(usize, usize)>,
         va: &mut VecAlloc,
-        routed: &mut Vec<MoeArgs>,
         pinned: &[usize],
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<usize> {
@@ -643,9 +672,7 @@ impl<'a> Step<'a> {
         self.router_projection(visit.layer, x_off, tokens)?;
         let (out, moe) = self.route_args(visit, blocks, mid, x_off, va, pinned);
         self.router_topk(&moe, tokens)?;
-        routed.resize(tokens, moe);
-        self.grouped_experts(visit.slot, routed, post_rows)?;
-        routed.clear();
+        self.grouped_experts(visit.slot, Routed::Uniform(&moe), tokens, post_rows)?;
         Ok(out)
     }
 
@@ -667,7 +694,7 @@ impl<'a> Step<'a> {
         &mut self,
         pos: usize,
         cur: usize,
-        blocks: &mut Vec<usize>,
+        blocks: &mut Blocks,
         argmax: bool,
     ) -> Result<()> {
         debug_assert_eq!(self.arena_index, 0);
@@ -684,8 +711,8 @@ impl<'a> Step<'a> {
                 out_index: pos as u32 + 1,
                 ..Default::default()
             };
-            self.go_in("k_argmax1", &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
-            self.go_in("k_argmax2", &am, (1, 1, 1), 32, act, 0)?;
+            self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
+            self.go_in(KernelId::Argmax2, &am, (1, 1, 1), 32, act, 0)?;
         }
         Ok(())
     }
@@ -708,7 +735,7 @@ impl<'a> Step<'a> {
             &[model.output_norm as i32],
         );
         let fout = input.start as u32 + ar.fout;
-        self.mix_in("k_mix", &[job], 1, input)?;
+        self.mix_in(KernelId::Mix, &[job], 1, input)?;
         self.device.project_policy(fout as usize)?;
         self.mv_in(
             &[Self::seg(&model.output, fout, ar.logits)],
@@ -720,7 +747,7 @@ impl<'a> Step<'a> {
 
     fn go<T: Argument>(
         &mut self,
-        name: &str,
+        name: KernelId,
         arg: &T,
         grid: (usize, usize, usize),
         threads: u32,
@@ -730,7 +757,7 @@ impl<'a> Step<'a> {
 
     fn go_in<T: Argument>(
         &mut self,
-        name: &str,
+        name: KernelId,
         arg: &T,
         grid: (usize, usize, usize),
         threads: u32,
@@ -749,7 +776,7 @@ impl<'a> Step<'a> {
 
     fn go_packed(
         &mut self,
-        name: &str,
+        name: KernelId,
         args: &ArgPack,
         (x, y, z): (usize, usize, usize),
         threads: u32,
@@ -854,7 +881,7 @@ impl<'a> Step<'a> {
             0
         };
         self.go_in(
-            if tokens == 1 { "k_mv" } else { "k_mv_ffn_ctrl" },
+            if tokens == 1 { KernelId::Mv } else { KernelId::MvFfnCtrl },
             &args,
             (blocks, tokens, 1),
             128,
@@ -864,16 +891,16 @@ impl<'a> Step<'a> {
     }
 
     fn mix_rows(&mut self, jobs: &[MixJob], tokens: usize) -> Result<()> {
-        self.mix_rows_with("k_mix", jobs, tokens)
+        self.mix_rows_with(KernelId::Mix, jobs, tokens)
     }
 
-    fn mix_rows_with(&mut self, kernel: &str, jobs: &[MixJob], tokens: usize) -> Result<()> {
+    fn mix_rows_with(&mut self, kernel: KernelId, jobs: &[MixJob], tokens: usize) -> Result<()> {
         self.mix_in(kernel, jobs, tokens, self.act_rows(tokens).0)
     }
 
     fn mix_in(
         &mut self,
-        kernel: &str,
+        kernel: KernelId,
         jobs: &[MixJob],
         tokens: usize,
         arenas: Range<usize>,
@@ -916,24 +943,24 @@ impl<'a> Step<'a> {
         job
     }
 
-    fn ctrl_down(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
+    /// `jobs` are consecutive controller channels starting at `first`, each reading
+    /// its message from that channel's concat slot.
+    fn ctrl_down(&mut self, jobs: &[CtrlJob], first: usize, tokens: usize) -> Result<()> {
         let ar = self.ar;
-        let segs: Vec<_> = jobs
+        let segs: ArrayVec<Seg, 4> = jobs
             .iter()
-            .map(|j| {
-                let c = ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap();
-                Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[c], j.out_off)
-            })
+            .enumerate()
+            .map(|(c, j)| Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[first + c], j.out_off))
             .collect();
         self.mv_rows(&segs, tokens)
     }
 
-    fn ctrl_apply(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
-        self.ctrl_down(jobs, tokens)?;
+    fn ctrl_apply(&mut self, jobs: &[CtrlJob], first: usize, tokens: usize) -> Result<()> {
+        self.ctrl_down(jobs, first, tokens)?;
         let (arenas, tstride) = self.act_rows(tokens);
         let apply = Self::ctrl_args(jobs, tstride);
         self.go_in(
-            "k_ctrl_apply",
+            KernelId::CtrlApply,
             &apply,
             (E / 32, jobs.len(), tokens),
             256,
@@ -952,24 +979,30 @@ impl<'a> Step<'a> {
         apply
     }
 
-    fn ctrl(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
-        self.ctrl_norm(jobs, tokens, controller::Site::Ffn)
+    fn ctrl(&mut self, jobs: &[CtrlJob], first: usize, tokens: usize) -> Result<()> {
+        self.ctrl_norm(jobs, first, tokens, controller::Site::Ffn)
     }
 
-    fn ctrl_norm(&mut self, jobs: &[CtrlJob], tokens: usize, site: controller::Site) -> Result<()> {
+    fn ctrl_norm(
+        &mut self,
+        jobs: &[CtrlJob],
+        first: usize,
+        tokens: usize,
+        site: controller::Site,
+    ) -> Result<()> {
         #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
         if self.ms_rows.is_some() && self.device.has_imsa() {
-            return self.ms_controllers(jobs, tokens);
+            return self.ms_controllers(jobs, first, tokens);
         }
         let fused = match controller::select(self.prefill, self.generation, tokens, site) {
             controller::Norm::Split => None,
-            controller::Norm::LastArrival => Some(("k_ctrl_norm_b1", (E / 32, jobs.len(), 1), 256)),
+            controller::Norm::LastArrival => Some((KernelId::CtrlNormB1, (E / 32, jobs.len(), 1), 256)),
             controller::Norm::Row(threads) => {
-                Some(("k_ctrl_norm_row", (tokens, jobs.len(), 1), threads))
+                Some((KernelId::CtrlNormRow, (tokens, jobs.len(), 1), threads))
             }
         };
         if let Some((kernel, grid, threads)) = fused {
-            self.ctrl_down(jobs, tokens)?;
+            self.ctrl_down(jobs, first, tokens)?;
             let (arenas, tstride) = self.act_rows(tokens);
             return self.go_in(
                 kernel,
@@ -980,7 +1013,7 @@ impl<'a> Step<'a> {
                 0,
             );
         }
-        self.ctrl_apply(jobs, tokens)?;
+        self.ctrl_apply(jobs, first, tokens)?;
         let (arenas, tstride) = self.act_rows(tokens);
         let mut norm = NormArgs {
             n: jobs.len() as u32,
@@ -997,7 +1030,7 @@ impl<'a> Step<'a> {
                 ss_off: j.ss_off,
             };
         }
-        self.go_in("k_norm", &norm, (jobs.len(), tokens, 1), 256, arenas, 0)
+        self.go_in(KernelId::Norm, &norm, (jobs.len(), tokens, 1), 256, arenas, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1006,35 +1039,24 @@ impl<'a> Step<'a> {
         pos: usize,
         visit: Visit,
         cur: usize,
-        blocks: &mut Vec<usize>,
+        blocks: &mut Blocks,
         msg: Option<(usize, usize)>,
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> Result<(usize, MoeArgs)> {
         self.layer_attention_head(visit, cur, blocks, msg)?;
-        let (mid, output) = self.attention_tail_layout(pos, visit, cur, blocks, va, pinned)?;
-        {
-            let base_off = (self.act_range().start + self.ar.attn_g as usize) as u32;
-            self.device.run_pre_attn_out_proj(
-                visit.layer,
-                visit.slot,
-                self.generation,
-                base_off,
-                0,
-                1,
-            )?;
-        }
         // No route-dependent copies in this region. A staged set aliases the
         // next cold bind, so only a stable per-layer allocation can be recorded.
         let recordable = self.generation && self.device.can_record_decode(self.weight);
         #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
         let recordable = recordable && self.shared_history.is_none();
+        let hit = recordable && self.device.decode_graphs().unwrap()[visit.slot].is_some();
+        if hit {
+            return self.replay_decode_graph(pos, visit, cur, blocks, va);
+        }
+        let (mid, output) = self.attention_tail_layout(pos, visit, cur, blocks, va, pinned)?;
+        self.pre_attn_out_proj(visit)?;
         if recordable {
-            if let Some(graph) = &self.device.decode_graphs().unwrap()[visit.slot] {
-                graph.launch()?;
-                va.next = graph.next_vec;
-                return Ok(graph.route);
-            }
             let bindings = self.device.decode_bindings(self.weight, self.sliding);
             self.recording = Some((GraphBuilder::new(&self.device.stream)?, bindings));
         }
@@ -1051,6 +1073,34 @@ impl<'a> Step<'a> {
         } else {
             submitted
         }
+    }
+
+    /// The recorded graph carries its own output layout and vector cursor, so a hit
+    /// only owes the attention and the block start that later visits still read.
+    fn replay_decode_graph(
+        &mut self,
+        pos: usize,
+        visit: Visit,
+        cur: usize,
+        blocks: &mut Blocks,
+        va: &mut VecAlloc,
+    ) -> Result<(usize, MoeArgs)> {
+        self.visit += 1;
+        self.attention_and_combine(pos, visit)?;
+        if visit.layer.is_multiple_of(BLOCK) {
+            blocks.push(cur);
+        }
+        self.pre_attn_out_proj(visit)?;
+        let graph = self.device.decode_graphs().unwrap()[visit.slot].as_ref().unwrap();
+        graph.launch()?;
+        va.next = graph.next_vec;
+        Ok(graph.route)
+    }
+
+    fn pre_attn_out_proj(&mut self, visit: Visit) -> Result<()> {
+        let base_off = (self.act_range().start + self.ar.attn_g as usize) as u32;
+        self.device
+            .run_pre_attn_out_proj(visit.layer, visit.slot, self.generation, base_off, 0, 1)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1105,9 +1155,9 @@ impl<'a> Step<'a> {
         #[cfg(not(feature = "iq3"))]
         let iq3 = false;
         let mix = if controller::iq3_bundle(self.prefill, self.generation, tokens, iq3) {
-            "k_mix_b1_attn"
+            KernelId::MixB1Attn
         } else {
-            "k_mix"
+            KernelId::Mix
         };
 
         // ---- attention inputs: depth mix (+ loop control) -> normalized q/k/v inputs
@@ -1116,7 +1166,7 @@ impl<'a> Step<'a> {
         } else {
             [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm]
         };
-        let mut st = blocks.to_vec();
+        let mut st = live_states(blocks);
         st.push(cur);
         let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
         let xin = if let Some((b0, b1)) = msg {
@@ -1137,10 +1187,9 @@ impl<'a> Step<'a> {
             ja.tstride = tstride;
             jm.tstride = tstride;
             self.mix_rows_with(mix, &[ja, jm], tokens)?;
-            let mut cj = Vec::new();
-            for j in 0..3 {
+            let cj: [CtrlJob; 3] = std::array::from_fn(|j| {
                 let u = if l.swa { ar.inp[0] } else { ar.inp[j] };
-                cj.push(CtrlJob {
+                CtrlJob {
                     u_off: u,
                     m_off: ar.msg[j],
                     d_off: lw.down[j],
@@ -1151,15 +1200,15 @@ impl<'a> Step<'a> {
                     ss_off: ar.ssp[j],
                     norm_w: norms[j],
                     ctr: 8 + j as u32,
-                });
-            }
-            self.ctrl_norm(&cj, tokens, controller::Site::Attention)?;
+                }
+            });
+            self.ctrl_norm(&cj, 0, tokens, controller::Site::Attention)?;
             ar.cin
         } else {
-            let nn: Vec<i32> = if l.swa {
-                vec![l.attn_norm]
+            let nn: ArrayVec<i32, 3> = if l.swa {
+                ArrayVec::from_iter([l.attn_norm])
             } else {
-                norms.to_vec()
+                norms.into()
             };
             let mut ja = self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn);
             ja.tstride = tstride;
@@ -1182,14 +1231,16 @@ impl<'a> Step<'a> {
     ) -> Result<()> {
         let l = &self.model.layers[visit.layer];
         let ar = self.ar;
-        let mut segs = vec![
+        let mut segs: ArrayVec<Seg, 8> = [
             Self::seg(&l.wq, xin[0], ar.q),
             Self::seg(&l.wgate, xin[0], ar.gate),
             Self::seg(&l.wrel, xin[0], ar.rel),
             Self::seg(&l.wsink, xin[0], ar.sink),
             Self::seg(&l.wk, xin[1], ar.k),
             Self::seg(&l.wv, xin[2], ar.v),
-        ];
+        ]
+        .into_iter()
+        .collect();
         if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
             segs.push(Self::seg(kp, xin[1], ar.kdyn));
             segs.push(Self::seg(vp, xin[2], ar.vdyn));
@@ -1248,7 +1299,7 @@ impl<'a> Step<'a> {
             0
         };
         if covered == 0 {
-            return self.mv_projection_tile::<8>("k_mv_q8_proj", segs, tokens, 0);
+            return self.mv_projection_tile::<8>(KernelId::MvQ8Proj, segs, tokens, 0);
         }
         let eligible = |s: &Seg| {
             s.wtype == T_Q8_0
@@ -1263,7 +1314,7 @@ impl<'a> Step<'a> {
             segs
         } else {
             let (matrix, vector): (Vec<_>, Vec<_>) = segs.iter().copied().partition(eligible);
-            self.mv_projection_tile::<8>("k_mv_q8_proj", &vector, tokens, 0)?;
+            self.mv_projection_tile::<8>(KernelId::MvQ8Proj, &vector, tokens, 0)?;
             if matrix.is_empty() {
                 return Ok(());
             }
@@ -1271,7 +1322,7 @@ impl<'a> Step<'a> {
             &split_segs
         };
         let split = arenas.start + covered * stride as usize;
-        self.mv_matrix_in("k_mv_q8_wmma", segs, covered, arenas.start..split, stride)?;
+        self.mv_matrix_in(KernelId::MvQ8Wmma, segs, covered, arenas.start..split, stride)?;
         if covered != tokens {
             // Advance from the lowest physical address, not the oldest logical token.
             let tail = tokens - covered;
@@ -1281,7 +1332,7 @@ impl<'a> Step<'a> {
                 tokens: tail as u32,
             };
             self.go_in(
-                "k_mv_q8_proj",
+                KernelId::MvQ8Proj,
                 &args,
                 (blocks, tail.div_ceil(8), 1),
                 128,
@@ -1294,7 +1345,7 @@ impl<'a> Step<'a> {
 
     fn mv_matrix_in(
         &mut self,
-        kernel: &'static str,
+        kernel: KernelId,
         segs: &[Seg],
         tokens: usize,
         arenas: Range<usize>,
@@ -1317,7 +1368,7 @@ impl<'a> Step<'a> {
 
     fn mv_projection_tile<const RHS: usize>(
         &mut self,
-        kernel: &'static str,
+        kernel: KernelId,
         segs: &[Seg],
         tokens: usize,
         shared: u32,
@@ -1328,7 +1379,7 @@ impl<'a> Step<'a> {
 
     fn mv_projection_tile_in<const RHS: usize>(
         &mut self,
-        kernel: &'static str,
+        kernel: KernelId,
         segs: &[Seg],
         tokens: usize,
         shared: u32,
@@ -1350,7 +1401,7 @@ impl<'a> Step<'a> {
         pos: usize,
         visit: Visit,
         cur: usize,
-        blocks: &mut Vec<usize>,
+        blocks: &mut Blocks,
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> Result<(usize, Seg)> {
@@ -1379,7 +1430,7 @@ impl<'a> Step<'a> {
                 arena_stride: 0,
                 tokens: 1,
             };
-            return self.go("k_attn_post_chunk", &args, (E / 32, 1, 1), 32);
+            return self.go(KernelId::AttnPostChunk, &args, (E / 32, 1, 1), 32);
         }
         self.mv(&[so])?;
         Ok(())
@@ -1393,24 +1444,18 @@ impl<'a> Step<'a> {
         self.attention_combine(nsplit)
     }
 
-    fn attention_args(&self, pos: usize, Visit { layer: ip, slot }: Visit) -> AttnArgs {
-        let model = self.model;
-        let l = &model.layers[ip];
+    /// The row-independent half of one visit's attention arguments, with whether the
+    /// layer is sliding-window. Built once per visit, not once per row of a chunk.
+    fn visit_args(&self, Visit { layer: ip, slot }: Visit) -> (AttnArgs, bool) {
+        let l = &self.model.layers[ip];
         let ar = self.ar;
-        let cs_slot = (slot * NCH * 3) as u32;
         let (kb, vb, kcap) = self.cache.slot(slot);
         let words = self.cache.encoding().vector_words() as u32;
-        let tau = if l.swa {
-            1.0
-        } else {
-            1.0 + model.log_alpha * (((pos + 1) as f32 / model.log_floor).max(1.0)).ln()
-        };
         let base = AttnArgs {
-            pos: pos as u32,
             cap: kcap,
             k_base: kb,
             v_base: vb,
-            cs_off: cs_slot,
+            cs_off: (slot * NCH * 3) as u32,
             q_off: ar.q,
             k_off: ar.k,
             v_off: ar.v,
@@ -1424,25 +1469,35 @@ impl<'a> Step<'a> {
             qclip_w: l.q_clip,
             relclip_w: l.rel_clip,
             relbias_w: l.rel_bias,
-            tau,
-            ctr: 0,
             gate_off: ar.gate,
             out_off: ar.attn_g,
             gstr: kcap * words,
             istr: words,
             ..Default::default()
         };
-        let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
+        (base, l.swa)
+    }
+
+    /// One row over a visit's shared arguments: its position, scale and work split.
+    fn row_args(&self, (base, swa): &(AttnArgs, bool), pos: usize) -> AttnArgs {
+        let tau = if *swa { 1.0 } else { full_tau(self.model, pos) };
+        let nkeys = if *swa { (pos + 1).min(EXT) } else { pos + 1 };
         let (kps, nsplit) = split_work(nkeys);
         AttnArgs {
+            pos: pos as u32,
             nkeys: nkeys as u32,
             first_pos: (pos + 1 - nkeys) as u32,
-            ring: l.swa as u32,
+            ring: *swa as u32,
             kps: kps as u32,
             nsplit: nsplit as u32,
             pad: 1,
-            ..base
+            tau,
+            ..*base
         }
+    }
+
+    fn attention_args(&self, pos: usize, visit: Visit) -> AttnArgs {
+        self.row_args(&self.visit_args(visit), pos)
     }
 
     fn attention(&mut self, pos: usize, visit: Visit) -> Result<u32> {
@@ -1455,7 +1510,7 @@ impl<'a> Step<'a> {
                 .dispatch_shared_attention(master.bank(self.sliding), &args, act_range)?;
             return Ok(aa.nsplit);
         }
-        self.go("k_attn", &aa, (aa.nsplit as usize, NKV, 1), 128)?;
+        self.go(KernelId::Attn, &aa, (aa.nsplit as usize, NKV, 1), 128)?;
         Ok(aa.nsplit)
     }
 
@@ -1467,14 +1522,14 @@ impl<'a> Step<'a> {
             gate_off: ar.gate,
             out_off: ar.attn_g,
         };
-        self.go("k_attn_combine", &ca, (NH, 1, 1), 128)
+        self.go(KernelId::AttnCombine, &ca, (NH, 1, 1), 128)
     }
 
     fn attention_output_layout(
         &self,
         Visit { layer: ip, slot }: Visit,
         cur: usize,
-        blocks: &mut Vec<usize>,
+        blocks: &mut Blocks,
         va: &mut VecAlloc,
         pinned: &[usize],
     ) -> (usize, Seg) {
@@ -1482,10 +1537,12 @@ impl<'a> Step<'a> {
         let l = &self.model.layers[ip];
         let cs_slot = (slot * NCH * 3) as u32;
         let block_start = ip % BLOCK == 0;
-        let mut live: Vec<usize> = blocks.clone();
-        live.push(cur);
-        live.extend_from_slice(pinned);
-        let mid = va.alloc(&live);
+        let mut live = Live::default();
+        live.keep(cur);
+        for &vector in blocks.iter().chain(pinned) {
+            live.keep(vector);
+        }
+        let mid = va.alloc(live);
         let mut so = Self::seg(&l.wo, ar.attn_g, Arena::vec(mid));
         so.epi = 1;
         so.res_off = if block_start {
@@ -1501,13 +1558,14 @@ impl<'a> Step<'a> {
         (mid, so)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attention_output_chunk(
         &mut self,
         positions: Range<usize>,
         query_start: usize,
         visit: Visit,
         cur: usize,
-        blocks: &mut Vec<usize>,
+        blocks: &mut Blocks,
         va: &mut VecAlloc,
         pinned: &[usize],
         cancel: Option<&dyn Fn() -> bool>,
@@ -1572,7 +1630,7 @@ impl<'a> Step<'a> {
             arena_stride,
             tokens: tokens as u32,
         };
-        self.go_in("k_attn_post_chunk", &args, (E / 32, 1, 1), 32, arenas, 0)?;
+        self.go_in(KernelId::AttnPostChunk, &args, (E / 32, 1, 1), 32, arenas, 0)?;
         Ok(mid)
     }
 
@@ -1589,7 +1647,7 @@ impl<'a> Step<'a> {
             (remaining - 1) as u32 * arena_stride,
             arena_stride,
         );
-        self.go_in("k_full_kv_prepare", &args, (NKV, 1, 1), 128, arenas, 0)
+        self.go_in(KernelId::FullKvPrepare, &args, (NKV, 1, 1), 128, arenas, 0)
     }
 
     fn attention_chunk(
@@ -1647,7 +1705,7 @@ impl<'a> Step<'a> {
         }
         if !tensor {
             self.go_in(
-                "k_attn_combine_chunk",
+                KernelId::AttnCombineChunk,
                 &args,
                 (NH, tokens, 1),
                 128,
@@ -1693,8 +1751,9 @@ impl<'a> Step<'a> {
             combine.arena_base,
             combine.arena_stride,
         );
+        let visit_args = self.visit_args(visit);
         for (i, pos) in positions.enumerate() {
-            let a = self.attention_args(pos, visit);
+            let a = self.row_args(&visit_args, pos);
             args.tau[i] = a.tau;
             args.partition[i] = pack_partition(a.kps, a.nsplit);
             combine.nsplit[i] = a.nsplit;
@@ -1709,7 +1768,7 @@ impl<'a> Step<'a> {
             };
             // Keep the old ring unchanged until all causal readers finish.
             self.go_in(
-                "k_swa_kv_prepare",
+                KernelId::SwaKvPrepare,
                 &args,
                 (NKV, 1, 1),
                 128,
@@ -1719,13 +1778,13 @@ impl<'a> Step<'a> {
             if tensor {
                 self.swa_tensor_attention(&args, arenas.clone())?;
             } else {
-                self.go_in("k_swa_attn_chunk", &args, queries, 128, arenas.clone(), 0)?;
+                self.go_in(KernelId::SwaAttnChunk, &args, queries, 128, arenas.clone(), 0)?;
             }
-            self.go_in("k_swa_kv_commit", &args, (tokens, NKV, 1), 128, arenas, 0)
+            self.go_in(KernelId::SwaKvCommit, &args, (tokens, NKV, 1), 128, arenas, 0)
         } else {
             if !kv_prepared {
                 self.go_in(
-                    "k_full_kv_prepare",
+                    KernelId::FullKvPrepare,
                     &args,
                     (NKV, 1, 1),
                     128,
@@ -1736,7 +1795,7 @@ impl<'a> Step<'a> {
             if tensor {
                 self.tensor_attention(&args, arenas)
             } else {
-                self.go_in("k_full_attn_chunk", &args, queries, 128, arenas, 0)
+                self.go_in(KernelId::FullAttnChunk, &args, queries, 128, arenas, 0)
             }
         }
     }
@@ -1746,9 +1805,9 @@ impl<'a> Step<'a> {
         args: &SlidingAttentionArgs,
         arenas: Range<usize>,
     ) -> Result<()> {
-        assert_eq!(args.chunk.attn.cap as usize, EXT);
+        debug_assert_eq!(args.chunk.attn.cap as usize, EXT);
         self.go_in(
-            "k_swa_attn_tensor",
+            KernelId::SwaAttnTensor,
             args,
             (
                 (args.chunk.tokens as usize).div_ceil(TENSOR_QUERY_TILE),
@@ -1763,7 +1822,7 @@ impl<'a> Step<'a> {
 
     fn tensor_attention(&mut self, args: &FullAttentionArgs, arenas: Range<usize>) -> Result<()> {
         self.go_in(
-            "k_full_attn_tensor",
+            KernelId::FullAttnTensor,
             args,
             ((args.tokens as usize).div_ceil(TENSOR_QUERY_TILE), NH, 1),
             128,
@@ -1782,7 +1841,7 @@ impl<'a> Step<'a> {
         let ip = self.weight;
         let l = &self.model.layers[ip];
         let ar = self.ar;
-        let mut st = blocks.to_vec();
+        let mut st = live_states(blocks);
         st.push(mid);
         let norms = [l.ffn_norm as i32];
         let mut jf = self.mix_job(
@@ -1813,9 +1872,9 @@ impl<'a> Step<'a> {
             }];
             if self.generation && self.prefill.is_fast() {
                 debug_assert_eq!(tokens, 1);
-                self.ctrl_apply(&jobs, tokens)?;
+                self.ctrl_apply(&jobs, 3, tokens)?;
             } else {
-                self.ctrl(&jobs, tokens)?;
+                self.ctrl(&jobs, 3, tokens)?;
             }
             Ok(ar.finc)
         } else {
@@ -1847,7 +1906,7 @@ impl<'a> Step<'a> {
         };
         // Separate dispatch: all workgroups' logits must be visible before selection.
         if tokens == 1 {
-            self.go("k_topk", &topk, (1, 1, 1), 32)?;
+            self.go(KernelId::Topk, &topk, (1, 1, 1), 32)?;
         } else {
             let (arenas, arena_stride) = self.act_rows(tokens);
             let args = MoeBatchArgs {
@@ -1855,7 +1914,7 @@ impl<'a> Step<'a> {
                 arena_stride,
                 ..Default::default()
             };
-            self.go_in("k_topk_batch", &args, (1, tokens, 1), 32, arenas, 0)?;
+            self.go_in(KernelId::TopkBatch, &args, (1, tokens, 1), 32, arenas, 0)?;
         }
         Ok(())
     }
@@ -1877,7 +1936,7 @@ impl<'a> Step<'a> {
                 norm_w: l.ffn_norm,
                 expert_x_off: self.ar.fin,
             };
-            self.go("k_ffn_norm_router", &args, (NEXP / 8, 1, 1), 128)?;
+            self.go(KernelId::FfnNormRouter, &args, (NEXP / 8, 1, 1), 128)?;
             args.expert_x_off
         } else {
             self.router_projection(visit.layer, x_off, 1)?;
@@ -1902,10 +1961,12 @@ impl<'a> Step<'a> {
         let ar = self.ar;
         let cs_slot = (slot * NCH * 3) as u32;
         let sel = ar.sel_log + ((self.visit - 1) * 16) as u32;
-        let mut live = blocks.to_vec();
-        live.push(mid);
-        live.extend_from_slice(pinned);
-        let out = va.alloc(&live);
+        let mut live = Live::default();
+        live.keep(mid);
+        for &vector in blocks.iter().chain(pinned) {
+            live.keep(vector);
+        }
+        let out = va.alloc(live);
         let mut ma = MoeArgs {
             logits_off: ar.rlog,
             bias_off: l.exp_bias,
@@ -1916,8 +1977,8 @@ impl<'a> Step<'a> {
             eps: model.eps,
             act_off: ar.act,
             wscale: model.wscale,
-            beta: model.situ_beta,
-            lbeta: model.situ_lbeta,
+            beta: model.situ.beta,
+            lbeta: model.situ.linear_beta,
             out_off: Arena::vec(out),
             res_off: Arena::vec(mid) as i32,
             cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
@@ -1941,7 +2002,7 @@ impl<'a> Step<'a> {
     fn experts(&mut self, _slot: usize, moe: &MoeArgs) -> Result<()> {
         #[cfg(feature = "iq3")]
         if self.model.uses_packed_iq() {
-            return self.iq3_experts(_slot, std::slice::from_ref(moe), 1);
+            return self.iq3_experts(_slot, Routed::Uniform(moe), 1, 1);
         }
         let route = self.act_range().start + moe.sel_off as usize;
         let q4_sensor = self.generation && self.device.moe_hook_active(self.weight, _slot, true);
@@ -1954,7 +2015,7 @@ impl<'a> Step<'a> {
             self.generation,
         )? {
             let args = super::abi::HotArgs { hot, moe: *moe };
-            self.go("k_moe_gu_hot", &args, (FF / 4, TOPK, 1), 128)?;
+            self.go(KernelId::MoeGuHot, &args, (FF / 4, TOPK, 1), 128)?;
             if q4_sensor {
                 self.device.run_q4_moe_sensors_decode(
                     self.weight,
@@ -1963,9 +2024,9 @@ impl<'a> Step<'a> {
                     act_off as u32,
                 )?;
             }
-            return self.go("k_moe_down_hot", &args, (E / 4, 1, 1), 64);
+            return self.go(KernelId::MoeDownHot, &args, (E / 4, 1, 1), 64);
         }
-        self.go("k_moe_gu", moe, (FF / 4, TOPK, 1), 128)?;
+        self.go(KernelId::MoeGu, moe, (FF / 4, TOPK, 1), 128)?;
         if q4_sensor {
             self.device.run_q4_moe_sensors_decode(
                 self.weight,
@@ -1974,24 +2035,24 @@ impl<'a> Step<'a> {
                 act_off as u32,
             )?;
         }
-        self.go("k_moe_down", moe, (E / 4, 1, 1), 64)
+        self.go(KernelId::MoeDown, moe, (E / 4, 1, 1), 64)
     }
 
     fn grouped_experts(
         &mut self,
         _slot: usize,
-        routed: &[MoeArgs],
+        routed: Routed<'_>,
+        count: usize,
         post_rows: usize,
     ) -> Result<()> {
         #[cfg(feature = "iq3")]
         if self.model.uses_packed_iq() {
-            return self.iq3_experts(_slot, routed, post_rows);
+            return self.iq3_experts(_slot, routed, count, post_rows);
         }
-        let count = routed.len();
         debug_assert_eq!(post_rows, count);
         let stride = self.ar.stride;
         let mut args = MoeBatchArgs {
-            moe: routed[0],
+            moe: *routed.at(0),
             arena_base: (count as u32 - 1) * stride,
             arena_stride: stride,
             token_count: count as u32,
@@ -2009,7 +2070,7 @@ impl<'a> Step<'a> {
                 let hot = super::abi::HotArgs { hot, moe: args };
                 if !integer {
                     self.go_in(
-                        "k_moe_gu_batch_hot",
+                        KernelId::MoeGuBatchHot,
                         &hot,
                         (FF / 4, TOPK, count),
                         128,
@@ -2018,7 +2079,7 @@ impl<'a> Step<'a> {
                     )?;
                 }
                 self.go_in(
-                    "k_moe_down_batch_hot",
+                    KernelId::MoeDownBatchHot,
                     &hot,
                     (E / 4, 1, count),
                     64,
@@ -2029,7 +2090,7 @@ impl<'a> Step<'a> {
             }
             if !integer {
                 self.go_in(
-                    "k_moe_gu_batch",
+                    KernelId::MoeGuBatch,
                     &args,
                     (FF / 4, TOPK, count),
                     128,
@@ -2044,7 +2105,7 @@ impl<'a> Step<'a> {
                     .stage_experts(self.model, self.weight, route, true, false)?;
             }
             self.go_in(
-                "k_moe_gu_batch",
+                KernelId::MoeGuBatch,
                 &args,
                 (FF / 4, TOPK, count),
                 128,
@@ -2052,7 +2113,7 @@ impl<'a> Step<'a> {
                 0,
             )?;
         }
-        self.go_in("k_moe_down_batch", &args, (E / 4, 1, count), 64, arenas, 0)?;
+        self.go_in(KernelId::MoeDownBatch, &args, (E / 4, 1, count), 64, arenas, 0)?;
 
         if self.prefill.is_fast() {
             return self.post_expert_rows(&args);
@@ -2060,20 +2121,25 @@ impl<'a> Step<'a> {
         // Only the post-convolution touches the shared FFN history; advance it in token order.
         args.arena_base = 0;
         args.token_count = 1;
-        for (i, &moe) in routed.iter().enumerate() {
+        for i in 0..count {
             self.arena_index = count - 1 - i;
-            args.moe = moe;
-            self.go("k_moe_post_batch", &args, (E / 128, 1, 1), 128)?;
+            args.moe = *routed.at(i);
+            self.go(KernelId::MoePostBatch, &args, (E / 128, 1, 1), 128)?;
         }
         Ok(())
     }
 
     #[cfg(feature = "iq3")]
-    fn iq3_experts(&mut self, slot: usize, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
+    fn iq3_experts(
+        &mut self,
+        slot: usize,
+        routed: Routed<'_>,
+        count: usize,
+        post_rows: usize,
+    ) -> Result<()> {
         let RuntimeExperts::Iq3(experts) = &self.model.layers[self.weight].experts else {
             unreachable!("IQ3 dispatch requires IQ3 operands")
         };
-        let count = routed.len();
         let stride = self.ar.stride as usize;
         let first_arena = if count == 1 {
             self.arena_index
@@ -2081,7 +2147,7 @@ impl<'a> Step<'a> {
             count - 1
         };
         let oldest = first_arena * stride;
-        let first = routed[0];
+        let first = *routed.at(0);
         let wsp_active = self
             .device
             .moe_hook_active(self.weight, slot, self.generation);
@@ -2094,9 +2160,8 @@ impl<'a> Step<'a> {
             out: oldest as u32 + first.out_off,
         });
         // A group ends in arena zero; a singleton stays on its active row.
-        debug_assert!(routed
-            .iter()
-            .all(|m| m.x_off == first.x_off && m.sel_off == first.sel_off));
+        debug_assert!((0..count)
+            .all(|i| routed.at(i).x_off == first.x_off && routed.at(i).sel_off == first.sel_off));
         self.device.iq3_experts(
             self.model,
             self.weight,
@@ -2136,10 +2201,11 @@ impl<'a> Step<'a> {
             return self.post_expert_rows(&args);
         }
         args.token_count = 1;
-        for (index, &moe) in routed.iter().enumerate() {
+        for index in 0..count {
+            let moe = *routed.at(index);
             self.arena_index = first_arena - index;
             args.moe = moe;
-            self.go("k_moe_post_batch", &args, (E / 128, 1, 1), 128)?;
+            self.go(KernelId::MoePostBatch, &args, (E / 128, 1, 1), 128)?;
         }
         Ok(())
     }
@@ -2152,13 +2218,13 @@ impl<'a> Step<'a> {
                 local.arena_base = 0;
                 local.token_count = 1;
                 local.moe.cs_off += Self::ms_channel_cs(row.channel);
-                self.go("k_moe_post_batch", &local, (E / 128, 1, 1), 128)?;
+                self.go(KernelId::MoePostBatch, &local, (E / 128, 1, 1), 128)?;
             }
             return Ok(());
         }
         self.arena_index = 0;
         self.go_in(
-            "k_moe_post_chunk",
+            KernelId::MoePostChunk,
             args,
             (E / 32, 1, 1),
             32,

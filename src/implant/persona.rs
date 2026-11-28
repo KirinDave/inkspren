@@ -153,7 +153,7 @@ pub struct PersonaArchive {
     pub moe_scale: f32,
     pub layers: Vec<LayerLora>,
     pub structs: Vec<StructTensor>,
-    pub payload: Vec<u8>,
+    pub payload: bytes::Bytes,
 }
 
 struct TensorInfo {
@@ -171,7 +171,7 @@ impl PersonaArchive {
             moe_scale: 0.0,
             layers: vec![LayerLora::default(); n_phys],
             structs: Vec::new(),
-            payload: vec![0u8; 256],
+            payload: bytes::Bytes::from_static(&[0u8; 256]),
         }
     }
 
@@ -181,11 +181,11 @@ impl PersonaArchive {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("persona");
-        Self::parse(&raw, fallback_name, n_phys, embed_dim, ff_dim, n_exp)
+        Self::parse(raw, fallback_name, n_phys, embed_dim, ff_dim, n_exp)
     }
 
     pub fn parse(
-        raw: &[u8],
+        raw: Vec<u8>,
         fallback_name: &str,
         n_phys: usize,
         embed_dim: usize,
@@ -217,7 +217,7 @@ impl PersonaArchive {
             return Err("ilora scale must be finite".into());
         }
 
-        let payload = raw[data_start..].to_vec();
+        let payload = bytes::Bytes::from(raw).slice(data_start..);
         let mut tmap: BTreeMap<String, TensorInfo> = BTreeMap::new();
         if let Some(arr) = hdr["tensors"].as_array() {
             for item in arr {
@@ -265,14 +265,14 @@ impl PersonaArchive {
             if ta.dtype != "f16" || tb.dtype != "f16" {
                 return Err(format!("{prefix}: linear LoRA tensors must be f16"));
             }
-            let (rank, in_dim) = match ta.shape.as_slice() {
-                &[r, k] => (r as u32, k as u32),
-                &[_, r, k] => (r as u32, k as u32),
+            let (rank, in_dim) = match ta.shape[..] {
+                [r, k] => (r as u32, k as u32),
+                [_, r, k] => (r as u32, k as u32),
                 _ => return Err(format!("{prefix}.lora_a has invalid shape {:?}", ta.shape)),
             };
-            let (out_dim, b_rank) = match tb.shape.as_slice() {
-                &[o, r] => (o as u32, r as u32),
-                &[_, o, r] => (o as u32, r as u32),
+            let (out_dim, b_rank) = match tb.shape[..] {
+                [o, r] => (o as u32, r as u32),
+                [_, o, r] => (o as u32, r as u32),
                 _ => return Err(format!("{prefix}.lora_b has invalid shape {:?}", tb.shape)),
             };
             if rank != b_rank || rank == 0 || rank > MAX_LINEAR_RANK {
@@ -338,8 +338,8 @@ impl PersonaArchive {
             }
             let b = &payload[ti.offset..ti.offset + ti.nbytes];
             Some(
-                b.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                b.as_chunks::<4>().0.iter()
+                    .map(|c| f32::from_le_bytes(*c))
                     .collect(),
             )
         };
@@ -499,7 +499,7 @@ mod tests {
         raw.extend_from_slice(hdr.as_bytes());
         raw.resize(raw.len() + a_bytes + b_bytes, 0u8);
 
-        let ad = PersonaArchive::parse(&raw, "fallback", 24, 2304, 1152, 128).unwrap();
+        let ad = PersonaArchive::parse(raw.clone(), "fallback", 24, 2304, 1152, 128).unwrap();
         assert_eq!(ad.name, "test-eris");
         assert!((ad.linear_scale - 2.0).abs() < 1e-6);
         assert!(ad.layers[0].wq.is_present());
@@ -510,10 +510,10 @@ mod tests {
         // Bad magic rejected.
         let mut bad = raw.clone();
         bad[0] = b'X';
-        assert!(PersonaArchive::parse(&bad, "fallback", 24, 2304, 1152, 128).is_err());
+        assert!(PersonaArchive::parse(bad, "fallback", 24, 2304, 1152, 128).is_err());
 
         // Truncated payload rejected.
         raw.pop();
-        assert!(PersonaArchive::parse(&raw, "fallback", 24, 2304, 1152, 128).is_err());
+        assert!(PersonaArchive::parse(raw, "fallback", 24, 2304, 1152, 128).is_err());
     }
 }

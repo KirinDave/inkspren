@@ -1,3 +1,4 @@
+use super::super::multistream::adapter::LoraSite;
 use super::*;
 use crate::gpu::device::multistream::{CtrlGf, Embed, Lora, Output};
 #[cfg(test)]
@@ -79,7 +80,7 @@ impl<'a> Step<'a> {
                 let (ch_emb_off, delta_off) = {
                     let ad = self.device.imsa_adapter().unwrap();
                     (
-                        ad.spec.offset("channel_embedding.weight"),
+                        ad.spec.offsets.channel_embedding,
                         ad.spec.embed_delta(row.token),
                     )
                 };
@@ -118,12 +119,12 @@ impl<'a> Step<'a> {
                     if has_imsa {
                         let ar = self.ar;
                         for (name, x, y, flags) in [
-                            ("wq", xin[0], ar.q, 3),
-                            ("gate_attn", xin[0], ar.gate, 3),
-                            ("wr", xin[0], ar.rel, 1),
-                            ("attn_sink_proj", xin[0], ar.sink, 1),
-                            ("wk", xin[1], ar.k, 1),
-                            ("wv", xin[2], ar.v, 1),
+                            (LoraSite::Wq, xin[0], ar.q, 3),
+                            (LoraSite::Gate, xin[0], ar.gate, 3),
+                            (LoraSite::Wr, xin[0], ar.rel, 1),
+                            (LoraSite::Sink, xin[0], ar.sink, 1),
+                            (LoraSite::Wk, xin[1], ar.k, 1),
+                            (LoraSite::Wv, xin[2], ar.v, 1),
                         ] {
                             let pair = self
                                 .device
@@ -150,7 +151,7 @@ impl<'a> Step<'a> {
                         tick: plan.tick,
                         ticks_off: 0,
                     };
-                    self.go("k_ms_attn", &args, (nsplit, NKV, 1), 128)?;
+                    self.go(KernelId::MsAttn, &args, (nsplit, NKV, 1), 128)?;
                     self.attention_combine(nsplit as u32)?;
                     let base_off = (self.act_range().start + self.ar.attn_g as usize) as u32;
                     self.device.run_pre_attn_out_proj(
@@ -179,7 +180,7 @@ impl<'a> Step<'a> {
                     let wo_lora = if has_imsa {
                         self.device
                             .imsa_adapter()
-                            .and_then(|ad| ad.spec.lora(visit, "wo").map(|p| (p, ad.spec.raw.lora_alpha)))
+                            .and_then(|ad| ad.spec.lora(visit, LoraSite::Wo).map(|p| (p, ad.spec.raw.lora_alpha)))
                     } else {
                         None
                     };
@@ -188,7 +189,7 @@ impl<'a> Step<'a> {
                         self.mv(&[proj])?;
                         self.ms_lora(p, alpha, proj.in_off, proj.out_off, self.ar.part, 1, true)?;
                         self.go(
-                            "k_attn_post_chunk",
+                            KernelId::AttnPostChunk,
                             &AttnPostArgs {
                                 out_off: out.out_off,
                                 res_off: out.res_off,
@@ -219,7 +220,7 @@ impl<'a> Step<'a> {
                 #[cfg(test)]
                 self.ms_observe(plan, Some(visit), "routes", ma.sel_off, 2 * TOPK)?;
                 let routed = [ma; MAX_CHANNELS];
-                self.grouped_experts(visit.slot, &routed[..count], count)?;
+                self.grouped_experts(visit.slot, Routed::Rows(&routed), count, count)?;
                 #[cfg(test)]
                 self.ms_observe(plan, Some(visit), "expert", Arena::vec(out), E)?;
                 #[cfg(test)]
@@ -423,17 +424,17 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
-    pub(super) fn ms_controllers(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
+    pub(super) fn ms_controllers(&mut self, jobs: &[CtrlJob], first: usize, tokens: usize) -> Result<()> {
         let visit = self.ms_visit.unwrap();
         let ar = self.ar;
-        self.ctrl_down(jobs, tokens)?;
+        self.ctrl_down(jobs, first, tokens)?;
         for i in 0..tokens {
             self.arena_index = i;
             for job in jobs {
-                let name = ["ctrl_q", "ctrl_k", "ctrl_v", "ctrl_mlp"][(job.ctr - 8) as usize];
+                let controller = (job.ctr - 8) as u8;
                 let down = self.device.imsa_adapter().and_then(|ad| {
                     ad.spec
-                        .lora(visit, &format!("{name}.down"))
+                        .lora(visit, LoraSite::Ctrl(controller, 0))
                         .map(|p| (p, ad.spec.raw.lora_alpha))
                 });
                 if let Some((p, alpha)) = down {
@@ -448,8 +449,8 @@ impl<'a> Step<'a> {
                     )?;
                 }
                 let gf = self.device.imsa_adapter().and_then(|ad| {
-                    let g = ad.spec.lora(visit, &format!("{name}.gain"))?;
-                    let f = ad.spec.lora(visit, &format!("{name}.forget"))?;
+                    let g = ad.spec.lora(visit, LoraSite::Ctrl(controller, 1))?;
+                    let f = ad.spec.lora(visit, LoraSite::Ctrl(controller, 2))?;
                     Some((g, f, ad.spec.raw.lora_alpha))
                 });
                 let (gain_b_off, forget_b_off, rank) = if let Some((g, f, alpha)) = gf {
@@ -503,7 +504,7 @@ impl<'a> Step<'a> {
             &[ar.fout],
             &[self.model.output_norm as i32],
         );
-        self.mix_in("k_mix", &[mix], 1, region.clone())?;
+        self.mix_in(KernelId::Mix, &[mix], 1, region.clone())?;
         let out_args = {
             let ad = self.device.imsa_adapter().unwrap();
             Output {
@@ -511,11 +512,11 @@ impl<'a> Step<'a> {
                 out_half_off: ar.finc,
                 channel: channel as u32,
                 output_slot: output_slot as u32,
-                out_ch_emb_off: ad.spec.offset("output_channel_embedding.weight"),
+                out_ch_emb_off: ad.spec.offsets.output_channel_embedding,
                 head_rank: ad.spec.raw.out_head_rank,
-                head_w1_off: ad.spec.offset("output_channel_head.w1"),
-                head_b1_off: ad.spec.offset("output_channel_head.b1"),
-                head_w2_off: ad.spec.offset("output_channel_head.w2"),
+                head_w1_off: ad.spec.offsets.head_w1,
+                head_b1_off: ad.spec.offsets.head_b1,
+                head_w2_off: ad.spec.offsets.head_w2,
             }
         };
         self.device

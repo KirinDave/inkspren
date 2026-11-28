@@ -45,15 +45,26 @@ fn cache(
     })
 }
 
+/// A claim on one key that already counts as used, as a serial turn does.
+fn turn<K: Eq + Clone, M, R: Payload>(
+    cache: &mut Parking<K, M, R>,
+    key: K,
+    key_bytes: u64,
+) -> Claim<K, M, R> {
+    let mut claim = cache.claim(key, key_bytes);
+    claim.used();
+    claim
+}
+
 fn save(cache: &mut Parking<&'static str, u32, Words>, key: &'static str, words: &[u16], at: u64) {
-    let mut turn = cache.turn(key, 0);
-    assert!(turn
-        .capture(4, size_of_val(words) as u64, || Ok::<_, io::Error>(Some((
+    let mut claim = turn(cache, key, 0);
+    assert!(claim
+        .capture(cache, 4, size_of_val(words) as u64, || Ok::<_, io::Error>(Some((
             123,
             Words(words.to_vec())
         ))))
         .unwrap());
-    turn.complete(secs(at));
+    claim.complete(cache, secs(at));
 }
 
 #[test]
@@ -67,7 +78,7 @@ fn virtual_a_b_a_uses_only_own_exact_payload_and_a_completed_turn_refreshes_age(
     p.maintain(secs(11));
     assert_eq!((p.ram_bytes(), p.disk_bytes()), (12, 6));
     assert_eq!(p.next_deadline(), Some(secs(16)));
-    let a = p.turn("A", 0);
+    let a = turn(&mut p, "A", 0);
     let (meta, backing) = a.checkpoint().unwrap();
     assert_eq!(*meta, 123);
     let mut bits = [0; 3];
@@ -75,8 +86,8 @@ fn virtual_a_b_a_uses_only_own_exact_payload_and_a_completed_turn_refreshes_age(
     assert_eq!(bits, [0x8000, 0x7d01, 0xffff]);
     drop(a); // cancelled: A is still oldest when a session must be evicted
     save(&mut p, "C", &[1], 11);
-    assert!(p.turn("A", 0).checkpoint().is_none());
-    p.turn("B", 0).complete(secs(12));
+    assert!(turn(&mut p, "A", 0).checkpoint().is_none());
+    turn(&mut p, "B", 0).complete(&mut p, secs(12));
     assert_eq!(p.next_deadline(), Some(secs(21)));
     p.maintain(secs(21));
     assert_eq!(p.next_deadline(), Some(secs(22)));
@@ -94,15 +105,15 @@ fn ram_pressure_demotes_oldest_and_disk_never_sacrifices_newer_for_older() {
     );
     assert_eq!((p.ram_bytes(), p.disk_bytes()), (16, 8));
     save(&mut p, "C", &[33; 4], 0);
-    assert!(p.turn("A", 0).checkpoint().is_none());
+    assert!(turn(&mut p, "A", 0).checkpoint().is_none());
     assert_eq!(
         p.entries.iter().map(|v| v.key).collect::<Vec<_>>(),
         ["B", "C"]
     );
-    p.turn("B", 0).complete(secs(1)); // revisit disk B without allocating another host copy
+    turn(&mut p, "B", 0).complete(&mut p, secs(1)); // revisit disk B without allocating another host copy
     p.maintain(secs(10)); // C is older than B and cannot evict it from disk
-    assert!(p.turn("C", 0).checkpoint().is_none());
-    let b = p.turn("B", 0);
+    assert!(turn(&mut p, "C", 0).checkpoint().is_none());
+    let b = turn(&mut p, "B", 0);
     let mut words = [0; 4];
     disk(b.checkpoint().unwrap().1).read(0, &mut words).unwrap();
     assert_eq!(words, [22; 4]);
@@ -111,23 +122,23 @@ fn ram_pressure_demotes_oldest_and_disk_never_sacrifices_newer_for_older() {
 #[test]
 fn partial_capture_cancellation_and_unusable_paths_do_not_publish_state() {
     let mut p = cache(8, 1, None);
-    let mut a = p.turn("A", 0);
+    let mut a = turn(&mut p, "A", 0);
     assert!(!a
-        .capture(4, 6, || -> io::Result<Option<(u32, Words)>> {
+        .capture(&mut p, 4, 6, || -> io::Result<Option<(u32, Words)>> {
             panic!("must reject before allocation")
         })
         .unwrap());
     assert!(a
-        .capture(4, 4, || Err::<Option<(u32, Words)>, _>(io::Error::other(
+        .capture(&mut p, 4, 4, || Err::<Option<(u32, Words)>, _>(io::Error::other(
             "test copy fault"
         )))
         .is_err());
     assert!(a.checkpoint().is_none());
     assert!(a
-        .capture(4, 4, || Ok::<_, io::Error>(Some((123, Words(vec![1, 2])))))
+        .capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((123, Words(vec![1, 2])))))
         .unwrap());
     drop(a);
-    assert!(p.turn("A", 0).checkpoint().is_none());
+    assert!(turn(&mut p, "A", 0).checkpoint().is_none());
     assert_eq!(p.ram_bytes(), 0);
     assert_eq!(p.next_deadline(), None);
     p.limits.disk = Some(Disk {
@@ -137,7 +148,7 @@ fn partial_capture_cancellation_and_unusable_paths_do_not_publish_state() {
     });
     save(&mut p, "A", &[3], 0);
     p.maintain(secs(10));
-    assert!(p.turn("A", 0).checkpoint().is_none());
+    assert!(turn(&mut p, "A", 0).checkpoint().is_none());
     assert_eq!(p.next_deadline(), None);
 }
 
@@ -163,7 +174,7 @@ fn demotion_writes_exact_chunks_to_an_unlinked_private_inode() {
     let own: Vec<_> = list.iter().filter(|m| !before.contains(m)).collect();
     assert_eq!(own.len(), 1);
     assert_eq!(own[0].2, 0o600);
-    let a = p.turn("A", 0);
+    let a = turn(&mut p, "A", 0);
     let mut result = vec![0; words.len()];
     disk(a.checkpoint().unwrap().1)
         .read(0, &mut result)
@@ -178,30 +189,30 @@ fn demotion_writes_exact_chunks_to_an_unlinked_private_inode() {
 fn cancelled_or_failed_replacement_preserves_authoritative_entry_and_budget() {
     let mut p = cache(20, 1, None);
     save(&mut p, "A", &[9; 4], 1);
-    let mut a = p.turn("A", 0);
-    assert_eq!(a.payload_budget(), 8);
+    let mut a = turn(&mut p, "A", 0);
+    assert_eq!(a.payload_budget(&p), 8);
     assert!(!a
-        .capture(4, 6, || -> io::Result<_> {
+        .capture(&mut p, 4, 6, || -> io::Result<_> {
             panic!("must charge the old entry")
         })
         .unwrap());
     assert!(a
-        .capture(4, 4, || Err::<_, _>(io::Error::other("copy fault")))
+        .capture(&mut p, 4, 4, || Err::<_, _>(io::Error::other("copy fault")))
         .is_err());
     a.discard();
     assert!(a
-        .capture(4, 4, || Ok::<_, io::Error>(Some((456, Words(vec![5, 6])))))
+        .capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((456, Words(vec![5, 6])))))
         .unwrap());
     assert_eq!(*a.checkpoint().unwrap().0, 123);
     drop(a);
-    let mut a = p.turn("A", 0);
+    let mut a = turn(&mut p, "A", 0);
     assert_eq!(*a.checkpoint().unwrap().0, 123);
     assert!(a
-        .capture(4, 4, || Ok::<_, io::Error>(Some((456, Words(vec![5, 6])))))
+        .capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((456, Words(vec![5, 6])))))
         .unwrap());
-    a.complete(secs(2));
+    a.complete(&mut p, secs(2));
     assert_eq!(p.ram_bytes(), 8);
-    assert_eq!(*p.turn("A", 0).checkpoint().unwrap().0, 456);
+    assert_eq!(*turn(&mut p, "A", 0).checkpoint().unwrap().0, 456);
 }
 
 #[test]
@@ -210,10 +221,10 @@ fn cancelled_capture_cannot_indirectly_evict_its_parked_disk_entry() {
     save(&mut p, "A", &[11; 4], 0);
     p.maintain(secs(10));
     save(&mut p, "B", &[22; 4], 10);
-    let mut a = p.turn("A", 0);
-    assert!(!a.capture(4, 16, || Ok::<_, io::Error>(None)).unwrap());
+    let mut a = turn(&mut p, "A", 0);
+    assert!(!a.capture(&mut p, 4, 16, || Ok::<_, io::Error>(None)).unwrap());
     drop(a);
-    let a = p.turn("A", 0);
+    let a = turn(&mut p, "A", 0);
     let mut words = [0; 4];
     disk(a.checkpoint().unwrap().1).read(0, &mut words).unwrap();
     assert_eq!(words, [11; 4]);
@@ -315,14 +326,14 @@ fn under_pressure_capture_declines_rather_than_evict_pinned_request() {
 fn distinct_turn_keeps_same_hint_images_and_can_read_by_content_under_other_hint() {
     let mut p = cache(64, 3, None);
     for tag in [1, 2] {
-        let mut turn = p.turn_distinct("hint-a", 0, |_, _: &u32| None::<usize>);
+        let mut turn = p.claim_distinct("hint-a", 0, |_, _: &u32| None::<usize>);
         assert!(turn
-            .capture(4, 2, || Ok::<_, io::Error>(Some((
+            .capture(&mut p, 4, 2, || Ok::<_, io::Error>(Some((
                 tag,
                 Words(vec![tag as u16])
             ))))
             .unwrap());
-        turn.complete(secs(tag as u64));
+        turn.complete(&mut p, secs(tag as u64));
     }
     let score_one = |_: &&str, tag: &u32| (*tag == 1).then_some(1);
     let mut b = p.claim_distinct("hint-b", 0, score_one);
@@ -358,9 +369,9 @@ fn distinct_recency_requires_restoration_and_a_completed_response() {
     cancelled.used();
     drop(cancelled);
     assert_eq!(p.next_deadline(), Some(secs(11)));
-    let mut restored = p.turn_distinct("other", 0, choose);
+    let mut restored = p.claim_distinct("other", 0, choose);
     restored.used();
-    restored.complete(secs(4));
+    restored.complete(&mut p, secs(4));
     assert_eq!(p.next_deadline(), Some(secs(14)));
 }
 
@@ -407,27 +418,27 @@ fn expiry_refresh_requires_successful_reuse() {
     save(&mut p, "B", &[13, 14], 10);
     let ttl = |_: &u32| Some(secs(300));
     let match_key = |wanted| move |key: &&str, _: &u32| (*key == wanted).then_some(());
-    let mut failed = p.turn_distinct("A", 0, match_key("A"));
+    let mut failed = p.claim_distinct("A", 0, match_key("A"));
     failed.used();
     drop(failed);
-    p.turn_distinct("A", 0, match_key("A")).complete(secs(250));
-    let mut used = p.turn_distinct("B", 0, match_key("B"));
+    p.claim_distinct("A", 0, match_key("A")).complete(&mut p, secs(250));
+    let mut used = p.claim_distinct("B", 0, match_key("B"));
     used.used();
-    used.complete(secs(200));
+    used.complete(&mut p, secs(200));
     assert_eq!(p.next_expiry(ttl), Some(secs(305)));
     p.expire(secs(305), ttl);
     assert!(p
-        .turn_distinct("A", 0, match_key("A"))
+        .claim_distinct("A", 0, match_key("A"))
         .checkpoint()
         .is_none());
     assert!(p
-        .turn_distinct("B", 0, match_key("B"))
+        .claim_distinct("B", 0, match_key("B"))
         .checkpoint()
         .is_some());
     assert_eq!(p.next_expiry(ttl), Some(secs(500)));
     p.expire(secs(500), ttl);
     assert!(p
-        .turn_distinct("B", 0, match_key("B"))
+        .claim_distinct("B", 0, match_key("B"))
         .checkpoint()
         .is_none());
 }
@@ -448,16 +459,16 @@ fn content_selects_longest_complete_checkpoint_across_scopes() {
         (b, &[1, 2, 3]),
         (None, &[1, 2, 4]),
     ] {
-        let mut turn = cache.turn_distinct(hint, 0, |_, _: &(&[u32], Option<&str>)| None::<()>);
-        assert!(turn
-            .capture(size_of_val(tokens) as u64, 2, || Ok::<_, io::Error>(Some(
+        let mut claim = cache.claim_distinct(hint, 0, |_, _: &(&[u32], Option<&str>)| None::<()>);
+        assert!(claim
+            .capture(&mut cache, size_of_val(tokens) as u64, 2, || Ok::<_, io::Error>(Some(
                 ((tokens, hint), Words(vec![0]))
             )))
             .unwrap());
-        turn.complete(secs(1));
+        claim.complete(&mut cache, secs(1));
     }
     let mut score = |hint: Option<&'static str>, tokens: &[u32]| {
-        let candidates = cache.turn_distinct(hint, 0, |saved_hint, (saved, _)| {
+        let candidates = cache.claim_distinct(hint, 0, |saved_hint, (saved, _)| {
             match_score(saved, tokens, true, hint.is_some() && hint == *saved_hint)
         });
         candidates.checkpoint().map(|(meta, _)| *meta)
@@ -478,20 +489,20 @@ fn cancelled_foreign_capture_preserves_source_and_does_not_publish_candidate() {
     save(&mut p, "A", &[11; 4], 0);
     p.maintain(secs(10));
     save(&mut p, "B", &[22; 4], 10);
-    let mut foreign = p.turn_distinct("C", 0, |hint, _| (*hint == "A").then_some(()));
+    let mut foreign = p.claim_distinct("C", 0, |hint, _| (*hint == "A").then_some(()));
     foreign.used();
     assert!(foreign
-        .capture(4, 16, || Ok::<_, io::Error>(Some((
+        .capture(&mut p, 4, 16, || Ok::<_, io::Error>(Some((
             456,
             Words(vec![33; 8])
         ))))
         .unwrap());
     drop(foreign);
     assert!(p
-        .turn_distinct("C", 0, |hint, _| (*hint == "C").then_some(()))
+        .claim_distinct("C", 0, |hint, _| (*hint == "C").then_some(()))
         .checkpoint()
         .is_none());
-    let source = p.turn_distinct("A", 0, |hint, _| (*hint == "A").then_some(()));
+    let source = p.claim_distinct("A", 0, |hint, _| (*hint == "A").then_some(()));
     let (meta, backing) = source.checkpoint().unwrap();
     let mut words = [0; 4];
     disk(backing).read(0, &mut words).unwrap();

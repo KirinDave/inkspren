@@ -29,7 +29,7 @@ impl RoutedMmvq {
     pub fn new(stream: &Arc<Stream>) -> Result<Self> {
         let ctx = stream.context();
         let module = crate::gpu::driver::load_module(
-            &ctx,
+            ctx,
             include_bytes!(concat!(env!("OUT_DIR"), "/routed_mmvq.module")),
         )?;
         let load = |name: &str| -> Result<Function> { Ok(module.load_function(name)?) };

@@ -106,16 +106,6 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         }
     }
 
-    pub(super) fn turn(&mut self, key: K, key_bytes: u64) -> Turn<'_, K, M, R> {
-        let mut claim = self.claim(key, key_bytes);
-        // Keep the legacy serial scoped response-age contract.
-        claim.used();
-        Turn {
-            parking: self,
-            claim,
-        }
-    }
-
     pub(super) fn claim(&mut self, key: K, key_bytes: u64) -> Claim<K, M, R> {
         let destination = key.clone();
         self.claim_by(key, key_bytes, |key, _| (*key == destination).then_some(()))
@@ -150,32 +140,6 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         claim.fence = Some(fence);
         claim.prior = prior;
         claim
-    }
-
-    pub(super) fn turn_by<S: Ord>(
-        &mut self,
-        key: K,
-        key_bytes: u64,
-        score: impl FnMut(&K, &M) -> Option<S>,
-    ) -> Turn<'_, K, M, R> {
-        let claim = self.claim_by(key, key_bytes, score);
-        Turn {
-            parking: self,
-            claim,
-        }
-    }
-
-    pub(super) fn turn_distinct<S: Ord>(
-        &mut self,
-        hint: K,
-        hint_bytes: u64,
-        score: impl FnMut(&K, &M) -> Option<S>,
-    ) -> Turn<'_, K, M, R> {
-        let claim = self.claim_distinct(hint, hint_bytes, score);
-        Turn {
-            parking: self,
-            claim,
-        }
     }
 
     /// Content identity decides the read; hints only influence its score.
@@ -492,49 +456,6 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
             completed: at,
         });
         true
-    }
-}
-
-pub(super) struct Turn<'a, K, M, R: Payload> {
-    parking: &'a mut Parking<K, M, R>,
-    claim: Claim<K, M, R>,
-}
-
-impl<K: Eq + Clone, M, R: Payload> Turn<'_, K, M, R> {
-    pub(super) fn checkpoint(&self) -> Option<(&M, &Residence<R>)> {
-        self.claim.checkpoint()
-    }
-    pub(super) fn source_revision(&self) -> Option<u64> {
-        self.claim.source_revision()
-    }
-    pub(super) fn payload_budget(&self) -> u64 {
-        self.claim.payload_budget(self.parking)
-    }
-    pub(super) fn used(&mut self) {
-        self.claim.used();
-    }
-    pub(super) fn discard(&mut self) {
-        self.claim.discard();
-    }
-    pub(super) fn capture<E>(
-        &mut self,
-        metadata_bytes: u64,
-        payload_bytes: u64,
-        capture: impl FnOnce() -> Result<Option<(M, R)>, E>,
-    ) -> Result<bool, E> {
-        self.claim
-            .capture(self.parking, metadata_bytes, payload_bytes, capture)
-    }
-    pub(super) fn complete(self, at: Duration) {
-        self.claim.complete(self.parking, at);
-    }
-    pub(super) fn complete_with_anchor(
-        self,
-        at: Duration,
-        matches_anchor: impl Fn(&M, &M) -> bool,
-    ) {
-        self.claim
-            .complete_with_anchor(self.parking, at, matches_anchor);
     }
 }
 

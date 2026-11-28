@@ -5,6 +5,11 @@ pub const N_PASS: usize = 3;
 pub const BLOCK: usize = 6;
 pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
 
+use arrayvec::ArrayVec;
+
+/// Residual block starts of one traversal: the prelude, two per loop pass and the coda.
+pub type Blocks = ArrayVec<usize, 6>;
+
 pub fn physical_layer(slot: usize) -> usize {
     if slot < N_PHYS {
         slot
@@ -43,12 +48,12 @@ pub fn execute<E>(
     mut dispatch: impl FnMut(
         Visit,
         usize,
-        &mut Vec<usize>,
+        &mut Blocks,
         Option<(usize, usize)>,
         &[usize],
     ) -> Result<usize, E>,
-) -> Result<(usize, Vec<usize>), E> {
-    let mut blocks = Vec::new();
+) -> Result<(usize, Blocks), E> {
+    let mut blocks = Blocks::new();
     let mut current = 0;
     for layer in 0..LOOP_START {
         current = dispatch(
@@ -104,7 +109,7 @@ mod tests {
             assert_eq!(visit.layer, physical_layer(visit.slot));
             slots.push(visit.slot);
             if visit.layer == LOOP_START {
-                pass_entries.push((input, blocks.clone(), message, pinned.to_vec()));
+                pass_entries.push((input, blocks.to_vec(), message, pinned.to_vec()));
             }
             if visit.layer % BLOCK == 0 {
                 blocks.push(input);
@@ -125,6 +130,6 @@ mod tests {
                 (105, vec![0], Some((129, 135)), vec![105, 129, 135]),
             ]
         );
-        assert_eq!((last, blocks), (123, vec![0, 105, 141, 147]));
+        assert_eq!((last, blocks.as_slice()), (123, &[0, 105, 141, 147][..]));
     }
 }

@@ -195,9 +195,9 @@ fn decode_token_utf8(tk: &Tokenizer, tok: u32, sil: u32, pending: &mut Vec<u8>) 
     }
     if tk.is_special(tok) {
         pending.clear();
-        return String::from_utf8_lossy(&tk.decode_bytes(tok)).to_string();
+        return String::from_utf8_lossy(tk.decode_bytes(tok)).to_string();
     }
-    pending.extend_from_slice(&tk.decode_bytes(tok));
+    pending.extend_from_slice(tk.decode_bytes(tok));
     let mut out = String::new();
     loop {
         match std::str::from_utf8(pending) {
@@ -1139,7 +1139,7 @@ pub fn run_server_with<B: MultistreamBackend>(
         if p_tok != sil {
             if p_tok == eom {
                 if !peer_out_buf.is_empty() {
-                    let bytes: Vec<u8> = peer_out_buf.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+                    let bytes: Vec<u8> = peer_out_buf.iter().flat_map(|&t| tk.decode_bytes(t)).copied().collect();
                     peer_completed = Some(String::from_utf8_lossy(&bytes).to_string());
                     peer_out_buf.clear();
                 }
@@ -1153,7 +1153,7 @@ pub fn run_server_with<B: MultistreamBackend>(
         if t_tok != sil {
             if t_tok == eom {
                 if !tool_out_buf.is_empty() {
-                    let bytes: Vec<u8> = tool_out_buf.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+                    let bytes: Vec<u8> = tool_out_buf.iter().flat_map(|&t| tk.decode_bytes(t)).copied().collect();
                     tool_completed = Some(String::from_utf8_lossy(&bytes).to_string());
                     tool_out_buf.clear();
                 }

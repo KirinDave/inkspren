@@ -8,6 +8,7 @@
 use crate::engine::{Engine, HD, NH, N_PHYS as NL};
 use crate::implant::tables::{CHANNELS, COEFFS, EXPERTS, WSP_K};
 use crate::implant::{FireTrace, HookMask, HookSite, PatchPlan, PatchSpec, VisitFilter};
+use smol_str::SmolStr;
 use crate::metal::{Buf, Enc, Gpu};
 use objc2_metal::MTLBuffer;
 use std::collections::BTreeMap;
@@ -45,9 +46,9 @@ struct ImplantAttnArgs {
 }
 
 struct MetalSignalBus {
-    signal_slots: BTreeMap<String, u32>,
-    sensor_slots: BTreeMap<String, u32>,
-    actuator_slots: BTreeMap<String, u32>,
+    signal_slots: BTreeMap<SmolStr, u32>,
+    sensor_slots: BTreeMap<SmolStr, u32>,
+    actuator_slots: BTreeMap<SmolStr, u32>,
     values: Buf,
     sensor_triggers: Buf,
     actuator_fires: Buf,
@@ -98,7 +99,7 @@ impl MetalSignalBus {
         if id >= MAX_SLOTS {
             return Err(format!("SignalBus exceeded {MAX_SLOTS} signal slots"));
         }
-        self.signal_slots.insert(name.to_string(), id as u32);
+        self.signal_slots.insert(name.into(), id as u32);
         Ok(id as u32)
     }
 
@@ -110,7 +111,7 @@ impl MetalSignalBus {
         if id >= MAX_SLOTS {
             return Err(format!("SignalBus exceeded {MAX_SLOTS} sensor slots"));
         }
-        self.sensor_slots.insert(name.to_string(), id as u32);
+        self.sensor_slots.insert(name.into(), id as u32);
         Ok(id as u32)
     }
 
@@ -122,7 +123,7 @@ impl MetalSignalBus {
         if id >= MAX_SLOTS {
             return Err(format!("SignalBus exceeded {MAX_SLOTS} actuator slots"));
         }
-        self.actuator_slots.insert(name.to_string(), id as u32);
+        self.actuator_slots.insert(name.into(), id as u32);
         Ok(id as u32)
     }
 

@@ -1,6 +1,7 @@
 //! Zero-copy GGUF reader: mmaps the file and parses metadata + the tensor table.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
+use smol_str::SmolStr;
 use std::fs::File;
 use std::os::unix::io::AsRawFd;
 
@@ -61,17 +62,17 @@ pub enum Value {
     I(i64),
     F(f64),
     B(bool),
-    S(String),
+    S(SmolStr),
     AI(Vec<i64>),
     #[allow(dead_code)]
     AF(Vec<f64>),
-    AS(Vec<String>),
+    AS(Vec<SmolStr>),
     AB(Vec<bool>),
 }
 
 #[derive(Debug, Clone)]
 pub struct Tensor {
-    pub name: String,
+    pub name: SmolStr,
     pub ne: Vec<u64>,
     pub ty: u32,
     /// byte offset from the start of the mapped file
@@ -91,8 +92,8 @@ pub struct Gguf {
     pub map: *mut u8,
     pub map_len: usize,
     pub file_len: usize,
-    pub kv: HashMap<String, Value>,
-    pub tensors: HashMap<String, Tensor>,
+    pub kv: FxHashMap<SmolStr, Value>,
+    pub tensors: FxHashMap<SmolStr, Tensor>,
 }
 
 unsafe impl Send for Gguf {}
@@ -109,7 +110,10 @@ impl<'a> Rd<'a> {
     fn u16(&mut self) -> u16 { u16::from_le_bytes(self.take(2).try_into().unwrap()) }
     fn u32(&mut self) -> u32 { u32::from_le_bytes(self.take(4).try_into().unwrap()) }
     fn u64(&mut self) -> u64 { u64::from_le_bytes(self.take(8).try_into().unwrap()) }
-    fn str(&mut self) -> String { let n = self.u64() as usize; String::from_utf8_lossy(self.take(n)).into_owned() }
+    fn str(&mut self) -> SmolStr {
+        let n = self.u64() as usize;
+        SmolStr::new(String::from_utf8_lossy(self.take(n)).as_ref())
+    }
     fn scalar(&mut self, t: u32) -> Value {
         match t {
             0 => Value::U(self.u8() as u64),
@@ -160,7 +164,7 @@ impl Gguf {
         let _ver = r.u32();
         let nt = r.u64();
         let nkv = r.u64();
-        let mut kv = HashMap::new();
+        let mut kv = FxHashMap::default();
         for _ in 0..nkv {
             let k = r.str();
             let t = r.u32();
@@ -180,7 +184,7 @@ impl Gguf {
             tl.push(Tensor { name, ne, ty, file_off: off, nbytes: n / be as u64 * bs as u64 });
         }
         let data_off = (r.p as u64).div_ceil(align) * align;
-        let mut tensors = HashMap::new();
+        let mut tensors = FxHashMap::default();
         for mut t in tl {
             t.file_off += data_off;
             assert!(t.file_off + t.nbytes <= file_len as u64, "tensor {} out of bounds", t.name);

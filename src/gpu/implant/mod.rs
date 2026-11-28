@@ -11,7 +11,7 @@ use self::persona::GpuPersona;
 use self::signal_bus::SignalBus;
 use super::driver::{Buffer, Function, LaunchConfig, PushKernelArg, Stream};
 use super::model::{RuntimeModel, E, HD, NH, N_PHYS as NL};
-use super::wsp_tables::{
+use inkling::implant::tables::{
     AXIS_U, CHANNELS, COEFFS, EXPERTS, ORTH_V, TAU_ALL, TAU_P3, WSP_K, WSP_WIDTH,
 };
 use super::Result;
@@ -20,7 +20,25 @@ use std::sync::Arc;
 
 const MAX_AMP_TOKENS: usize = 4096;
 
+fn build_head_scales(heads: &[(u8, u8)], scale: f32) -> ([f32; NL * NH], [bool; NL]) {
+    let mut scales = [1.0f32; NL * NH];
+    let mut layer_has_scales = [false; NL];
+    for &(l, h) in heads {
+        let li = l as usize;
+        let hi = h as usize;
+        if li < NL && hi < NH {
+            scales[li * NH + hi] = scale;
+            if scale != 1.0 {
+                layer_has_scales[li] = true;
+            }
+        }
+    }
+    (scales, layer_has_scales)
+}
+
+#[cfg_attr(not(feature = "iq3"), allow(dead_code))]
 struct GpuSparseSensor {
+    name: String,
     layer_idx: usize,
     layer: usize,
     slot: usize,
@@ -32,6 +50,7 @@ struct GpuSparseSensor {
 
 #[cfg_attr(not(feature = "iq3"), allow(dead_code))]
 struct GpuSparseWriter {
+    name: String,
     visits: VisitFilter,
     alpha: f32,
     rectified: bool,
@@ -71,7 +90,7 @@ impl SparseKernels {
         const _: () = assert!(NH == 24 && HD == 128);
         let ctx = stream.context();
         let module = crate::gpu::driver::load_module(
-            &ctx,
+            ctx,
             include_bytes!(concat!(env!("OUT_DIR"), "/wsp_sparse.module")),
         )?;
         Ok(Self {
@@ -222,8 +241,19 @@ impl GpuPatchStack {
         self.persona.as_ref().is_some_and(|(_, p)| p.has_moe(layer))
     }
 
-    /// Synchronizes `Device::pb` from immutable `model.pb` with any active `.imsa`
-    /// and/or `persona` structural/BF16 deltas. Restores base `model.pb` if cleared.
+    #[inline]
+    pub fn has_pre_attn_hooks(&self) -> bool {
+        !self.attn_actuators.is_empty() && self.hook_mask.contains(HookSite::PreAttnOutProj)
+    }
+
+    #[inline]
+    pub fn has_moe_sensors(&self) -> bool {
+        !self.sensors.is_empty() && self.hook_mask.contains(HookSite::PostMoeExperts)
+    }
+
+    /// Rebuilds `Device::pb` once from immutable `model.pb`: host `.imsa` and persona
+    /// structural deltas, one upload, then the persona BF16 merge on top of that upload.
+    /// Restores base `model.pb` if nothing is active.
     pub fn sync_pb(
         &mut self,
         stream: &Arc<Stream>,
@@ -242,26 +272,17 @@ impl GpuPatchStack {
             }
             return Ok(());
         }
-        if has_persona {
-            // `persona.sync_pb` starts from `model.pb`; if `.imsa` is also present, apply it first.
-            let mut base = model.pb.clone();
-            #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
-            if let Some(imsa) = &self.imsa {
-                imsa.spec.apply_pb(model, &mut base);
-            }
-            if has_imsa {
-                stream.memcpy_htod(&base, pb_live)?;
-            }
-            if let Some((_, p)) = self.persona.as_mut() {
-                p.sync_pb(stream, model, pb_live)?;
-            }
-        } else {
-            let mut live_host = model.pb.clone();
-            #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
-            if let Some(imsa) = &self.imsa {
-                imsa.spec.apply_pb(model, &mut live_host);
-            }
-            stream.memcpy_htod(&live_host, pb_live)?;
+        let mut live_host = model.pb.clone();
+        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+        if let Some(imsa) = &self.imsa {
+            imsa.spec.apply_pb(model, &mut live_host);
+        }
+        if let Some((_, p)) = &self.persona {
+            p.apply_pb_host(model, &mut live_host);
+        }
+        stream.memcpy_htod(&live_host, pb_live)?;
+        if let Some((_, p)) = &self.persona {
+            p.merge_pb_bf16(stream, model, pb_live)?;
         }
         self.pb_dirty = true;
         Ok(())
@@ -296,10 +317,28 @@ impl GpuPatchStack {
         }
         self.cache_key = self.plan.cache_key();
         // Propagate updated parameters to live GPU structs.
+        let mut need_sync_pb = false;
         for p in self.plan.patches() {
             match p {
                 PatchSpec::LoopCd { alpha } => {
                     self.loopcd_alpha = Some(*alpha);
+                }
+                PatchSpec::SparseMoeSensor {
+                    name, tau, decay, ..
+                } => {
+                    for s in &mut self.sensors {
+                        if s.name == *name {
+                            s.tau = *tau;
+                            s.decay = *decay;
+                        }
+                    }
+                }
+                PatchSpec::SparseMoeWriter { name, alpha, .. } => {
+                    for w in &mut self.writers {
+                        if w.name == *name {
+                            w.alpha = *alpha;
+                        }
+                    }
                 }
                 PatchSpec::AttnHeadScale {
                     name,
@@ -310,18 +349,8 @@ impl GpuPatchStack {
                     for act in &mut self.attn_actuators {
                         if act.name == *name {
                             if key == "scale" {
-                                let mut scales = [1.0f32; NL * NH];
-                                let mut layer_has_scales = [false; NL];
-                                for &(l, h) in &act.heads {
-                                    let li = l as usize;
-                                    let hi = h as usize;
-                                    if li < NL && hi < NH {
-                                        scales[li * NH + hi] = *scale;
-                                        if *scale != 1.0 {
-                                            layer_has_scales[li] = true;
-                                        }
-                                    }
-                                }
+                                let (scales, layer_has_scales) =
+                                    build_head_scales(&act.heads, *scale);
                                 stream.memcpy_htod(&scales, &mut act.head_scales)?;
                                 act.layer_has_scales = layer_has_scales;
                             }
@@ -345,13 +374,16 @@ impl GpuPatchStack {
                             gp.mix = *mix;
                             gp.strength = *strength;
                             gp.parts = *parts;
-                            if let (Some(m), Some(pb)) = (model, pb_live.as_mut()) {
-                                gp.sync_pb(stream, m, pb)?;
-                            }
+                            need_sync_pb = true;
                         }
                     }
                 }
                 _ => {}
+            }
+        }
+        if need_sync_pb {
+            if let (Some(m), Some(pb)) = (model, pb_live.as_mut()) {
+                self.sync_pb(stream, m, pb)?;
             }
         }
         Ok(true)
@@ -417,6 +449,7 @@ impl GpuPatchStack {
                     let signal_slot = self.bus.intern_signal(out_signal)?;
                     let trigger_slot = self.bus.intern_sensor(name)?;
                     self.sensors.push(GpuSparseSensor {
+                        name: name.clone(),
                         layer_idx,
                         layer: *layer,
                         slot: *slot,
@@ -427,14 +460,15 @@ impl GpuPatchStack {
                     });
                 }
                 PatchSpec::SparseMoeWriter {
+                    name,
                     visits,
                     alpha,
                     rectified,
                     orth,
                     tau_override,
-                    ..
                 } => {
                     self.writers.push(GpuSparseWriter {
+                        name: name.clone(),
                         visits: *visits,
                         alpha: *alpha,
                         rectified: *rectified,
@@ -449,18 +483,7 @@ impl GpuPatchStack {
                     gate,
                     heads,
                 } => {
-                    let mut scales = [1.0f32; NL * NH];
-                    let mut layer_has_scales = [false; NL];
-                    for &(l, h) in heads {
-                        let li = l as usize;
-                        let hi = h as usize;
-                        if li < NL && hi < NH {
-                            scales[li * NH + hi] = *scale;
-                            if *scale != 1.0 {
-                                layer_has_scales[li] = true;
-                            }
-                        }
-                    }
+                    let (scales, layer_has_scales) = build_head_scales(heads, *scale);
                     let gate_slot = match gate {
                         Some(g) => Some((self.bus.intern_signal(&g.signal)?, g.gt)),
                         None => None,

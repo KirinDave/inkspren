@@ -1,5 +1,7 @@
 //! CPU sampler over the GPU logits: softcap -> top-k -> temperature -> top-p -> draw.
 
+use std::cmp::Ordering;
+
 #[derive(Clone, Copy)]
 pub struct SamplerRng(u64);
 
@@ -40,36 +42,59 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
-        // top-k on raw logits (softcap is monotonic, so the order is the same)
+        // top-k on raw logits (softcap is monotonic, so the order is the same).
+        // `total_cmp` keeps a NaN logit ordered instead of panicking.
         let k = self.top_k.min(logits.len());
         self.cand.clear();
         let mut floor = f32::NEG_INFINITY;
+        let mut floor_at = 0;
         for (i, &x) in logits.iter().enumerate() {
-            if x <= floor && self.cand.len() == k { continue; }
             if self.cand.len() < k {
                 self.cand.push((x, i as u32));
-                if self.cand.len() == k { floor = self.cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min); }
-            } else {
-                let j = self.cand.iter().position(|c| c.0 == floor).unwrap();
-                self.cand[j] = (x, i as u32);
-                floor = self.cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+                if self.cand.len() == 1 || x.total_cmp(&floor) == Ordering::Less {
+                    floor = x;
+                    floor_at = self.cand.len() - 1;
+                }
+            } else if x.total_cmp(&floor) == Ordering::Greater {
+                self.cand[floor_at] = (x, i as u32);
+                floor_at = (0..k)
+                    .min_by(|&a, &b| self.cand[a].0.total_cmp(&self.cand[b].0))
+                    .unwrap();
+                floor = self.cand[floor_at].0;
             }
         }
-        self.cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        self.cand
+            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        // Softcap, temperature and softmax happen in the candidate slots themselves.
         let c = self.softcap;
         let t = self.temp;
-        let scaled: Vec<f32> = self.cand.iter().map(|&(x, _)| (if c > 0.0 { c * (x / c).tanh() } else { x }) / t).collect();
-        let m = scaled[0];
-        let mut p: Vec<f32> = scaled.iter().map(|&x| (x - m).exp()).collect();
-        let sum: f32 = p.iter().sum();
-        for v in p.iter_mut() { *v /= sum; }
+        for slot in &mut self.cand {
+            slot.0 = (if c > 0.0 { c * (slot.0 / c).tanh() } else { slot.0 }) / t;
+        }
+        let m = self.cand[0].0;
+        let mut sum = 0.0f32;
+        for slot in &mut self.cand {
+            slot.0 = (slot.0 - m).exp();
+            sum += slot.0;
+        }
         // top-p cut
         let mut cum = 0.0;
-        let mut n = p.len();
-        for (i, &v) in p.iter().enumerate() { cum += v; if cum >= self.top_p { n = i + 1; break; } }
-        let total: f32 = p[..n].iter().sum();
+        let mut n = self.cand.len();
+        for (i, slot) in self.cand.iter().enumerate() {
+            cum += slot.0;
+            if cum >= self.top_p * sum {
+                n = i + 1;
+                break;
+            }
+        }
+        let total: f32 = self.cand[..n].iter().map(|slot| slot.0).sum();
         let mut r = self.next_f32() * total;
-        for i in 0..n { r -= p[i]; if r <= 0.0 { return self.cand[i].1; } }
+        for slot in &self.cand[..n] {
+            r -= slot.0;
+            if r <= 0.0 {
+                return slot.1;
+            }
+        }
         self.cand[n - 1].1
     }
 }

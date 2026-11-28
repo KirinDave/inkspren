@@ -15,7 +15,6 @@ pub(crate) struct GpuPersona {
     ad1: PersonaArchive,
     buf0: Buffer<u8>,
     buf1: Buffer<u8>,
-    pb_base: Option<Buffer<u8>>,
     tmp_lin: Buffer<f32>,
     tmp_moe: Buffer<f32>,
     lin_a_fn: Function,
@@ -53,17 +52,16 @@ impl GpuPersona {
         };
         let ctx = stream.context();
         let module = crate::gpu::driver::load_module(
-            &ctx,
+            ctx,
             include_bytes!(concat!(env!("OUT_DIR"), "/persona_lora.module")),
         )?;
-        let buf0 = stream.clone_htod(&ad0.payload)?;
-        let buf1 = stream.clone_htod(&ad1.payload)?;
+        let buf0 = stream.clone_htod(&*ad0.payload)?;
+        let buf1 = stream.clone_htod(&*ad1.payload)?;
         Ok(Self {
             ad0,
             ad1,
             buf0,
             buf1,
-            pb_base: None,
             tmp_lin: stream.alloc_zeros(MAX_TMP_TOKENS * 32)?,
             tmp_moe: stream.alloc_zeros(8 * 16)?,
             lin_a_fn: module.load_function("k_plora_lin_a")?,
@@ -78,18 +76,14 @@ impl GpuPersona {
         })
     }
 
-    /// Rebuilds the live parameter buffer `pb_live` from the immutable base `model.pb`:
-    /// 1. applies `f32` structural deltas (`sconv`, `attn_res`, `msg_query`) weighted by `(w0, w1)` and `parts`,
-    /// 2. merges BF16 `router` & `ctrl_{q,k,v,mlp}` LoRAs on the GPU via `k_plora_merge_pb`.
-    pub fn sync_pb(
-        &mut self,
-        stream: &Arc<Stream>,
-        model: &RuntimeModel,
-        pb_live: &mut Buffer<u8>,
-    ) -> Result<()> {
-        let mut live_host = model.pb.clone();
+    /// Applies `f32` structural deltas (`sconv`, `attn_res`, `msg_query`) weighted by `(w0, w1)`
+    /// and `parts` in-place onto `live_host` (relative to immutable `model.pb`).
+    pub fn apply_pb_host(&self, model: &RuntimeModel, live_host: &mut [u8]) {
         let w0 = (1.0 - self.mix).clamp(0.0, 1.0) * self.strength;
         let w1 = self.mix.clamp(0.0, 1.0) * self.strength;
+        if w0 == 0.0 && w1 == 0.0 {
+            return;
+        }
         let kind_w = |kind: u8| -> (f32, f32) {
             match (self.parts, kind) {
                 (PersonaPartMask::All, _) => (w0, w1),
@@ -113,39 +107,44 @@ impl GpuPersona {
                 StructTarget::LoopMsgQuery(i) => model.loops.get(i).map(|l| l.msg_query as usize),
             }
         };
-        if w0 != 0.0 || w1 != 0.0 {
-            for (entries, is_second) in [(&self.ad0.structs, false), (&self.ad1.structs, true)] {
-                for ent in entries {
-                    let (ew0, ew1) = kind_w(ent.kind);
-                    let w = if is_second { ew1 } else { ew0 };
-                    if w == 0.0 {
-                        continue;
-                    }
-                    let Some(off) = target_off(ent.target) else {
-                        continue;
-                    };
-                    let nbytes = ent.vals.len() * 4;
-                    if off + nbytes > live_host.len() || off + nbytes > model.pb.len() {
-                        continue;
-                    }
-                    for (j, &tv) in ent.vals.iter().enumerate() {
-                        let bo = off + j * 4;
-                        let bv = f32::from_le_bytes(model.pb[bo..bo + 4].try_into().unwrap());
-                        let cur = f32::from_le_bytes(live_host[bo..bo + 4].try_into().unwrap());
-                        let next = cur + w * (tv - bv);
-                        live_host[bo..bo + 4].copy_from_slice(&next.to_le_bytes());
-                    }
+        for (entries, is_second) in [(&self.ad0.structs, false), (&self.ad1.structs, true)] {
+            for ent in entries {
+                let (ew0, ew1) = kind_w(ent.kind);
+                let w = if is_second { ew1 } else { ew0 };
+                if w == 0.0 {
+                    continue;
+                }
+                let Some(off) = target_off(ent.target) else {
+                    continue;
+                };
+                let nbytes = ent.vals.len() * 4;
+                if off + nbytes > live_host.len() || off + nbytes > model.pb.len() {
+                    continue;
+                }
+                for (j, &tv) in ent.vals.iter().enumerate() {
+                    let bo = off + j * 4;
+                    let bv = f32::from_le_bytes(model.pb[bo..bo + 4].try_into().unwrap());
+                    let cur = f32::from_le_bytes(live_host[bo..bo + 4].try_into().unwrap());
+                    let next = cur + w * (tv - bv);
+                    live_host[bo..bo + 4].copy_from_slice(&next.to_le_bytes());
                 }
             }
         }
-        stream.memcpy_htod(&live_host, pb_live)?;
+    }
+
+    /// Merges BF16 `router` & `ctrl_{q,k,v,mlp}` LoRAs onto the already uploaded `pb_live`.
+    /// The kernel adds to what is in those rows, so `.imsa` deltas composed earlier survive.
+    pub fn merge_pb_bf16(
+        &self,
+        stream: &Arc<Stream>,
+        model: &RuntimeModel,
+        pb_live: &mut Buffer<u8>,
+    ) -> Result<()> {
+        let w0 = (1.0 - self.mix).clamp(0.0, 1.0) * self.strength;
+        let w1 = self.mix.clamp(0.0, 1.0) * self.strength;
         if w0 == 0.0 && w1 == 0.0 {
             return Ok(());
         }
-        if self.pb_base.is_none() {
-            self.pb_base = Some(stream.clone_htod(&model.pb)?);
-        }
-        let pb_base = self.pb_base.as_ref().unwrap();
         let (ls0, ls1, _, _) = self.scales();
         let (as0, as1) = if self.parts == PersonaPartMask::Mlp {
             (0.0, 0.0)
@@ -172,7 +171,6 @@ impl GpuPersona {
             unsafe {
                 stream
                     .launch_builder(&self.merge_pb_fn)
-                    .arg(pb_base)
                     .arg(&mut *pb_live)
                     .arg(&self.buf0)
                     .arg(&self.buf1)

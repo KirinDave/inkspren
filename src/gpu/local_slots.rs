@@ -1,6 +1,7 @@
 use super::device::PrefixState;
 use super::{InferenceSession, Result, Session, Stats};
 use crate::sampler::{Sampler, SamplerRng};
+use smol_str::SmolStr;
 use std::collections::BTreeMap;
 
 const MAX_NAMES: usize = 4;
@@ -20,8 +21,8 @@ struct Saved<S> {
 }
 
 struct Slots<S> {
-    active: String,
-    parked: BTreeMap<String, Saved<S>>,
+    active: SmolStr,
+    parked: BTreeMap<SmolStr, Saved<S>>,
     rng: SamplerRng,
     initial_rng: SamplerRng,
 }
@@ -63,7 +64,7 @@ impl<S> Slots<S> {
         outgoing_bytes: Option<usize>,
         exchange: impl FnOnce(Option<&Parked<S>>) -> Result<Parked<S>>,
     ) -> Result<Switch> {
-        if name == self.active {
+        if self.active == name {
             return Ok(Switch::AlreadyActive);
         }
         let Some(outgoing_bytes) = outgoing_bytes else {
@@ -224,12 +225,12 @@ impl InferenceSession for LocalSlots<'_> {
     fn prepare(&mut self, tokens: usize) -> Result<()> {
         self.session.prepare(tokens)
     }
-    fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
-        self.session.prefill(tokens)
+    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
+        self.session.prefill(tokens, greedy)
     }
     fn generate(
         &mut self,
-        first: u32,
+        first: Option<u32>,
         max: usize,
         sampler: &mut Sampler,
         on_token: impl FnMut(u32) -> bool,

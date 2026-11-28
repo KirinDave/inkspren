@@ -6,7 +6,12 @@
 
 use axum::body::{Body, BodyDataStream, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, Request as HttpRequest, State};
-use axum::http::{header::HOST, uri::Authority, HeaderValue, StatusCode};
+use axum::http::{
+    header::{CONTENT_TYPE, HOST},
+    uri::Authority,
+    HeaderValue,
+    StatusCode,
+};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -15,17 +20,18 @@ use futures_util::{
     future::{select, Either},
     Stream,
 };
+use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 use std::future::IntoFuture;
 use std::io;
 use std::net::Ipv4Addr;
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 pub(crate) mod cache_control;
 pub(crate) mod parking;
@@ -62,6 +68,20 @@ pub(crate) struct Reply {
     pub input_tokens: usize,
     pub output_tokens: usize,
     pub capped: bool,
+    /// The worker's one serialization of a non-streaming reply, made while the output
+    /// budget is measured. The response embeds these bytes verbatim.
+    pub(crate) serialized: Serialized,
+}
+
+/// JSON of the text and of each actionable call's name and input.
+#[derive(Default)]
+pub(crate) struct Serialized {
+    text: Vec<u8>,
+    calls: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+fn json_bytes<T: serde_core::Serialize + ?Sized>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).expect("serializing to memory cannot fail")
 }
 
 impl Reply {
@@ -93,35 +113,31 @@ pub(crate) enum Failure {
 
 pub(crate) type Outcome = Result<Reply, Failure>;
 
+/// Serializes a non-streaming reply once. The budget counts the JSON bytes that will be
+/// sent for the text and for each actionable call's name and input; the same bytes are
+/// kept for the response.
 fn bounded_reply(mut reply: Reply, bytes: usize, streaming: bool) -> Outcome {
-    struct Budget(usize);
-    impl io::Write for Budget {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 = self
-                .0
-                .checked_sub(bytes.len())
-                .ok_or(io::ErrorKind::WriteZero)?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let mut budget = Budget(bytes);
-    let within = (streaming || serde_json::to_writer(&mut budget, &reply.text).is_ok())
-        && reply.tool_calls().iter().all(|call| {
-            serde_json::to_writer(&mut budget, &call.name).is_ok()
-                && serde_json::to_writer(&mut budget, &call.input).is_ok()
-        });
-    if !within {
-        return Err(Failure::Internal(
-            "Messages reply exceeds configured output budget".into(),
-        ));
-    }
+    let over_budget = || Failure::Internal("Messages reply exceeds configured output budget".into());
     if streaming {
         drop(std::mem::take(&mut reply.text));
+        return Ok(reply);
     }
+    let text = json_bytes(&reply.text);
+    if text.len() > bytes {
+        return Err(over_budget());
+    }
+    let mut used = text.len();
+    let mut calls = Vec::with_capacity(reply.tool_calls().len());
+    for call in reply.tool_calls() {
+        let name = json_bytes(&call.name);
+        let input = json_bytes(&call.input);
+        used += name.len() + input.len();
+        if used > bytes {
+            return Err(over_budget());
+        }
+        calls.push((name, input));
+    }
+    reply.serialized = Serialized { text, calls };
     Ok(reply)
 }
 
@@ -199,7 +215,7 @@ impl QueueLimits {
                 "Messages admitted request limit must be positive and fit the queue".into(),
             );
         }
-        if !(2..=u32::MAX.min(Semaphore::MAX_PERMITS as u32) as usize).contains(&output_bytes) {
+        if !(2..=Semaphore::MAX_PERMITS.min(u32::MAX as usize)).contains(&output_bytes) {
             return Err(
                 "Messages output buffer must be at least two bytes and fit the queue".into(),
             );
@@ -256,14 +272,52 @@ impl Job {
 struct App {
     jobs: mpsc::Sender<Job>,
     admission: Arc<Semaphore>,
-    wake: Arc<Notify>,
+    wake: Arc<Wake>,
     output_bytes: usize,
+}
+
+/// Wake flag for the inference worker's idle wait. HTTP threads only set it and signal.
+#[derive(Default)]
+pub(crate) struct Wake {
+    pending: Mutex<bool>,
+    signal: Condvar,
+}
+
+impl Wake {
+    fn pending(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.pending.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    pub(crate) fn notify(&self) {
+        *self.pending() = true;
+        self.signal.notify_all();
+    }
+
+    /// Wait only when no sequence is runnable. A notification survives a race with the
+    /// scheduler's last readiness check; timer wakes are absolute.
+    fn wait(&self, deadline: Option<Instant>) {
+        let mut pending = self.pending();
+        while !*pending {
+            let Some(deadline) = deadline else {
+                pending = self.signal.wait(pending).unwrap_or_else(|error| error.into_inner());
+                continue;
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            (pending, _) = self
+                .signal
+                .wait_timeout(pending, left)
+                .unwrap_or_else(|error| error.into_inner());
+        }
+        *pending = false;
+    }
 }
 
 pub(crate) struct Worker {
     jobs: mpsc::Receiver<Job>,
-    wake: Arc<Notify>,
-    wait: tokio::runtime::Runtime,
+    wake: Arc<Wake>,
 }
 
 impl Worker {
@@ -271,17 +325,8 @@ impl Worker {
         self.jobs.try_recv()
     }
 
-    /// Wait only when no sequence is runnable. A notification survives a race
-    /// with the scheduler's last readiness check; timer wakes are absolute.
     pub(crate) fn wait(&self, deadline: Option<Instant>) {
-        self.wait.block_on(async {
-            match deadline {
-                Some(deadline) => {
-                    let _ = tokio::time::timeout_at(deadline.into(), self.wake.notified()).await;
-                }
-                None => self.wake.notified().await,
-            }
-        });
+        self.wake.wait(deadline);
     }
 }
 
@@ -291,12 +336,9 @@ pub(crate) fn run_worker(
     drive: impl FnOnce(Worker) -> crate::Result<()>,
 ) -> crate::Result<()> {
     let (sender, jobs) = mpsc::channel(limits.admitted);
-    let wake = Arc::new(Notify::new());
+    let wake = Arc::new(Wake::default());
     let http_wake = wake.clone();
     let (shutdown, stopped) = oneshot::channel::<()>();
-    let wait = tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()?;
     let http = thread::Builder::new()
         .name("inkling-http".into())
         .spawn(move || {
@@ -318,10 +360,10 @@ pub(crate) fn run_worker(
                     }
                 })
             })();
-            exit_wake.notify_one();
+            exit_wake.notify();
             result
         })?;
-    let result = drive(Worker { jobs, wake, wait });
+    let result = drive(Worker { jobs, wake });
     let _ = shutdown.send(());
     let http_result = http.join().map_err(|_| "Messages HTTP thread panicked")?;
     result?;
@@ -362,11 +404,11 @@ fn router(jobs: mpsc::Sender<Job>) -> Router {
     router_with_limits(
         jobs,
         QueueLimits::new(1, 64 * 1024).unwrap(),
-        Arc::new(Notify::new()),
+        Arc::new(Wake::default()),
     )
 }
 
-fn router_with_limits(jobs: mpsc::Sender<Job>, limits: QueueLimits, wake: Arc<Notify>) -> Router {
+fn router_with_limits(jobs: mpsc::Sender<Job>, limits: QueueLimits, wake: Arc<Wake>) -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
         .method_not_allowed_fallback(|| async {
@@ -392,12 +434,12 @@ fn router_with_limits(jobs: mpsc::Sender<Job>, limits: QueueLimits, wake: Arc<No
 /// Dropped after the response's receivers; the worker can then observe cancellation.
 struct ClientLease {
     _permit: Arc<OwnedSemaphorePermit>,
-    wake: Arc<Notify>,
+    wake: Arc<Wake>,
 }
 
 impl Drop for ClientLease {
     fn drop(&mut self) {
-        self.wake.notify_one();
+        self.wake.notify();
     }
 }
 
@@ -516,7 +558,7 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
             },
         })
         .map_err(|_| ApiError::unavailable())?;
-    app.wake.notify_one();
+    app.wake.notify();
 
     let response = if let Some(response) = response {
         response
@@ -680,11 +722,14 @@ impl From<Failure> for ApiError {
     fn from(failure: Failure) -> Self {
         match failure {
             Failure::Invalid(message) => Self::invalid(message),
-            Failure::Internal(_details) => Self::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "api_error",
-                "inference failed",
-            ),
+            Failure::Internal(details) => {
+                eprintln!("[inkling] inference failed: {details}");
+                Self::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "api_error",
+                    "inference failed",
+                )
+            }
             Failure::Cancelled => Self::new(
                 StatusCode::REQUEST_TIMEOUT,
                 "api_error",
@@ -722,6 +767,13 @@ fn json_response(status: StatusCode, request_id: &str, body: Value) -> Response 
     with_request_id((status, Json(body)).into_response(), request_id)
 }
 
+fn raw_json_response(status: StatusCode, request_id: &str, body: Vec<u8>) -> Response {
+    with_request_id(
+        (status, [(CONTENT_TYPE, "application/json")], body).into_response(),
+        request_id,
+    )
+}
+
 fn with_request_id(mut response: Response, request_id: &str) -> Response {
     response.headers_mut().insert(
         "request-id",
@@ -731,31 +783,111 @@ fn with_request_id(mut response: Response, request_id: &str) -> Response {
 }
 
 fn message_response(reply: Reply, suffix: &str, request_id: &str) -> Response {
-    let calls = reply.tool_calls();
-    let mut content = Vec::new();
-    if !reply.text.is_empty() || calls.is_empty() {
-        content.push(json!({ "type": "text", "text": reply.text }));
-    }
-    let first_tool = content.len();
-    content.extend(
-        calls
-            .iter()
-            .enumerate()
-            .map(|(index, call)| tool_block(suffix, first_tool + index, &call.name, &call.input)),
-    );
-    json_response(
-        StatusCode::OK,
-        request_id,
-        message(
-            suffix,
-            Value::Array(content),
-            Some(reply.stop_reason()),
-            reply.input_tokens,
-            reply.output_tokens,
-        ),
-    )
+    raw_json_response(StatusCode::OK, request_id, message_body(reply, suffix))
 }
 
+/// Assembles the message around the worker's serialized blocks, in the field order of the
+/// streaming `message`. The text, names and inputs are embedded as raw JSON values, so
+/// they are serialized exactly once.
+fn message_body(reply: Reply, suffix: &str) -> Vec<u8> {
+    let reply = Message {
+        id: format!("msg_{suffix}"),
+        stop_reason: reply.stop_reason(),
+        input_tokens: reply.input_tokens,
+        output_tokens: reply.output_tokens,
+        content: content_blocks(reply.serialized, suffix),
+    };
+    serde_json::to_vec(&reply).expect("serializing to memory cannot fail")
+}
+
+fn content_blocks(serialized: Serialized, suffix: &str) -> Vec<Block> {
+    let Serialized { text, calls } = serialized;
+    let mut blocks = Vec::new();
+    // `""` is the serialization of an empty text, which is omitted before tool blocks.
+    if text != b"\"\"" || calls.is_empty() {
+        blocks.push(Block::Text(raw(text)));
+    }
+    let first_tool = blocks.len();
+    blocks.extend(calls.into_iter().enumerate().map(|(index, (name, input))| Block::ToolUse {
+        id: format!("toolu_{suffix}_{}", first_tool + index),
+        name: raw(name),
+        input: raw(input),
+    }));
+    blocks
+}
+
+/// JSON the worker serialized, kept verbatim as one raw value.
+fn raw(bytes: Vec<u8>) -> Box<RawValue> {
+    RawValue::from_string(String::from_utf8(bytes).expect("JSON is UTF-8"))
+        .expect("serialized JSON is valid")
+}
+
+enum Block {
+    Text(Box<RawValue>),
+    ToolUse {
+        id: String,
+        name: Box<RawValue>,
+        input: Box<RawValue>,
+    },
+}
+
+impl serde_core::Serialize for Block {
+    fn serialize<S: serde_core::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde_core::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        match self {
+            Self::Text(text) => {
+                map.serialize_entry("type", "text")?;
+                map.serialize_entry("text", text)
+            }
+            Self::ToolUse { id, name, input } => {
+                map.serialize_entry("type", "tool_use")?;
+                map.serialize_entry("id", id)?;
+                map.serialize_entry("name", name)?;
+                map.serialize_entry("input", input)
+            }
+        }?;
+        map.end()
+    }
+}
+
+struct Message {
+    id: String,
+    content: Vec<Block>,
+    stop_reason: &'static str,
+    input_tokens: usize,
+    output_tokens: usize,
+}
+
+impl serde_core::Serialize for Message {
+    fn serialize<S: serde_core::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde_core::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(8))?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("type", "message")?;
+        map.serialize_entry("role", "assistant")?;
+        map.serialize_entry("model", MODEL)?;
+        map.serialize_entry("content", &self.content)?;
+        map.serialize_entry("stop_reason", self.stop_reason)?;
+        map.serialize_entry("stop_sequence", &Option::<()>::None)?;
+        map.serialize_entry("usage", &Usage(self.input_tokens, self.output_tokens))?;
+        map.end()
+    }
+}
+
+struct Usage(usize, usize);
+
+impl serde_core::Serialize for Usage {
+    fn serialize<S: serde_core::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde_core::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("input_tokens", &self.0)?;
+        map.serialize_entry("output_tokens", &self.1)?;
+        map.end()
+    }
+}
+
+/// Streaming events carry one message envelope or content block each.
 fn message(
     suffix: &str,
     content: Value,
@@ -842,6 +974,7 @@ mod tests {
             input_tokens: 91,
             output_tokens: 12,
             capped,
+            serialized: Serialized::default(),
         }
     }
 
@@ -898,7 +1031,44 @@ mod tests {
             input_tokens: 56,
             output_tokens: 1,
             capped: false,
+            serialized: Serialized::default(),
         }
+    }
+
+    #[test]
+    fn message_body_is_the_envelope_around_the_serialized_blocks() {
+        let mut tooled = tool_reply("snowman 雪", false);
+        tooled.serialized = Serialized {
+            text: serde_json::to_vec(&tooled.text).unwrap(),
+            calls: tooled
+                .tool_calls()
+                .iter()
+                .map(|call| {
+                    (
+                        serde_json::to_vec(&call.name).unwrap(),
+                        serde_json::to_vec(&call.input).unwrap(),
+                    )
+                })
+                .collect(),
+        };
+        let body = message_body(tooled, "0123456789abcdef");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({
+                "id": "msg_0123456789abcdef",
+                "type": "message",
+                "role": "assistant",
+                "model": MODEL,
+                "content": [
+                    {"type": "text", "text": "snowman 雪"},
+                    {"type": "tool_use", "id": "toolu_0123456789abcdef_1", "name": "lookup", "input": {"place": "雪"}},
+                    {"type": "tool_use", "id": "toolu_0123456789abcdef_2", "name": "lookup", "input": {"place": "café\n\""}},
+                ],
+                "stop_reason": "tool_use",
+                "stop_sequence": null,
+                "usage": {"input_tokens": 91, "output_tokens": 12},
+            })
+        );
     }
 
     async fn json_body(response: Response) -> Value {
@@ -955,6 +1125,7 @@ mod tests {
                     input_tokens: 56,
                     output_tokens: 12,
                     capped,
+                    serialized: Serialized::default(),
                 })
             });
             let response = answer.await.unwrap().unwrap();
@@ -1519,6 +1690,7 @@ mod tests {
                     input_tokens: 56,
                     output_tokens: 12,
                     capped: true,
+                    serialized: Serialized::default(),
                 })
             })
         });
@@ -1690,6 +1862,7 @@ mod tests {
                     input_tokens: 56,
                     output_tokens,
                     capped,
+                    serialized: Serialized::default(),
                 })
             });
             let mut body = sse_body(within(answer).await.unwrap().unwrap());
@@ -1786,6 +1959,7 @@ mod tests {
                 input_tokens: 56,
                 output_tokens: 1,
                 capped: false,
+                serialized: Serialized::default(),
             })
         });
         let response = within(next).await.unwrap().unwrap();
@@ -1802,7 +1976,7 @@ mod tests {
         let app = router_with_limits(
             sender,
             QueueLimits::new(3, 4096).unwrap(),
-            Arc::new(Notify::new()),
+            Arc::new(Wake::default()),
         );
         let a = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
         let first = within(worker.recv()).await.unwrap();
@@ -1853,7 +2027,7 @@ mod tests {
         let app = router_with_limits(
             sender,
             QueueLimits::new(2, 24).unwrap(),
-            Arc::new(Notify::new()),
+            Arc::new(Wake::default()),
         );
         let a = tokio::spawn(app.clone().oneshot(stream_request()));
         let (_, mut stalled, permit) = within(worker.recv()).await.unwrap().start_parts();
@@ -1914,7 +2088,7 @@ mod tests {
         let app = router_with_limits(
             sender,
             QueueLimits::new(1, 20).unwrap(),
-            Arc::new(Notify::new()),
+            Arc::new(Wake::default()),
         );
         let response = tokio::spawn(app.oneshot(stream_request()));
         within(worker.recv())

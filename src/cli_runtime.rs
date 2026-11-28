@@ -45,12 +45,15 @@ pub(crate) trait InferenceSession {
     fn softcap(&self) -> f32;
     /// Working memory for a prompt of `tokens` tokens, mapped before the clock starts.
     fn prepare(&mut self, tokens: usize) -> Result<()>;
-    /// Feed `toks` through the model and return the greedy next token.
-    fn prefill(&mut self, toks: &[u32]) -> Result<u32>;
+    /// Feed `toks` through the model. A greedy turn gets the id to emit first; otherwise a
+    /// backend may answer `None` when reading the argmax id back would be a wasted wait,
+    /// because `generate` draws from logits that are still live on the device.
+    fn prefill(&mut self, toks: &[u32], greedy: bool) -> Result<Option<u32>>;
     /// Generate up to `max` tokens after a prefill; `on_token` returns false to stop early.
+    /// `first` is the id the prefill produced, when it produced one.
     fn generate(
         &mut self,
-        first: u32,
+        first: Option<u32>,
         max: usize,
         sampler: &mut Sampler,
         on_token: impl FnMut(u32) -> bool,
@@ -79,7 +82,7 @@ fn run<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> {
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, s.softcap(), o.seed);
     let toks = tk.encode(&prompt_text(o), true);
     s.prepare(toks.len())?; // working memory for this prompt, mapped before the prefill starts
-    let first = s.prefill(&toks)?;
+    let first = s.prefill(&toks, sampler.greedy())?;
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
     s.generate(first, o.n, &mut sampler, |t| {
@@ -180,7 +183,7 @@ pub(crate) fn chat<S: InferenceSession>(
             eprintln!("[context full: /reset]");
             continue;
         }
-        let first = s.prefill(&toks)?;
+        let first = s.prefill(&toks, sampler.greedy())?;
         let mut r = Renderer::new(!o.hide_thinking, o.raw);
         let max = o.n.min(s.ctx_left().saturating_sub(4));
         s.generate(first, max, &mut sampler, |t| {
@@ -205,11 +208,11 @@ fn bench<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()>
     let toks = tk.encode(&prompt_text(o), true);
     let mut sampler = Sampler::new(0.0, 1, 1.0, s.softcap(), 0);
     // warm-up pass (pipelines, page mappings), then start the measured run from an empty context
-    let first = s.prefill(&toks[..toks.len().min(64)])?;
+    let first = s.prefill(&toks[..toks.len().min(64)], true)?;
     s.generate(first, 8, &mut sampler, |_| true)?;
     s.reset()?;
     s.prepare(toks.len())?; // as `run` does: working memory allocated and mapped before the clock starts
-    let first = s.prefill(&toks)?;
+    let first = s.prefill(&toks, true)?;
     s.generate(first, n, &mut sampler, |_| true)?;
     let st = s.stats();
     println!(

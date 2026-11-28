@@ -2,7 +2,7 @@ use super::Session;
 use crate::cli_runtime::{InferenceSession, Stats};
 use crate::sampler::Sampler;
 use crate::serve::tools::Turn;
-use crate::serve::{Failure, Reply, Request};
+use crate::serve::{Failure, Reply, Request, Serialized};
 use crate::{effort_str, Opts, Result, Tokenizer};
 
 mod concurrent;
@@ -239,16 +239,17 @@ impl Protocol {
             input_tokens: stats.prompt_tokens,
             output_tokens: stats.gen_tokens,
             capped,
+            serialized: Serialized::default(),
         })
     }
 }
 
 // Only complete tokens in the canonical encoding may lie before the mark.
-fn token_prefix(
+fn token_prefix<'t>(
     text: &str,
     ids: &[u32],
     limit: usize,
-    mut decode: impl FnMut(u32) -> Vec<u8>,
+    mut decode: impl FnMut(u32) -> &'t [u8],
 ) -> usize {
     if limit == text.len() {
         return ids.len();
@@ -257,7 +258,7 @@ fn token_prefix(
     ids.iter()
         .take_while(|&&id| {
             let bytes = decode(id);
-            if let Some(rest) = remaining.strip_prefix(bytes.as_slice()) {
+            if let Some(rest) = remaining.strip_prefix(bytes) {
                 remaining = rest;
                 true
             } else {
@@ -286,14 +287,19 @@ impl VisibleText {
         emit("�")
     }
 
-    fn push(&mut self, decode: impl FnOnce() -> Vec<u8>, emit: impl FnOnce(&str) -> bool) -> bool {
+    fn push<'t>(&mut self, decode: impl FnOnce() -> &'t [u8], emit: impl FnOnce(&str) -> bool) -> bool {
         if !self.active {
             return true;
         }
-        let mut bytes = decode();
-        if !self.carry.is_empty() {
-            drop(bytes.splice(..0, self.carry.drain(..)));
+        if self.carry.is_empty() {
+            return self.chunks(decode(), emit);
         }
+        self.carry.extend_from_slice(decode());
+        let repaired = std::mem::take(&mut self.carry);
+        self.chunks(&repaired, emit)
+    }
+
+    fn chunks(&mut self, bytes: &[u8], emit: impl FnOnce(&str) -> bool) -> bool {
         let start = self.text.len();
         let mut chunks = bytes.utf8_chunks().peekable();
         while let Some(chunk) = chunks.next() {
@@ -308,7 +314,7 @@ impl VisibleText {
             {
                 self.carry.extend_from_slice(invalid);
             } else {
-                self.text.push('�');
+                self.text.push('\u{fffd}');
             }
         }
         start == self.text.len() || emit(&self.text[start..])
@@ -322,8 +328,8 @@ fn encode_request(
     effort: &str,
 ) -> std::result::Result<(Vec<u32>, prefix::Boundaries), Failure> {
     protocol.prompt_with_marks(
-        &request,
-        &effort,
+        request,
+        effort,
         |text| {
             // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
             let tokens = tk.encode(text, true);
@@ -394,16 +400,6 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
                     session.engine,
                     origin.elapsed(),
                 );
-                let first = prefix::prefill(
-                    session,
-                    parked.as_mut(),
-                    &tokens,
-                    &bounds,
-                    request_id,
-                    || output.cancelled(),
-                )
-                .map_err(internal)?
-                .ok_or(Failure::Cancelled)?;
                 let mut sampler = Sampler::new(
                     options.temp,
                     options.top_k,
@@ -411,10 +407,22 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
                     session.softcap(),
                     options.seed,
                 );
+                prefix::prefill(
+                    session,
+                    parked.as_mut(),
+                    cache,
+                    &tokens,
+                    &bounds,
+                    request_id,
+                    &mut sampler,
+                    || output.cancelled(),
+                )
+                .map_err(internal)?;
+                let first = session.pending.take().ok_or(Failure::Cancelled)?;
                 let mut decoder = tool_codec::Decoder::new(&request.tools);
                 let mut status = Ok(());
                 session
-                    .generate(first, request.max_tokens, &mut sampler, |token| {
+                    .generate(Some(first), request.max_tokens, &mut sampler, |token| {
                         status = if output.cancelled() {
                             Err(Failure::Cancelled)
                         } else {
@@ -444,7 +452,7 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
                     return Err(Failure::Cancelled);
                 }
                 if let Some(parked) = parked {
-                    prefix::complete_turn(parked, origin.elapsed());
+                    prefix::complete_claim(parked, cache, origin.elapsed());
                 }
                 Ok(reply)
             })();
@@ -759,14 +767,14 @@ mod tests {
         };
         assert!(text.push(|| panic!("decoded hidden bytes"), &mut emit));
         assert!(text.boundary(true, &mut emit));
-        assert!(text.push(|| b"first \xe2\x98".to_vec(), &mut emit));
-        assert!(text.push(|| b"\x83".to_vec(), &mut emit));
+        assert!(text.push(|| b"first \xe2\x98", &mut emit));
+        assert!(text.push(|| b"\x83", &mut emit));
         assert!(text.boundary(false, &mut emit));
         assert!(text.push(|| panic!("decoded hidden bytes"), &mut emit));
         assert!(text.boundary(true, &mut emit));
-        assert!(text.push(|| b" then \xc3".to_vec(), &mut emit));
+        assert!(text.push(|| b" then \xc3", &mut emit));
         assert!(text.boundary(true, &mut emit));
-        assert!(text.push(|| b"\xa9\xf0\x9f\x92".to_vec(), &mut emit));
+        assert!(text.push(|| b"\xa9\xf0\x9f\x92", &mut emit));
         assert!(text.boundary(false, emit));
         assert_eq!(deltas, ["first ", "☃", " then ", "�", "�", "�"]);
         assert_eq!(text.text, "first ☃ then ���");
@@ -786,7 +794,7 @@ mod tests {
                 };
                 assert!(text.boundary(true, &mut emit));
                 for piece in [&bytes[..first], &bytes[first..second], &bytes[second..]] {
-                    assert!(text.push(|| piece.to_vec(), &mut emit));
+                    assert!(text.push(|| piece, &mut emit));
                     assert!(text.carry.len() <= 3);
                 }
                 assert!(text.boundary(false, emit));
@@ -800,11 +808,11 @@ mod tests {
     fn visible_text_propagates_a_stopped_sink_from_delta_and_final_flush() {
         let mut text = VisibleText::default();
         assert!(text.boundary(true, |_| panic!("empty delta")));
-        assert!(!text.push(|| b"visible".to_vec(), |_| false));
+        assert!(!text.push(|| b"visible", |_| false));
 
         let mut text = VisibleText::default();
         assert!(text.boundary(true, |_| panic!("empty delta")));
-        assert!(text.push(|| b"\xc3".to_vec(), |_| panic!("incomplete delta")));
+        assert!(text.push(|| b"\xc3", |_| panic!("incomplete delta")));
         assert!(!text.boundary(false, |_| false));
     }
 }
@@ -824,9 +832,10 @@ mod cache_marker_tests {
         let mark = a.len() + "hel".len();
         let ids = tk.encode(&text, true);
         let before = token_prefix(&text, &ids, mark, |id| tk.decode_bytes(id));
-        let bytes: Vec<_> = ids[..before]
+        let bytes: Vec<u8> = ids[..before]
             .iter()
             .flat_map(|&id| tk.decode_bytes(id))
+            .copied()
             .collect();
         assert_eq!(bytes, text.as_bytes()[..bytes.len()]);
         assert!(before > 512 && bytes.len() < mark);
@@ -869,9 +878,9 @@ mod cache_marker_tests {
             .prompt_with_marks(&request, "none", encode, |text, ids, end| {
                 token_prefix(text, ids, end, |id| {
                     if id == 1 {
-                        b"abc".to_vec()
+                        b"abc"
                     } else {
-                        b"de".to_vec()
+                        b"de"
                     }
                 })
             })

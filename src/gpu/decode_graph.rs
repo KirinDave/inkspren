@@ -95,8 +95,8 @@ impl GraphBuilder {
 }
 
 impl DecodeGraph {
+    /// The caller keeps the thread bound to the device for the whole step.
     pub(super) fn launch(&self) -> Result<()> {
-        self.stream.context().bind_to_thread()?;
         unsafe { driver::launch_graph(self.exec, &self.stream)? };
         Ok(())
     }

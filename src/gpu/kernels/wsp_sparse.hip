@@ -76,46 +76,6 @@ extern "C" __global__ __launch_bounds__(128) void k_wsp_sparse_sub(
     arena[idx] -= a * dir[col];
 }
 
-extern "C" __global__ __launch_bounds__(32) void k_wsp_ema_update(
-    const float *amp,
-    float *ema_buf,
-    float decay
-) {
-    if (threadIdx.x == 0u && blockIdx.x == 0u) {
-        const float x = isfinite(amp[0]) ? amp[0] : 0.0f;
-        ema_buf[0] = decay * ema_buf[0] + (1.0f - decay) * x;
-    }
-}
-
-extern "C" __global__ __launch_bounds__(128) void k_wsp_attn_scale(
-    float *arena,
-    const float *head_scales,
-    const float *ema_buf,
-    uint32_t *attn_triggers,
-    uint32_t layer,
-    uint32_t base_off,
-    uint32_t row_stride,
-    uint32_t use_ema_gate,
-    float ema_thresh
-) {
-    if (use_ema_gate && ema_buf[0] <= ema_thresh) {
-        return;
-    }
-    const uint32_t h = blockIdx.x;
-    const float s = head_scales[layer * 24u + h];
-    if (s == 1.0f) {
-        return;
-    }
-    const uint32_t row = blockIdx.y;
-    const uint32_t d = threadIdx.x;
-    const size_t idx =
-        size_t(base_off) + size_t(row) * size_t(row_stride) + size_t(h) * 128u + size_t(d);
-    arena[idx] *= s;
-    if (d == 0u && row == 0u) {
-        atomicAdd(attn_triggers, 1u);
-    }
-}
-
 extern "C" __global__ __launch_bounds__(64) void k_implant_sparse_sensor(
     const float *arena,
     const float *act_buf,

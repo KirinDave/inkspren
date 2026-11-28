@@ -5,6 +5,82 @@ use inkling::multistream_imsa::{Adapter, Dtype, LoraPass};
 pub(in crate::gpu) struct BoundAdapter {
     pub(crate) raw: Adapter,
     deltas: [Option<(Vec<f32>, f32)>; 3],
+    /// `[layer][site][pass]`, resolved once so the tick loop formats no names.
+    loras: Box<[[[Option<LoraPass>; PASSES]; LoraSite::COUNT]; N_PHYS]>,
+    /// Channel embedding deltas for the silence, tool and peer ids.
+    embed_deltas: [u32; 3],
+    pub(crate) offsets: Offsets,
+}
+
+/// Traversal passes an adapter LoRA can be bound to: first, second and third loop pass.
+const PASSES: usize = 3;
+
+/// Every LoRA the native schedule visits, by layer.
+#[derive(Clone, Copy)]
+pub(in crate::gpu) enum LoraSite {
+    Wq,
+    Gate,
+    Wr,
+    Sink,
+    Wk,
+    Wv,
+    Wo,
+    /// Loop controller `0..4` (`q`, `k`, `v`, `mlp`), matrix `0..3` (`down`, `gain`, `forget`).
+    Ctrl(u8, u8),
+}
+
+impl LoraSite {
+    const COUNT: usize = 19;
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Wq => 0,
+            Self::Gate => 1,
+            Self::Wr => 2,
+            Self::Sink => 3,
+            Self::Wk => 4,
+            Self::Wv => 5,
+            Self::Wo => 6,
+            Self::Ctrl(controller, matrix) => 7 + controller as usize * 3 + matrix as usize,
+        }
+    }
+}
+
+/// Tensor suffix of every [`LoraSite`], in its index order.
+const SITE_NAMES: [&str; LoraSite::COUNT] = [
+    "wq",
+    "gate_attn",
+    "wr",
+    "attn_sink_proj",
+    "wk",
+    "wv",
+    "wo",
+    "ctrl_q.down",
+    "ctrl_q.gain",
+    "ctrl_q.forget",
+    "ctrl_k.down",
+    "ctrl_k.gain",
+    "ctrl_k.forget",
+    "ctrl_v.down",
+    "ctrl_v.gain",
+    "ctrl_v.forget",
+    "ctrl_mlp.down",
+    "ctrl_mlp.gain",
+    "ctrl_mlp.forget",
+];
+
+/// Parameter offsets the output path reads on every tick.
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct Offsets {
+    pub channel_embedding: u32,
+    pub output_channel_embedding: u32,
+    pub head_w1: u32,
+    pub head_b1: u32,
+    pub head_w2: u32,
+}
+
+fn offset(raw: &Adapter, name: &str) -> u32 {
+    raw.tensor(name).map_or(u32::MAX, |t| t.offset)
 }
 
 pub(in crate::gpu) fn adapter_pass(slot: usize) -> usize {
@@ -156,8 +232,8 @@ impl BoundAdapter {
             let start = t.offset as usize;
             Some(
                 raw.payload[start..start + t.nbytes]
-                    .chunks_exact(4)
-                    .map(|w| f32::from_le_bytes(w.try_into().unwrap()))
+                    .as_chunks::<4>().0.iter()
+                    .map(|w| f32::from_le_bytes(*w))
                     .collect(),
             )
         };
@@ -166,7 +242,28 @@ impl BoundAdapter {
             let bias = values(&format!("{name}_adapter.unembed_bias")).map_or(0.0, |v| v[0]);
             Some((delta, bias))
         });
-        Ok(Self { raw, deltas })
+        let loras = std::array::from_fn(|layer| {
+            std::array::from_fn(|site| {
+                let prefix = format!("layers.{layer}.{}", SITE_NAMES[site]);
+                std::array::from_fn(|pass| raw.lora(&prefix, pass))
+            })
+        });
+        let embed_deltas = ["silence", "tool", "peer"]
+            .map(|name| offset(&raw, &format!("{name}_adapter.embed_delta")));
+        let offsets = Offsets {
+            channel_embedding: offset(&raw, "channel_embedding.weight"),
+            output_channel_embedding: offset(&raw, "output_channel_embedding.weight"),
+            head_w1: offset(&raw, "output_channel_head.w1"),
+            head_b1: offset(&raw, "output_channel_head.b1"),
+            head_w2: offset(&raw, "output_channel_head.w2"),
+        };
+        Ok(Self {
+            raw,
+            deltas,
+            loras: Box::new(loras),
+            embed_deltas,
+            offsets,
+        })
     }
 
     pub(in crate::gpu) fn apply_pb(&self, model: &RuntimeModel, live_pb: &mut [u8]) {
@@ -211,32 +308,19 @@ impl BoundAdapter {
         }
     }
 
-    pub(in crate::gpu) fn offset(&self, name: &str) -> u32 {
-        self.raw.tensor(name).map_or(u32::MAX, |t| t.offset)
-    }
-
     pub(in crate::gpu) fn embed_delta(&self, token: u32) -> u32 {
-        for (id, name) in [
-            (self.raw.silence_id, "silence"),
-            (self.raw.tool_id, "tool"),
-            (self.raw.peer_id, "peer"),
-        ] {
-            if id == token {
-                return self.offset(&format!("{name}_adapter.embed_delta"));
-            }
-        }
-        u32::MAX
+        [self.raw.silence_id, self.raw.tool_id, self.raw.peer_id]
+            .iter()
+            .position(|&id| id == token)
+            .map_or(u32::MAX, |i| self.embed_deltas[i])
     }
 
     pub(in crate::gpu) fn lora(
         &self,
         visit: crate::traversal::Visit,
-        name: &str,
+        site: LoraSite,
     ) -> Option<LoraPass> {
-        self.raw.lora(
-            &format!("layers.{}.{name}", visit.layer),
-            adapter_pass(visit.slot),
-        )
+        self.loras[visit.layer][site.index()][adapter_pass(visit.slot)]
     }
 
     pub(in crate::gpu) fn patch_logits(&self, hidden: &[f32], logits: &mut [f32]) {

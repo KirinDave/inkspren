@@ -7,10 +7,11 @@ use crate::gguf::{type_name, Gguf, Tensor, Value, T_F32, T_Q4_K, T_Q5_0, T_Q6_K,
 mod binding_tests;
 #[cfg(any(test, feature = "iq3"))]
 mod iq3;
+use smol_str::SmolStr;
 #[cfg(feature = "iq3")]
 use iq3::{Bf16Projection, DenseProjection, Iq3, Q5KOutput};
 #[cfg(feature = "iq3")]
-pub(super) use iq3::{ExpertScale, GateUpProjection, Iq3Experts};
+pub(super) use iq3::{ExpertScale, Iq3Experts};
 mod runtime_model;
 #[cfg(feature = "iq3")]
 pub(super) use runtime_model::RuntimeExperts;
@@ -98,7 +99,7 @@ pub struct LoopW {
 #[derive(Debug)]
 pub struct ResidentPart {
     #[cfg(any(test, feature = "iq3"))]
-    pub name: String,
+    pub name: SmolStr,
     pub at: usize,
     pub file_off: usize,
     pub len: usize,
@@ -215,7 +216,7 @@ impl SetPlanner {
 struct Pb {
     data: Vec<u8>,
     #[cfg(any(test, feature = "iq3"))]
-    roles: Vec<String>,
+    roles: Vec<SmolStr>,
 }
 impl Pb {
     /// every table starts 256-byte aligned; the kernels' vector loads into PB rely on it
@@ -266,6 +267,26 @@ impl Pb {
 
 // ----------------------------------------------------------------------------- model
 
+/// Activation scales with their reciprocals; the kernels take both forms.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Situ {
+    pub beta: f32,
+    pub linear_beta: f32,
+    pub inv_beta: f32,
+    pub inv_linear_beta: f32,
+}
+
+impl Situ {
+    fn new(beta: f32, linear_beta: f32) -> Self {
+        Self {
+            beta,
+            linear_beta,
+            inv_beta: beta.recip(),
+            inv_linear_beta: linear_beta.recip(),
+        }
+    }
+}
+
 pub struct BoundModel<F: WeightFormat> {
     pub g: Gguf,
     pub layers: Vec<Layer<F>>,
@@ -280,8 +301,7 @@ pub struct BoundModel<F: WeightFormat> {
     pub eps: f32,
     pub log_alpha: f32,
     pub log_floor: f32,
-    pub situ_beta: f32,
-    pub situ_lbeta: f32,
+    pub situ: Situ,
     pub wscale: f32,
     pub softcap: f32,
     pub pb: Vec<u8>,
@@ -293,7 +313,6 @@ pub struct BoundModel<F: WeightFormat> {
 pub type Model = BoundModel<Q4>;
 
 #[cfg(test)]
-
 impl BoundModel<Q4> {
     pub fn load(path: &str) -> Result<Self, Er> {
         bind::<Q4>(Gguf::open(path)?)
@@ -308,7 +327,7 @@ fn bind<F: BindFormat + Default>(g: Gguf) -> Result<BoundModel<F>, Er> {
 fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
     format.metadata(&g)?;
     let arch = match g.kv.get("general.architecture") {
-        Some(Value::S(s)) => s.clone(),
+        Some(Value::S(s)) => s.to_string(),
         v => {
             return Err(fail(format!(
                 "general.architecture: expected a string, found {v:?}"
@@ -359,7 +378,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
     };
     ints(&a("attention.head_count"), NH)?;
     ints(&a("attention.head_count_kv"), NKV)?;
-    let swa_pat = match g.kv.get(&a("attention.sliding_window_pattern")) {
+    let swa_pat = match g.kv.get(a("attention.sliding_window_pattern").as_str()) {
         Some(Value::AB(v)) if v.len() == N_PHYS => v.clone(),
         v => {
             return Err(fail(format!(
@@ -419,7 +438,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
         let wo = format.dense(&mut set, &g, &n("attn_output.weight"), DenseRole::Out)?;
         let wrel = format.dense(&mut set, &g, &n("attn_rel.weight"), DenseRole::Rel)?;
         let wsink = format.small(&mut set, &g, &n("attn_sink_proj.weight"), NH as u64)?;
-        let mut conv = |name: String| match (g.opt(&name), !swa) {
+        let mut conv = |name: String| match (g.opt(name.as_str()), !swa) {
             (Some(_), true) => format
                 .small(&mut set, &g, &name, (4 * NKV) as u64)
                 .map(Some),
@@ -506,8 +525,10 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
     let eps = kf(&g, &a("attention.layer_norm_rms_epsilon"))? as f32;
     let log_alpha = kf(&g, &a("attention.log_scale_alpha"))? as f32;
     let log_floor = kf(&g, &a("attention.log_scale_floor"))? as f32;
-    let situ_beta = kf(&g, &a("activation.situ_beta"))? as f32;
-    let situ_lbeta = kf(&g, &a("activation.situ_linear_beta"))? as f32;
+    let situ = Situ::new(
+        kf(&g, &a("activation.situ_beta"))? as f32,
+        kf(&g, &a("activation.situ_linear_beta"))? as f32,
+    );
     let wscale = kf(&g, &a("expert_weights_scale"))? as f32;
     let softcap = kf(&g, &a("final_logit_softcapping"))? as f32;
     #[cfg(any(test, feature = "iq3"))]
@@ -526,8 +547,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
         eps,
         log_alpha,
         log_floor,
-        situ_beta,
-        situ_lbeta,
+        situ,
         wscale,
         softcap,
         pb,
@@ -552,7 +572,7 @@ trait BindFormat: WeightFormat {
         Ok(())
     }
     #[cfg(any(test, feature = "iq3"))]
-    fn check_roles(&self, _g: &Gguf, _pb: &[String], _sets: &[WeightSet]) -> Result<(), Er> {
+    fn check_roles(&self, _g: &Gguf, _pb: &[SmolStr], _sets: &[WeightSet]) -> Result<(), Er> {
         Ok(())
     }
     fn dense(

@@ -310,7 +310,9 @@ pub(super) struct HotArgs<T> {
     pub(super) moe: T,
 }
 
-// Safety: POD argument layouts contain no padding or pointers.
+/// # Safety
+///
+/// POD argument layouts contain no padding or pointers.
 pub(super) unsafe trait Argument: Copy {}
 macro_rules! arguments {
     ($($ty:ty : $size:literal),+ $(,)?) => {$ (

@@ -473,9 +473,15 @@ impl InferenceSession for Session<'_> {
     fn context_cap(&self) -> Option<usize> { self.eng.context_cap }
     fn softcap(&self) -> f32 { self.eng.softcap }
     fn prepare(&mut self, tokens: usize) -> crate::Result<()> { self.eng.prepare(tokens, tokens); Ok(()) }
-    fn prefill(&mut self, toks: &[u32]) -> crate::Result<u32> { Ok(Session::prefill(self, toks)) }
-    fn generate(&mut self, first: u32, max: usize, sampler: &mut Sampler, on_token: impl FnMut(u32) -> bool) -> crate::Result<()> {
-        Session::generate(self, first, max, sampler, on_token);
+    fn prefill(&mut self, toks: &[u32], _greedy: bool) -> crate::Result<Option<u32>> { Ok(Some(Session::prefill(self, toks))) }
+    fn generate(&mut self, first: Option<u32>, max: usize, sampler: &mut Sampler, on_token: impl FnMut(u32) -> bool) -> crate::Result<()> {
+        Session::generate(
+            self,
+            first.expect("the Metal prefill always returns its first id"),
+            max,
+            sampler,
+            on_token,
+        );
         if let Some(trace) = self.eng.read_implant_trace() {
             if trace.any_fired() {
                 eprintln!("\n[implant] fired: {trace}");

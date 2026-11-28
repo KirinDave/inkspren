@@ -16,22 +16,22 @@ enum Arm {
     Wide,
 }
 
+/// (single row, layer, indirect, gate, format, path, paired, scale)
+type DispatchKey = (
+    bool,
+    usize,
+    bool,
+    bool,
+    &'static str,
+    &'static str,
+    bool,
+    bool,
+);
+
 #[derive(Default)]
 struct Dispatch {
     chunks: Vec<[usize; 3]>,
-    experts: BTreeMap<
-        (
-            bool,
-            usize,
-            bool,
-            bool,
-            &'static str,
-            &'static str,
-            bool,
-            bool,
-        ),
-        usize,
-    >,
+    experts: BTreeMap<DispatchKey, usize>,
 }
 
 thread_local! {
@@ -52,6 +52,7 @@ pub(super) fn chunk(start: usize, end: usize, width: usize) {
         }
     });
 }
+#[allow(clippy::too_many_arguments)]
 pub(super) fn expert(
     layer: usize,
     gu: &'static str,
@@ -144,7 +145,7 @@ fn turn(s: &mut Session<'_>, tk: &Tokenizer, input: &[u32], label: &str) -> Resu
     let pending_before = s.pending;
     DISPATCH.with_borrow_mut(|d| *d = Some(Dispatch::default()));
     let start = Instant::now();
-    let first = s.prefill(input)?;
+    let first = s.prefill(input, true)?;
     let prefilled = s.pos;
     let decode_start = Instant::now();
     let mut renderer = Renderer::new(false, false);
@@ -217,7 +218,7 @@ fn paired_retained() -> Result<()> {
         reload::Placement::Untracked,
         cache::Encoding::Fp16,
     )?;
-    engine.attach_patches("chat", &[], true, false)?;
+    engine.attach_patches("chat", &[], true, false, None)?;
     let load_ns = load.elapsed().as_nanos();
     let weight = engine.device.weight_report();
     assert!(engine.device.uses_native_iq3_prefill());

@@ -1,3 +1,4 @@
+use crate::gpu::KernelId;
 use super::{Device, SequenceBuffers};
 use crate::gpu::abi::{ArgPack, SharedAttentionArgs};
 use crate::gpu::driver::{Buffer, LaunchConfig, PushKernelArg};
@@ -55,7 +56,7 @@ impl Device {
             self.full.buffer_mut()
         };
         let pack = ArgPack::new(std::slice::from_ref(args));
-        let mut call = self.stream.launch_builder(&self.functions["k_attn_shared"]);
+        let mut call = self.stream.launch_builder(self.functions.require(KernelId::AttnShared));
         call.arg(master)
             .arg(&self.pb)
             .arg(&mut acts)

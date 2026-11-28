@@ -243,7 +243,7 @@ impl Spill {
                     if loaded & (1u128 << expert) == 0 {
                         0
                     } else {
-                        base as u64 + (stack.at + expert * stack.stride) as u64
+                        super::driver::address(base) + (stack.at + expert * stack.stride) as u64
                     }
                 };
                 ExpertAddress {

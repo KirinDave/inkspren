@@ -862,7 +862,7 @@ fn run_multistream(o: &Invocation<'_>) {
         if !o.release.peer_kv.is_empty() && res.emitted[2] != sil {
             if res.emitted[2] == eom {
                 let req_bytes: Vec<u8> =
-                    peer_buf.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+                    peer_buf.iter().flat_map(|&t| tk.decode_bytes(t)).copied().collect();
                 let req = String::from_utf8_lossy(&req_bytes).to_ascii_lowercase();
                 let mut reply = String::new();
                 for pair in o.release.peer_kv.split(',') {
@@ -912,6 +912,7 @@ fn run_multistream(o: &Invocation<'_>) {
         let bytes: Vec<u8> = out_toks[i]
             .iter()
             .flat_map(|&t| tk.decode_bytes(t))
+            .copied()
             .collect();
         let text = String::from_utf8_lossy(&bytes);
         println!("[{:16}] ({:3} tok): {}", names[i], out_toks[i].len(), text);

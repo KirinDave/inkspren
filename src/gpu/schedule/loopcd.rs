@@ -1,3 +1,4 @@
+use crate::gpu::KernelId;
 use super::{Arena, Argument, Result, Step, Visit, E, LOOP_END};
 
 #[repr(C)]
@@ -21,7 +22,7 @@ impl Step<'_> {
         cur: usize,
     ) -> Result<()> {
         if visit.layer == LOOP_END {
-            self.loopcd_apply("k_loopcd_hidden", rows, blocks, cur)?;
+            self.loopcd_apply(KernelId::LoopcdHidden, rows, blocks, cur)?;
         }
         Ok(())
     }
@@ -34,14 +35,14 @@ impl Step<'_> {
         cur: usize,
     ) -> Result<()> {
         if visit.slot == LOOP_END - 1 {
-            self.loopcd_apply("k_loopcd_reference", rows, blocks, cur)?;
+            self.loopcd_apply(KernelId::LoopcdReference, rows, blocks, cur)?;
         }
         Ok(())
     }
 
     fn loopcd_apply(
         &mut self,
-        kernel: &str,
+        kernel: KernelId,
         rows: usize,
         blocks: &[usize],
         cur: usize,

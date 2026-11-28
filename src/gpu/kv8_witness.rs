@@ -34,7 +34,7 @@ fn encoded_dense_and_paged_checkpoints() -> Result<()> {
     let eos = Tokenizer::load(&engine.model.g).eos;
     let mut s = fresh_session(&mut engine, eos);
     assert_eq!(s.engine.cache.encoding(), Encoding::Kv8);
-    s.prefill(&ids[..1])?;
+    s.prefill(&ids[..1], true)?;
     let initial = s.engine.device.capture_prefix_state(&s.engine.cache, 1)?;
     let kv = initial.test_kv_words();
     for plane in kv {
@@ -49,7 +49,7 @@ fn encoded_dense_and_paged_checkpoints() -> Result<()> {
         s.engine.cache.allocation()
     );
     let first = head(s.engine)?;
-    s.prefill(&ids[1..1301])?;
+    s.prefill(&ids[1..1301], true)?;
     assert_eq!(s.engine.cache.capacities_now()[0], model::EXT);
     assert!(s.engine.pager.is_none());
     let dense = s
@@ -57,7 +57,7 @@ fn encoded_dense_and_paged_checkpoints() -> Result<()> {
         .device
         .capture_prefix_state(&s.engine.cache, s.pos)?;
     s.pending = Some(eos);
-    s.prefill(&ids[1301..])?;
+    s.prefill(&ids[1301..], true)?;
     assert_eq!(s.pos, ids.len() + 1);
     let dense_head = head(s.engine)?;
     s.reset()?;
@@ -69,17 +69,17 @@ fn encoded_dense_and_paged_checkpoints() -> Result<()> {
         .restore_prefix_state(&s.engine.cache, &dense)?;
     s.pos = 1301;
     s.pending = Some(eos);
-    s.prefill(&ids[1301..])?;
+    s.prefill(&ids[1301..], true)?;
     assert_eq!(head(s.engine)?, dense_head);
 
     const ORIGIN: usize = 333;
     const SAVE: usize = 1537;
     s.reset()?;
     s.engine.release_idle_kv()?;
-    s.prefill(&ids[..ORIGIN])?;
+    s.prefill(&ids[..ORIGIN], true)?;
     s.engine.pager_policy.contiguous_cap = Some(ORIGIN * 8 * Encoding::Kv8.row_words() * 2);
     s.engine.pager_policy.page_device_cap = Some(0);
-    s.prefill(&ids[ORIGIN..SAVE])?;
+    s.prefill(&ids[ORIGIN..SAVE], true)?;
     {
         let p = s.engine.pager.as_ref().unwrap();
         assert_eq!(
@@ -105,7 +105,7 @@ fn encoded_dense_and_paged_checkpoints() -> Result<()> {
     assert_eq!(disk.len_bytes(), cp.bytes() as u64);
     let continue_from = |s: &mut Session<'_>| -> Result<Vec<u32>> {
         s.pending = Some(eos);
-        s.prefill(&ids[SAVE..])?;
+        s.prefill(&ids[SAVE..], true)?;
         assert_eq!(s.pos, ids.len() + 1);
         s.acceptance_step(ids[2])?;
         head(s.engine)
@@ -125,8 +125,8 @@ fn encoded_dense_and_paged_checkpoints() -> Result<()> {
     s.reset()?;
     s.engine.release_idle_kv()?;
     s.engine.pager_policy.page_device_cap = None;
-    s.prefill(&ids[..ORIGIN])?;
-    s.prefill(&ids[ORIGIN..SAVE])?;
+    s.prefill(&ids[..ORIGIN], true)?;
+    s.prefill(&ids[ORIGIN..SAVE], true)?;
     {
         let p = s.engine.pager.as_ref().unwrap();
         assert_eq!(
@@ -153,7 +153,7 @@ fn encoded_dense_and_paged_checkpoints() -> Result<()> {
         Restored::Incompatible
     );
     assert!(engine.pager.is_none());
-    fresh_session(&mut engine, eos).prefill(&ids[..1])?;
+    fresh_session(&mut engine, eos).prefill(&ids[..1], true)?;
     assert_ne!(head(&engine)?, first);
     println!("KV8 witness: first-row K/V, dense wrap/grow with pending EOS, ragged device and RAM pages, same-encoding RAM/disk replay, 200058 exact words, cross-mode rejection");
     Ok(())

@@ -254,11 +254,14 @@ pub(in crate::gpu) fn observe_expert_dispatch(matrix: bool, indirect: bool) {
     });
 }
 
+/// Samples, per-tick losses and per-tick readouts of one forced run.
+type Ticks = (Vec<Sample>, Vec<Vec<f32>>, Vec<Vec<f32>>);
+
 fn run_matched(
     ms: &mut Multistream,
     inputs: &[Option<u32>],
     force: &[u32],
-) -> Result<(Vec<Sample>, Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+) -> Result<Ticks> {
     ms.reset()?;
     let inactive = vec![None; inputs.len()];
     let mut past = inactive.clone();
@@ -417,7 +420,8 @@ fn ten_row_scheduling_on_model() -> Result<()> {
                         .map(|row| row[i])
                         .filter(|&id| !ms.tokenizer.is_special(id))
                         .flat_map(|id| ms.tokenizer.decode_bytes(id))
-                        .collect::<Vec<_>>(),
+                        .copied()
+                        .collect::<Vec<u8>>(),
                 )
                 .into_owned()
             })
@@ -464,7 +468,7 @@ fn spontaneous_control() -> Result<()> {
                 if ms.tokenizer.is_special(id) {
                     String::new()
                 } else {
-                    String::from_utf8_lossy(&ms.tokenizer.decode_bytes(id)).into_owned()
+                    String::from_utf8_lossy(ms.tokenizer.decode_bytes(id)).into_owned()
                 }
             })
             .collect();
@@ -494,7 +498,7 @@ fn spontaneous_control() -> Result<()> {
         pending: None,
         stats: Stats::default(),
     };
-    let first = sess.prefill(&tokens)?;
+    let first = sess.prefill(&tokens, true)?;
     let mut got = Vec::new();
     let mut sampler = Sampler::new(0., 1, 1., sess.softcap(), 1);
     sess.generate(first, 8, &mut sampler, |id| {
@@ -508,6 +512,7 @@ fn spontaneous_control() -> Result<()> {
         .iter()
         .filter(|&&id| !tk.is_special(id))
         .flat_map(|&id| tk.decode_bytes(id))
+        .copied()
         .collect();
     println!(
         "MS_SINGLE_STREAM {}",

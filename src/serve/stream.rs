@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
+use super::Wake;
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 const DELTA_CAPACITY: usize = 8;
 const STALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,10 +40,10 @@ pub(super) struct Consumer {
     startup: oneshot::Receiver<Startup>,
     deltas: mpsc::Receiver<Delta>,
     trailing: oneshot::Receiver<Option<String>>,
-    wake: Arc<Notify>,
+    wake: Arc<Wake>,
 }
 
-pub(super) fn channel(bytes: usize, wake: Arc<Notify>) -> (Producer, Consumer) {
+pub(super) fn channel(bytes: usize, wake: Arc<Wake>) -> (Producer, Consumer) {
     let (startup, started) = oneshot::channel();
     let (deltas, events) = mpsc::channel(DELTA_CAPACITY);
     let (trailing, last) = oneshot::channel();
@@ -178,7 +179,7 @@ impl Consumer {
             let deltas = stream::unfold((self.deltas, self.wake), |(mut deltas, wake)| async {
                 let Delta { text, _bytes } = deltas.recv().await?;
                 drop(_bytes);
-                wake.notify_one();
+                wake.notify();
                 Some((text, (deltas, wake)))
             });
             let trailing = stream::once(async move { self.trailing.await.ok().flatten() })
@@ -306,7 +307,7 @@ mod tests {
 
     #[test]
     fn producer_parks_and_times_out_without_waiting_on_the_consumer() {
-        let (mut producer, _consumer) = channel(1024, Arc::new(Notify::new()));
+        let (mut producer, _consumer) = channel(1024, Arc::new(Wake::default()));
         assert!(producer.start(56));
         for _ in 0..=DELTA_CAPACITY {
             assert!(producer.delta("unread"));
@@ -320,7 +321,7 @@ mod tests {
 
     #[test]
     fn byte_credit_is_bounded_independently_of_frame_capacity() {
-        let (mut producer, mut consumer) = channel(12, Arc::new(Notify::new()));
+        let (mut producer, mut consumer) = channel(12, Arc::new(Wake::default()));
         assert!(producer.start(56));
         assert!(producer.delta("1234"));
         assert!(producer.delta("next"));

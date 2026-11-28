@@ -75,12 +75,12 @@ impl<'a> LocalChat<'a> {
         }
     }
 
-    fn first(&mut self, tokens: &[u32]) -> Result<u32> {
+    fn first(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
         let started = Instant::now();
         let engine = &mut *self.session.engine;
         engine.reserve(tokens.len())?;
         if !engine.dense_covers(tokens.len()) {
-            return self.session.prefill(tokens);
+            return self.session.prefill(tokens, greedy);
         }
         let guidance = engine.guidance();
         let hit = self.checkpoints.longest(tokens, guidance, |state| {
@@ -115,7 +115,7 @@ impl<'a> LocalChat<'a> {
             start = end;
         }
         engine.prefill_with_lease(start, &tokens[start..], true, None::<&fn() -> bool>)?;
-        let first = engine.next_token(tokens.len())?;
+        let first = if greedy { Some(engine.next_token(tokens.len())?) } else { None };
         if let Some(index) = hit {
             let image = self.checkpoints.0.remove(index).unwrap();
             self.checkpoints.0.push_back(image);
@@ -164,17 +164,17 @@ impl InferenceSession for LocalChat<'_> {
         self.session.prepare(tokens)
     }
 
-    fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
+    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
         if starts_chat(self.session.pos, self.session.pending) {
-            self.first(tokens)
+            self.first(tokens, greedy)
         } else {
-            self.session.prefill(tokens)
+            self.session.prefill(tokens, greedy)
         }
     }
 
     fn generate(
         &mut self,
-        first: u32,
+        first: Option<u32>,
         max: usize,
         sampler: &mut Sampler,
         on_token: impl FnMut(u32) -> bool,

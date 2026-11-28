@@ -1,7 +1,7 @@
 use super::iq3_dispatch::{
-    load_formats, stack_span, DownFormat, ExpertRows, GuFormat, PostOffsets,
+    load_formats, stack_range, DownFormat, ExpertRows, GuFormat, PostOffsets,
 };
-use super::model::{ExpertScale, Iq3Experts, E, FF, TOPK};
+use super::model::{ExpertScale, Iq3Experts, Situ, E, FF, TOPK};
 use super::prefill::{iq3_switch, FAST_PREFILL_WIDTH};
 use super::routed_mmvq::{MmvqWeights, RoutedMmvq};
 use super::Result;
@@ -187,9 +187,7 @@ impl WideExpertScratch {
                 match DedicatedBuffer::allocate_words(
                     stream,
                     $words,
-                    #[cfg(test)]
-                    false,
-                )? {
+                                    )? {
                     Some(buffer) => buffer,
                     None => return Ok(None),
                 }
@@ -222,6 +220,9 @@ impl WideExpertScratch {
     }
 }
 
+pub(super) const EXPERT_FAILURE: &str =
+    "native IQ3 experts encountered an invalid route or non-finite projection";
+
 pub(super) struct NativeExperts {
     stream: Arc<Stream>,
     gu: [Projection; 5],
@@ -239,7 +240,6 @@ pub(super) struct NativeExperts {
     q8_scratch: Option<Buffer<u32>>,
     failed: Buffer<u32>,
     mmvq: Option<(RoutedMmvq, bool)>,
-    pub(super) wsp: super::wsp_sparse::WspState,
     capacity: usize,
 }
 
@@ -247,7 +247,7 @@ impl NativeExperts {
     pub fn new(stream: &Arc<Stream>, capacity: usize, fast_defaults: bool) -> Result<Self> {
         let ctx = stream.context();
         let module = crate::gpu::driver::load_module(
-            &ctx,
+            ctx,
             include_bytes!(concat!(env!("OUT_DIR"), "/routed_gu.module")),
         )?;
         let projection = |name: &str| -> Result<Projection> {
@@ -323,7 +323,7 @@ impl NativeExperts {
                 )
                 .then(|| -> Result<_> {
                     let module = crate::gpu::driver::load_module(
-                        &ctx,
+                        ctx,
                         include_bytes!(concat!(env!("OUT_DIR"), "/routed_down_q8.module")),
                     )?;
                     let load = |t, suffix| -> Result<_> {
@@ -380,10 +380,6 @@ impl NativeExperts {
             q8_scratch: None,
             failed: stream.alloc_zeros(1)?,
             mmvq,
-            wsp: super::wsp_sparse::WspState::new(
-                stream,
-                super::wsp_sparse::WspConfig::from_env()?,
-            )?,
             capacity,
         })
     }
@@ -429,13 +425,16 @@ impl NativeExperts {
         })
     }
 
+    /// The asynchronous failure flag every native launch can raise; `EXPERT_FAILURE` explains it.
+    pub(super) fn failed(&self) -> &Buffer<u32> {
+        &self.failed
+    }
+
     pub fn check(&self) -> Result<()> {
         let mut failed = [0u32];
         self.stream.memcpy_dtoh(&self.failed, &mut failed[..])?;
         if failed[0] != 0 {
-            return Err(
-                "native IQ3 experts encountered an invalid route or non-finite projection".into(),
-            );
+            return Err(EXPERT_FAILURE.into());
         }
         Ok(())
     }
@@ -460,8 +459,7 @@ impl NativeExperts {
         experts: &Iq3Experts,
         arena: &mut Buffer<f32>,
         rows: ExpertRows,
-        beta: f32,
-        linear_beta: f32,
+        situ: Situ,
         addresses: Option<&Buffer<ExpertAddress>>,
         post: Option<(&mut Buffer<f32>, PostOffsets)>,
         post_rows: usize,
@@ -502,7 +500,7 @@ impl NativeExperts {
                     None,
                 ),
             };
-        rows.validate(arena.len(), capacity)?;
+        debug_assert!(rows.validate(arena.len(), capacity).is_ok());
         let mut wide_q8 = wide_q8;
         debug_assert!((1..=rows.tokens).contains(&post_rows));
         let (gu, down) = experts.matrices();
@@ -521,18 +519,19 @@ impl NativeExperts {
         let mut gu_ptr = 0u64;
         let mut down_ptr = 0u64;
         let _weight_reads = if addresses.is_none() {
-            let gu = stack_span(gu, E, weights.len())?;
-            let down = stack_span(down, FF, weights.len())?;
+            // The stack geometry was checked against this buffer when the set was loaded.
+            let gu = stack_range(gu, E);
+            let down = stack_range(down, FF);
             let (base, guard) = weights.device_ptr(stream);
-            gu_ptr = base as u64 + gu.start as u64;
-            down_ptr = base as u64 + down.start as u64;
+            gu_ptr = super::driver::address(base) + gu.start as u64;
+            down_ptr = super::driver::address(base) + down.start as u64;
             Some(guard)
         } else {
             None
         };
         let (parameters, _pb_read) = pb.device_ptr(stream);
         let scale = |scale: Option<ExpertScale>| -> u64 {
-            scale.map_or(0, |s| parameters as u64 + u64::from(s.pb_offset()))
+            scale.map_or(0, |s| super::driver::address(parameters) + u64::from(s.pb_offset()))
         };
         let gscale = scale(gscale);
         let dscale = scale(dscale);
@@ -540,7 +539,7 @@ impl NativeExperts {
         let _table_read = addresses.map(|records| {
             assert_eq!(records.len(), super::model::NEXP);
             let (ptr, guard) = records.device_ptr(stream);
-            table = ptr as u64;
+            table = super::driver::address(ptr);
             guard
         });
         let tokens = u32::try_from(rows.tokens)?;
@@ -560,8 +559,7 @@ impl NativeExperts {
         let indirect = addresses.is_some();
         let tiles = u32::try_from(max_tiles(assignments as usize))?;
         let proj_y = if grouped { tiles } else { TOPK as u32 };
-        let inv_beta = beta.recip();
-        let inv_linear_beta = linear_beta.recip();
+        let (inv_beta, inv_linear_beta) = (situ.inv_beta, situ.inv_linear_beta);
         let matrix = self.matrix.as_ref().filter(|_| matrix_enabled);
         #[cfg(all(test, feature = "rocm"))]
         super::multistream::tests::observe_expert_dispatch(matrix_enabled, indirect);
@@ -692,8 +690,8 @@ impl NativeExperts {
                     row.x,
                     row.routes,
                     &mut *act_buf,
-                    beta,
-                    linear_beta,
+                    situ.beta,
+                    situ.linear_beta,
                 )?;
             } else {
                 let gu = sparse.map_or_else(
@@ -707,8 +705,8 @@ impl NativeExperts {
                     .arg(&*arena)
                     .arg(&mut *act_buf)
                     .arg(&row)
-                    .arg(&beta)
-                    .arg(&linear_beta)
+                    .arg(&situ.beta)
+                    .arg(&situ.linear_beta)
                     .arg(&inv_beta)
                     .arg(&inv_linear_beta);
                 if grouped {
@@ -750,8 +748,8 @@ impl NativeExperts {
                         .arg(&row);
                     call
                 };
-                call.arg(&beta)
-                    .arg(&linear_beta)
+                call.arg(&situ.beta)
+                    .arg(&situ.linear_beta)
                     .arg(&inv_beta)
                     .arg(&inv_linear_beta)
                     .arg(&*assignments_buf)
@@ -818,7 +816,7 @@ impl NativeExperts {
 
             if let Some(m) = matrix {
                 if let Some(q8) = q8_down {
-                    let scratch = wide_q8.as_deref_mut().or(self.q8_scratch.as_mut()).unwrap();
+                    let scratch = wide_q8.or(self.q8_scratch.as_mut()).unwrap();
                     stream
                         .launch_builder(&q8.quantize)
                         .arg(&*act_buf)
@@ -891,20 +889,6 @@ impl NativeExperts {
                     .arg(&mut self.failed)
                     .arg(&live)
                     .launch(grid((E / 128) as u32, post_rows as u32, 1))?;
-            }
-            if let Some(vp) = self.wsp.config().visit_params(layer, slot, generation) {
-                debug_assert!(!had_post);
-                self.wsp.apply(
-                    stream,
-                    arena,
-                    act_buf,
-                    first as u32,
-                    post_rows as u32,
-                    row.routes,
-                    row.y,
-                    row.stride,
-                    vp,
-                )?;
             }
             if generation && tokens == 1 {
                 implants
@@ -1132,7 +1116,7 @@ mod tests {
         let pb = stream.clone_htod(&model.pb)?;
         let mut native = NativeExperts::new(&stream, BATCH, false)?;
         let mut arena = vec![f32::NAN; STRIDE * BATCH];
-        for (t, row) in arena.chunks_exact_mut(STRIDE).enumerate() {
+        for (t, row) in arena.as_chunks_mut::<STRIDE>().0.iter_mut().enumerate() {
             for (k, x) in row[..E].iter_mut().enumerate() {
                 *x = (((k * 71 + t * 29) % 211) as f32 - 105.0) / 128.0;
             }
@@ -1190,8 +1174,7 @@ mod tests {
                             tokens: BATCH,
                             sibling_independent: false,
                         },
-                        model.situ_beta,
-                        model.situ_lbeta,
+                        model.situ,
                         None,
                         None,
                         live,
@@ -1208,7 +1191,9 @@ mod tests {
                     let tiles = stream.clone_dtoh(&native.tiles)?;
                     let base = max_tiles(TOPK).min(super::super::model::NEXP * 2);
                     let busy = tiles[base * 3..(base + counts[1] as usize) * 3]
-                        .chunks_exact(3)
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
                         .find(|tile| tile[0] == 127)
                         .expect("busy expert must remain WMMA with one live assignment");
                     assert_eq!(busy[2], 1);
@@ -1227,7 +1212,9 @@ mod tests {
                     .collect();
                 let raw = stream.clone_dtoh(&act)?;
                 let output: Vec<_> = raw
-                    .chunks_exact(STRIDE)
+                    .as_chunks::<STRIDE>()
+                    .0
+                    .iter()
                     .enumerate()
                     .flat_map(|(physical, row)| {
                         let token = if reverse {

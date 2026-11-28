@@ -1,7 +1,6 @@
 use super::super::{PageBacking, host_fits_page, open_disk};
 use super::{Device, DevicePage, Result};
-use crate::gpu::driver::{Buffer, DevicePtr, HostBuffer, Stream, alloc_pinned};
-use rocmrc::{HostSlice, SyncOnDrop};
+use crate::gpu::driver::{Buffer, DevicePtr, HostBuffer, HostPrefix, Stream, alloc_pinned};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -143,28 +142,6 @@ impl Stage {
     }
 }
 
-// Retain the pinned owner's copy event while DMA copies only the live prefix.
-struct Prefix<'a, T>(&'a mut HostBuffer<T>, usize);
-
-impl<T> HostSlice<T> for Prefix<'_, T> {
-    fn len(&self) -> usize {
-        self.1
-    }
-
-    unsafe fn stream_synced_slice<'a>(&'a self, stream: &'a Stream) -> (&'a [T], SyncOnDrop<'a>) {
-        let (words, guard) = unsafe { self.0.stream_synced_slice(stream) };
-        (&words[..self.1], guard)
-    }
-
-    unsafe fn stream_synced_mut_slice<'a>(
-        &'a mut self,
-        stream: &'a Stream,
-    ) -> (&'a mut [T], SyncOnDrop<'a>) {
-        let (words, guard) = unsafe { self.0.stream_synced_mut_slice(stream) };
-        (&mut words[..self.1], guard)
-    }
-}
-
 pub(in crate::gpu) struct Cold {
     stages: Option<[Stage; 2]>,
     spill_words: Vec<u16>,
@@ -265,13 +242,13 @@ impl Cold {
             let words = count * (n / size_of::<u16>());
             device
                 .stream
-                .memcpy_htod(&Prefix(&mut io.host, words), &mut io.payload)?;
+                .memcpy_htod(&HostPrefix(&mut io.host, words), &mut io.payload)?;
             self.traffic.h2d += (count * n) as u64;
             self.traffic.h2d_calls += 1;
         }
         device
             .stream
-            .memcpy_htod(&Prefix(&mut io.host_table, places.len()), &mut io.table)?;
+            .memcpy_htod(&HostPrefix(&mut io.host_table, places.len()), &mut io.table)?;
         self.traffic.table_h2d += (places.len() * size_of::<u64>()) as u64;
         self.traffic.table_uploads += 1;
         Ok(&io.table)

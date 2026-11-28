@@ -233,8 +233,8 @@ fn native_hidden_two_live_exact_fork() -> Result<()> {
     };
     let mut fork = engine.fork_exact(&prefix, tk.eos, limits)?;
     let shared = &fork.active(Side::A)?.master;
-    let weak = std::sync::Arc::downgrade(shared);
-    assert!(std::sync::Arc::ptr_eq(
+    let weak = std::rc::Rc::downgrade(shared);
+    assert!(std::rc::Rc::ptr_eq(
         shared,
         &fork.active(Side::B)?.master
     ));

@@ -26,7 +26,7 @@ fn stale_checkpoint(
     matching_prefix: &[u32],
 ) -> Result<()> {
     chat.reset()?;
-    chat.prefill(source)?;
+    chat.prefill(source, true)?;
     assert_eq!(chat.prefix_outcome(), PrefixOutcome::Empty);
     let entry = chat
         .slot
@@ -68,15 +68,15 @@ fn exercise(mode: Guidance, opposite: Guidance) -> Result<()> {
         .chain([changed_suffix.as_slice()])
     {
         session.reset()?;
-        let first = session.prefill(prompt)?;
+        let first = session.prefill(prompt, true)?.expect("greedy first id");
         fresh.push(prediction(&session, first)?);
     }
     session.reset()?;
     let mut chat = PrivateChat::new(session, PREFIX)?;
-    chat.prefill(full)?;
+    chat.prefill(full, true)?;
     assert_eq!(chat.prefix_outcome(), PrefixOutcome::Empty);
     chat.rewind_prefix()?;
-    let first = chat.prefill(&changed_suffix)?;
+    let first = chat.prefill(&changed_suffix, true)?.expect("greedy first id");
     assert_eq!(chat.prefix_outcome(), PrefixOutcome::Hit);
     assert!(
         prediction(&chat.session, first)? == fresh[3],
@@ -87,7 +87,7 @@ fn exercise(mode: Guidance, opposite: Guidance) -> Result<()> {
     // The key and layout match, but the retained numerical state was built from other tokens.
     stale_checkpoint(&mut chat, &stale, &full[..PREFIX])?;
     chat.rewind_prefix()?;
-    let first = chat.prefill(full)?;
+    let first = chat.prefill(full, true)?.expect("greedy first id");
     assert_eq!(chat.prefix_outcome(), PrefixOutcome::Hit);
     assert!(
         prediction(&chat.session, first)? != fresh[0],
@@ -102,7 +102,7 @@ fn exercise(mode: Guidance, opposite: Guidance) -> Result<()> {
         if index == 0 {
             let prior = chat.position();
             chat.session.pending = Some(tk.eos);
-            chat.prefill(&input[..2])?;
+            chat.prefill(&input[..2], true)?;
             assert_eq!(chat.prefix_outcome(), PrefixOutcome::NotAttempted);
             assert_eq!(chat.position(), prior + 3);
             assert_eq!(chat.slot.0.as_ref().unwrap().mode, opposite);
@@ -110,7 +110,7 @@ fn exercise(mode: Guidance, opposite: Guidance) -> Result<()> {
         }
         chat.rewind_prefix()?;
         assert_eq!(chat.position(), 0);
-        let first = chat.prefill(&input[..length])?;
+        let first = chat.prefill(&input[..length], true)?.expect("greedy first id");
         assert_eq!(chat.prefix_outcome(), PrefixOutcome::ModeMismatch);
         assert!(chat.slot.0.is_none());
         assert!(chat.session.pending.is_none());

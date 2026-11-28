@@ -144,7 +144,7 @@ fn check(api: &BridgeApi, status: i32, op: &str) -> Result<()> {
 
 fn scale_pointer(scale: ExpertScale, base: *const u8, len: usize) -> Result<*const f32> {
     let off = scale.pb_offset() as usize;
-    if off % size_of::<f32>() != 0 || off + NEXP * size_of::<f32>() > len {
+    if !off.is_multiple_of(size_of::<f32>()) || off + NEXP * size_of::<f32>() > len {
         return Err("invalid IQ3 expert scale table".into());
     }
     Ok(base.wrapping_add(off).cast())
@@ -207,6 +207,7 @@ impl Bridge {
     /// integral physical IDs in [0, NEXP) followed by eight route weights.
     /// Fused singleton post output and residual must be distinct from each other
     /// and from the routed input, weights and sum spans in the activation arena.
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn submit(
         &mut self,
         weights: &Buffer<u8>,

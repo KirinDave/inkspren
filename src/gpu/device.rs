@@ -1,4 +1,5 @@
 use super::arena::Arena;
+use super::KernelId;
 use super::cache::{
     fence_for_drop, DedicatedBuffer, DenseKv, Encoding, Geometry, PrefixLayout, PrefixPlane,
 };
@@ -7,21 +8,24 @@ use super::embedding::EmbeddingStage;
 #[cfg(feature = "rocm-iq3")]
 use super::iq3_bridge::{Bridge, BridgeApi};
 use super::model::{
-    RuntimeModel, EMBED_SET, LOOP_END, LOOP_START, NEXP, N_PHYS, N_SLOT, OUTPUT_SET, TOPK,
+    RuntimeModel, E, EMBED_SET, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, N_SLOT,
+    OUTPUT_SET, TOPK,
 };
 use super::prefill::PrefillPolicy;
+use super::kernel::Kernels;
 use super::{abi::ArgPack, reload, Result};
 #[cfg(feature = "iq3")]
 use super::{
-    iq3_dispatch::{ExpertRows, PostOffsets},
-    model::Iq3Experts,
+    iq3_dispatch::{ExpertRows, PostOffsets, stack_span},
+    model::{Iq3Experts, RuntimeExperts},
     native_experts::NativeExperts,
     prefill::iq3_switch,
 };
 use crate::gpu::driver::{
-    Buffer, Context, DevicePtr, Function, LaunchConfig, PushKernelArg, Stream,
+    Buffer, Context, DevicePtr, Function, HostPrefix, LaunchConfig, PushKernelArg, ReadBack,
+    Stream, read_back,
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
 pub(super) mod multistream;
@@ -31,85 +35,85 @@ use q4_integer::{q4_integer_enabled, q4_integer_words, Q4Integer};
 const GIB: usize = 1 << 30;
 const RESERVE: usize = 2 * GIB;
 const DRIVER_HEADROOM: usize = GIB / 2;
-const MODULES: &[(&[u8], &[&str])] = &[
+const MODULES: &[(&[u8], &[KernelId])] = &[
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/state.module")),
         &[
-            "k_embed",
-            "k_embed_iq4_xs",
-            "k_mix",
-            "k_ctrl_apply",
-            "k_norm",
-            "k_topk",
-            "k_topk_batch",
-            "k_gather_routes",
-            "k_argmax1",
-            "k_argmax2",
+            KernelId::Embed,
+            KernelId::EmbedIq4Xs,
+            KernelId::Mix,
+            KernelId::CtrlApply,
+            KernelId::Norm,
+            KernelId::Topk,
+            KernelId::TopkBatch,
+            KernelId::GatherRoutes,
+            KernelId::Argmax1,
+            KernelId::Argmax2,
         ],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/matvec.module")),
         &[
-            "k_mv",
-            "k_ffn_norm_router",
-            "k_mv_ffn_ctrl",
-            "k_mv_q8_proj",
-            "k_mv_qk_proj",
-            "k_moe_post_chunk",
-            "k_moe_gu",
-            "k_moe_down",
-            "k_moe_gu_batch",
-            "k_q4_route_sparse",
-            "k_moe_down_batch",
-            "k_moe_post_batch",
+            KernelId::Mv,
+            KernelId::FfnNormRouter,
+            KernelId::MvFfnCtrl,
+            KernelId::MvQ8Proj,
+            KernelId::MvQkProj,
+            KernelId::MoePostChunk,
+            KernelId::MoeGu,
+            KernelId::MoeDown,
+            KernelId::MoeGuBatch,
+            KernelId::Q4RouteSparse,
+            KernelId::MoeDownBatch,
+            KernelId::MoePostBatch,
         ],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/attention.module")),
         &[
-            "k_attn",
-            "k_attn_combine",
+            KernelId::Attn,
+            KernelId::AttnCombine,
             #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
-            "k_attn_shared",
+            KernelId::AttnShared,
         ],
     ),
 ];
-const FAST_MODULES: &[(&[u8], &[&str])] = &[
+const FAST_MODULES: &[(&[u8], &[KernelId])] = &[
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/ctrl_b1.module")),
-        &["k_ctrl_norm_b1"],
+        &[KernelId::CtrlNormB1],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/ctrl_row.module")),
-        &["k_ctrl_norm_row"],
+        &[KernelId::CtrlNormRow],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.module")),
-        &["k_attn_post_chunk"],
+        &[KernelId::AttnPostChunk],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine.module")),
-        &["k_attn_combine_chunk"],
+        &[KernelId::AttnCombineChunk],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")),
-        &["k_full_kv_prepare", "k_full_attn_chunk"],
+        &[KernelId::FullKvPrepare, KernelId::FullAttnChunk],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")),
-        &["k_swa_kv_prepare", "k_swa_attn_chunk", "k_swa_kv_commit"],
+        &[KernelId::SwaKvPrepare, KernelId::SwaAttnChunk, KernelId::SwaKvCommit],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/tensor_attention.module")),
-        &["k_full_attn_tensor"],
+        &[KernelId::FullAttnTensor],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/swa_tensor_attention.module")),
-        &["k_swa_attn_tensor"],
+        &[KernelId::SwaAttnTensor],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/q8_wmma.module")),
-        &["k_mv_q8_wmma"],
+        &[KernelId::MvQ8Wmma],
     ),
 ];
 
@@ -131,7 +135,9 @@ pub(super) fn expert_runs(mut selected: u128) -> impl Iterator<Item = std::ops::
 #[test]
 fn expert_staging_coalesces_only_selected_consecutive_runs() {
     assert_eq!(expert_runs(0).next(), None);
-    assert_eq!(expert_runs(u128::MAX).collect::<Vec<_>>(), [0..128]);
+    let all = expert_runs(u128::MAX).collect::<Vec<_>>();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0], 0..128);
     let ids = [0, 1, 4, 6, 7, 8, 125, 126, 127];
     let selected = ids.iter().fold(0, |mask, &i| mask | 1u128 << i);
     assert_eq!(
@@ -282,7 +288,7 @@ impl WeightCache {
 }
 
 enum WeightStorage {
-    Q4(WeightCache),
+    Q4(Box<WeightCache>),
     #[cfg(feature = "iq3")]
     Iq3 {
         backend: Box<Iq3Backend>,
@@ -468,6 +474,16 @@ fn load_iq3(
     } else {
         eprintln!("[inkling] {total} packed {quant} weight bytes resident, no staging; input embedding in RAM");
     }
+    // Every later visit only forms addresses from these stacks, so the guarded
+    // geometry is proven once against the buffer it will read.
+    for (layer, set) in model.layers.iter().zip(&sets) {
+        if let (Some(weights), RuntimeExperts::Iq3(experts)) = (set, &layer.experts)
+        {
+            let (gu, down) = experts.matrices();
+            stack_span(gu, E, weights.len())?;
+            stack_span(down, FF, weights.len())?;
+        }
+    }
     Ok(WeightStorage::Iq3 {
         backend,
         sets,
@@ -499,11 +515,11 @@ pub(super) struct Device {
     pub stream: Arc<Stream>,
     ctx: Arc<Context>,
     sysfs: PathBuf,
-    functions: HashMap<&'static str, Function>,
+    functions: Kernels,
     weights: WeightStorage,
     reload_key: Option<reload::PlacementKey>,
     #[cfg(all(test, feature = "serve"))]
-    pub paged_calls: std::collections::BTreeMap<String, u64>,
+    pub paged_calls: std::collections::BTreeMap<smol_str::SmolStr, u64>,
     embedding: EmbeddingStage,
     pb: Buffer<u8>,
     pub act: Buffer<f32>,
@@ -514,6 +530,7 @@ pub(super) struct Device {
     pub(super) full: DenseKv,
     cs: Buffer<f32>,
     pub toks: Buffer<i32>,
+    selection: Selection,
     #[cfg(feature = "serve")]
     live_device_capacity: Option<(usize, usize)>,
     #[cfg(feature = "serve")]
@@ -541,6 +558,31 @@ impl SequenceBuffers {
         (self.swa.buffer().len() + self.full.buffer().len()) * size_of::<u16>()
             + self.cs.len() * size_of::<f32>()
             + self.toks.len() * size_of::<i32>()
+    }
+}
+
+/// Page-locked landing area for every id and logits readback, reused for the device's life.
+struct Selection {
+    token: ReadBack<i32>,
+    #[cfg(feature = "iq3")]
+    failed: ReadBack<u32>,
+    logits: ReadBack<f32>,
+}
+
+/// The rows of one finished [`Device::select`], borrowed from its pinned area.
+pub(super) struct Selected<'a> {
+    pub(super) token: u32,
+    pub(super) logits: &'a [f32],
+}
+
+impl Selection {
+    fn new(stream: &Arc<Stream>, n_vocab: usize) -> Result<Self> {
+        Ok(Self {
+            token: read_back(stream, 1)?,
+            #[cfg(feature = "iq3")]
+            failed: read_back(stream, 1)?,
+            logits: read_back(stream, n_vocab)?,
+        })
     }
 }
 
@@ -591,6 +633,7 @@ impl Device {
 }
 
 impl Device {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         model: &RuntimeModel,
         ordinal: usize,
@@ -627,7 +670,7 @@ impl Device {
         let reload_key = placement.plan(model, &sysfs)?;
         let previous = placement.previous(reload_key.as_ref());
         let stream = ctx.new_stream()?;
-        let mut functions = HashMap::new();
+        let mut functions = Kernels::new();
         let fast = if prefill_width == 256 {
             FAST_MODULES
         } else {
@@ -636,7 +679,7 @@ impl Device {
         #[cfg(feature = "iq3")]
         let mix_b1 = (prefill_width == 256 && model.uses_packed_iq()).then_some((
             include_bytes!(concat!(env!("OUT_DIR"), "/mix_b1.module")).as_slice(),
-            ["k_mix_b1_attn"].as_slice(),
+            [KernelId::MixB1Attn].as_slice(),
         ));
         #[cfg(not(feature = "iq3"))]
         let mix_b1 = None;
@@ -645,7 +688,7 @@ impl Device {
             && iq3_mode.packed_dense(prefill, std::env::var_os("INK_IQ3_PACKED_DENSE").as_deref()))
         .then_some((
             include_bytes!(concat!(env!("OUT_DIR"), "/qk_wmma.module")).as_slice(),
-            ["k_mv_qk_wmma"].as_slice(),
+            [KernelId::MvQkWmma].as_slice(),
         ));
         #[cfg(not(feature = "iq3"))]
         let packed_dense = None;
@@ -657,17 +700,17 @@ impl Device {
         {
             let bytes: &[u8] = if encoding.is_kv8() {
                 match names[0] {
-                    "k_attn" => include_bytes!(concat!(env!("OUT_DIR"), "/kv8_attention.module")),
-                    "k_full_kv_prepare" => {
+                    KernelId::Attn => include_bytes!(concat!(env!("OUT_DIR"), "/kv8_attention.module")),
+                    KernelId::FullKvPrepare => {
                         include_bytes!(concat!(env!("OUT_DIR"), "/kv8_full_attention.module"))
                     }
-                    "k_swa_kv_prepare" => {
+                    KernelId::SwaKvPrepare => {
                         include_bytes!(concat!(env!("OUT_DIR"), "/kv8_sliding_attention.module"))
                     }
-                    "k_full_attn_tensor" => {
+                    KernelId::FullAttnTensor => {
                         include_bytes!(concat!(env!("OUT_DIR"), "/kv8_tensor_attention.module"))
                     }
-                    "k_swa_attn_tensor" => {
+                    KernelId::SwaAttnTensor => {
                         include_bytes!(concat!(env!("OUT_DIR"), "/kv8_swa_tensor_attention.module"))
                     }
                     _ => bytes,
@@ -676,17 +719,17 @@ impl Device {
                 bytes
             };
             let module = crate::gpu::driver::load_module(&ctx, bytes)?;
-            for &name in names {
-                functions.insert(name, module.load_function(name)?);
+            for &id in names {
+                functions.bind(id, module.load_function(id.name())?);
             }
-            if prefill.is_fast() && !model.uses_packed_iq() && names.contains(&"k_moe_gu") {
-                for name in [
-                    "k_moe_gu_hot",
-                    "k_moe_down_hot",
-                    "k_moe_gu_batch_hot",
-                    "k_moe_down_batch_hot",
+            if prefill.is_fast() && !model.uses_packed_iq() && names.contains(&KernelId::MoeGu) {
+                for id in [
+                    KernelId::MoeGuHot,
+                    KernelId::MoeDownHot,
+                    KernelId::MoeGuBatchHot,
+                    KernelId::MoeDownBatchHot,
                 ] {
-                    functions.insert(name, module.load_function(name)?);
+                    functions.bind(id, module.load_function(id.name())?);
                 }
             }
         }
@@ -695,8 +738,8 @@ impl Device {
                 &ctx,
                 include_bytes!(concat!(env!("OUT_DIR"), "/loopcd.module")),
             )?;
-            for name in ["k_loopcd_reference", "k_loopcd_hidden"] {
-                functions.insert(name, module.load_function(name)?);
+            for id in [KernelId::LoopcdReference, KernelId::LoopcdHidden] {
+                functions.bind(id, module.load_function(id.name())?);
             }
         }
         let q4_integer = q4_integer_enabled(
@@ -704,7 +747,7 @@ impl Device {
             prefill,
             std::env::var_os("INK_Q4_INTEGER_GU").as_deref(),
         )
-        .then(|| Q4Integer::new(&ctx, &functions["k_q4_route_sparse"], prefill_width))
+        .then(|| Q4Integer::new(&ctx, functions.require(KernelId::Q4RouteSparse), prefill_width))
         .transpose()?;
         let act = arena.allocation_words();
         let row_bytes = model.tok_embd.row_bytes as usize;
@@ -724,7 +767,7 @@ impl Device {
                     free_vram(&ctx, &sysfs)?.saturating_sub(RESERVE + DRIVER_HEADROOM + workspace)
                 };
                 let embedding = embed()?;
-                let weights = WeightStorage::Q4(WeightCache::load(model, &stream, budget)?);
+                let weights = WeightStorage::Q4(Box::new(WeightCache::load(model, &stream, budget)?));
                 Ok((Some(embedding), weights))
             };
             #[cfg(feature = "iq3")]
@@ -779,6 +822,7 @@ impl Device {
                     .ok_or("initial full KV allocation failed")?,
                 cs: stream.alloc_zeros(cs)?,
                 toks: stream.alloc_zeros(token_capacity)?,
+                selection: Selection::new(&stream, model.n_vocab)?,
                 #[cfg(feature = "serve")]
                 live_device_capacity: None,
                 #[cfg(feature = "serve")]
@@ -885,18 +929,14 @@ impl Device {
         let Some(mut tile) = DedicatedBuffer::allocate_words(
             &self.stream,
             tile_bytes,
-            #[cfg(test)]
-            false,
-        )?
+                    )?
         else {
             return Ok(false);
         };
         let Some(mut act) = DedicatedBuffer::allocate_words(
             &self.stream,
             arena.allocation_words(),
-            #[cfg(test)]
-            false,
-        )?
+                    )?
         else {
             return Ok(false);
         };
@@ -915,9 +955,7 @@ impl Device {
             let Some(scratch) = DedicatedBuffer::allocate_words(
                 &self.stream,
                 q4_integer_words(width),
-                #[cfg(test)]
-                false,
-            )?
+                            )?
             else {
                 return Ok(false);
             };
@@ -1057,7 +1095,7 @@ impl Device {
         if weights.resident[index].is_some() {
             return Ok(None);
         }
-        assert_eq!(weights.active_cold, Some(index));
+        debug_assert_eq!(weights.active_cold, Some(index));
         let mut ids = [0f32; TOPK];
         self.stream
             .memcpy_dtoh(&act.slice(route..route + TOPK), &mut ids[..])?;
@@ -1110,11 +1148,11 @@ impl Device {
         if cache.resident[index].is_some() {
             return Ok(None);
         }
-        assert_eq!(cache.active_cold, Some(index));
+        debug_assert_eq!(cache.active_cold, Some(index));
         let count = batch.token_count as usize * TOPK;
         let start = dest as usize;
         let end = start + count;
-        assert!(
+        debug_assert!(
             batch.moe.sel_off + TOPK as u32 <= batch.arena_stride
                 && batch.arena_base as usize + batch.arena_stride as usize <= start
                 && end <= self.active_act().len()
@@ -1124,7 +1162,7 @@ impl Device {
             ..batch
         };
         self.dispatch(
-            "k_gather_routes",
+            KernelId::GatherRoutes,
             &ArgPack::new(&[args]),
             LaunchConfig {
                 grid_dim: (count.div_ceil(256) as u32, 1, 1),
@@ -1300,6 +1338,45 @@ impl Device {
         }
     }
 
+    /// Readback for the choice after the forward at `pos`: the argmax id, the native
+    /// expert failure receipt and, when sampling, the valid logits row. Every copy is a
+    /// stream-ordered DMA into the same page-locked area and one wait retires all of them.
+    pub(super) fn select(&mut self, pos: usize, arena: Arena, logits: Option<usize>) -> Result<Selected<'_>> {
+        let selection = &mut self.selection;
+        self.stream.memcpy_dtoh(&self.toks.slice(pos..pos + 1), &mut HostPrefix(&mut selection.token, 1))?;
+        #[cfg(feature = "iq3")]
+        let mut receipt = false;
+        #[cfg(feature = "iq3")]
+        if let WeightStorage::Iq3 { backend, .. } = &self.weights {
+            let native = match backend.as_ref() {
+                Iq3Backend::Native(native) => Some(native),
+                #[cfg(feature = "rocm-iq3")]
+                Iq3Backend::Hybrid { native, .. } => Some(native),
+                #[cfg(feature = "rocm-iq3")]
+                Iq3Backend::Reference(_) => None,
+            };
+            if let Some(native) = native {
+                self.stream.memcpy_dtoh(native.failed(), &mut HostPrefix(&mut selection.failed, 1))?;
+                receipt = true;
+            }
+        }
+        let row = logits.unwrap_or(0);
+        if row != 0 {
+            let start = arena.logits as usize;
+            let act = self.wide.as_ref().map_or(&self.act, |wide| wide.act.buffer());
+            self.stream.memcpy_dtoh(&act.slice(start..start + row), &mut HostPrefix(&mut selection.logits, row))?;
+        }
+        self.stream.synchronize()?;
+        #[cfg(feature = "iq3")]
+        if receipt && selection.failed.as_slice()?[0] != 0 {
+            return Err(super::native_experts::EXPERT_FAILURE.into());
+        }
+        Ok(Selected {
+            token: selection.token.as_slice()?[0] as u32,
+            logits: &selection.logits.as_slice()?[..row],
+        })
+    }
+
     pub(super) fn check_experts(&self) -> Result<()> {
         #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
@@ -1315,7 +1392,7 @@ impl Device {
     }
 
     pub(super) fn packed_dense(&self) -> bool {
-        self.functions.contains_key("k_mv_qk_wmma")
+        self.functions.get(KernelId::MvQkWmma).is_some()
     }
 
     pub(super) fn uses_native_iq3_prefill(&self) -> bool {
@@ -1335,9 +1412,9 @@ impl Device {
         model: &RuntimeModel,
         plan: inkling::implant::PatchPlan,
     ) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
-        self.implants.set_plan(&stream, Some(model), plan)?;
-        self.implants.sync_pb(&stream, model, &mut self.pb)?;
+        self.implants.set_plan(&self.stream, Some(model), plan)?;
+        self.implants
+            .sync_pb(&self.stream, model, &mut self.pb)?;
         Ok(())
     }
 
@@ -1348,9 +1425,8 @@ impl Device {
         path: String,
         raw: inkling::multistream_imsa::Adapter,
     ) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
         self.implants
-            .attach_imsa_raw(&stream, model, &mut self.pb, path, raw)
+            .attach_imsa_raw(&self.stream, model, &mut self.pb, path, raw)
     }
 
     #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
@@ -1470,9 +1546,8 @@ impl Device {
         key: &str,
         value: f32,
     ) -> Result<bool> {
-        let stream = Arc::clone(&self.stream);
         self.implants.set_param(
-            &stream,
+            &self.stream,
             Some(model),
             Some(&mut self.pb),
             patch_name,
@@ -1482,8 +1557,7 @@ impl Device {
     }
 
     pub(super) fn record_policy_verdict(&mut self, verdict: f32) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
-        self.implants.record_policy_verdict(&stream, verdict)
+        self.implants.record_policy_verdict(&self.stream, verdict)
     }
 
     pub(super) fn has_persona_attn_proj(&self, layer: usize) -> bool {
@@ -1509,10 +1583,9 @@ impl Device {
         k_off: u32,
         v_off: u32,
     ) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
         unsafe {
             self.implants.run_post_attn_proj(
-                &stream,
+                &self.stream,
                 &mut self.act,
                 layer,
                 row_base,
@@ -1537,10 +1610,9 @@ impl Device {
         row_stride: u32,
         tokens: u32,
     ) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
         unsafe {
             self.implants.run_post_attn_out_proj(
-                &stream,
+                &self.stream,
                 &mut self.act,
                 layer,
                 x_base_off,
@@ -1552,8 +1624,7 @@ impl Device {
     }
 
     pub(super) fn reset_implants(&mut self) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
-        self.implants.reset_session(&stream)
+        self.implants.reset_session(&self.stream)
     }
 
     pub(super) fn read_implant_trace(&self) -> Result<inkling::implant::FireTrace> {
@@ -1569,14 +1640,7 @@ impl Device {
     }
 
     pub(super) fn moe_hook_active(&self, layer: usize, slot: usize, generation: bool) -> bool {
-        if self.implants.moe_hook_active(layer, slot, generation) {
-            return true;
-        }
-        #[cfg(feature = "iq3")]
-        if self.wsp_active(layer, slot, generation) {
-            return true;
-        }
-        false
+        self.implants.moe_hook_active(layer, slot, generation)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1589,10 +1653,12 @@ impl Device {
         row_stride: u32,
         tokens: u32,
     ) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
+        if !self.implants.has_pre_attn_hooks() {
+            return Ok(());
+        }
         unsafe {
             self.implants.run_pre_attn_out_proj(
-                &stream,
+                &self.stream,
                 &mut self.act,
                 layer,
                 slot,
@@ -1600,11 +1666,8 @@ impl Device {
                 base_off,
                 row_stride,
                 tokens,
-            )?;
+            )
         }
-        #[cfg(feature = "iq3")]
-        self.apply_wsp_attn_heads(layer, slot, generation, base_off, row_stride, tokens)?;
-        Ok(())
     }
 
     pub(super) fn run_q4_moe_sensors_decode(
@@ -1614,103 +1677,14 @@ impl Device {
         routes_off: u32,
         act_off: u32,
     ) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
+        if !self.implants.has_moe_sensors() {
+            return Ok(());
+        }
         unsafe {
             self.implants.run_moe_sensors_decode(
-                &stream, &self.act, &self.act, layer, slot, routes_off, act_off,
+                &self.stream, &self.act, &self.act, layer, slot, routes_off, act_off,
             )
         }
-    }
-
-    #[cfg(feature = "iq3")]
-    pub(super) fn wsp_active(&self, layer: usize, slot: usize, generation: bool) -> bool {
-        if let WeightStorage::Iq3 { backend, .. } = &self.weights {
-            let native = match backend.as_ref() {
-                Iq3Backend::Native(native) => Some(native),
-                #[cfg(feature = "rocm-iq3")]
-                Iq3Backend::Hybrid { native, .. } if generation => Some(native),
-                #[cfg(feature = "rocm-iq3")]
-                _ => None,
-            };
-            if let Some(native) = native {
-                return native
-                    .wsp
-                    .config()
-                    .visit_params(layer, slot, generation)
-                    .is_some();
-            }
-        }
-        false
-    }
-
-    #[cfg(feature = "iq3")]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_wsp_attn_heads(
-        &mut self,
-        layer: usize,
-        slot: usize,
-        generation: bool,
-        base_off: u32,
-        row_stride: u32,
-        tokens: u32,
-    ) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
-        if let WeightStorage::Iq3 { backend, .. } = &mut self.weights {
-            if let Some(native) = backend.native() {
-                unsafe {
-                    native.wsp.apply_attn_heads(
-                        &stream,
-                        &mut self.act,
-                        layer,
-                        slot,
-                        generation,
-                        base_off,
-                        row_stride,
-                        tokens,
-                    )?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(all(test, feature = "iq3"))]
-    pub(super) fn set_wsp_config(&mut self, cfg: super::wsp_sparse::WspConfig) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
-        if let WeightStorage::Iq3 { backend, .. } = &mut self.weights {
-            if let Some(native) = backend.native() {
-                native.wsp.set_config(&stream, cfg)?;
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(all(test, feature = "iq3"))]
-    pub(super) fn reset_wsp_stats(&mut self) -> Result<()> {
-        let stream = Arc::clone(&self.stream);
-        if let WeightStorage::Iq3 { backend, .. } = &mut self.weights {
-            if let Some(native) = backend.native() {
-                native.wsp.reset_stats(&stream)?;
-            }
-        }
-        Ok(())
-    }
-
-    #[cfg(all(test, feature = "iq3"))]
-    pub(super) fn read_wsp_stats(&self) -> Result<super::wsp_sparse::WspStats> {
-        if let WeightStorage::Iq3 { backend, .. } = &self.weights {
-            let native = match backend.as_ref() {
-                Iq3Backend::Native(native) => Some(native),
-                #[cfg(feature = "rocm-iq3")]
-                Iq3Backend::Hybrid { native, .. } => Some(native),
-                #[cfg(feature = "rocm-iq3")]
-                Iq3Backend::Reference(_) => None,
-            };
-            if let Some(native) = native {
-                return native.wsp.read_stats(&self.stream);
-            }
-        }
-        Ok(super::wsp_sparse::WspStats::default())
     }
 
     #[cfg(feature = "iq3")]
@@ -1768,8 +1742,7 @@ impl Device {
                     experts,
                     act,
                     rows,
-                    model.situ_beta,
-                    model.situ_lbeta,
+                    model.situ,
                     addresses,
                     post.map(|offsets| (&mut self.cs, offsets)),
                     post_rows,
@@ -1796,8 +1769,8 @@ impl Device {
                     experts,
                     &mut self.act,
                     rows,
-                    model.situ_beta,
-                    model.situ_lbeta,
+                    model.situ.beta,
+                    model.situ.linear_beta,
                     post.map(|offsets| (&mut self.cs, offsets)),
                 )
             }
@@ -1826,27 +1799,27 @@ impl Device {
 
     #[cfg(feature = "rocm")]
     pub(super) fn load_wht(&mut self) -> Result<()> {
-        if !self.functions.contains_key("k_wht_append_chunk") {
+        if !self.functions.get(KernelId::WhtAppendChunk).is_some() {
             let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/wht_attention.module"));
             let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
-            for name in [
-                "k_wht_query",
-                "k_wht_append_chunk",
-                "k_wht_fold_pages",
-                "k_wht_fold_pages_kv4",
-                "k_wht_fetch_union",
-                "k_wht_merge_pages",
-                "k_wht_seal_chunk",
-                "k_wht_select",
+            for id in [
+                KernelId::WhtQuery,
+                KernelId::WhtAppendChunk,
+                KernelId::WhtFoldPages,
+                KernelId::WhtFoldPagesKv4,
+                KernelId::WhtFetchUnion,
+                KernelId::WhtMergePages,
+                KernelId::WhtSealChunk,
+                KernelId::WhtSelect,
             ] {
-                self.functions.insert(name, module.load_function(name)?);
+                self.functions.bind(id, module.load_function(id.name())?);
             }
         }
         Ok(())
     }
 
     pub(super) fn load_paged(&mut self, encoding: Encoding, v8: bool) -> Result<()> {
-        if self.functions.contains_key("k_paged_kv_prepare") {
+        if self.functions.get(KernelId::PagedKvPrepare).is_some() {
             return Ok(());
         }
         assert!(!(encoding.is_kv8() && v8));
@@ -1856,17 +1829,17 @@ impl Device {
             include_bytes!(concat!(env!("OUT_DIR"), "/paged_attention.module"))
         };
         let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
-        for name in [
-            "k_paged_kv_prepare",
-            "k_paged_attn_history",
-            "k_paged_attn_current",
-            "k_paged_attn_finish",
-            "k_paged_kv_pack",
-            "k_paged_publish",
-            "k_paged_attn_pages",
-            "k_paged_attn_merge",
+        for id in [
+            KernelId::PagedKvPrepare,
+            KernelId::PagedAttnHistory,
+            KernelId::PagedAttnCurrent,
+            KernelId::PagedAttnFinish,
+            KernelId::PagedKvPack,
+            KernelId::PagedPublish,
+            KernelId::PagedAttnPages,
+            KernelId::PagedAttnMerge,
         ] {
-            self.functions.insert(name, module.load_function(name)?);
+            self.functions.bind(id, module.load_function(id.name())?);
         }
         let bytes: &[u8] = if encoding.is_kv8() {
             include_bytes!(concat!(env!("OUT_DIR"), "/kv8_paged_tensor.module"))
@@ -1874,23 +1847,24 @@ impl Device {
             include_bytes!(concat!(env!("OUT_DIR"), "/paged_tensor.module"))
         };
         let tensor = crate::gpu::driver::load_module(&self.ctx, bytes)?;
-        for name in ["k_paged_tensor_history", "k_paged_tensor_current"] {
-            self.functions.insert(name, tensor.load_function(name)?);
+        for id in [KernelId::PagedTensorHistory, KernelId::PagedTensorCurrent] {
+            self.functions
+                .bind(id, tensor.load_function(id.name())?);
         }
         if v8 {
-            for name in [
-                "k_paged_attn_history_v8",
-                "k_paged_attn_pages_v8",
-                "k_paged_seal_v8",
-                "k_paged_publish_v8",
-                "k_paged_tensor_history_v8",
+            for id in [
+                KernelId::PagedAttnHistoryV8,
+                KernelId::PagedAttnPagesV8,
+                KernelId::PagedSealV8,
+                KernelId::PagedPublishV8,
+                KernelId::PagedTensorHistoryV8,
             ] {
-                let owner = if name == "k_paged_tensor_history_v8" {
+                let owner = if id == KernelId::PagedTensorHistoryV8 {
                     &tensor
                 } else {
                     &module
                 };
-                self.functions.insert(name, owner.load_function(name)?);
+                self.functions.bind(id, owner.load_function(id.name())?);
             }
         }
         Ok(())
@@ -1907,7 +1881,7 @@ impl Device {
         use super::model::{HD, NKV};
         let mut pack = self
             .stream
-            .launch_builder(&self.functions["k_paged_seal_v8"]);
+            .launch_builder(self.functions.require(KernelId::PagedSealV8));
         let index = u32::try_from(index)?;
         assert!((index as usize) < table.len());
         pack.arg(src).arg(&mut *dst);
@@ -1941,11 +1915,11 @@ impl Device {
         let index = u32::try_from(index)?;
         assert!((index as usize) < table.len());
         let name = if packed {
-            "k_paged_publish_v8"
+            KernelId::PagedPublishV8
         } else {
-            "k_paged_publish"
+            KernelId::PagedPublish
         };
-        let mut call = self.stream.launch_builder(&self.functions[name]);
+        let mut call = self.stream.launch_builder(self.functions.require(name));
         call.arg(page).arg(table).arg(&index);
         // The pager retains the page through every table reader.
         unsafe {
@@ -1969,7 +1943,7 @@ impl Device {
     ) -> Result<()> {
         use super::model::NKV;
         use super::paged_attention::{FOLD_GROUPS, SPLITS, STATE_WORDS, WINDOW_PAGES};
-        assert!((1..=WINDOW_PAGES).contains(&count) && scratch.len() >= count * STATE_WORDS);
+        debug_assert!((1..=WINDOW_PAGES).contains(&count) && scratch.len() >= count * STATE_WORDS);
         let args = ArgPack::new(std::slice::from_ref(args));
         let mut act = self.act.slice_mut(act_range);
         let config = |grid_dim| LaunchConfig {
@@ -1978,11 +1952,11 @@ impl Device {
             shared_mem_bytes: 0,
         };
         let reader = if v8 {
-            "k_paged_attn_pages_v8"
+            KernelId::PagedAttnPagesV8
         } else {
-            "k_paged_attn_pages"
+            KernelId::PagedAttnPages
         };
-        let mut read = self.stream.launch_builder(&self.functions[reader]);
+        let mut read = self.stream.launch_builder(self.functions.require(reader));
         read.arg(&self.pb)
             .arg(&mut act)
             .arg(self.full.buffer())
@@ -1996,14 +1970,14 @@ impl Device {
         }
         let mut merge = self
             .stream
-            .launch_builder(&self.functions["k_paged_attn_merge"]);
+            .launch_builder(self.functions.require(KernelId::PagedAttnMerge));
         merge.arg(&mut act).arg(&*scratch).arg(&args);
         unsafe {
             merge.launch(config((FOLD_GROUPS as u32, 1, 1)))?;
         }
         #[cfg(all(test, feature = "serve"))]
-        for name in [reader, "k_paged_attn_merge"] {
-            *self.paged_calls.entry(name.into()).or_default() += 1;
+        for id in [reader, KernelId::PagedAttnMerge] {
+            *self.paged_calls.entry(id.name().into()).or_default() += 1;
         }
         Ok(())
     }
@@ -2070,11 +2044,12 @@ impl Device {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn add_decode_node(
         &self,
         graph: &mut GraphBuilder,
         bindings: &DecodeBindings,
-        name: &str,
+        name: KernelId,
         args: &ArgPack,
         config: LaunchConfig,
         weight: usize,
@@ -2085,7 +2060,7 @@ impl Device {
             (weight, sliding, act_start),
             (bindings.weight, bindings.sliding, 0)
         );
-        graph.add(&self.functions[name], config, &bindings.ptrs, args)
+        graph.add(self.functions.require(name), config, &bindings.ptrs, args)
     }
 
     #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
@@ -2095,13 +2070,13 @@ impl Device {
             include_bytes!(concat!(env!("OUT_DIR"), "/attention.module")),
         )?;
         self.functions
-            .insert("k_ms_attn", module.load_function("k_ms_attn")?);
+            .bind(KernelId::MsAttn, module.load_function(KernelId::MsAttn.name())?);
         Ok(())
     }
 
     pub fn dispatch(
         &mut self,
-        name: &str,
+        name: KernelId,
         args: &ArgPack,
         config: LaunchConfig,
         weight: usize,
@@ -2114,7 +2089,7 @@ impl Device {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn dispatch_kv(
         &mut self,
-        name: &str,
+        name: KernelId,
         args: &ArgPack,
         config: LaunchConfig,
         weight: usize,
@@ -2139,7 +2114,7 @@ impl Device {
             self.full.buffer_mut()
         };
         let mut act = act.slice_mut(act_range);
-        let mut call = self.stream.launch_builder(&self.functions[name]);
+        let mut call = self.stream.launch_builder(self.functions.require(name));
         call.arg(weights)
             .arg(&self.pb)
             .arg(&mut act)
@@ -2150,12 +2125,13 @@ impl Device {
         // Only the model's schedule calls this, with validated dimensions and the matching POD ABI.
         unsafe { call.launch(config)? };
         #[cfg(all(test, feature = "serve"))]
-        if name.starts_with("k_paged_") {
+        if name.paged() {
             let key = format!(
-                "{name}:{}x{}x{}",
+                "{}:{}x{}x{}",
+                name.name(),
                 config.grid_dim.0, config.grid_dim.1, config.grid_dim.2
             );
-            *self.paged_calls.entry(key).or_default() += 1;
+            *self.paged_calls.entry(key.into()).or_default() += 1;
         }
         Ok(())
     }

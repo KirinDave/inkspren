@@ -83,8 +83,8 @@ impl Cache {
 
     pub(super) fn args(&self, layer: usize, stream: &Arc<Stream>) -> [u32; 8] {
         let Layer { ids, stacks } = self.layers[layer].as_ref().unwrap();
-        let gu = stacks[0].buffer().device_ptr(stream).0 as u64;
-        let dn = stacks[1].buffer().device_ptr(stream).0 as u64;
+        let gu = crate::gpu::driver::address(stacks[0].buffer().device_ptr(stream).0);
+        let dn = crate::gpu::driver::address(stacks[1].buffer().device_ptr(stream).0);
         [
             gu as u32,
             (gu >> 32) as u32,
@@ -119,9 +119,7 @@ impl Cache {
                 DedicatedBuffer::allocate_words(
                     stream,
                     n * stride as usize,
-                    #[cfg(test)]
-                    false,
-                )
+                                    )
             };
             let Some(mut gu) = alloc(expert.gu.expert_bytes)? else {
                 break;

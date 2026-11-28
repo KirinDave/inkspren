@@ -51,7 +51,7 @@ impl Head {
             return Err("unsupported native policy output fields".into());
         }
         let codes = code_ids(tokenizer, *widths.iter().max().unwrap(), model.n_vocab)?;
-        Ok(Box::new(Self::new(stream, model, &compiled, layout, &codes)?))
+        Ok(Box::new(Self::new(stream, model, compiled, layout, &codes)?))
     }
 
     fn new(
@@ -108,7 +108,7 @@ impl Head {
             ))?;
         }
         let expanded = stream.clone_dtoh(&directions)?;
-        if expanded.chunks_exact(E).any(|row| {
+        if expanded.as_chunks::<E>().0.iter().any(|row| {
             let rms = (row.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / E as f64).sqrt();
             !rms.is_finite() || (rms - 1.0).abs() > 1e-4
         }) {
@@ -401,9 +401,9 @@ impl NativePolicy {
                 .as_mut()
                 .unwrap()
                 .arm(start, width);
-            let result = session.prefill(&ids);
+            let result = session.prefill(&ids, true);
             let fired = session.engine.device.policy_head.as_mut().unwrap().disarm();
-            let winner = result?;
+            let winner = result?.expect("a greedy prefill returns the policy winner");
             if !fired {
                 return Err("policy readout did not run at the vocabulary projection".into());
             }

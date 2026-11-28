@@ -45,7 +45,7 @@ fn replay<'engine, S: InferenceSession>(
 ) -> Result<Replay> {
     session(s).engine.device.stream.synchronize()?;
     let started = Instant::now();
-    let first = s.prefill(prompt)?;
+    let first = s.prefill(prompt, true)?.expect("greedy first id");
     let ttft_ms = started.elapsed().as_secs_f64() * 1e3;
     let inner = session(s);
     let [swa_bytes, full_bytes] = inner
@@ -74,7 +74,7 @@ fn replay<'engine, S: InferenceSession>(
     let eos = inner.eos;
     let mut generated = Vec::with_capacity(MAX_GENERATED);
     let mut sampler = Sampler::new(0.0, 1, 1.0, s.softcap(), 0);
-    s.generate(first, MAX_GENERATED, &mut sampler, |id| {
+    s.generate(Some(first), MAX_GENERATED, &mut sampler, |id| {
         generated.push(id);
         true
     })?;
@@ -179,7 +179,7 @@ fn private_chat_prefix_replay() -> Result<()> {
         true,
     );
     let prior_pos = chat.position();
-    chat.prefill(&followup)?;
+    chat.prefill(&followup, true)?;
     assert_eq!(chat.position(), prior_pos + 1 + followup.len()); // includes the pending EOS
     assert_eq!(chat.prefix_outcome(), PrefixOutcome::NotAttempted);
     assert_eq!(chat.checkpoint_bytes(), Some(bytes));
@@ -198,7 +198,7 @@ fn private_chat_prefix_replay() -> Result<()> {
     assert_eq!(chat.position(), 0);
     assert_eq!(chat.checkpoint_bytes(), None);
     chat.rewind_prefix()?;
-    assert_eq!(chat.prefill(&b)?, reference_b.first);
+    assert_eq!(chat.prefill(&b, true)?, Some(reference_b.first));
     let outcome = chat.prefix_outcome();
     assert_eq!(
         outcome,

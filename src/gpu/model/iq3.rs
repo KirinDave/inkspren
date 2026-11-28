@@ -4,6 +4,7 @@ use crate::gguf::{
     T_NVFP4, T_Q2_0, T_Q5_K,
 };
 use std::collections::HashSet;
+use smol_str::SmolStr;
 
 #[derive(Default)]
 pub struct Iq3;
@@ -151,7 +152,7 @@ impl BindFormat for Iq3 {
     }
 
     fn layer_geometry(&self, layer: usize, swa: bool, rows: u32) -> Result<(), Er> {
-        let want_swa = (layer + 1) % BLOCK != 0;
+        let want_swa = !(layer + 1).is_multiple_of(BLOCK);
         let want_rows = if layer == 0 {
             0
         } else if want_swa {
@@ -165,15 +166,15 @@ impl BindFormat for Iq3 {
         Ok(())
     }
 
-    fn check_roles(&self, g: &Gguf, pb: &[String], sets: &[WeightSet]) -> Result<(), Er> {
+    fn check_roles(&self, g: &Gguf, pb: &[SmolStr], sets: &[WeightSet]) -> Result<(), Er> {
         let mut roles = HashSet::new();
         for name in pb
             .iter()
             .chain(sets.iter().flat_map(|s| s.parts.iter().map(|p| &p.name)))
         {
-            assert!(roles.insert(name));
+            assert!(roles.insert(name.as_str()));
         }
-        if let Some(name) = g.tensors.keys().find(|name| !roles.contains(name)) {
+        if let Some(name) = g.tensors.keys().find(|name| !roles.contains(name.as_str())) {
             return Err(fail(format!("IQ3 binding: unexpected tensor {name}")));
         }
         Ok(())

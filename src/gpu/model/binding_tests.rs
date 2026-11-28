@@ -159,7 +159,7 @@ fn rejects_wrong_or_missing_iq3_roles() {
     let mut g = Gguf::open(&path).unwrap();
     let mut extra = g.tensor("output_norm.weight").clone();
     extra.name = "unexpected.weight".into();
-    g.tensors.insert(extra.name.clone(), extra);
+    g.tensors.insert(extra.name.as_str().into(), extra);
     assert_eq!(
         bind::<Iq3>(g).err().unwrap().to_string(),
         "IQ3 binding: unexpected tensor unexpected.weight"

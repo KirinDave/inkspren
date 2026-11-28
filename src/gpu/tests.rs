@@ -122,8 +122,10 @@ fn attention_matches_closed_form_after_ring_wrap() -> Result<()> {
         }
         let history = stream.clone_dtoh(&conv)?;
         assert!(history[KV_HEADS * WIDTH * 3..]
-            .chunks_exact(3)
-            .all(|s| s == [0.0, 0.0, 1.0]));
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .all(|s| *s == [0.0, 0.0, 1.0]));
     }
     Ok(())
 }
@@ -209,9 +211,9 @@ fn check_prefill_across_wrap_and_reset(ctx: usize) -> Result<()> {
             .collect()
     };
     engine.set_tokens(0, &tokens[..PREFIX])?;
-    for pos in 0..PREFIX {
+    for (pos, &token) in tokens.iter().enumerate().take(PREFIX) {
         let last = pos + 1 == PREFIX;
-        engine.step(pos, tokens[pos], last, last)?;
+        engine.step(pos, token, last, last)?;
     }
     let first = engine.next_token(PREFIX)?;
     let logits = engine.logits()?;
@@ -232,8 +234,8 @@ fn check_prefill_across_wrap_and_reset(ctx: usize) -> Result<()> {
     };
     for _ in 0..2 {
         session.reset()?;
-        session.prefill(&tokens[..FIRST_TURN])?;
-        assert_eq!(session.prefill(&tokens[FIRST_TURN..PREFIX])?, first);
+        session.prefill(&tokens[..FIRST_TURN], true)?;
+        assert_eq!(session.prefill(&tokens[FIRST_TURN..PREFIX], true)?, Some(first));
         assert_eq!(session.position(), PREFIX);
         same_bits(&logits, &session.engine.logits()?);
         for (expected, actual) in continuation.iter().zip(tail(session.engine)?) {

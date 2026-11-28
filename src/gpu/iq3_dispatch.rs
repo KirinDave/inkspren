@@ -152,11 +152,22 @@ pub(super) fn stack_span(w: QW, k: usize, len: usize) -> Result<Range<usize>> {
         || w.row_bytes as usize != row
         || w.expert_bytes != expert as u64
         || start % 128 != 0
+        || end != stack_range(w, k).end
         || end > len
     {
         return Err(invalid.into());
     }
     Ok(start..end)
+}
+
+/// Address range of one guarded expert stack. `stack_span` is the checked form;
+/// the per-visit launch only forms the range for a stack checked at load.
+pub(super) fn stack_range(w: QW, k: usize) -> Range<usize> {
+    let (bytes, block) = type_block(w.ty);
+    let row = k / block * bytes;
+    let guard = (GUARD_WIDTH - k % GUARD_WIDTH) / block * bytes;
+    let start = w.off as usize;
+    start..start + row * E * NEXP + guard
 }
 
 #[cfg(test)]

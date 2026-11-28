@@ -34,7 +34,7 @@ pub(super) struct Q4Integer {
 impl Q4Integer {
     pub(super) fn new(ctx: &Arc<Context>, sparse: &Function, narrow_width: usize) -> Result<Self> {
         let module = crate::gpu::driver::load_module(
-            &ctx,
+            ctx,
             include_bytes!(concat!(env!("OUT_DIR"), "/routed_q4.module")),
         )?;
         Ok(Self {

@@ -473,7 +473,7 @@ impl TextStream {
         for (channel, &id) in emitted.iter().enumerate() {
             let pending = &mut self.pending[channel];
             if !control.is_control(tokenizer, id) {
-                pending.extend_from_slice(&tokenizer.decode_bytes(id));
+                pending.extend_from_slice(tokenizer.decode_bytes(id));
             }
             deltas.push(take_text(pending));
         }
@@ -630,10 +630,7 @@ fn read_bounded(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<usiz
         if available.is_empty() {
             break;
         }
-        let used = available
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .map_or(available.len(), |at| at + 1);
+        let used = memchr::memchr(b'\n', available).map_or(available.len(), |at| at + 1);
         line.extend_from_slice(&available[..used]);
         input.consume(used);
         if line.last() == Some(&b'\n') || line.len() > MAX_LINE_BYTES {

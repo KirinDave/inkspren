@@ -335,7 +335,7 @@ impl TickState {
 
     /// Publish a planned tick: append its keys, advance the positions of every
     /// channel it touched, and hold `emitted` as next tick's output feedback.
-    pub fn commit(&mut self, plan: TickPlan, emitted: impl AsRef<[u32]>) {
+    pub fn commit(&mut self, plan: &TickPlan, emitted: impl AsRef<[u32]>) {
         let emitted = emitted.as_ref();
         assert_eq!(
             emitted.len(),
@@ -347,7 +347,7 @@ impl TickState {
         debug_assert!(plan.key_count <= self.max_kv, "commit past KV capacity");
         let new_keys = plan.key_count - plan.past_keys;
         self.keys.extend(std::iter::repeat_n(plan.tick, new_keys));
-        for row in plan.rows {
+        for row in &plan.rows {
             self.positions[row.channel] += 1;
         }
         self.feedback.copy_from_slice(emitted);
@@ -419,6 +419,18 @@ pub struct MsSamplerCfg {
     pub silence_penalty: f32,
     pub seed: u64,
     rng_state: u64,
+    /// Top candidates `(capped value, id, raw value)` and their probabilities, reused per draw.
+    cand: Vec<(f32, u32, f32)>,
+    probs: Vec<f32>,
+}
+
+fn splitmix(state: &mut u64) -> f32 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 40) as f32 / (1u64 << 24) as f32
 }
 
 impl MsSamplerCfg {
@@ -430,80 +442,110 @@ impl MsSamplerCfg {
             silence_penalty,
             seed,
             rng_state: seed ^ 0x9E37_79B9_7F4A_7C15,
+            cand: Vec::new(),
+            probs: Vec::new(),
         }
     }
 
-    fn next_f32(&mut self) -> f32 {
-        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 40) as f32 / (1u64 << 24) as f32
-    }
 
     /// Sample one token from pre-softcap raw logits (after silence/tool/peer deltas are added).
-    /// Returns `(token_id, silence_prob_estimate)`.
+    /// Returns `(token_id, silence_prob_estimate)`, or `None` for a non-finite logit; this
+    /// is the only pass over the row, so it carries the finite check.
     pub fn sample_one(
         &mut self,
         logits: &mut [f32],
         softcap: f32,
         silence_id: u32,
-    ) -> (u32, f32) {
+    ) -> Option<(u32, f32)> {
         let sil_idx = silence_id as usize;
         let apply_cap = |x: f32| if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x };
 
         if self.temp <= 0.0 {
+            // The cap is monotonic, so only a new raw record among the ordinary ids can
+            // raise the choice; the capped value decides between records that saturate alike.
             let mut best_i = 0u32;
+            let mut best_raw = f32::NEG_INFINITY;
             let mut best_v = f32::NEG_INFINITY;
-            let mut best_non_sil_v = f32::NEG_INFINITY;
-            let mut sil_v = f32::NEG_INFINITY;
+            let mut non_sil_raw = f32::NEG_INFINITY;
+            let mut non_sil_v = f32::NEG_INFINITY;
             for (i, &raw) in logits.iter().enumerate() {
-                let mut v = apply_cap(raw);
-                if i == sil_idx {
-                    v -= self.silence_penalty;
-                    sil_v = v;
-                } else if v > best_non_sil_v {
-                    best_non_sil_v = v;
+                if !raw.is_finite() {
+                    return None;
                 }
-                if v > best_v {
-                    best_v = v;
-                    best_i = i as u32;
+                if i == sil_idx {
+                    continue;
+                }
+                if raw > non_sil_raw {
+                    non_sil_raw = raw;
+                    non_sil_v = apply_cap(raw);
+                }
+                if raw > best_raw {
+                    best_raw = raw;
+                    let v = apply_cap(raw);
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i as u32;
+                    }
                 }
             }
-            let diff = (best_non_sil_v - sil_v).clamp(-30.0, 30.0);
+            let sil_v = apply_cap(logits[sil_idx]) - self.silence_penalty;
+            if sil_v > best_v || (sil_v == best_v && sil_idx < best_i as usize) {
+                best_i = sil_idx as u32;
+            }
+            let diff = (non_sil_v - sil_v).clamp(-30.0, 30.0);
             let sil_p = 1.0 / (1.0 + diff.exp());
-            return (best_i, sil_p);
+            return Some((best_i, sil_p));
         }
 
         let k = self.top_k.min(logits.len()).min(128);
-        let mut cand: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+        let Self {
+            cand,
+            probs,
+            rng_state,
+            temp,
+            top_p,
+            ..
+        } = self;
+        cand.clear();
+        cand.reserve(k + 1);
         let mut floor = f32::NEG_INFINITY;
+        let mut raw_floor = f32::NEG_INFINITY;
         let mut sil_val = f32::NEG_INFINITY;
         for (i, &raw) in logits.iter().enumerate() {
-            let mut v = apply_cap(raw);
-            if i == sil_idx {
-                v -= self.silence_penalty;
-                sil_val = v;
+            if !raw.is_finite() {
+                return None;
             }
+            // Below the floor's raw value the capped value is below the floor too.
+            if cand.len() == k && raw <= raw_floor {
+                continue;
+            }
+            let v = apply_cap(raw);
+            let v = if i == sil_idx {
+                sil_val = v - self.silence_penalty;
+                sil_val
+            } else {
+                v
+            };
             if v <= floor && cand.len() == k {
                 continue;
             }
             if cand.len() < k {
-                cand.push((v, i as u32));
-                if cand.len() == k {
-                    floor = cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
-                }
+                cand.push((v, i as u32, raw));
             } else {
                 let j = cand.iter().position(|c| c.0 == floor).unwrap();
-                cand[j] = (v, i as u32);
-                floor = cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+                cand[j] = (v, i as u32, raw);
+            }
+            if cand.len() == k {
+                let lowest = cand.iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+                floor = lowest.0;
+                raw_floor = lowest.2;
             }
         }
         cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let t = self.temp.max(1e-5);
+        let t = temp.max(1e-5);
         let m = cand[0].0 / t;
-        let mut probs: Vec<f32> = cand.iter().map(|&(v, _)| (v / t - m).exp()).collect();
+        probs.clear();
+        probs.extend(cand.iter().map(|&(v, _, _)| (v / t - m).exp()));
         let sum: f32 = probs.iter().sum();
         for p in probs.iter_mut() {
             *p /= sum;
@@ -519,20 +561,20 @@ impl MsSamplerCfg {
         let mut n = probs.len();
         for (i, &p) in probs.iter().enumerate() {
             cum += p;
-            if cum >= self.top_p {
+            if cum >= *top_p {
                 n = i + 1;
                 break;
             }
         }
         let tot: f32 = probs[..n].iter().sum();
-        let mut r = self.next_f32() * tot;
+        let mut r = splitmix(rng_state) * tot;
         for i in 0..n {
             r -= probs[i];
             if r <= 0.0 {
-                return (cand[i].1, sil_p);
+                return Some((cand[i].1, sil_p));
             }
         }
-        (cand[n - 1].1, sil_p)
+        Some((cand[n - 1].1, sil_p))
     }
 }
 
@@ -571,7 +613,7 @@ mod tests {
         emitted: [u32; OUTPUTS],
     ) -> TickPlan {
         let plan = state.plan(inputs).expect("tick admits");
-        state.commit(plan.clone(), emitted);
+        state.commit(&plan, emitted);
         plan
     }
 
@@ -656,7 +698,7 @@ mod tests {
         assert_eq!(silent.first_output, 1);
         assert_eq!(silent.key_count, 1);
         assert_eq!(rows_of(&silent)[0], (7, CH_AGENT_IN, 0, Some(0)));
-        state.commit(silent, [SIL; OUTPUTS]);
+        state.commit(&silent, [SIL; OUTPUTS]);
 
         let plan = state.plan([None, None, Some(9)]).expect("tick admits");
         assert_eq!(plan.first_output, 1);
@@ -691,7 +733,7 @@ mod tests {
             .key
             .is_some_and(|key| key >= plan.window_start && key < plan.key_count)));
 
-        state.commit(plan, [31, 32, 33, 34]);
+        state.commit(&plan, [31, 32, 33, 34]);
         let next = state.plan([None; INPUTS]).expect("tick admits");
         assert_eq!(next.past_keys, CHANNELS);
         assert_eq!(
@@ -739,7 +781,7 @@ mod tests {
             .plan([Some(7), None, Some(8)])
             .expect("two keys still fit");
         assert_eq!((fits.past_keys, fits.key_count), (3, 5));
-        state.commit(fits, [SIL; OUTPUTS]);
+        state.commit(&fits, [SIL; OUTPUTS]);
 
         let full = state.plan([Some(9), None, None]).unwrap_err();
         assert_eq!(
@@ -881,7 +923,7 @@ mod tests {
             for row in &plan.rows {
                 activity[row.channel] += 1;
             }
-            state.commit(plan, emitted);
+            state.commit(&plan, emitted);
             feedback = emitted;
 
             assert_eq!(state.tick(), expected_tick + 1);
@@ -933,7 +975,7 @@ mod layout_tests {
                 .iter()
                 .all(|r| r.position == 0 && r.key.is_none() && r.token == 99));
             let outputs: Vec<u32> = (0..output_order.len() as u32).map(|i| 41 + i).collect();
-            clock.commit(first, &outputs);
+            clock.commit(&first, &outputs);
             let second = clock.plan(vec![Some(99); input_order.len()]).unwrap();
             assert_eq!(second.past_keys, input_order.len());
             assert_eq!(second.first_output, 0);

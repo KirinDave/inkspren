@@ -1,10 +1,17 @@
 use super::*;
 use cudarc::driver::{result, sys};
+
+/// A device pointer as the integer address the launch ABI takes.
+pub(in crate::gpu) fn address(pointer: u64) -> u64 {
+    pointer
+}
 pub(in crate::gpu) use cudarc::driver::{
     CudaContext as Context, CudaFunction as Function, CudaModule as Module, CudaSlice as Buffer,
     CudaStream as Stream, DevicePtr, DeviceRepr, DriverError as Error, LaunchConfig,
     PinnedHostSlice as HostBuffer, PushKernelArg,
 };
+pub(in crate::gpu) use cudarc::driver::{HostSlice, SyncOnDrop};
+pub(in crate::gpu) type ReadBack<T> = HostBuffer<T>;
 
 pub(in crate::gpu) const BACKEND_NAME: &str = "CUDA";
 type RawStatus = sys::CUresult;
@@ -88,6 +95,16 @@ pub(in crate::gpu) unsafe fn alloc_pinned<T: DeviceRepr>(
     len: usize,
 ) -> std::result::Result<HostBuffer<T>, Error> {
     unsafe { ctx.alloc_pinned_with_flags(len, 0) }
+}
+
+/// Zeroed page-locked rows for a selection; cudarc's flag `0` is the cached mapping.
+pub(in crate::gpu) fn read_back<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(
+    stream: &Stream,
+    len: usize,
+) -> std::result::Result<ReadBack<T>, Error> {
+    let mut buffer: ReadBack<T> = unsafe { stream.context().alloc_pinned_with_flags(len, 0)? };
+    unsafe { buffer.as_mut_ptr()?.write_bytes(0, len) };
+    Ok(buffer)
 }
 
 pub(in crate::gpu) fn device_ordinal() -> crate::Result<usize> {

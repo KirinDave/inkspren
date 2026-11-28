@@ -124,7 +124,7 @@ impl<'a> PrivateChat<'a> {
         Some(entry.state.bytes() + size_of_val(entry.tokens.as_ref()))
     }
 
-    fn prefill_first(&mut self, tokens: &[u32]) -> Result<u32> {
+    fn prefill_first(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
         let patch_key = self.session.engine.device.patch_cache_key();
         if self
             .slot
@@ -132,12 +132,12 @@ impl<'a> PrivateChat<'a> {
         {
             self.outcome = PrefixOutcome::ModeMismatch;
             self.session.reset()?;
-            return self.session.prefill(tokens);
+            return self.session.prefill(tokens, greedy);
         }
         let started = Instant::now();
         let Some((prefix, suffix)) = split_prompt(tokens, self.prefix_tokens) else {
             self.outcome = PrefixOutcome::TooShort;
-            return self.session.prefill(tokens);
+            return self.session.prefill(tokens, greedy);
         };
         let session = &mut self.session;
         // Reserve for the whole prompt before inspecting the layout. Neither a
@@ -146,7 +146,7 @@ impl<'a> PrivateChat<'a> {
         if !session.engine.dense_covers(tokens.len()) {
             self.outcome = PrefixOutcome::ShapeMismatch;
             self.slot.clear();
-            return session.prefill(tokens);
+            return session.prefill(tokens, greedy);
         }
         let layout = std::array::from_fn(|slot| session.engine.cache.slot(slot));
         self.outcome = self.slot.lookup(prefix, &layout, |state| {
@@ -161,7 +161,7 @@ impl<'a> PrivateChat<'a> {
                 .engine
                 .device
                 .restore_prefix_state(&session.engine.cache, &entry.state)?;
-            Self::prefill_and_read(session, prefix.len(), suffix)?
+            Self::prefill_and_read(session, prefix.len(), suffix, greedy)?
         } else if !within_prefix_budget(
             prefix.len(),
             session
@@ -171,7 +171,7 @@ impl<'a> PrivateChat<'a> {
         ) {
             self.outcome = PrefixOutcome::OverBudget;
             self.slot.clear();
-            Self::prefill_and_read(session, 0, tokens)?
+            Self::prefill_and_read(session, 0, tokens, greedy)?
         } else {
             self.slot
                 .replace(prefix, layout, session.engine.guidance(), patch_key, || {
@@ -180,7 +180,7 @@ impl<'a> PrivateChat<'a> {
                         .engine
                         .device
                         .capture_prefix_state(&session.engine.cache, prefix.len())?;
-                    let first = Self::prefill_and_read(session, prefix.len(), suffix)?;
+                    let first = Self::prefill_and_read(session, prefix.len(), suffix, greedy)?;
                     // A failed suffix or final readback drops the staged state.
                     // Ctrl-C terminates the owner; there is no in-process CLI cancellation.
                     Ok((first, state))
@@ -190,9 +190,14 @@ impl<'a> PrivateChat<'a> {
         Ok(first)
     }
 
-    fn prefill_and_read(session: &mut Session<'_>, pos: usize, tokens: &[u32]) -> Result<u32> {
+    fn prefill_and_read(
+        session: &mut Session<'_>,
+        pos: usize,
+        tokens: &[u32],
+        greedy: bool,
+    ) -> Result<Option<u32>> {
         session.prefill_range(pos, tokens, true, None::<&fn() -> bool>)?;
-        session.engine.next_token(pos + tokens.len())
+        Ok(if greedy { Some(session.engine.next_token(pos + tokens.len())?) } else { None })
     }
 }
 
@@ -227,18 +232,18 @@ impl InferenceSession for PrivateChat<'_> {
         self.session.prepare(tokens)
     }
 
-    fn prefill(&mut self, tokens: &[u32]) -> Result<u32> {
+    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
         self.outcome = PrefixOutcome::NotAttempted;
         if self.session.pos == 0 && self.session.pending.is_none() {
-            self.prefill_first(tokens)
+            self.prefill_first(tokens, greedy)
         } else {
-            self.session.prefill(tokens)
+            self.session.prefill(tokens, greedy)
         }
     }
 
     fn generate(
         &mut self,
-        first: u32,
+        first: Option<u32>,
         max: usize,
         sampler: &mut Sampler,
         on_token: impl FnMut(u32) -> bool,
