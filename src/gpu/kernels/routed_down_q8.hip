@@ -1,6 +1,7 @@
 #include "decode_common.h"
 #include "routed_down_q8_layout.h"
 #include "routed_q8.h"
+#include "cuda_routed_s8.h"
 
 namespace {
 using namespace ink_routed_gu;
@@ -15,9 +16,100 @@ __device__ __forceinline__ I32x2 down_fragment(const uint8_t *block, uint32_t st
     return {int(down_q8_word<F>(block, start)), int(down_q8_word<F>(block, start + 1))};
 }
 
+#if defined(INK_CUDA_ROUTED_S8)
+template <Down F, bool Indirect, uint32_t NTiles>
+__device__ __forceinline__ void project_cuda(const uint8_t *stack, const ExpertAddress *addresses,
+    const Q8Group *q8, float *out, const uint32_t *perm, const Tile (&tiles)[NTiles]) {
+    constexpr uint32_t bytes = down_block_bytes<F>;
+    constexpr bool iq4 = F == Down::iq4_nl;
+    const ink_routed_s8::Layout lane{threadIdx.x & 31};
+    const uint32_t first_row = (blockIdx.x * waves + threadIdx.x / 32) * matrix_width;
+    const auto *base = Indirect
+        ? reinterpret_cast<const uint8_t *>(addresses[tiles[0].expert].down)
+        : stack + tiles[0].expert * width * down_row_bytes<F>;
+    const Q8Group *inputs[NTiles][2]{};
+    const Q8Group *outputs[NTiles][4]{};
+    uint32_t assignment[NTiles][4]{};
+    #pragma unroll
+    for (uint32_t t = 0; t < NTiles; ++t) {
+        #pragma unroll
+        for (uint32_t h = 0; h < 2; ++h) {
+            const uint32_t col = lane.b_column(h);
+            if (ink_routed_s8::active_column<NTiles>(tiles[t].count, col))
+                inputs[t][h] = q8 + perm[tiles[t].first + col] * q8_groups;
+        }
+        #pragma unroll
+        for (uint32_t j = 0; j < 4; ++j) {
+            const uint32_t col = lane.token(j);
+            if (ink_routed_s8::active_column<NTiles>(tiles[t].count, col)) {
+                assignment[t][j] = perm[tiles[t].first + col];
+                outputs[t][j] = q8 + assignment[t][j] * q8_groups;
+            }
+        }
+    }
+    F32x8 values[NTiles]{};
+    if (base) {
+        const uint8_t *weights[2]{base + (first_row + lane.row(0)) * down_row_bytes<F>,
+                                  base + (first_row + lane.row(1)) * down_row_bytes<F>};
+        for (uint32_t k = 0; k < q8_groups; ++k) {
+            const uint8_t *blocks[2]{weights[0] + (iq4 ? k : k / 2) * bytes,
+                                     weights[1] + (iq4 ? k : k / 2) * bytes};
+            constexpr uint32_t steps = iq4 ? 2 : 1;
+            #pragma unroll
+            for (uint32_t first = 0; first < 2; first += steps) {
+                I32x8 dots[NTiles]{};
+                #pragma unroll
+                for (uint32_t step = first; step < first + steps; ++step) {
+                    const uint32_t xword = 4 * step + lane.k_word();
+                    const uint32_t wword = iq4 ? xword : (k % 2) * 8 + xword;
+                    const uint32_t a0 = down_q8_word<F>(blocks[0], wword);
+                    const uint32_t a1 = down_q8_word<F>(blocks[1], wword);
+                    #pragma unroll
+                    for (uint32_t t = 0; t < NTiles; ++t) {
+                        const uint32_t b0 = inputs[t][0] ? inputs[t][0][k].q[xword] : 0;
+                        const uint32_t b1 = inputs[t][1] ? inputs[t][1][k].q[xword] : 0;
+                        ink_routed_s8::accumulate(a0, a1, b0, b1, dots[t]);
+                    }
+                }
+                const uint32_t sub = (k % 2) * 2 + first;
+                float dw[2];
+                #pragma unroll
+                for (uint32_t r = 0; r < 2; ++r) {
+                    dw[r] = iq4 ? __half2float(__ushort_as_half(uint16_t(le16(blocks[r]))))
+                                : nvfp4_scale(blocks[r][sub]);
+                }
+                #pragma unroll
+                for (uint32_t t = 0; t < NTiles; ++t) {
+                    #pragma unroll
+                    for (uint32_t i = 0; i < 8; ++i) {
+                        const auto *x = outputs[t][lane.c_token_slot(i)];
+                        const float d = x ? x[k].d : 0.0f;
+                        values[t][i] += (float(dots[t][i]) * dw[lane.c_row_half(i)]) * d;
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t t = 0; t < NTiles; ++t) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t j = lane.c_token_slot(i);
+            if (outputs[t][j])
+                out[assignment[t][j] * width + first_row + lane.c_row(i)] =
+                    base ? values[t][i] : __int_as_float(0x7fc00000);
+        }
+    }
+}
+#endif
+
 template <Down F, bool Indirect>
 __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddress *addresses,
     const Q8Group *q8, float *out, const uint32_t *perm, Tile tile) {
+#if defined(INK_CUDA_ROUTED_S8)
+    const Tile tiles[1]{tile};
+    project_cuda<F, Indirect>(stack, addresses, q8, out, perm, tiles);
+#else
     const uint32_t lane = threadIdx.x % 32;
     const uint32_t column = lane % matrix_width;
     const uint32_t plane = lane / matrix_width;
@@ -75,10 +167,15 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
                 base ? values[i] : __int_as_float(0x7fc00000);
         }
     }
+#endif
 }
 template <Down F, bool Indirect>
 __device__ __forceinline__ void project_pair(const uint8_t *stack, const ExpertAddress *addresses,
     const Q8Group *q8, float *out, const uint32_t *perm, Tile left, Tile right) {
+#if defined(INK_CUDA_ROUTED_S8)
+    const Tile tiles[2]{left, right};
+    project_cuda<F, Indirect>(stack, addresses, q8, out, perm, tiles);
+#else
     const uint32_t lane = threadIdx.x % 32;
     const uint32_t column = lane % matrix_width;
     const uint32_t plane = lane / matrix_width;
@@ -137,6 +234,7 @@ __device__ __forceinline__ void project_pair(const uint8_t *stack, const ExpertA
                 base ? values[rhs][i] : __int_as_float(0x7fc00000);
         }
     }
+#endif
 }
 } // namespace
 

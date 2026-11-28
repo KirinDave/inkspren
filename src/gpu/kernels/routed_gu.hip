@@ -2,6 +2,7 @@
 #include "routed_gu_layout.h"
 #include "routed_codebooks.h"
 #include "routed_q8.h"
+#include "cuda_routed_s8.h"
 #include "routed_iq2_q8.h"
 
 namespace {
@@ -553,11 +554,114 @@ __device__ __forceinline__ I32x2 quant_words(const uint8_t *block, uint32_t grou
     else return decode_iq2_octet<F>(block, group * 4 + octet);
 }
 
+#if defined(INK_CUDA_ROUTED_S8)
+template <Format F, bool Indirect, uint32_t NTiles>
+__device__ __forceinline__ void tensor_gu_q8_cuda(const uint8_t *stack, const ExpertAddress *addresses,
+    const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
+    Tile tile, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta,
+    Q8Group (*staged)[groups_per_block][tensor_width]) {
+    constexpr bool iq3 = F == Format::iq3_xxs;
+    const ink_routed_s8::Layout lane{threadIdx.x & 31};
+    const uint32_t output = (blockIdx.x * waves + threadIdx.x / 32) * tensor_width;
+    const auto *base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<F>);
+    F32x8 gate[NTiles]{}, up[NTiles]{};
+    if (base) {
+        const auto *w0 = base + (output + lane.row(0)) * row_bytes<F>;
+        const auto *w1 = base + (output + lane.row(1)) * row_bytes<F>;
+        const uint32_t load_token = threadIdx.x % tensor_width;
+        const uint32_t load_group = threadIdx.x / tensor_width;
+        const bool live = ink_routed_s8::active_column<NTiles>(tile.count, load_token);
+        uint32_t load_row[NTiles]{};
+        #pragma unroll
+        for (uint32_t t = 0; t < NTiles; ++t) {
+            if (live) load_row[t] = perm[tile.first + t * tensor_width + load_token] / slots - first;
+        }
+        for (uint32_t b = 0; b < width / block_cols; ++b) {
+            #pragma unroll
+            for (uint32_t t = 0; t < NTiles; ++t) {
+                const auto *src = quant + load_row[t] * q8_groups + b * groups_per_block;
+                staged[t][load_group][load_token] = live ? src[load_group] : Q8Group{};
+            }
+            __syncthreads();
+            const uint8_t *wg[2]{w0 + b * block_bytes<F>, w1 + b * block_bytes<F>};
+            const uint8_t *wu[2]{wg[0] + hidden * row_bytes<F>, wg[1] + hidden * row_bytes<F>};
+            const float dg[2]{__half2float(__ushort_as_half(uint16_t(le16(wg[0])))),
+                              __half2float(__ushort_as_half(uint16_t(le16(wg[1]))))};
+            const float du[2]{__half2float(__ushort_as_half(uint16_t(le16(wu[0])))),
+                              __half2float(__ushort_as_half(uint16_t(le16(wu[1]))))};
+            for (uint32_t g = 0; g < groups_per_block; ++g) {
+                const uint32_t mg[2]{iq3 ? le32(wg[0] + 66 + 4 * g) : 0,
+                                     iq3 ? le32(wg[1] + 66 + 4 * g) : 0};
+                const uint32_t mu[2]{iq3 ? le32(wu[0] + 66 + 4 * g) : 0,
+                                     iq3 ? le32(wu[1] + 66 + 4 * g) : 0};
+                constexpr uint32_t steps = iq2_q8_scale_cols<F> == 16 && !iq3 ? 1 : 2;
+                #pragma unroll
+                for (uint32_t first_step = 0; first_step < 2; first_step += steps) {
+                    I32x8 ng[NTiles]{}, nu[NTiles]{};
+                    #pragma unroll
+                    for (uint32_t step = first_step; step < first_step + steps; ++step) {
+                        const uint32_t word = lane.k_word();
+                        const uint32_t octet = word / 2 + 2 * step;
+                        const uint32_t a0g = quant_words<F>(wg[0], g, octet, mg[0])[word % 2];
+                        const uint32_t a1g = quant_words<F>(wg[1], g, octet, mg[1])[word % 2];
+                        const uint32_t a0u = quant_words<F>(wu[0], g, octet, mu[0])[word % 2];
+                        const uint32_t a1u = quant_words<F>(wu[1], g, octet, mu[1])[word % 2];
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NTiles; ++t) {
+                            const auto *x = staged[t][g];
+                            const uint32_t b0 = x[lane.b_column(0)].q[4 * step + word];
+                            const uint32_t b1 = x[lane.b_column(1)].q[4 * step + word];
+                            ink_routed_s8::accumulate(a0g, a1g, b0, b1, ng[t]);
+                            ink_routed_s8::accumulate(a0u, a1u, b0, b1, nu[t]);
+                        }
+                    }
+                    const uint32_t octet = g * 4 + 2 * first_step;
+                    float sg[2], su[2];
+                    #pragma unroll
+                    for (uint32_t j = 0; j < 2; ++j) {
+                        sg[j] = scale<F>(dg[j], iq3 ? 1 + 2 * (mg[j] >> 28) : unpack<F>(wg[j], octet).twice_scale);
+                        su[j] = scale<F>(du[j], iq3 ? 1 + 2 * (mu[j] >> 28) : unpack<F>(wu[j], octet).twice_scale);
+                    }
+                    #pragma unroll
+                    for (uint32_t t = 0; t < NTiles; ++t) {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 8; ++i) {
+                            const uint32_t j = lane.c_row_half(i);
+                            const float d = staged[t][g][lane.c_column(i)].d;
+                            gate[t][i] = fmaf(sg[j] * d, float(ng[t][i]), gate[t][i]);
+                            up[t][i] = fmaf(su[j] * d, float(nu[t][i]), up[t][i]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    const float scale = scales ? scales[tile.expert] : 1.0f;
+    #pragma unroll
+    for (uint32_t t = 0; t < NTiles; ++t) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t col = lane.c_column(i);
+            if (ink_routed_s8::active_column<NTiles>(tile.count, col)) {
+                const uint32_t assignment = perm[tile.first + t * tensor_width + col];
+                act[assignment * hidden + output + lane.c_row(i)] = base
+                    ? situ(gate[t][i], up[t][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+            }
+        }
+    }
+}
+#endif
+
 template <Format F, bool Indirect>
 __device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertAddress *addresses,
     const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
     Tile tile, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta,
     Q8Group (&staged)[groups_per_block][tensor_width]) {
+#if defined(INK_CUDA_ROUTED_S8)
+    tensor_gu_q8_cuda<F, Indirect, 1>(stack, addresses, scales, quant, act, perm, tile,
+        first, beta, lbeta, inv_beta, inv_lbeta, &staged);
+#else
     constexpr bool iq3 = F == Format::iq3_xxs;
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t token = lane % tensor_width;
@@ -618,12 +722,17 @@ __device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertA
         act[assignment * hidden + output + frag + i] = base
             ? situ(gate[i], up[i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
     }
+#endif
 }
 template <Format F, bool Indirect>
 __device__ __forceinline__ void tensor_gu_q8_pair(const uint8_t *stack, const ExpertAddress *addresses,
     const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
     Tile tile, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta,
     Q8Group (&staged)[2][groups_per_block][tensor_width]) {
+#if defined(INK_CUDA_ROUTED_S8)
+    tensor_gu_q8_cuda<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, tile,
+        first, beta, lbeta, inv_beta, inv_lbeta, staged);
+#else
     constexpr bool iq3 = F == Format::iq3_xxs;
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t token = lane % tensor_width;
@@ -695,6 +804,7 @@ __device__ __forceinline__ void tensor_gu_q8_pair(const uint8_t *stack, const Ex
         act[a1 * hidden + output + frag + i] = base
             ? situ(gate[1][i], up[1][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
     }
+#endif
 }
 } // namespace
 
