@@ -47,6 +47,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::OnceLock;
 use std::time::Instant;
+
+mod compile;
+mod tail;
+#[cfg(test)]
+#[path = "ikv/tests.rs"]
+mod compile_tests;
+pub use compile::{write_cartridge_checked, ReadState, StateResult};
 // IKV1 wire geometry is fixed independently of the selected runtime backend.
 const EXT: usize = 1024;
 const HD: usize = 128;
@@ -272,7 +279,6 @@ fn rotate_inv(y: &[f32; HD], signs: &[f32; HD]) -> [f32; HD] {
 }
 
 #[inline(always)]
-#[cfg(any(test, target_os = "macos"))]
 fn vec_rms(y: &[f32; HD]) -> f32 {
     let mut acc = [0.0f32; 8];
     for c in (0..HD).step_by(8) {
@@ -286,13 +292,11 @@ fn vec_rms(y: &[f32; HD]) -> f32 {
 }
 
 #[inline(always)]
-#[cfg(any(test, target_os = "macos"))]
 fn quant_lm2(u: f32) -> u8 {
     ((u >= LM2_THR[0]) as u8) + ((u >= LM2_THR[1]) as u8) + ((u >= LM2_THR[2]) as u8)
 }
 
 #[inline(always)]
-#[cfg(any(test, target_os = "macos"))]
 fn quant_lm3(u: f32) -> u32 {
     if u < 0.0 {
         if u < LM3_THR[1] {
@@ -312,7 +316,6 @@ fn quant_lm3(u: f32) -> u32 {
 }
 
 #[inline(always)]
-#[cfg(any(test, target_os = "macos"))]
 fn quant_lm4(u: f32) -> u8 {
     if u < 0.0 {
         if u < LM4_THR[3] {
@@ -349,7 +352,6 @@ fn quant_lm4(u: f32) -> u8 {
 
 /// Encode already-rotated 128-dim vector into 2-bit Lloyd-Max: `32 B` codes + `2 B` f16 RMS scale = `34 B`.
 #[inline]
-#[cfg(any(test, target_os = "macos"))]
 fn pack_rot_lm2(y: &[f32; HD], out: &mut [u8]) {
     debug_assert_eq!(out.len(), 34);
     let rms = vec_rms(y);
@@ -404,7 +406,6 @@ fn unpack_rot_lm2(src: &[u8], lut: &[f32], y: &mut [f32; HD]) {
 
 /// Encode already-rotated 128-dim vector into 3-bit Lloyd-Max: `48 B` packed codes + `2 B` f16 RMS scale = `50 B`.
 #[inline]
-#[cfg(any(test, target_os = "macos"))]
 fn pack_rot_lm3(y: &[f32; HD], out: &mut [u8]) {
     debug_assert_eq!(out.len(), 50);
     let rms = vec_rms(y);
@@ -470,7 +471,6 @@ fn unpack_rot_lm3(src: &[u8], lut: &[f32], y: &mut [f32; HD]) {
 
 /// Encode already-rotated 128-dim vector into 4-bit Lloyd-Max: `64 B` nibbles + `2 B` f16 RMS scale = `66 B`.
 #[inline]
-#[cfg(any(test, target_os = "macos"))]
 fn pack_rot_lm4(y: &[f32; HD], out: &mut [u8]) {
     debug_assert_eq!(out.len(), 66);
     let rms = vec_rms(y);

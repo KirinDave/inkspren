@@ -3,6 +3,8 @@ mod abi;
 mod acceptance_hooks;
 mod arena;
 mod cache;
+#[cfg(feature = "cartridge")]
+pub mod cartridge;
 #[cfg(feature = "serve")]
 mod concurrent_state;
 mod decode_graph;

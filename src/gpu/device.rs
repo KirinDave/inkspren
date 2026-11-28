@@ -1760,6 +1760,18 @@ impl PrefixState {
 }
 
 impl Device {
+    #[cfg(feature = "cartridge")]
+    pub(super) fn cartridge_conv(&self) -> Result<Vec<f32>> {
+        Ok(self.stream.clone_dtoh(&self.cs)?)
+    }
+
+    #[cfg(feature = "cartridge")]
+    pub(super) fn cartridge_set_conv(&mut self, words: &[f32]) -> Result<()> {
+        if words.len() != self.cs.len() { return Err("bad cartridge convolution geometry".into()); }
+        self.stream.memcpy_htod(words, &mut self.cs)?;
+        Ok(())
+    }
+
     pub(super) fn prefix_state_bytes(&self, cache: &Geometry, pos: usize) -> usize {
         self.prefix_state_bytes_at(cache, self.prefix_shape(cache, pos))
     }

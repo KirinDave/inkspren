@@ -8,10 +8,23 @@ mod task_bench;
 #[cfg(target_os = "macos")]
 include!("metal_main.rs");
 
+#[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+use inkling_ikv::{ikv, slice};
+#[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+mod native;
+
 #[cfg(not(target_os = "macos"))]
 fn main() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
+        #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+        Some(command @ ("pack" | "read" | "verify")) => match native::run(command, args) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                std::process::ExitCode::FAILURE
+            }
+        },
         Some("inspect") => {
             let mut paths = args.peekable();
             if paths.peek().is_none() {
@@ -25,7 +38,11 @@ fn main() -> std::process::ExitCode {
                     ok = false;
                 }
             }
-            if ok { std::process::ExitCode::SUCCESS } else { std::process::ExitCode::FAILURE }
+            if ok {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            }
         }
         Some("--help" | "-h") | None => {
             println!("usage: inkling-ikv inspect CARTRIDGE [CARTRIDGE ...]");
