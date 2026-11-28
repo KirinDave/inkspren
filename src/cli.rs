@@ -35,7 +35,7 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
 
-const USAGE: &str = "inkling - a native inference engine for Thinking Machines Inkling 2 Mini
+pub(crate) const USAGE: &str = "inkling - a native inference engine for Thinking Machines Inkling 2 Mini
 
 usage: inkling <command> [options]
 

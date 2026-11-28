@@ -260,6 +260,7 @@ impl Engine {
                 &mut self.device,
                 self.pager_policy.contiguous_cap,
                 Self::pager_workspace(self.prefill_width, self.cache.encoding()),
+                false,
             )?;
         }
         Ok(())
@@ -281,6 +282,7 @@ impl Engine {
             &mut self.device,
             self.pager_policy.contiguous_cap,
             Self::pager_workspace(self.prefill_width, self.cache.encoding()),
+            false,
         )? {
             return Ok(());
         }

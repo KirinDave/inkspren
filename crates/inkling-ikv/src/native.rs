@@ -249,6 +249,41 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
     };
     let system_ids = tk.encode(&sys, true);
     let sys_count = system_ids.len();
+    let question = if o.question.contains("<|end_message|>") {
+        o.question.clone()
+    } else {
+        format!("\n{}<|end_message|>", o.question)
+    };
+    let initial_question_ids = tk.encode(&question, true);
+    let cartridges = if o.raw {
+        Vec::new()
+    } else {
+        o.carts
+            .iter()
+            .map(|path| {
+                let opened = Instant::now();
+                let cart = MountedIkv::open(path)?;
+                Ok((cart, ms(opened)))
+            })
+            .collect::<StateResult<Vec<_>>>()?
+    };
+    if bounds.is_none() {
+        let lengths = if o.raw {
+            sources.iter().map(|s| s.ids.len()).collect::<Vec<_>>()
+        } else {
+            cartridges
+                .iter()
+                .map(|(c, _)| c.n_tokens())
+                .collect::<Vec<_>>()
+        };
+        let initial = lengths
+            .into_iter()
+            .try_fold(sys_count + initial_question_ids.len(), |n, add| {
+                n.checked_add(add).ok_or("cartridge context size overflow")
+            })?;
+        // Size the known first turn while the dense planes are still empty.
+        engine.prepare(initial)?;
+    }
     let mut raw_source_count = 0;
     engine.prefill(&system_ids)?;
     let mut mounts = Vec::new();
@@ -264,10 +299,7 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
             raw_source_count += selection.len();
         }
     } else {
-        for (i, path) in o.carts.iter().enumerate() {
-            let open = Instant::now();
-            let cart = MountedIkv::open(path)?;
-            let open_ms = ms(open);
+        for (i, (cart, open_ms)) in cartridges.into_iter().enumerate() {
             if cart.header.model_vocab as usize != engine.vocab() {
                 return Err("cartridge vocabulary does not match model".into());
             }
@@ -344,17 +376,12 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
                 "pages_read":pages,"payload_bytes_read":bytes,"state_bytes_restored":mounted.len()*ikv::IKV_N_FULL*8*128*4 + if eof { mounted.len().min(SLIDING_ROWS)*ikv::IKV_N_SWA*8*128*4+inkling::gpu::cartridge::CONV_WORDS*4 } else { 0 },"token_table_bytes_read":cart.header.tokens_len,"mount_ms":mount_ms,"open_ms":open_ms}));
         }
     }
-    let question = if o.question.contains("<|end_message|>") {
-        o.question.clone()
-    } else {
-        format!("\n{}<|end_message|>", o.question)
-    };
     let sources_json = sources.iter().map(|s|json!({"name":s.name,"content_hash":format!("{:016x}",s.hash),"framed_tokens":s.ids.len()})).collect::<Vec<_>>();
     let max = o.max.unwrap_or(256);
     let mut ended = generate(
         engine,
         tk,
-        tk.encode(&question, true),
+        initial_question_ids,
         t,
         max,
         json!({

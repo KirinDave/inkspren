@@ -260,6 +260,34 @@ mod tests {
     }
 
     #[test]
+    fn known_first_turn_can_fit_before_a_later_replacement_would_spill(
+    ) -> Result<(), PlacementError> {
+        let required = 10_684;
+        let preferred = 11_392;
+        let landed_first_file = [1_024, 5_696];
+        let early_bytes = preferred * FULL_ROW + 1_024 * SWA_ROW;
+        let headroom_after_first =
+            early_bytes - landed_first_file[0] * SWA_ROW - landed_first_file[1] * FULL_ROW;
+        assert!(matches!(
+            INKLING.plan_dense([64, 64], required, preferred, free(early_bytes))?,
+            DensePlan::Resize {
+                capacities: [1_024, 11_392],
+                ..
+            }
+        ));
+        assert_eq!(
+            INKLING.plan_dense(
+                landed_first_file,
+                required,
+                preferred,
+                free(headroom_after_first)
+            )?,
+            DensePlan::Spill(DenseLimit::Memory)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_large_card_can_page_without_using_host_memory() -> Result<(), PlacementError> {
         let live = free(32 * GIB);
         let limit = u32::MAX as usize / (FULL_ROW / size_of::<u16>());

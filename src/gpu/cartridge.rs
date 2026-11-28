@@ -91,10 +91,24 @@ impl Native {
         Ok(())
     }
 
-    fn reserve(&mut self, end: usize) -> Result<()> {
-        self.engine.reserve(end)?;
+    pub fn prepare(&mut self, end: usize) -> Result<()> {
+        self.engine.check_position(end)?;
+        if self.engine.pager.is_none() {
+            self.engine.cache.reserve_dense(
+                end,
+                self.engine.position_limit(),
+                &mut self.engine.device,
+                self.engine.pager_policy.contiguous_cap,
+                Engine::pager_workspace(self.engine.prefill_width, Encoding::Fp16),
+                true,
+            )?;
+        }
         if !self.engine.dense_covers(end) {
-            return Err("cartridge dense FP16 cache cannot cover requested rows".into());
+            return Err(format!(
+                "cartridge dense FP16 cache cannot cover {end} requested rows (SWA/Full {:?})",
+                self.engine.cache.capacities_now()
+            )
+            .into());
         }
         self.engine.reserve_token_tape(end)
     }
@@ -107,7 +121,7 @@ impl Native {
             .position
             .checked_add(ids.len())
             .ok_or("cartridge position overflow")?;
-        self.reserve(end)?;
+        self.prepare(end)?;
         self.engine
             .prefill_with_lease(self.position, ids, true, None::<&fn() -> bool>)?;
         self.position = end;
@@ -122,7 +136,7 @@ impl Native {
             .position
             .checked_add(1)
             .ok_or("cartridge position overflow")?;
-        self.reserve(end)?;
+        self.prepare(end)?;
         self.engine.set_tokens(self.position, &[selected])?;
         self.engine
             .step_inner(self.position, selected, true, true, true)?;
@@ -208,7 +222,7 @@ impl Native {
         let end = start
             .checked_add(ids.len())
             .ok_or("cartridge position overflow")?;
-        self.reserve(end)?;
+        self.prepare(end)?;
         let local_tail = ids.len().saturating_sub(EXT);
         let result = (|| -> Result<()> {
             let mut i = 0;

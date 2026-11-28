@@ -37,15 +37,21 @@ use cli::context;
         test,
         not(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))
     ),
-    feature = "serve",
-    target_os = "linux"
+    any(
+        all(feature = "serve", target_os = "linux"),
+        all(feature = "metal", target_os = "macos")
+    )
 ))]
 use cli::effort_str;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+use cli::USAGE;
 #[cfg(any(
     test,
     not(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))
 ))]
 use cli::{cli_runtime, first_turn, softcap, Opts, Result, Tokenizer};
+#[cfg(all(target_os = "macos", feature = "metal"))]
+use inkling::{engine, metal, session};
 use inkling::{gguf, guidance, policy, renderer, sampler, tokenizer, traversal};
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {

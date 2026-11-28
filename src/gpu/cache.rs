@@ -217,6 +217,7 @@ impl Geometry {
         device: &mut Device,
         cap: Option<usize>,
         reserve: usize,
+        report: bool,
     ) -> Result<bool> {
         if self.cap[1] >= required && self.cap[0] >= required.min(EXT) {
             return Ok(true);
@@ -254,6 +255,14 @@ impl Geometry {
             headroom = device.cache_headroom(reserve)?;
             selected = plan(headroom)?;
         }
+        if report {
+            let hip_fits = matches!(selected, DensePlan::Resize { .. });
+            let plane_bytes = self.elements(self.cap).iter().sum::<usize>() * size_of::<u16>();
+            let requested_caps = [self.cap[0].max(required.min(EXT)), self.cap[1].max(required)];
+            let requested_elements = self.elements(requested_caps);
+            let requested_add = requested_elements.iter().enumerate().filter(|&(i, _)| requested_caps[i] != self.cap[i]).map(|(_, n)| n * size_of::<u16>()).sum::<usize>();
+            eprintln!("[ikv-dense] request={required} current_swa={} current_full={} preferred_full={preferred} requested_replacement_bytes={requested_add} minimum_peak_kv_bytes={} hip_free={} pci_free={} runtime_reserved_bytes={} allocation_attempted={hip_fits} plan={selected:?}", self.cap[0], self.cap[1], plane_bytes+requested_add, headroom.hip_free, headroom.pci_free, headroom.reserve_bytes);
+        }
         let (result, _target, _extra, _outcome) = match selected {
             DensePlan::Keep => return Ok(true),
             DensePlan::Spill(reason) => (
@@ -276,7 +285,7 @@ impl Geometry {
                 let ok = self.resize(device, capacities)?;
                 if !ok && device.hot_pair_bytes() != 0 {
                     device.release_hot_pairs()?;
-                    return self.reserve_dense(required, max_ctx, device, cap, reserve);
+                    return self.reserve_dense(required, max_ctx, device, cap, reserve, report);
                 }
                 (
                     ok,
@@ -286,6 +295,9 @@ impl Geometry {
                 )
             }
         };
+        if report {
+            eprintln!("[ikv-dense] outcome={_outcome} covered={result} actual_swa={} actual_full={} allocation_succeeded={}", self.cap[0], self.cap[1], result && _outcome=="resized");
+        }
         #[cfg(all(test, feature = "serve"))]
         if self.growth.len() < 512 {
             self.growth.push(serde_json::json!({
