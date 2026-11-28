@@ -434,27 +434,14 @@ impl PermissionPolicy {
                 })
             }
 
-            ToolAction::RunCommand { command } => {
+            ToolAction::RunCommand { .. } => {
                 if self.sandbox_enabled {
                     return Ok(PermissionDecision::AutoAllow {
                         reason: "sandboxed shell (workdir-only, no-net)".to_string(),
                         resolved_path: None,
                     });
                 }
-                let key = SessionGrantKey::RunCommand(command.clone());
-                let reason = "shell commands require approval (sandbox off)".to_string();
-                if self.session_grants.contains(&key) {
-                    return Ok(PermissionDecision::SessionAllow {
-                        reason,
-                        resolved_path: None,
-                    });
-                }
-                Ok(PermissionDecision::RequirePrompt {
-                    detail: command.clone(),
-                    reason,
-                    session_key: key,
-                    resolved_path: None,
-                })
+                Err("shell execution requires the platform sandbox".into())
             }
         }
     }

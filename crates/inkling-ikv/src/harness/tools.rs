@@ -5,7 +5,7 @@
 use crate::harness::permissions::ToolAction;
 use crate::harness::sandbox::{wrap_shell_command, SandboxConfig};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 pub const MAX_READ_BYTES: usize = 64 * 1024;
@@ -948,11 +948,6 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     })
 }
 
-#[allow(dead_code)]
-pub fn exec_run_command(workdir: &Path, command: &str, timeout_secs: u64) -> Result<CmdOutput, String> {
-    exec_run_command_with_sandbox(workdir, command, timeout_secs, None)
-}
-
 /// Build a child-shell `PATH` that preserves the inherited `PATH` and appends standard local
 /// toolchain directories (`~/.cargo/bin`, `~/.rustup/toolchains/.../bin`, `/opt/homebrew/bin`,
 /// `/usr/local/bin`) whenever they exist on disk, so non-login `/bin/sh -c` commands find
@@ -1002,20 +997,14 @@ pub fn build_enriched_shell_path() -> String {
 }
 
 pub fn exec_run_command_with_sandbox(
-    workdir: &Path,
+    _workdir: &Path,
     command: &str,
     timeout_secs: u64,
     sandbox: Option<&SandboxConfig>,
 ) -> Result<CmdOutput, String> {
     let t0 = Instant::now();
-    let mut cmd = match sandbox {
-        Some(cfg) => wrap_shell_command(command, cfg),
-        None => {
-            let mut c = Command::new("/bin/sh");
-            c.arg("-c").arg(command).current_dir(workdir);
-            c
-        }
-    };
+    let config = sandbox.ok_or("shell execution requires the platform sandbox")?;
+    let mut cmd = wrap_shell_command(command, config);
     let enriched_path = build_enriched_shell_path();
     if !enriched_path.is_empty() {
         cmd.env("PATH", enriched_path);

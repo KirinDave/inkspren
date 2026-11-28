@@ -6,7 +6,10 @@ description = "Pre-compiled .ikv KV-cache cartridges & instant multi-file stitch
 license = "GPL-3.0-or-later"
 
 [dependencies]
-inkling = { path = "../inkling-engine" }
+inkling = { path = "../..", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+inkling = { path = "../..", default-features = false, features = ["metal"] }
 libc = "0.2"
 objc2-metal = "0.3"
 
