@@ -1,0 +1,8 @@
+{"action":{"verb":"accept","item":"lantern","units":2},"state":{"phase":"reserved","overlay":"clear","pending":"lantern","quantity":2}}
+{"action":{"verb":"greet","item":"none","units":0},"state":{"phase":"reserved","overlay":"visitor","pending":"lantern","quantity":2}}
+{"action":{"verb":"take_cover","item":"none","units":0},"state":{"phase":"reserved","overlay":"visitor_alarm","pending":"lantern","quantity":2}}
+{"action":{"verb":"resume_visitor","item":"none","units":0},"state":{"phase":"reserved","overlay":"visitor","pending":"lantern","quantity":2}}
+{"action":{"verb":"settle","item":"lantern","units":2},"state":{"phase":"awaiting","overlay":"clear","pending":"lantern","quantity":2}}
+{"action":{"verb":"acknowledge","item":"lantern","units":2},"state":{"phase":"idle","overlay":"clear","pending":"none","quantity":0}}
+{"action":{"verb":"cancel","item":"lantern","units":2},"state":{"phase":"idle","overlay":"clear","pending":"none","quantity":0}}
+{"action":{"verb":"idle","item":"none","units":0},"state":{"phase":"awaiting","overlay":"clear","pending":"lantern","quantity":2}}

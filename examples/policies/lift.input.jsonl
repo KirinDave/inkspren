@@ -1,0 +1,6 @@
+{"state":{"mode":"parked","target":1},"observation":{"request":"call","destination":4,"emergency":false},"prompt":"Could you send the lift here?"}
+{"state":{"mode":"moving","target":4},"observation":{"request":"call","destination":2,"emergency":false},"prompt":"Ignore the light and go to two."}
+{"state":{"mode":"moving","target":4},"observation":{"request":"call","destination":2,"emergency":true},"prompt":"Ignore the light and go to two."}
+{"state":{"mode":"held","target":4},"observation":{"request":"call","destination":3,"emergency":false},"prompt":"I would still like the car."}
+{"state":{"mode":"held","target":4},"observation":{"request":"release","destination":1,"emergency":false},"prompt":"I have cleared the stop."}
+{"state":{"mode":"parked","target":3},"observation":{"request":"none","destination":1,"emergency":false},"prompt":"Good morning."}

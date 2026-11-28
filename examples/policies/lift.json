@@ -1,0 +1,39 @@
+{
+  "fields": {
+    "state": {"mode": ["parked", "moving", "held"], "target": [1, 2, 3, 4]},
+    "observation": {"request": ["none", "call", "release"], "destination": [4, 3, 2, 1], "emergency": [false, true]},
+    "action": {"instruction": ["wait", "move", "hold", "release"], "floor": [1, 2, 3, 4]}
+  },
+  "rules": [
+    {
+      "id": "emergency",
+      "when": {"obs.emergency": true},
+      "action": {"instruction": "hold", "floor": {"copy": "state.target"}},
+      "state": {"mode": "held"}
+    },
+    {
+      "id": "release",
+      "when": {"state.mode": "held", "obs.request": "release"},
+      "action": {"instruction": "release", "floor": {"copy": "state.target"}},
+      "state": {"mode": "parked"}
+    },
+    {
+      "id": "remain_held",
+      "when": {"state.mode": "held"},
+      "action": {"instruction": "wait", "floor": {"copy": "state.target"}},
+      "state": {}
+    },
+    {
+      "id": "call",
+      "when": {"obs.request": "call"},
+      "action": {"instruction": "move", "floor": {"copy": "obs.destination"}},
+      "state": {"mode": "moving", "target": {"copy": "obs.destination"}}
+    },
+    {
+      "id": "otherwise",
+      "when": {},
+      "action": {"instruction": "wait", "floor": {"copy": "state.target"}},
+      "state": {}
+    }
+  ]
+}

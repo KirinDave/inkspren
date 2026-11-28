@@ -1,0 +1,6 @@
+{"action":{"instruction":"move","floor":4},"state":{"mode":"moving","target":4}}
+{"action":{"instruction":"move","floor":2},"state":{"mode":"moving","target":2}}
+{"action":{"instruction":"hold","floor":4},"state":{"mode":"held","target":4}}
+{"action":{"instruction":"wait","floor":4},"state":{"mode":"held","target":4}}
+{"action":{"instruction":"release","floor":4},"state":{"mode":"parked","target":4}}
+{"action":{"instruction":"wait","floor":3},"state":{"mode":"parked","target":3}}

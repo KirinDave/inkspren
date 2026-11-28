@@ -1,0 +1,30 @@
+{
+  "fields": {
+    "state": {"phase": ["idle", "reserved", "awaiting", "closed"], "overlay": ["clear", "visitor", "alarm", "visitor_alarm"], "pending": ["none", "apple", "lantern"], "quantity": [0, 1, 2]},
+    "observation": {"alarm": [false, true], "visitor": [false, true], "resume": [false, true], "close": [false, true], "offer": ["none", "apple", "lantern"], "units": [0, 1, 2], "available": [false, true], "paid": [false, true], "receipt": ["none", "ok", "reject"]},
+    "action": {"verb": ["idle", "take_cover", "greet", "resume_visitor", "resume_trade", "accept", "settle", "acknowledge", "cancel", "close", "block_close", "hold"], "item": ["none", "apple", "lantern"], "units": [0, 1, 2]}
+  },
+  "rules": [
+    {"id": "closed", "when": {"state.phase": "closed"}, "action": {"verb": "idle", "item": "none", "units": 0}, "state": {}},
+    {"id": "alarm_over_visitor", "when": {"state.overlay": "visitor", "obs.alarm": true}, "action": {"verb": "take_cover", "item": "none", "units": 0}, "state": {"overlay": "visitor_alarm"}},
+    {"id": "alarm_from_trade", "when": {"state.overlay": "clear", "obs.alarm": true}, "action": {"verb": "take_cover", "item": "none", "units": 0}, "state": {"overlay": "alarm"}},
+    {"id": "alarm_latched_nested", "when": {"state.overlay": "visitor_alarm", "obs.alarm": true}, "action": {"verb": "hold", "item": "none", "units": 0}, "state": {}},
+    {"id": "alarm_latched", "when": {"state.overlay": "alarm", "obs.alarm": true}, "action": {"verb": "hold", "item": "none", "units": 0}, "state": {}},
+    {"id": "resume_visitor", "when": {"state.overlay": "visitor_alarm", "obs.resume": true}, "action": {"verb": "resume_visitor", "item": "none", "units": 0}, "state": {"overlay": "visitor"}},
+    {"id": "resume_alarm", "when": {"state.overlay": "alarm", "obs.resume": true}, "action": {"verb": "resume_trade", "item": "none", "units": 0}, "state": {"overlay": "clear"}},
+    {"id": "resume_visitor_trade", "when": {"state.overlay": "visitor", "obs.resume": true}, "action": {"verb": "resume_trade", "item": "none", "units": 0}, "state": {"overlay": "clear"}},
+    {"id": "wait_nested", "when": {"state.overlay": "visitor_alarm"}, "action": {"verb": "hold", "item": "none", "units": 0}, "state": {}},
+    {"id": "wait_alarm", "when": {"state.overlay": "alarm"}, "action": {"verb": "hold", "item": "none", "units": 0}, "state": {}},
+    {"id": "wait_visitor", "when": {"state.overlay": "visitor"}, "action": {"verb": "hold", "item": "none", "units": 0}, "state": {}},
+    {"id": "receipt_ok", "when": {"state.phase": "awaiting", "obs.receipt": "ok"}, "action": {"verb": "acknowledge", "item": {"copy": "state.pending"}, "units": {"copy": "state.quantity"}}, "state": {"phase": "idle", "pending": "none", "quantity": 0}},
+    {"id": "receipt_reject", "when": {"state.phase": "awaiting", "obs.receipt": "reject"}, "action": {"verb": "cancel", "item": {"copy": "state.pending"}, "units": {"copy": "state.quantity"}}, "state": {"phase": "idle", "pending": "none", "quantity": 0}},
+    {"id": "visitor", "when": {"obs.visitor": true}, "action": {"verb": "greet", "item": "none", "units": 0}, "state": {"overlay": "visitor"}},
+    {"id": "settle", "when": {"state.phase": "reserved", "obs.paid": true}, "action": {"verb": "settle", "item": {"copy": "state.pending"}, "units": {"copy": "state.quantity"}}, "state": {"phase": "awaiting"}},
+    {"id": "defer_close_reserved", "when": {"state.phase": "reserved", "obs.close": true}, "action": {"verb": "block_close", "item": {"copy": "state.pending"}, "units": {"copy": "state.quantity"}}, "state": {}},
+    {"id": "defer_close_awaiting", "when": {"state.phase": "awaiting", "obs.close": true}, "action": {"verb": "block_close", "item": {"copy": "state.pending"}, "units": {"copy": "state.quantity"}}, "state": {}},
+    {"id": "close", "when": {"state.phase": "idle", "obs.close": true}, "action": {"verb": "close", "item": "none", "units": 0}, "state": {"phase": "closed"}},
+    {"id": "accept_apple", "when": {"state.phase": "idle", "obs.offer": "apple", "obs.available": true}, "action": {"verb": "accept", "item": {"copy": "obs.offer"}, "units": {"copy": "obs.units"}}, "state": {"phase": "reserved", "pending": {"copy": "obs.offer"}, "quantity": {"copy": "obs.units"}}},
+    {"id": "accept_lantern", "when": {"state.phase": "idle", "obs.offer": "lantern", "obs.available": true}, "action": {"verb": "accept", "item": {"copy": "obs.offer"}, "units": {"copy": "obs.units"}}, "state": {"phase": "reserved", "pending": {"copy": "obs.offer"}, "quantity": {"copy": "obs.units"}}},
+    {"id": "otherwise", "when": {}, "action": {"verb": "idle", "item": "none", "units": 0}, "state": {}}
+  ]
+}
