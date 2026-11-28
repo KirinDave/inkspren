@@ -13,12 +13,25 @@ use std::{
 
 const USAGE: &str = "usage: inkling fork-exact --model PATH --plan FILE";
 const MAX_PLAN: usize = 512 << 10;
-const MAX_CONTEXT: usize = 32_768;
 
 struct BranchPlan<'a> {
     suffix: &'a str,
     rows: NonZeroUsize,
     decisions: NonZeroUsize,
+}
+
+impl BranchPlan<'_> {
+    fn check_suffix(&self, tokens: usize) -> Result<()> {
+        if tokens
+            .checked_add(self.decisions.get() - 1)
+            .is_none_or(|required| required > self.rows.get())
+        {
+            return Err(
+                "fork suffix and generation do not fit the branch's private tail_rows".into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 struct Plan<'a> {
@@ -66,9 +79,7 @@ fn plan(value: &Value) -> Result<Plan<'_>> {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or("fork suffix must be a nonempty string")?;
-        let rows = positive(&v["tail_rows"])
-            .filter(|n| n.get() < MAX_CONTEXT)
-            .ok_or("fork tail_rows must be between 1 and 32767")?;
+        let rows = positive(&v["tail_rows"]).ok_or("fork tail_rows must be a positive integer")?;
         let decisions = positive(&v["max_tokens"])
             .filter(|n| *n <= rows)
             .ok_or("fork max_tokens must be positive and no greater than tail_rows")?;
@@ -128,7 +139,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
     let config = plan(&value)?;
     let mut engine = Engine::load_encoded(
         model,
-        MAX_CONTEXT,
+        None,
         driver::device_ordinal()?,
         SessionKind::Command,
         Guidance::Hidden,
@@ -143,11 +154,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
         canonical_suffix(&tk, config.prefix, &prefix, config.branches[1].suffix)?,
     ];
     for (ids, spec) in tails.iter().zip(&config.branches) {
-        if ids.len() + spec.decisions.get() - 1 > spec.rows.get() {
-            return Err(
-                "fork suffix and generation do not fit the branch's private tail_rows".into(),
-            );
-        }
+        spec.check_suffix(ids.len())?;
     }
     let limits = Limits {
         tail_rows: config.branches.each_ref().map(|b| b.rows),
@@ -198,6 +205,15 @@ fn local_fork_plan_requires_two_explicit_bounded_branches() {
         {"suffix":"Question B", "tail_rows":80,"max_tokens":40},
     ]});
     assert_eq!(plan(&valid).unwrap().branches[1].decisions.get(), 40);
+    let mut long = valid.clone();
+    long["branches"][1]["tail_rows"] = json!(65_536);
+    long["branches"][1]["max_tokens"] = json!(40_000);
+    let long = plan(&long).unwrap();
+    let branch = &long.branches[1];
+    assert_eq!(branch.rows.get(), 65_536);
+    branch.check_suffix(25_537).unwrap();
+    assert!(branch.check_suffix(25_538).is_err());
+    assert!(branch.check_suffix(usize::MAX).is_err());
     for (index, key, bad) in [
         (0, "tail_rows", json!(0)),
         (1, "max_tokens", json!(81)),
@@ -223,11 +239,21 @@ fn local_fork_plan_canonical_real_model_seams() -> Result<()> {
     let prefix = tk.encode(config.prefix, false);
     let lengths = config.branches.each_ref().map(|branch| -> Result<usize> {
         let tail = canonical_suffix(&tk, config.prefix, &prefix, branch.suffix)?;
-        assert!(tail.len() + branch.decisions.get() - 1 <= branch.rows.get());
+        branch.check_suffix(tail.len())?;
         assert_eq!(tail, tk.encode(branch.suffix, false));
         Ok(tail.len())
     });
     let [a, b] = lengths;
     println!("{} prefix IDs, {} / {} fresh IDs", prefix.len(), a?, b?);
+
+    let long = "Ledger entry.\n\n".repeat(12_000) + config.prefix;
+    let prefix = tk.encode(&long, false);
+    assert!(prefix.len() > 32_768);
+    for branch in &config.branches {
+        let tail = canonical_suffix(&tk, &long, &prefix, branch.suffix)?;
+        branch.check_suffix(tail.len())?;
+        assert_eq!(tail, tk.encode(branch.suffix, false));
+    }
+    println!("{} prefix IDs at the same canonical seams", prefix.len());
     Ok(())
 }

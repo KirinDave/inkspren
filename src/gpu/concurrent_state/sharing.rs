@@ -85,6 +85,17 @@ pub(in crate::gpu) struct Limits {
     pub device_bytes: NonZeroUsize,
 }
 
+fn branch_ends(seam: usize, rows: [usize; 2], limit: usize) -> Result<[usize; 2]> {
+    let [Some(a), Some(b)] = rows.map(|rows| seam.checked_add(rows).filter(|&end| end <= limit))
+    else {
+        return Err("fork-exact prefix and tail limits exceed the context".into());
+    };
+    if seam == 0 {
+        return Err("fork-exact requires a nonempty prefix".into());
+    }
+    Ok([a, b])
+}
+
 pub(in crate::gpu) struct Fork<'e> {
     engine: &'e mut Engine,
     slots: [Option<Branch>; 2],
@@ -169,15 +180,12 @@ impl Engine {
         }
         let seam = prefix.len();
         let rows = limits.tail_rows.map(NonZeroUsize::get);
-        if seam == 0
-            || rows
-                .iter()
-                .any(|&n| n > self.position_limit().saturating_sub(seam))
-        {
-            return Err("fork-exact prefix and tail limits exceed the context or are empty".into());
-        }
+        let backend_limit = self.position_limit();
+        let limit = super::super::model::context_length(&self.model.g)?
+            .map_or(backend_limit, |model_limit| model_limit.min(backend_limit));
+        let ends = branch_ends(seam, rows, limit)?;
         let extent = [seam, rows[0], rows[1]];
-        let tape = [seam, seam + rows[0], seam + rows[1]].map(|n| n + 1);
+        let tape = [seam, ends[0], ends[1]].map(|n| n + 1);
         let [seed_cache, cache_a, cache_b] = extent.map(|n| self.cache.private_tail_geometry(n));
         let allocation = [
             seed_cache.allocation(),
@@ -242,7 +250,7 @@ impl Engine {
                     stats: Stats::default(),
                 },
                 master: Arc::clone(&master),
-                end: seam + rows[index],
+                end: ends[index],
             }))
         };
         let slots = [make_branch(cache_a, 0)?, make_branch(cache_b, 1)?];
@@ -253,4 +261,16 @@ impl Engine {
             eos,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn fork_positions_use_context_limit_without_wrapping() {
+    assert_eq!(
+        branch_ends(48_000, [64, 40_000], 88_000).unwrap(),
+        [48_064, 88_000]
+    );
+    assert!(branch_ends(48_000, [64, 40_000], 87_999).is_err());
+    assert!(branch_ends(1, [1, usize::MAX], usize::MAX).is_err());
+    assert!(branch_ends(0, [1, 1], 2).is_err());
 }

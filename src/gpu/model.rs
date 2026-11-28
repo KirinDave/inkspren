@@ -708,6 +708,17 @@ fn check(t: &Tensor, name: &str, tys: &[u32], ne: &[u64]) -> Result<(), Er> {
     Ok(())
 }
 
+#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+pub(super) fn context_length(g: &Gguf) -> Result<Option<usize>, Er> {
+    let key = format!("{ARCH}.context_length");
+    match g.kv.get(&key) {
+        None => Ok(None),
+        Some(Value::U(n)) if *n > 0 => Ok(Some(*n as usize)),
+        Some(Value::I(n)) if *n > 0 => Ok(Some(*n as usize)),
+        Some(_) => Err(fail(format!("{key}: expected a positive integer"))),
+    }
+}
+
 fn ku(g: &Gguf, key: &str) -> Result<u64, Er> {
     match g.kv.get(key) {
         Some(Value::U(u)) => Ok(*u),

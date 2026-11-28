@@ -110,7 +110,8 @@ inkling fork-exact --model /path/to/iq3.gguf --plan fork.json
 
 Inputs are raw UTF-8, with no chat template or inserted separator. Each full
 prompt must tokenize with exactly the supplied prefix's token IDs. `tail_rows`
-includes the branch suffix and all forwarded generation tokens. `device_mib`
+includes the branch suffix and all forwarded generation tokens. The combined
+prefix and tail must fit the model context and native address limits. `device_mib`
 budgets only the shared and private KV, convolution and tape buffers, not model
 weights or workspaces. The command interleaves greedy generations on one stream
 and retires each branch at EOS or its own cap. It prints one JSON result with
