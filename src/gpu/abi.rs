@@ -157,6 +157,17 @@ pub(super) struct AttnArgs {
     pub(super) idx0: u32,
     pub(super) lastbias: f32,
 }
+#[cfg(all(test, feature = "serve", feature = "iq3"))]
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct SharedAttentionArgs {
+    pub private_tail: AttnArgs,
+    pub seam: u32,
+    pub master_k_base: u32,
+    pub master_v_base: u32,
+    pub master_cap: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub(super) struct CombineArgs {
@@ -312,6 +323,9 @@ arguments!(EmbedArgs:32, MixJob:200, MvArgs:992, MvQ8Args:996, FfnRouterArgs:92,
 
 arguments!(AttnPostArgs:24, CombineChunkArgs:532, FullAttentionArgs:916, SlidingAttentionArgs:920,
            HotArgs<MoeArgs>:144, HotArgs<MoeBatchArgs>:160);
+
+#[cfg(all(test, feature = "serve", feature = "iq3"))]
+arguments!(SharedAttentionArgs:152);
 
 impl ArgPack {
     pub(super) fn new<T: Argument>(values: &[T]) -> Self {

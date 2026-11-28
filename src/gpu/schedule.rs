@@ -43,6 +43,8 @@ pub(super) struct Step<'a> {
     generation: bool,
     recording: Option<(GraphBuilder, DecodeBindings)>,
     prefill: PrefillPolicy,
+    #[cfg(all(test, feature = "serve", feature = "iq3"))]
+    shared_history: Option<&'a super::concurrent_state::sharing::Master>,
 }
 
 impl<'a> Step<'a> {
@@ -67,7 +69,17 @@ impl<'a> Step<'a> {
             generation: false,
             recording: None,
             prefill,
+            #[cfg(all(test, feature = "serve", feature = "iq3"))]
+            shared_history: None,
         }
+    }
+
+    #[cfg(all(test, feature = "serve", feature = "iq3"))]
+    pub(super) fn use_shared_history(
+        &mut self,
+        master: &'a super::concurrent_state::sharing::Master,
+    ) {
+        self.shared_history = Some(master);
     }
 
     pub(super) fn use_pager(&mut self, pager: Option<&'a mut super::cache::pager::Pager>) {
@@ -1151,6 +1163,14 @@ impl<'a> Step<'a> {
 
     fn attention(&mut self, pos: usize, visit: Visit) -> Result<u32> {
         let aa = self.attention_args(pos, visit);
+        #[cfg(all(test, feature = "serve", feature = "iq3"))]
+        if let Some(master) = self.shared_history {
+            let args = master.attention_args(aa, visit.slot);
+            let act_range = self.act_range();
+            self.device
+                .dispatch_shared_attention(master.bank(self.sliding), &args, act_range)?;
+            return Ok(aa.nsplit);
+        }
         self.go("k_attn", &aa, (aa.nsplit as usize, NKV, 1), 128)?;
         Ok(aa.nsplit)
     }

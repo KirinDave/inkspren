@@ -182,6 +182,18 @@ impl Geometry {
         }
     }
 
+    #[cfg(all(test, feature = "serve", feature = "iq3"))]
+    pub(super) fn private_tail_geometry(&self, tail_rows: usize) -> Self {
+        Self {
+            encoding: self.encoding,
+            cap: Self::capacities(tail_rows),
+            count: self.count,
+            slots: self.slots,
+            growth: Vec::new(),
+            growth_d2d: 0,
+        }
+    }
+
     #[cfg(feature = "serve")]
     pub(super) fn sequence_charge(&self, required: usize, max_ctx: usize) -> usize {
         let capacity = (required + required / 16)
@@ -427,6 +439,36 @@ mod tests {
             raw.sequence_charge(extent, 4096),
             2 * (dense + page_allowance) + tape
         );
+    }
+
+    #[cfg(all(feature = "serve", feature = "iq3"))]
+    #[test]
+    fn fork_tail_allocates_only_private_rows_and_preserves_visit_order() {
+        let master = Geometry::for_layers(Encoding::Fp16, |i| i % 2 == 0);
+        for rows in [1, 53, EXT, EXT + 31] {
+            let tail = master.private_tail_geometry(rows);
+            let widths = [rows.min(EXT), rows];
+            assert_eq!(tail.prefix_layout(), master.prefix_layout());
+            assert_eq!(
+                tail.allocation(),
+                std::array::from_fn(|i| master.count[i] * HEAD_ROWS * HD * widths[i])
+            );
+            let mut next = [0, 0];
+            for visit in 0..N_SLOT {
+                let family = usize::from(master.is_full(visit));
+                let plane = widths[family] * NKV * HD;
+                assert_eq!(
+                    tail.slot(visit),
+                    (
+                        next[family] as u32,
+                        (next[family] + plane) as u32,
+                        widths[family] as u32
+                    )
+                );
+                next[family] += 2 * plane;
+            }
+            assert_eq!(next, tail.allocation());
+        }
     }
 
     #[test]

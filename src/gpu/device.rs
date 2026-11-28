@@ -63,7 +63,12 @@ const MODULES: &[(&[u8], &[&str])] = &[
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/attention.module")),
-        &["k_attn", "k_attn_combine"],
+        &[
+            "k_attn",
+            "k_attn_combine",
+            #[cfg(all(test, feature = "serve", feature = "iq3"))]
+            "k_attn_shared",
+        ],
     ),
 ];
 const FAST_MODULES: &[(&[u8], &[&str])] = &[
@@ -1837,6 +1842,8 @@ impl Device {
 
 #[cfg(feature = "serve")]
 mod parked_prefix;
+#[cfg(all(test, feature = "serve", feature = "iq3"))]
+mod shared_history;
 
 // The K and V heads are strided by allocated capacity. Copy only live rows,
 // in physical order, so a snapshot can survive an elastic allocation growth.
