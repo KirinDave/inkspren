@@ -36,7 +36,7 @@ const DEFAULT_MAX_KV: usize = 4096;
 const MAX_LINE_BYTES: usize = 256 * 1024;
 
 const USAGE: &str = "usage: inkling multistream --model PATH (--adapter PATH | --base) \
-[--layout PATH] [--scheduling adaptive|strict] [--ticks PATH] [--max-ticks N] [--max-kv N] [--device N]
+[--layout PATH] [--scheduling adaptive|strict] [--ticks PATH] [--max-ticks N] [--max-kv N] [--device N] [--webui] [--port N]
 
   --model PATH     GGUF model (required)
   --adapter PATH   .imsa adapter carrying the learned multistream deltas
@@ -47,6 +47,12 @@ const USAGE: &str = "usage: inkling multistream --model PATH (--adapter PATH | -
   --max-ticks N    scripts: fail past N ticks; stdin: stop after N ticks
   --max-kv N       shared KV capacity in keys (default 4096)
   --device N       GPU ordinal (default 0)
+  --webui          launch the 7-channel Multi-Stream HTTP+SSE WebUI on 127.0.0.1
+  --port N         WebUI port (default 8765; implies --webui)
+  --temp T         WebUI initial sampling temperature (default 0.4)
+  --seed S         WebUI sampling RNG seed (default 0 = clock)
+  --patch SPEC     attach a runtime implant/patch (repeatable: loop-escape, imsa:PATH, etc.)
+  --no-patch       disable runtime implants
 
 A tick line has one \"inputs\" entry per declared input, in schema order. Entries are null, token ids,
 or text (queued, one token per tick, channels in parallel). \"interrupt\":true
@@ -64,6 +70,12 @@ struct Args {
     max_ticks: Option<u32>,
     max_kv: usize,
     device: usize,
+    webui: bool,
+    port: u16,
+    temp: f32,
+    seed: u64,
+    patches: Vec<String>,
+    no_patch: bool,
 }
 
 pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
@@ -81,14 +93,57 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     }
     let args = parse_args(args)?;
     let interactive = args.ticks.is_none() && io::stdin().is_terminal();
-    let engine = Multistream::load(
+    let mut engine = Multistream::load_with_patches(
         &args.model,
         args.adapter.as_deref(),
         args.max_kv,
         args.device,
         args.layout.as_deref().map(read_layout).transpose()?,
         args.scheduling,
+        &args.patches,
+        args.no_patch,
     )?;
+    if args.webui {
+        let tk = engine.clone_tokenizer();
+        let active_path = args.adapter.clone().unwrap_or_else(|| "base".to_string());
+        let adapters = if let Some(ref p) = args.adapter {
+            let discovered = inkling::webui::discover_adapters(p);
+            if discovered.is_empty() {
+                vec![inkling::webui::AdapterEntry {
+                    name: Path::new(p)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("adapter")
+                        .to_string(),
+                    path: p.clone(),
+                }]
+            } else {
+                discovered
+            }
+        } else {
+            vec![inkling::webui::AdapterEntry {
+                name: "base".to_string(),
+                path: "base".to_string(),
+            }]
+        };
+        let seed = if args.seed == 0 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64)
+        } else {
+            args.seed
+        };
+        inkling::webui::run_server_with(
+            &mut engine,
+            tk,
+            adapters,
+            active_path,
+            args.port,
+            args.temp,
+            seed,
+        );
+        return Ok(());
+    }
     let mut driver = Driver::new(engine, args.max_ticks);
     let input: Box<dyn BufRead> = match &args.ticks {
         Some(path) if path.as_os_str() != "-" => Box::new(BufReader::new(open(path)?)),
@@ -143,6 +198,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
     let mut max_ticks = None;
     let mut max_kv = None;
     let mut device = None;
+    let mut webui = false;
+    let mut port = 8765u16;
+    let mut temp = 0.4f32;
+    let mut seed = 0u64;
+    let mut patches = Vec::new();
+    let mut no_patch = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" if model.is_none() => model = Some(value(&arg, args.next())?),
@@ -158,6 +219,36 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
                     _ => return Err("--scheduling must be adaptive or strict".into()),
                 });
             }
+            "--webui" => webui = true,
+            "--port" => {
+                webui = true;
+                let text = value(&arg, args.next())?;
+                port = text
+                    .parse()
+                    .map_err(|_| format!("--port must be a u16 port, not {text:?}"))?;
+            }
+            "--temp" => {
+                let text = value(&arg, args.next())?;
+                temp = text
+                    .parse()
+                    .map_err(|_| format!("--temp must be a float, not {text:?}"))?;
+            }
+            "--seed" => {
+                let text = value(&arg, args.next())?;
+                seed = text
+                    .parse()
+                    .map_err(|_| format!("--seed must be an integer, not {text:?}"))?;
+            }
+            "--patch" => {
+                let spec = value(&arg, args.next())?;
+                if let Some(imsa_path) = spec.strip_prefix("imsa:") {
+                    if adapter.is_none() {
+                        adapter = Some(imsa_path.to_string());
+                    }
+                }
+                patches.push(spec);
+            }
+            "--no-patch" => no_patch = true,
             "--ticks" if ticks.is_none() => {
                 ticks = Some(PathBuf::from(value(&arg, args.next())?));
             }
@@ -201,6 +292,12 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
         max_ticks,
         max_kv: max_kv.unwrap_or(DEFAULT_MAX_KV),
         device: device.unwrap_or(0),
+        webui,
+        port,
+        temp,
+        seed,
+        patches,
+        no_patch,
     })
 }
 
@@ -759,6 +856,28 @@ mod tests {
         )
         .is_ok());
         assert!(parse_args(lines(&["--model", "m", "--adapter", "a", "--layout", "l"])).is_err());
+
+        let web = parse_args(lines(&[
+            "--model",
+            "m.gguf",
+            "--patch",
+            "imsa:foo.imsa",
+            "--patch",
+            "loop-escape",
+            "--port",
+            "9123",
+            "--temp",
+            "0.6",
+            "--seed",
+            "42",
+        ]))
+        .unwrap();
+        assert!(web.webui);
+        assert_eq!(web.port, 9123);
+        assert_eq!(web.adapter.as_deref(), Some("foo.imsa"));
+        assert_eq!(web.patches, vec!["imsa:foo.imsa", "loop-escape"]);
+        assert_eq!(web.temp, 0.6);
+        assert_eq!(web.seed, 42);
     }
 
     #[test]

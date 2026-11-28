@@ -495,7 +495,7 @@ fn capture(learned: bool) -> Result<()> {
     let load_bound_vmhwm_kib = rss_high_water_kib()?;
     assert!(ms.prefill.is_fast());
     assert_eq!(ms.report_config()["guidance"], "Hidden");
-    assert!(ms.adapter.is_some());
+    assert!(ms.device.has_imsa());
     ms.prefix_trace = Some(PrefixTrace::default());
 
     let output_path = Path::new(&output_path);

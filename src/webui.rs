@@ -1,25 +1,67 @@
-//! Zero-dependency HTTP + SSE server for TRUE parallel 7-channel Multi-Stream inference (`MsEngine`).
+//! Zero-dependency HTTP + SSE server for TRUE parallel 7-channel Multi-Stream inference.
+//!
+//! Backend-neutral over [`MultistreamBackend`]: drives the exact same 7-channel
+//! WebUI (`multistream_ui.html`) on both Apple Metal (`MsEngine`) and Linux ROCm/CUDA
+//! (`gpu::multistream::Multistream`).
 //!
 //! Automatically supports both:
-//!   - Native-framed V4+ adapters (`native_framing = true`): caches the native `tool_declare` +
-//!     `Thinking effort` preamble KV snapshot (~2 ms reset!), wraps ch0/ch1/ch2 inputs with
-//!     Inkling-2-Mini's native role tokens (`<|message_user|>`, `<|message_tool|>`), and strips
-//!     boilerplate protocol headers (`<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`)
-//!     from the 4 output card text views while keeping every token visible on the 7-track timeline.
+//!   - Native-framed V4+ adapters (`native_framing = true`): caches/warms the native `tool_declare` +
+//!     `Thinking effort` preamble, wraps ch0/ch1/ch2 inputs with Inkling-2-Mini's native role tokens
+//!     (`<|message_user|>`, `<|message_tool|>`), and strips boilerplate protocol headers
+//!     (`<|message_model|>`, `<|content_thinking|>`, `<|content_text|>`) from the 4 output card text
+//!     views while keeping every token visible on the 7-track timeline.
 //!   - Legacy raw-framed V3 adapters (`native_framing = false`).
 
-use crate::engine::Engine;
-use crate::multistream::{
-    json_escape, parse_json, MsAdapter, MsEngine, MsSamplerCfg, TickOut, CH_AGENT_IN, CH_TOOL_IN,
-    CH_USER_IN,
-};
+use crate::implant::FireTrace;
+use crate::multistream_tick::{MsSamplerCfg, TickOut, CH_AGENT_IN, CH_TOOL_IN, CH_USER_IN};
 use crate::tokenizer::Tokenizer;
+use serde_json::Value as JVal;
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
+
+fn parse_json(s: &str) -> Result<JVal, String> {
+    serde_json::from_str::<JVal>(s).map_err(|e| e.to_string())
+}
+
+fn json_escape(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Active `.imsa` adapter metadata exposed to the backend-neutral WebUI.
+#[derive(Clone, Debug)]
+pub struct AdapterMeta {
+    pub name: String,
+    pub silence_id: u32,
+    pub eom_id: u32,
+    pub tool_id: u32,
+    pub peer_id: u32,
+    pub native_framing: bool,
+    pub preamble: String,
+}
+
+/// Backend contract for the unified 7-channel Multi-Stream WebUI (Metal & ROCm/CUDA).
+pub trait MultistreamBackend {
+    fn adapter_meta(&self) -> AdapterMeta;
+    fn cur_tick(&self) -> u32;
+    fn kv_len(&self) -> usize;
+    fn kv_near_full(&self) -> bool;
+    fn mem_bytes(&self) -> usize;
+    fn reset(&mut self) -> Result<(), String>;
+    fn warm_preamble(&mut self, preamble_toks: &[u32]) -> Result<(), String>;
+    fn swap_adapter(&mut self, path: &str) -> Result<(), String>;
+    fn step_tick(
+        &mut self,
+        inputs: [Option<u32>; 3],
+        sampler: &mut MsSamplerCfg,
+    ) -> Result<TickOut, String>;
+    fn read_implant_trace(&self) -> Option<FireTrace> {
+        None
+    }
+}
 
 const UI_HTML: &str = include_str!("multistream_ui.html");
 const MAX_HISTORY: usize = 500;
@@ -763,9 +805,61 @@ fn handle_client(
     }
 }
 
-// ----------------------------------------------------------------------------- Main Server Loop (100% True Parallel MsEngine!)
+// ----------------------------------------------------------------------------- Metal Adapter Bridge
+#[cfg(all(target_os = "macos", feature = "metal"))]
+impl MultistreamBackend for crate::multistream::MsEngine<'_> {
+    fn adapter_meta(&self) -> AdapterMeta {
+        AdapterMeta {
+            name: self.adapter.name.clone(),
+            silence_id: self.adapter.silence_id,
+            eom_id: self.adapter.eom_id,
+            tool_id: self.adapter.tool_id,
+            peer_id: self.adapter.peer_id,
+            native_framing: self.adapter.native_framing,
+            preamble: self.adapter.preamble.clone(),
+        }
+    }
+    fn cur_tick(&self) -> u32 {
+        self.cur_tick
+    }
+    fn kv_len(&self) -> usize {
+        self.kv_ticks.len()
+    }
+    fn kv_near_full(&self) -> bool {
+        self.kv_near_full()
+    }
+    fn mem_bytes(&self) -> usize {
+        self.mem_bytes()
+    }
+    fn reset(&mut self) -> Result<(), String> {
+        crate::multistream::MsEngine::reset(self);
+        Ok(())
+    }
+    fn warm_preamble(&mut self, preamble_toks: &[u32]) -> Result<(), String> {
+        crate::multistream::MsEngine::warm_preamble(self, preamble_toks);
+        Ok(())
+    }
+    fn swap_adapter(&mut self, path: &str) -> Result<(), String> {
+        let new_ad = crate::multistream::MsAdapter::load(self.eng, path)?;
+        crate::multistream::MsEngine::swap_adapter(self, new_ad);
+        Ok(())
+    }
+    fn step_tick(
+        &mut self,
+        inputs: [Option<u32>; 3],
+        sampler: &mut MsSamplerCfg,
+    ) -> Result<TickOut, String> {
+        Ok(crate::multistream::MsEngine::step_tick(self, inputs, sampler))
+    }
+    fn read_implant_trace(&self) -> Option<FireTrace> {
+        self.eng.read_implant_trace()
+    }
+}
+
+/// Metal entrypoint preserving the existing `webui::run_server` signature.
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub fn run_server(
-    eng: &Engine,
+    eng: &crate::engine::Engine,
     tk: Tokenizer,
     adapter_path: &str,
     port: u16,
@@ -776,17 +870,34 @@ pub fn run_server(
     let adapters = discover_adapters(adapter_path);
     assert!(!adapters.is_empty(), "no .imsa adapter found near {adapter_path}");
     let active_path = adapters[0].path.clone();
-    let adapter = MsAdapter::load(eng, &active_path).expect("load .imsa adapter");
-    let eom_id = adapter.eom_id;
-    let native_framing = adapter.native_framing;
-    let preamble_str = adapter.preamble.clone();
+    let adapter =
+        crate::multistream::MsAdapter::load(eng, &active_path).expect("load .imsa adapter");
+    let mut ms = crate::multistream::MsEngine::new(eng, adapter, max_kv);
+    run_server_with(&mut ms, tk, adapters, active_path, port, init_temp, seed);
+}
 
-    let mut ms = MsEngine::new(eng, adapter, max_kv);
-    if native_framing && !preamble_str.is_empty() {
+// ----------------------------------------------------------------------------- Main Server Loop (Backend-Neutral!)
+pub fn run_server_with<B: MultistreamBackend>(
+    ms: &mut B,
+    tk: Tokenizer,
+    adapters: Vec<AdapterEntry>,
+    active_path: String,
+    port: u16,
+    init_temp: f32,
+    seed: u64,
+) {
+    let meta = ms.adapter_meta();
+    let eom_id = meta.eom_id;
+    let native_framing = meta.native_framing;
+    let preamble_str = meta.preamble.clone();
+
+    if native_framing && !preamble_str.is_empty() && ms.cur_tick() == 0 {
         let ptoks = tk.encode(&preamble_str, true);
-        ms.warm_preamble(&ptoks);
+        if let Err(e) = ms.warm_preamble(&ptoks) {
+            eprintln!("[webui] preamble warm error: {e}");
+        }
     }
-    let mut base_tick_offset = ms.cur_tick;
+    let mut base_tick_offset = ms.cur_tick();
     let mem_mib = ms.mem_bytes() as f64 / (1 << 20) as f64;
 
     let shared = Arc::new((
@@ -826,8 +937,10 @@ pub fn run_server(
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
 
     eprintln!("[webui] Inkling 2 Mini 7-Channel Multi-Stream UI ready at http://{addr}/");
-    eprintln!("[webui] Adapter: {} (native_framing={}) | GPU working: {:.1} MiB (+ mmapped GGUF)",
-        ms.adapter.name, native_framing, mem_mib);
+    eprintln!(
+        "[webui] Adapter: {} (native_framing={}) | GPU working: {:.1} MiB (+ mmapped GGUF)",
+        meta.name, native_framing, mem_mib
+    );
     eprintln!("[webui] Press Ctrl-C to stop.");
 
     let http_pair = Arc::clone(&shared);
@@ -845,6 +958,7 @@ pub fn run_server(
     let mut peer_out_buf: Vec<u32> = Vec::new();
     let mut tool_out_buf: Vec<u32> = Vec::new();
     let mut consecutive_idle = 0usize;
+    let mut last_fire_total = 0u64;
 
     loop {
         let (do_step, delay_ms) = {
@@ -874,17 +988,18 @@ pub fn run_server(
             st.pending_adapter.take()
         };
         if let Some(new_path) = swap_path {
-            match MsAdapter::load(eng, &new_path) {
-                Ok(new_ad) => {
-                    let nf = new_ad.native_framing;
-                    let pre = new_ad.preamble.clone();
-                    let aname = new_ad.name.clone();
-                    ms.swap_adapter(new_ad);
-                    if nf && !pre.is_empty() {
+            match ms.swap_adapter(&new_path) {
+                Ok(()) => {
+                    let meta = ms.adapter_meta();
+                    let nf = meta.native_framing;
+                    let pre = meta.preamble.clone();
+                    let aname = meta.name.clone();
+                    if nf && !pre.is_empty() && ms.cur_tick() == 0 {
                         let ptoks = tk.encode(&pre, true);
-                        ms.warm_preamble(&ptoks);
+                        let _ = ms.warm_preamble(&ptoks);
                     }
-                    base_tick_offset = ms.cur_tick;
+                    base_tick_offset = ms.cur_tick();
+                    last_fire_total = 0;
                     for p in utf8_pending.iter_mut() { p.clear(); }
                     peer_out_buf.clear();
                     tool_out_buf.clear();
@@ -922,8 +1037,11 @@ pub fn run_server(
             }
         };
         if do_reset {
-            ms.reset();
-            base_tick_offset = ms.cur_tick;
+            if let Err(e) = ms.reset() {
+                eprintln!("[webui] reset error: {e}");
+            }
+            base_tick_offset = ms.cur_tick();
+            last_fire_total = 0;
             for p in utf8_pending.iter_mut() { p.clear(); }
             peer_out_buf.clear();
             tool_out_buf.clear();
@@ -955,11 +1073,11 @@ pub fn run_server(
             st.step_budget = 0;
             let m = st.mem_mib;
             st.broadcast(format!("{{\"type\":\"status\",\"running\":false,\"mem_mib\":{m:.1}}}"));
-            eprintln!("[webui] KV cache reached max_kv ({}) — auto-paused; click Reset to continue.", ms.kv_ticks.len());
+            eprintln!("[webui] KV cache reached max_kv ({}) — auto-paused; click Reset to continue.", ms.kv_len());
             continue;
         }
 
-        let disp_tick = ms.cur_tick.saturating_sub(base_tick_offset);
+        let disp_tick = ms.cur_tick().saturating_sub(base_tick_offset);
         let inputs: [Option<u32>; 3] = {
             let mut st = shared.0.lock().unwrap();
             let mut remaining = Vec::new();
@@ -980,12 +1098,29 @@ pub fn run_server(
             ]
         };
 
-        let tick_out = ms.step_tick(inputs, &mut sampler);
-        let sil = ms.adapter.silence_id;
-        let eom = ms.adapter.eom_id;
-        let tool_tok = ms.adapter.tool_id;
-        let peer_tok = ms.adapter.peer_id;
-        let nf = ms.adapter.native_framing;
+        let tick_out = match ms.step_tick(inputs, &mut sampler) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("[webui] tick error: {e}");
+                let mut st = shared.0.lock().unwrap();
+                st.running = false;
+                st.step_budget = 0;
+                continue;
+            }
+        };
+        if let Some(trace) = ms.read_implant_trace() {
+            let total: u64 = trace.actuator_fires.values().map(|&n| u64::from(n)).sum();
+            if total > last_fire_total {
+                eprintln!("[implant] fired (tick {disp_tick}): {trace}");
+                last_fire_total = total;
+            }
+        }
+        let meta = ms.adapter_meta();
+        let sil = meta.silence_id;
+        let eom = meta.eom_id;
+        let tool_tok = meta.tool_id;
+        let peer_tok = meta.peer_id;
+        let nf = meta.native_framing;
 
         let in_txts: [String; 3] = [
             inputs[0].map_or(String::new(), |t| decode_token_utf8(&tk, t, sil, &mut utf8_pending[0])),
@@ -1030,7 +1165,7 @@ pub fn run_server(
         let any_active = inputs.iter().any(|x| x.is_some())
             || tick_out.emitted.iter().any(|&t| t != sil);
         let mem = ms.mem_bytes() as f64 / (1 << 20) as f64;
-        let next_disp_tick = ms.cur_tick.saturating_sub(base_tick_offset);
+        let next_disp_tick = ms.cur_tick().saturating_sub(base_tick_offset);
         {
             let mut st = shared.0.lock().unwrap();
             st.cur_tick = next_disp_tick;

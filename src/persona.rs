@@ -152,97 +152,10 @@ pub(crate) struct PLoraMoePfB2Args {
 }
 
 // ----------------------------------------------------------------------------- .ilora Adapter
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PersonaParts {
-    All,
-    Mlp,
-    Attention,
-}
-
-impl PersonaParts {
-    pub fn from_str(s: &str) -> Self {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "mlp" => Self::Mlp,
-            "attention" | "attn" => Self::Attention,
-            _ => Self::All,
-        }
-    }
-    #[allow(dead_code)]
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::Mlp => "mlp",
-            Self::Attention => "attention",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct LinPair {
-    pub a_off: u32,
-    pub b_off: u32,
-    pub rank: u32,
-    pub in_dim: u32,
-    pub out_dim: u32,
-}
-
-impl LinPair {
-    fn none() -> Self {
-        Self { a_off: u32::MAX, b_off: u32::MAX, rank: 0, in_dim: 0, out_dim: 0 }
-    }
-    fn present(&self) -> bool {
-        self.rank > 0 && self.a_off != u32::MAX && self.b_off != u32::MAX
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub struct MoePair {
-    pub a13_off: u32,
-    pub b13_off: u32,
-    pub a2_off: u32,
-    pub b2_off: u32,
-    pub rank: u32,
-    pub a13_exp_bytes: u32,
-    pub b13_exp_bytes: u32,
-    pub a2_exp_bytes: u32,
-    pub b2_exp_bytes: u32,
-}
-
-impl MoePair {
-    fn none() -> Self {
-        Self { a13_off: u32::MAX, b13_off: u32::MAX, a2_off: u32::MAX, b2_off: u32::MAX, ..Default::default() }
-    }
-    fn present(&self) -> bool {
-        self.rank > 0 && self.a13_off != u32::MAX
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct CtrlPair {
-    pub down: LinPair,
-    pub gain: LinPair,
-    pub forget: LinPair,
-}
-
-impl Default for CtrlPair {
-    fn default() -> Self {
-        Self { down: LinPair::none(), gain: LinPair::none(), forget: LinPair::none() }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub struct LayerOptionB {
-    pub wq: LinPair,
-    pub wk: LinPair,
-    pub wv: LinPair,
-    pub wo: LinPair,
-    pub wgate: LinPair,
-    pub wrel: LinPair,
-    pub wsink: LinPair,
-    pub router: LinPair,
-    pub ctrl: [CtrlPair; 4], // q, k, v, mlp
-    pub moe: MoePair,
-}
+pub use crate::implant::persona::{
+    CtrlPair, LayerLora as LayerOptionB, LinPair, MoePair, PersonaArchive, StructTarget,
+};
+pub use crate::implant::PersonaPartMask as PersonaParts;
 
 struct StructEntry {
     name: String,
@@ -262,222 +175,64 @@ pub struct PersonaAdapter {
     structs: Vec<StructEntry>,
 }
 
-struct TInfo {
-    dtype: String,
-    shape: Vec<usize>,
-    offset: usize,
-    nbytes: usize,
-}
-
 impl PersonaAdapter {
     pub fn empty(eng: &Engine, name: &str) -> Self {
-        let mut layers = Vec::with_capacity(N_PHYS);
-        for _ in 0..N_PHYS {
-            layers.push(LayerOptionB {
-                wq: LinPair::none(),
-                wk: LinPair::none(),
-                wv: LinPair::none(),
-                wo: LinPair::none(),
-                wgate: LinPair::none(),
-                wrel: LinPair::none(),
-                wsink: LinPair::none(),
-                router: LinPair::none(),
-                ctrl: [CtrlPair::default(); 4],
-                moe: MoePair::none(),
-            });
-        }
+        let archive = PersonaArchive::empty(name, N_PHYS);
         Self {
-            name: name.to_string(),
+            name: archive.name,
             path: String::new(),
             linear_scale: 0.0,
             moe_scale: 0.0,
             ad_buf: eng.gpu.buffer(256),
-            layers,
+            layers: archive.layers,
             structs: Vec::new(),
         }
     }
 
     pub fn load(eng: &Engine, path: &str) -> Result<Self, String> {
         let t0 = Instant::now();
-        let raw = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-        if raw.len() < 12 || &raw[0..8] != b"ILOR0001" {
-            return Err(format!("invalid .ilora magic in {path} (run export_ilora.py first)"));
-        }
-        let hlen = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-        let data_start = 12 + hlen;
-        if data_start > raw.len() {
-            return Err(format!("truncated .ilora header in {path}"));
-        }
-        let hdr_str = std::str::from_utf8(&raw[12..data_start]).map_err(|e| e.to_string())?;
-        let hdr = parse_json(hdr_str)?;
-
-        let name = hdr
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("adapter"))
-            .to_string();
-        let linear_scale = hdr.get("linear_scale").and_then(|v| v.as_f64()).unwrap_or(2.0) as f32;
-        let moe_scale = hdr.get("moe_scale").and_then(|v| v.as_f64()).unwrap_or(2.0) as f32;
-
-        let mut tmap: HashMap<String, TInfo> = HashMap::new();
-        if let Some(arr) = hdr.get("tensors").and_then(|v| v.as_arr()) {
-            for item in arr {
-                let tname = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let dtype = item.get("dtype").and_then(|v| v.as_str()).unwrap_or("f16").to_string();
-                let shape: Vec<usize> = item
-                    .get("shape")
-                    .and_then(|v| v.as_arr())
-                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect())
-                    .unwrap_or_default();
-                let offset = item.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let nbytes = item.get("nbytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                tmap.insert(tname, TInfo { dtype, shape, offset, nbytes });
-            }
-        }
-
-        let payload = &raw[data_start..];
-        let ad_buf = eng.gpu.buffer_with(payload);
-
-        let get_f32 = |tname: &str| -> Option<Vec<f32>> {
-            let ti = tmap.get(tname)?;
-            if ti.dtype != "f32" {
-                return None;
-            }
-            let b = &payload[ti.offset..ti.offset + ti.nbytes];
-            Some(b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
-        };
-
-        let get_lin = |prefix: &str| -> LinPair {
-            let (Some(ta), Some(tb)) = (tmap.get(&format!("{prefix}.lora_a")), tmap.get(&format!("{prefix}.lora_b"))) else {
-                return LinPair::none();
-            };
-            assert_eq!(ta.dtype, "f16", "{prefix}.lora_a must be f16");
-            assert_eq!(tb.dtype, "f16", "{prefix}.lora_b must be f16");
-            let (rank, in_dim) = if ta.shape.len() == 2 {
-                (ta.shape[0] as u32, ta.shape[1] as u32)
-            } else {
-                (ta.shape[1] as u32, ta.shape[2] as u32)
-            };
-            let out_dim = if tb.shape.len() == 2 { tb.shape[0] as u32 } else { tb.shape[1] as u32 };
-            assert!(rank <= 16, "{prefix}: linear LoRA rank {rank} > 16");
-            LinPair {
-                a_off: ta.offset as u32,
-                b_off: tb.offset as u32,
-                rank,
-                in_dim,
-                out_dim,
-            }
-        };
-
-        let get_moe = |layer_idx: usize| -> MoePair {
-            let p = format!("layers.{layer_idx}.experts");
-            let (Some(a13), Some(b13), Some(a2), Some(b2)) = (
-                tmap.get(&format!("{p}.lora_a13")),
-                tmap.get(&format!("{p}.lora_b13")),
-                tmap.get(&format!("{p}.lora_a2")),
-                tmap.get(&format!("{p}.lora_b2")),
-            ) else {
-                return MoePair::none();
-            };
-            assert_eq!(a13.shape[0], NEXP);
-            let rank = a13.shape[1] as u32;
-            assert!(rank <= 8, "layer {layer_idx} MoE LoRA rank {rank} > 8");
-            MoePair {
-                a13_off: a13.offset as u32,
-                b13_off: b13.offset as u32,
-                a2_off: a2.offset as u32,
-                b2_off: b2.offset as u32,
-                rank,
-                a13_exp_bytes: (rank as usize * E * 2) as u32,
-                b13_exp_bytes: (2 * FF * rank as usize * 2) as u32,
-                a2_exp_bytes: (rank as usize * FF * 2) as u32,
-                b2_exp_bytes: (E * rank as usize * 2) as u32,
-            }
-        };
-
-        let mut layers = Vec::with_capacity(N_PHYS);
-        let mut structs = Vec::new();
-        for i in 0..N_PHYS {
-            let p = format!("layers.{i}");
-            let mut ll = LayerOptionB {
-                wq: get_lin(&format!("{p}.wq")),
-                wk: get_lin(&format!("{p}.wk")),
-                wv: get_lin(&format!("{p}.wv")),
-                wo: get_lin(&format!("{p}.wo")),
-                wgate: get_lin(&format!("{p}.gate_attn")),
-                wrel: get_lin(&format!("{p}.wr")),
-                wsink: get_lin(&format!("{p}.attn_sink_proj")),
-                router: get_lin(&format!("{p}.router")),
-                ctrl: [CtrlPair::default(); 4],
-                moe: get_moe(i),
-            };
-            if (LOOP_START..LOOP_END).contains(&i) {
-                let cnames = ["ctrl_q", "ctrl_k", "ctrl_v", "ctrl_mlp"];
-                for (c, cname) in cnames.iter().enumerate() {
-                    ll.ctrl[c] = CtrlPair {
-                        down: get_lin(&format!("{p}.{cname}.down")),
-                        gain: get_lin(&format!("{p}.{cname}.gain")),
-                        forget: get_lin(&format!("{p}.{cname}.forget")),
-                    };
+        let archive = PersonaArchive::load_file(Path::new(path), N_PHYS, E, FF, NEXP)?;
+        let ad_buf = eng.gpu.buffer_with(&archive.payload);
+        let mut structs = Vec::with_capacity(archive.structs.len());
+        for ent in archive.structs {
+            let pb_off = match ent.target {
+                StructTarget::KConv(i) => Some(eng.layers[i].k_conv),
+                StructTarget::VConv(i) => Some(eng.layers[i].v_conv),
+                StructTarget::AttnPostConv(i) => Some(eng.layers[i].attn_post_conv),
+                StructTarget::FfnPostConv(i) => Some(eng.layers[i].ffn_post_conv),
+                StructTarget::FfnResQuery(i) => Some(eng.layers[i].ffn_res_query),
+                StructTarget::AttnResQuery(i) => {
+                    let q = eng.layers[i].attn_res_query;
+                    if q >= 0 { Some(q as u32) } else { None }
                 }
-            }
-            layers.push(ll);
-
-            let l = &eng.layers[i];
-            if let Some(v) = get_f32(&format!("{p}.k_sconv.weight")) {
-                structs.push(StructEntry { name: format!("{p}.k_sconv"), pb_off: l.k_conv, kind: 0, vals: v });
-            }
-            if let Some(v) = get_f32(&format!("{p}.v_sconv.weight")) {
-                structs.push(StructEntry { name: format!("{p}.v_sconv"), pb_off: l.v_conv, kind: 0, vals: v });
-            }
-            if let Some(v) = get_f32(&format!("{p}.attn_sconv.weight")) {
-                structs.push(StructEntry { name: format!("{p}.attn_sconv"), pb_off: l.attn_post_conv, kind: 0, vals: v });
-            }
-            if let Some(v) = get_f32(&format!("{p}.mlp_sconv.weight")) {
-                structs.push(StructEntry { name: format!("{p}.mlp_sconv"), pb_off: l.ffn_post_conv, kind: 1, vals: v });
-            }
-            if let Some(v) = get_f32(&format!("attn_res_mlp_queries.{i}")) {
-                structs.push(StructEntry { name: format!("attn_res_mlp.{i}"), pb_off: l.ffn_res_query, kind: 2, vals: v });
-            }
-            if i > 0 && l.attn_res_query >= 0 {
-                if let Some(v) = get_f32(&format!("attn_res_attn_queries.{}", i - 1)) {
-                    structs.push(StructEntry { name: format!("attn_res_attn.{}", i - 1), pb_off: l.attn_res_query as u32, kind: 2, vals: v });
-                }
+                StructTarget::OutputResQuery => Some(eng.output_res_query),
+                StructTarget::LoopMsgQuery(i) => eng.loops.get(i).map(|l| l.msg_query),
+            };
+            if let Some(pb_off) = pb_off {
+                structs.push(StructEntry {
+                    name: ent.name,
+                    pb_off,
+                    kind: ent.kind,
+                    vals: ent.vals,
+                });
             }
         }
-        if let Some(v) = get_f32("attn_res_output_query") {
-            structs.push(StructEntry { name: "attn_res_out".into(), pb_off: eng.output_res_query, kind: 2, vals: v });
-        }
-        if let (Some(qv), Some(kv)) = (
-            get_f32("middle_cycle_cross_pass_queries"),
-            get_f32("middle_cycle_cross_pass_kv_queries"),
-        ) {
-            for i in 0..(LOOP_END - LOOP_START) {
-                let mut combined = Vec::with_capacity(4 * E);
-                combined.extend_from_slice(&qv[(2 * i) * E..(2 * i + 1) * E]);
-                combined.extend_from_slice(&kv[(2 * i) * E..(2 * i + 1) * E]);
-                combined.extend_from_slice(&kv[(2 * i + 1) * E..(2 * i + 2) * E]);
-                combined.extend_from_slice(&qv[(2 * i + 1) * E..(2 * i + 2) * E]);
-                structs.push(StructEntry { name: format!("msg_query.{i}"), pb_off: eng.loops[i].msg_query, kind: 2, vals: combined });
-            }
-        }
-
         eprintln!(
-            "[persona] loaded '{}' ({:.1} MiB, {} tensors, lin_scale={:.2}, moe_scale={:.2}) in {:.0?}",
-            name,
-            payload.len() as f64 / 1048576.0,
-            tmap.len(),
-            linear_scale,
-            moe_scale,
+            "[persona] loaded '{}' ({:.1} MiB, {} structural tensors, lin_scale={:.2}, moe_scale={:.2}) in {:.0?}",
+            archive.name,
+            archive.payload.len() as f64 / 1048576.0,
+            structs.len(),
+            archive.linear_scale,
+            archive.moe_scale,
             t0.elapsed()
         );
         Ok(Self {
-            name,
+            name: archive.name,
             path: path.to_string(),
-            linear_scale,
-            moe_scale,
+            linear_scale: archive.linear_scale,
+            moe_scale: archive.moe_scale,
             ad_buf,
-            layers,
+            layers: archive.layers,
             structs,
         })
     }

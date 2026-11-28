@@ -58,7 +58,7 @@ impl Step<'_> {
             offsets: [Arena::vec(*mid), Arena::vec(cur)],
             reference,
             stride,
-            alpha: 0.30,
+            alpha: self.device.loopcd_alpha(),
         };
         self.go_in(
             kernel,

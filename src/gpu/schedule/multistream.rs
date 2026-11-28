@@ -1,6 +1,5 @@
 use super::*;
 use crate::gpu::device::multistream::{CtrlGf, Embed, Lora, Output};
-use crate::gpu::multistream::NativeAdapter;
 #[cfg(test)]
 use crate::gpu::multistream::prefix_trace::{
     ControllerCapture, StateVector, TARGET_LAYER, TARGET_SLOT, TargetCapture,
@@ -60,7 +59,6 @@ impl<'a> Step<'a> {
     pub(in crate::gpu) fn multistream_tick(
         &mut self,
         plan: &'a TickPlan,
-        adapter: Option<&'a NativeAdapter>,
         project: bool,
         strict_width: Option<usize>,
     ) -> Result<Vec<Vec<f32>>> {
@@ -71,15 +69,21 @@ impl<'a> Step<'a> {
         }
         self.ms_rows = Some(&plan.rows);
         self.ms_strict_width = strict_width;
-        self.ms_adapter = adapter;
         self.reuse_experts = true;
         let ids: Vec<_> = plan.rows.iter().map(|row| row.token).collect();
         self.device.stage_embedding(self.model, &ids)?;
+        let has_imsa = self.device.has_imsa();
         for (i, row) in plan.rows.iter().enumerate() {
             self.arena_index = count - 1 - i;
-            if let Some(ad) = adapter {
-                self.device.ms_embed(
-                    &ad.kernels,
+            if has_imsa {
+                let (ch_emb_off, delta_off) = {
+                    let ad = self.device.imsa_adapter().unwrap();
+                    (
+                        ad.spec.offset("channel_embedding.weight"),
+                        ad.spec.embed_delta(row.token),
+                    )
+                };
+                self.device.ms_embed_imsa(
                     self.act_range(),
                     &Embed {
                         emb_lo: i as u32 * self.model.tok_embd.row_bytes,
@@ -89,8 +93,8 @@ impl<'a> Step<'a> {
                         out_off: Arena::vec(0),
                         token: row.token,
                         channel: row.channel as u32,
-                        ch_emb_off: ad.spec.offset("channel_embedding.weight"),
-                        delta_off: ad.spec.embed_delta(row.token),
+                        ch_emb_off,
+                        delta_off,
                         eps: self.model.eps,
                     },
                 )?;
@@ -111,7 +115,7 @@ impl<'a> Step<'a> {
                 self.attention_projections(count, count, visit, xin)?;
                 for (i, row) in plan.rows.iter().enumerate() {
                     self.arena_index = count - 1 - i;
-                    if let Some(ad) = adapter {
+                    if has_imsa {
                         let ar = self.ar;
                         for (name, x, y, flags) in [
                             ("wq", xin[0], ar.q, 3),
@@ -121,8 +125,12 @@ impl<'a> Step<'a> {
                             ("wk", xin[1], ar.k, 1),
                             ("wv", xin[2], ar.v, 1),
                         ] {
-                            if let Some(p) = ad.spec.lora(visit, name) {
-                                self.ms_lora(ad, p, x, y, ar.part, flags, true)?;
+                            let pair = self
+                                .device
+                                .imsa_adapter()
+                                .and_then(|ad| ad.spec.lora(visit, name).map(|p| (p, ad.spec.raw.lora_alpha)));
+                            if let Some((p, alpha)) = pair {
+                                self.ms_lora(p, alpha, x, y, ar.part, flags, true)?;
                             }
                         }
                     }
@@ -144,6 +152,15 @@ impl<'a> Step<'a> {
                     };
                     self.go("k_ms_attn", &args, (nsplit, NKV, 1), 128)?;
                     self.attention_combine(nsplit as u32)?;
+                    let base_off = (self.act_range().start + self.ar.attn_g as usize) as u32;
+                    self.device.run_pre_attn_out_proj(
+                        visit.layer,
+                        visit.slot,
+                        true,
+                        base_off,
+                        0,
+                        1,
+                    )?;
                 }
                 self.visit += 1;
                 let (mid, wo) = self.attention_output_layout(visit, cur, blocks, &mut va, pinned);
@@ -159,26 +176,31 @@ impl<'a> Step<'a> {
                     self.arena_index = count - 1 - i;
                     let mut out = wo;
                     out.cs_off += Self::ms_channel_cs(row.channel);
-                    if let Some(ad) = adapter {
-                        if let Some(p) = ad.spec.lora(visit, "wo") {
-                            let proj = Seg { epi: 0, ..out };
-                            self.mv(&[proj])?;
-                            self.ms_lora(ad, p, proj.in_off, proj.out_off, self.ar.part, 1, true)?;
-                            self.go(
-                                "k_attn_post_chunk",
-                                &AttnPostArgs {
-                                    out_off: out.out_off,
-                                    res_off: out.res_off,
-                                    cs_off: out.cs_off,
-                                    convw_off: out.convw_off,
-                                    arena_stride: 0,
-                                    tokens: 1,
-                                },
-                                (E / 256, 1, 1),
-                                256,
-                            )?;
-                            continue;
-                        }
+                    let wo_lora = if has_imsa {
+                        self.device
+                            .imsa_adapter()
+                            .and_then(|ad| ad.spec.lora(visit, "wo").map(|p| (p, ad.spec.raw.lora_alpha)))
+                    } else {
+                        None
+                    };
+                    if let Some((p, alpha)) = wo_lora {
+                        let proj = Seg { epi: 0, ..out };
+                        self.mv(&[proj])?;
+                        self.ms_lora(p, alpha, proj.in_off, proj.out_off, self.ar.part, 1, true)?;
+                        self.go(
+                            "k_attn_post_chunk",
+                            &AttnPostArgs {
+                                out_off: out.out_off,
+                                res_off: out.res_off,
+                                cs_off: out.cs_off,
+                                convw_off: out.convw_off,
+                                arena_stride: 0,
+                                tokens: 1,
+                            },
+                            (E / 256, 1, 1),
+                            256,
+                        )?;
+                        continue;
                     }
                     self.mv(&[out])?;
                 }
@@ -197,7 +219,7 @@ impl<'a> Step<'a> {
                 #[cfg(test)]
                 self.ms_observe(plan, Some(visit), "routes", ma.sel_off, 2 * TOPK)?;
                 let routed = [ma; MAX_CHANNELS];
-                self.grouped_experts(&routed[..count], count)?;
+                self.grouped_experts(visit.slot, &routed[..count], count)?;
                 #[cfg(test)]
                 self.ms_observe(plan, Some(visit), "expert", Arena::vec(out), E)?;
                 #[cfg(test)]
@@ -220,8 +242,8 @@ impl<'a> Step<'a> {
             blocks.push(cur);
             for (slot, output) in plan.output_rows().iter().enumerate() {
                 let row = count - 1 - plan.first_output - slot;
-                let head = if let Some(ad) = adapter {
-                    self.ms_project_head(row, output.channel, slot, &blocks, ad)?
+                let head = if has_imsa {
+                    self.ms_project_head(row, output.channel, slot, &blocks)?
                 } else {
                     self.project_head(row, &blocks)?;
                     self.device.read_logits(self.ar, self.model.n_vocab)?
@@ -237,8 +259,8 @@ impl<'a> Step<'a> {
     #[allow(clippy::too_many_arguments)]
     fn ms_lora(
         &mut self,
-        ad: &NativeAdapter,
         p: LoraPass,
+        lora_alpha: f32,
         x: u32,
         y: u32,
         tmp: u32,
@@ -255,9 +277,9 @@ impl<'a> Step<'a> {
             y_off: y,
             tmp_off: tmp,
             flags,
-            scale: ad.spec.raw.lora_alpha / p.rank as f32,
+            scale: lora_alpha / p.rank as f32,
         };
-        self.device.ms_lora(&ad.kernels, self.act_range(), &args, b)
+        self.device.ms_lora_imsa(self.act_range(), &args, b)
     }
 
     #[cfg(test)]
@@ -402,7 +424,6 @@ impl<'a> Step<'a> {
     }
 
     pub(super) fn ms_controllers(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
-        let ad = self.ms_adapter.unwrap();
         let visit = self.ms_visit.unwrap();
         let ar = self.ar;
         self.ctrl_down(jobs, tokens)?;
@@ -410,10 +431,15 @@ impl<'a> Step<'a> {
             self.arena_index = i;
             for job in jobs {
                 let name = ["ctrl_q", "ctrl_k", "ctrl_v", "ctrl_mlp"][(job.ctr - 8) as usize];
-                if let Some(p) = ad.spec.lora(visit, &format!("{name}.down")) {
+                let down = self.device.imsa_adapter().and_then(|ad| {
+                    ad.spec
+                        .lora(visit, &format!("{name}.down"))
+                        .map(|p| (p, ad.spec.raw.lora_alpha))
+                });
+                if let Some((p, alpha)) = down {
                     self.ms_lora(
-                        ad,
                         p,
+                        alpha,
                         ar.cat[(job.ctr - 8) as usize],
                         job.out_off,
                         ar.part,
@@ -421,11 +447,14 @@ impl<'a> Step<'a> {
                         true,
                     )?;
                 }
-                let gain = ad.spec.lora(visit, &format!("{name}.gain"));
-                let forget = ad.spec.lora(visit, &format!("{name}.forget"));
-                let (gain_b_off, forget_b_off, rank) = if let (Some(g), Some(f)) = (gain, forget) {
-                    self.ms_lora(ad, g, job.out_off, 0, ar.part, 1, false)?;
-                    self.ms_lora(ad, f, job.out_off, 0, ar.part + 64, 1, false)?;
+                let gf = self.device.imsa_adapter().and_then(|ad| {
+                    let g = ad.spec.lora(visit, &format!("{name}.gain"))?;
+                    let f = ad.spec.lora(visit, &format!("{name}.forget"))?;
+                    Some((g, f, ad.spec.raw.lora_alpha))
+                });
+                let (gain_b_off, forget_b_off, rank) = if let Some((g, f, alpha)) = gf {
+                    self.ms_lora(g, alpha, job.out_off, 0, ar.part, 1, false)?;
+                    self.ms_lora(f, alpha, job.out_off, 0, ar.part + 64, 1, false)?;
                     (g.b_off, f.b_off, g.rank)
                 } else {
                     (0, 0, 0)
@@ -443,8 +472,7 @@ impl<'a> Step<'a> {
                     m_off: job.m_off,
                     raw_off: job.res_out,
                 };
-                self.device
-                    .ms_ctrl_gf(&ad.kernels, self.act_range(), &args)?;
+                self.device.ms_ctrl_gf_imsa(self.act_range(), &args)?;
                 // Identity depth mix gives the existing 2304-wide RMSNorm.
                 let mut norm = self.mix_job(&[], -1, 1, &[job.res_out], &[job.norm_w]);
                 norm.n_s = 1;
@@ -463,7 +491,6 @@ impl<'a> Step<'a> {
         channel: usize,
         output_slot: usize,
         states: &[usize],
-        ad: &NativeAdapter,
     ) -> Result<Vec<f32>> {
         let ar = self.ar;
         let region = ar.rows(row..row + 1);
@@ -477,10 +504,9 @@ impl<'a> Step<'a> {
             &[self.model.output_norm as i32],
         );
         self.mix_in("k_mix", &[mix], 1, region.clone())?;
-        self.device.ms_prepare_output(
-            &ad.kernels,
-            region.clone(),
-            &Output {
+        let out_args = {
+            let ad = self.device.imsa_adapter().unwrap();
+            Output {
                 fin_off: ar.fout,
                 out_half_off: ar.finc,
                 channel: channel as u32,
@@ -490,8 +516,10 @@ impl<'a> Step<'a> {
                 head_w1_off: ad.spec.offset("output_channel_head.w1"),
                 head_b1_off: ad.spec.offset("output_channel_head.b1"),
                 head_w2_off: ad.spec.offset("output_channel_head.w2"),
-            },
-        )?;
+            }
+        };
+        self.device
+            .ms_prepare_output_imsa(region.clone(), &out_args)?;
         self.mv_in(
             &[Self::seg(
                 &self.model.output,
@@ -504,7 +532,9 @@ impl<'a> Step<'a> {
         )?;
         let mut logits = self.device.read_logits(ar, self.model.n_vocab)?;
         let hidden = self.device.ms_hidden(region.start + ar.fout as usize)?;
-        ad.spec.patch_logits(&hidden, &mut logits);
+        if let Some(ad) = self.device.imsa_adapter() {
+            ad.spec.patch_logits(&hidden, &mut logits);
+        }
         #[cfg(test)]
         if let Some(trace) = &mut self.prefix_trace {
             trace.record_pre_readout(output_slot, hidden)?;

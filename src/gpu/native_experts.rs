@@ -237,6 +237,7 @@ pub(super) struct NativeExperts {
     q8_scratch: Option<Buffer<u32>>,
     failed: Buffer<u32>,
     mmvq: Option<(RoutedMmvq, bool)>,
+    pub(super) wsp: super::wsp_sparse::WspState,
     capacity: usize,
 }
 
@@ -382,6 +383,7 @@ impl NativeExperts {
             q8_scratch: None,
             failed: stream.alloc_zeros(1)?,
             mmvq,
+            wsp: super::wsp_sparse::WspState::new(stream, super::wsp_sparse::WspConfig::from_env()?)?,
             capacity,
         })
     }
@@ -451,6 +453,8 @@ impl NativeExperts {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn submit(
         &mut self,
+        layer: usize,
+        slot: usize,
         weights: &Buffer<u8>,
         pb: &Buffer<u8>,
         experts: &Iq3Experts,
@@ -463,6 +467,7 @@ impl NativeExperts {
         post_rows: usize,
         generation: bool,
         wide: Option<&mut WideExpertScratch>,
+        implants: &mut super::implant::GpuPatchStack,
     ) -> Result<()> {
         use super::model::GateUpProjection::*;
         let first = self.first_live(rows, post_rows);
@@ -828,7 +833,8 @@ impl NativeExperts {
                         .launch(grid((E / 64) as u32, matrix_y, 1))?;
                 }
             }
-            let kernel = if post.is_some() {
+            let had_post = post.is_some();
+            let kernel = if had_post {
                 &self.reduce_post
             } else {
                 &self.reduce
@@ -837,7 +843,7 @@ impl NativeExperts {
             call.arg(&dscale);
             if first == 0 {
                 call.arg(&*projected_buf)
-                    .arg(arena)
+                    .arg(&mut *arena)
                     .arg(&mut self.failed)
                     .arg(&row);
                 if let Some((cs, ref offsets)) = post {
@@ -846,7 +852,7 @@ impl NativeExperts {
                 }
                 call.launch(grid((E / 128) as u32, tokens, 1))?;
             } else {
-                debug_assert!(post.is_none());
+                debug_assert!(!had_post);
                 // Keep original flat GU/down slots; rebase only the reduction view.
                 let delta = first as i64 * i64::from(row.stride);
                 let live = Rows {
@@ -857,11 +863,58 @@ impl NativeExperts {
                 };
                 let projected = projected_buf.slice(first * TOPK * E..rows.tokens * TOPK * E);
                 call.arg(&projected)
-                    .arg(arena)
+                    .arg(&mut *arena)
                     .arg(&mut self.failed)
                     .arg(&live)
                     .launch(grid((E / 128) as u32, post_rows as u32, 1))?;
             }
+            if let Some(vp) = self.wsp.config().visit_params(layer, slot, generation) {
+                debug_assert!(!had_post);
+                self.wsp.apply(
+                    stream,
+                    arena,
+                    act_buf,
+                    first as u32,
+                    post_rows as u32,
+                    row.routes,
+                    row.y,
+                    row.stride,
+                    vp,
+                )?;
+            }
+            if generation && tokens == 1 {
+                implants.run_moe_sensors_decode(
+                    stream,
+                    arena,
+                    act_buf,
+                    layer,
+                    slot,
+                    row.routes,
+                    0,
+                )?;
+                implants.run_moe_persona_decode(
+                    stream,
+                    arena,
+                    act_buf,
+                    layer,
+                    row.routes,
+                    0,
+                    row.y,
+                )?;
+            }
+            implants.run_moe_writers(
+                stream,
+                arena,
+                act_buf,
+                layer,
+                slot,
+                generation,
+                first as u32,
+                post_rows as u32,
+                row.routes,
+                row.y,
+                row.stride,
+            )?;
         }
         Ok(())
     }
@@ -983,6 +1036,7 @@ mod tests {
                 e.device.iq3_experts(
                     &e.model,
                     layer,
+                    layer,
                     experts,
                     ExpertRows {
                         x: base + x,
@@ -1015,6 +1069,7 @@ mod tests {
             let oldest = (batch - 1) * stride;
             e.device.iq3_experts(
                 &e.model,
+                layer,
                 layer,
                 experts,
                 ExpertRows {
@@ -1094,6 +1149,10 @@ mod tests {
             let mut packed = vec![0; set.size()];
             set.pack(&model.g, &mut packed);
             let weights = stream.clone_htod(&packed)?;
+            let mut implants = crate::gpu::implant::GpuPatchStack::new(
+                &stream,
+                inkling::implant::PatchPlan::default(),
+            )?;
             let mut run = |reverse: bool, live: usize| -> Result<_> {
                 let mut act = stream.clone_htod(&arena)?;
                 let first = if reverse { (BATCH - 1) * STRIDE } else { 0 };
@@ -1106,6 +1165,8 @@ mod tests {
                 // logical order changes; each result still lands in its original arena row.
                 unsafe {
                     native.submit(
+                        layer,
+                        layer,
                         &weights,
                         &pb,
                         experts,
@@ -1125,6 +1186,7 @@ mod tests {
                         live,
                         false,
                         None,
+                        &mut implants,
                     )?;
                 }
                 native.check()?;

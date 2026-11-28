@@ -2,12 +2,12 @@ use super::super::model::E;
 use super::*;
 
 pub(in crate::gpu) struct AdapterKernels {
-    payload: Buffer<u8>,
-    embed: Function,
-    lora_a: Function,
-    lora_b: Function,
-    output: Function,
-    ctrl_gf: Function,
+    pub(in crate::gpu) payload: Buffer<u8>,
+    pub(in crate::gpu) embed: Function,
+    pub(in crate::gpu) lora_a: Function,
+    pub(in crate::gpu) lora_b: Function,
+    pub(in crate::gpu) output: Function,
+    pub(in crate::gpu) ctrl_gf: Function,
 }
 
 #[repr(C)]
@@ -75,6 +75,7 @@ const _: () = {
     assert!(size_of::<CtrlGf>() == 44);
 };
 
+#[cfg(test)]
 fn grid(x: u32) -> LaunchConfig {
     LaunchConfig {
         grid_dim: (x, 1, 1),
@@ -83,18 +84,15 @@ fn grid(x: u32) -> LaunchConfig {
     }
 }
 
-impl Device {
-    pub(in crate::gpu) fn load_multistream_adapter(
-        &self,
-        payload: &[u8],
-    ) -> Result<AdapterKernels> {
+impl AdapterKernels {
+    pub(in crate::gpu) fn load(stream: &Arc<Stream>, payload: &[u8]) -> Result<Self> {
         let module = crate::gpu::driver::load_module(
-            &self.ctx,
+            stream.context(),
             include_bytes!(concat!(env!("OUT_DIR"), "/multistream.module")),
         )?;
         let payload: &[u8] = if payload.is_empty() { &[0] } else { payload };
-        Ok(AdapterKernels {
-            payload: self.stream.clone_htod(payload)?,
+        Ok(Self {
+            payload: stream.clone_htod(payload)?,
             embed: module.load_function("k_ms_embed")?,
             lora_a: module.load_function("k_ms_lora_a")?,
             lora_b: module.load_function("k_ms_lora_b")?,
@@ -102,69 +100,9 @@ impl Device {
             ctrl_gf: module.load_function("k_ms_ctrl_gf")?,
         })
     }
+}
 
-    pub(in crate::gpu) fn ms_embed(
-        &mut self,
-        ad: &AdapterKernels,
-        rows: std::ops::Range<usize>,
-        args: &Embed,
-    ) -> Result<()> {
-        let mut dst = self.act.slice_mut(rows);
-        let mut call = self.stream.launch_builder(&ad.embed);
-        call.arg(self.embedding.tile())
-            .arg(&self.pb)
-            .arg(&mut dst)
-            .arg(&ad.payload)
-            .arg(args);
-        unsafe { call.launch(grid(1))? };
-        Ok(())
-    }
-
-    pub(in crate::gpu) fn ms_lora(
-        &mut self,
-        ad: &AdapterKernels,
-        rows: std::ops::Range<usize>,
-        args: &Lora,
-        add_b: bool,
-    ) -> Result<()> {
-        let mut dst = self.act.slice_mut(rows);
-        let mut call = self.stream.launch_builder(&ad.lora_a);
-        call.arg(&mut dst).arg(&ad.payload).arg(args);
-        unsafe { call.launch(grid(args.rank))? };
-        if add_b {
-            let mut call = self.stream.launch_builder(&ad.lora_b);
-            call.arg(&mut dst).arg(&ad.payload).arg(args);
-            unsafe { call.launch(grid(args.out_dim.div_ceil(256)))? };
-        }
-        Ok(())
-    }
-
-    pub(in crate::gpu) fn ms_prepare_output(
-        &mut self,
-        ad: &AdapterKernels,
-        rows: std::ops::Range<usize>,
-        args: &Output,
-    ) -> Result<()> {
-        let mut dst = self.act.slice_mut(rows);
-        let mut call = self.stream.launch_builder(&ad.output);
-        call.arg(&mut dst).arg(&ad.payload).arg(args);
-        unsafe { call.launch(grid(1))? };
-        Ok(())
-    }
-
-    pub(in crate::gpu) fn ms_ctrl_gf(
-        &mut self,
-        ad: &AdapterKernels,
-        rows: std::ops::Range<usize>,
-        args: &CtrlGf,
-    ) -> Result<()> {
-        let mut dst = self.act.slice_mut(rows);
-        let mut call = self.stream.launch_builder(&ad.ctrl_gf);
-        call.arg(&self.pb).arg(&mut dst).arg(&ad.payload).arg(args);
-        unsafe { call.launch(grid((E / 256) as u32))? };
-        Ok(())
-    }
-
+impl Device {
     pub(in crate::gpu) fn ms_hidden(&self, start: usize) -> Result<Vec<f32>> {
         let mut result = vec![0.0; E];
         self.stream
@@ -180,7 +118,7 @@ impl Device {
         // A=[1/2,1,2], B=[2,-1,1/4] across the three original pass slots.
         let half_bits = [0x3800u16, 0x3c00, 0x4000, 0x4000, 0xbc00, 0x3400];
         let payload: Vec<_> = half_bits.into_iter().flat_map(u16::to_le_bytes).collect();
-        let ad = self.load_multistream_adapter(&payload)?;
+        let ad = AdapterKernels::load(&self.stream, &payload)?;
         let mut got = [0.0; 3];
         for (pass, out) in got.iter_mut().enumerate() {
             self.stream
@@ -197,7 +135,13 @@ impl Device {
                 flags: 3,
                 scale: 0.5,
             };
-            self.ms_lora(&ad, 0..3, &args, true)?;
+            let mut dst = self.act.slice_mut(0..3);
+            let mut call = self.stream.launch_builder(&ad.lora_a);
+            call.arg(&mut dst).arg(&ad.payload).arg(&args);
+            unsafe { call.launch(grid(args.rank))? };
+            let mut call = self.stream.launch_builder(&ad.lora_b);
+            call.arg(&mut dst).arg(&ad.payload).arg(&args);
+            unsafe { call.launch(grid(args.out_dim.div_ceil(256)))? };
             self.stream
                 .memcpy_dtoh(&self.act.slice(1..2), std::slice::from_mut(out))?;
         }

@@ -757,8 +757,37 @@ fn prof_batch(o: &Invocation<'_>) {
     be.profile_decode(b, ctx_pos, shared, sample);
 }
 
+fn attach_release_patches(eng: &Engine, cmd: &str, o: &Invocation<'_>) {
+    if o.patches.is_empty() && cmd != "serve" {
+        return;
+    }
+    let fp = inkling::implant::ModelFingerprint::from_gguf(&eng.g);
+    let plan = inkling::implant::PatchPlan::resolve_for_cli(cmd, &o.patches, o.no_patch, &fp)
+        .unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        });
+    if !o.quiet {
+        for (name, reason) in &plan.skipped {
+            eprintln!("[implant] skipped {name:?} (incompatible): {reason}");
+        }
+        if !plan.is_empty() {
+            eprintln!(
+                "[implant] active: {} (cache_key=0x{:016x})",
+                plan.summary(),
+                plan.cache_key()
+            );
+        }
+    }
+    if let Err(e) = eng.attach_patches(plan) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn run_multistream(o: &Invocation<'_>) {
     let eng = Engine::load(&o.model, 64);
+    attach_release_patches(&eng, "multistream", o);
     let tk = Tokenizer::load(&eng.g);
     let adapter = MsAdapter::load(&eng, &o.release.adapter).unwrap_or_else(|e| {
         eprintln!("error: {e}");
@@ -900,6 +929,7 @@ fn run_multistream(o: &Invocation<'_>) {
 
 fn run_serve(o: &Invocation<'_>) {
     let eng = Engine::load(&o.model, 64);
+    attach_release_patches(&eng, "serve", o);
     let tk = Tokenizer::load(&eng.g);
     let temp = if o.release.temp_set { o.temp } else { 0.4 };
     webui::run_server(

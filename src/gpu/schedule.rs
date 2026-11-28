@@ -49,8 +49,6 @@ pub(super) struct Step<'a> {
     #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
     ms_rows: Option<&'a [inkling::multistream_tick::Row]>,
     #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
-    ms_adapter: Option<&'a super::multistream::NativeAdapter>,
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
     ms_visit: Option<Visit>,
     #[cfg(all(test, any(feature = "rocm", feature = "cuda-iq3")))]
     pub(super) prefix_trace: Option<super::multistream::prefix_trace::PrefixTrace>,
@@ -83,8 +81,6 @@ impl<'a> Step<'a> {
             ms_strict_width: None,
             #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
             ms_rows: None,
-            #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
-            ms_adapter: None,
             #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
             ms_visit: None,
             #[cfg(all(test, any(feature = "rocm", feature = "cuda-iq3")))]
@@ -491,7 +487,7 @@ impl<'a> Step<'a> {
                 self.loopcd_before(visit, 1, blocks, cur)?;
                 let (out, moe) =
                     self.layer_inputs(pos, visit, cur, blocks, msg, &mut va, pinned)?;
-                self.experts(&moe)?;
+                self.experts(visit.slot, &moe)?;
                 self.loopcd_after(visit, 1, blocks, out)?;
                 Ok(out)
             })?;
@@ -574,7 +570,7 @@ impl<'a> Step<'a> {
                     if grouped {
                         routed.push(moe);
                     } else {
-                        step.experts(&moe)?;
+                        step.experts(visit.slot, &moe)?;
                     }
                     Ok(out)
                 };
@@ -585,7 +581,7 @@ impl<'a> Step<'a> {
                 }
                 let out = issue(self, last, blocks, &mut va)?;
                 if grouped {
-                    self.grouped_experts(&routed, routed.len())?;
+                    self.grouped_experts(visit.slot, &routed, routed.len())?;
                     routed.clear();
                 }
                 self.loopcd_after(visit, positions.len(), blocks, out)?;
@@ -643,7 +639,7 @@ impl<'a> Step<'a> {
         let (out, moe) = self.route_args(visit, blocks, mid, x_off, va, pinned);
         self.router_topk(&moe, tokens)?;
         routed.resize(tokens, moe);
-        self.grouped_experts(routed, post_rows)?;
+        self.grouped_experts(visit.slot, routed, post_rows)?;
         routed.clear();
         Ok(out)
     }
@@ -957,7 +953,7 @@ impl<'a> Step<'a> {
 
     fn ctrl_norm(&mut self, jobs: &[CtrlJob], tokens: usize, site: controller::Site) -> Result<()> {
         #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
-        if self.ms_adapter.is_some() {
+        if self.ms_rows.is_some() && self.device.has_imsa() {
             return self.ms_controllers(jobs, tokens);
         }
         let fused = match controller::select(self.prefill, self.generation, tokens, site) {
@@ -1012,6 +1008,17 @@ impl<'a> Step<'a> {
     ) -> Result<(usize, MoeArgs)> {
         self.layer_attention_head(visit, cur, blocks, msg)?;
         let (mid, output) = self.attention_tail_layout(pos, visit, cur, blocks, va, pinned)?;
+        {
+            let base_off = (self.act_range().start + self.ar.attn_g as usize) as u32;
+            self.device.run_pre_attn_out_proj(
+                visit.layer,
+                visit.slot,
+                self.generation,
+                base_off,
+                0,
+                1,
+            )?;
+        }
         // No route-dependent copies in this region. A staged set aliases the
         // next cold bind, so only a stable per-layer allocation can be recorded.
         let recordable = self.generation && self.device.can_record_decode(self.weight);
@@ -1186,12 +1193,29 @@ impl<'a> Step<'a> {
         if query_rows < rows {
             let (query, kv) = segs.split_at(4);
             self.attention_projection_tiles(kv, rows)?;
-            self.attention_projection_tiles(query, query_rows)
+            self.attention_projection_tiles(query, query_rows)?;
         } else if self.prefill.is_fast() && self.ms_strict_width.unwrap_or(rows) >= 4 {
-            self.attention_projection_tiles(&segs, rows)
+            self.attention_projection_tiles(&segs, rows)?;
         } else {
-            self.mv_rows(&segs, rows)
+            self.mv_rows(&segs, rows)?;
         }
+        if self.device.has_persona_attn_proj(visit.layer) {
+            let (arenas, arena_stride) = self.act_rows(rows);
+            self.device.run_post_attn_proj(
+                visit.layer,
+                arenas.start as u32,
+                arena_stride,
+                rows as u32,
+                xin,
+                ar.q,
+                ar.gate,
+                ar.rel,
+                ar.sink,
+                ar.k,
+                ar.v,
+            )?;
+        }
+        Ok(())
     }
 
     fn attention_projection_tiles(&mut self, segs: &[Seg], tokens: usize) -> Result<()> {
@@ -1330,7 +1354,28 @@ impl<'a> Step<'a> {
         Ok(self.attention_output_layout(visit, cur, blocks, va, pinned))
     }
 
-    fn attention_post(&mut self, _pos: usize, _visit: Visit, so: Seg) -> Result<()> {
+    fn attention_post(&mut self, _pos: usize, visit: Visit, so: Seg) -> Result<()> {
+        if self.device.has_persona_wo(visit.layer) {
+            let raw = Seg { epi: 0, ..so };
+            self.mv(&[raw])?;
+            let base = self.act_range().start as u32;
+            self.device.run_post_attn_out_proj(
+                visit.layer,
+                base + raw.in_off,
+                base + raw.out_off,
+                0,
+                1,
+            )?;
+            let args = AttnPostArgs {
+                out_off: so.out_off,
+                res_off: so.res_off,
+                cs_off: so.cs_off,
+                convw_off: so.convw_off,
+                arena_stride: 0,
+                tokens: 1,
+            };
+            return self.go("k_attn_post_chunk", &args, (E / 32, 1, 1), 32);
+        }
         self.mv(&[so])?;
         Ok(())
     }
@@ -1482,6 +1527,18 @@ impl<'a> Step<'a> {
                 super::prefill::checkpoint(&self.device.stream, cancel)?;
             }
         }
+        {
+            let (arenas, arena_stride) = self.act_rows(tokens);
+            let base_off = (arenas.start + self.ar.attn_g as usize) as u32;
+            self.device.run_pre_attn_out_proj(
+                visit.layer,
+                visit.slot,
+                self.generation,
+                base_off,
+                arena_stride,
+                tokens as u32,
+            )?;
+        }
         let (mid, so) = self.attention_output_layout(visit, cur, blocks, va, pinned);
         let raw = Seg { epi: 0, ..so };
         if self.prefill.is_fast() && raw.wtype == T_Q8_0 && tokens >= 4 {
@@ -1490,6 +1547,16 @@ impl<'a> Step<'a> {
             self.mv_qk_projection(&[raw], tokens, Projection::Output)?;
         } else {
             self.mv_rows(&[raw], tokens)?;
+        }
+        if self.device.has_persona_wo(visit.layer) {
+            let (arenas, arena_stride) = self.act_rows(tokens);
+            self.device.run_post_attn_out_proj(
+                visit.layer,
+                arenas.start as u32 + raw.in_off,
+                arenas.start as u32 + raw.out_off,
+                arena_stride,
+                tokens as u32,
+            )?;
         }
         let (arenas, arena_stride) = self.act_rows(tokens);
         let args = AttnPostArgs {
@@ -1866,12 +1933,14 @@ impl<'a> Step<'a> {
         (out, ma)
     }
 
-    fn experts(&mut self, moe: &MoeArgs) -> Result<()> {
+    fn experts(&mut self, _slot: usize, moe: &MoeArgs) -> Result<()> {
         #[cfg(feature = "iq3")]
         if self.model.is_iq3() {
-            return self.iq3_experts(std::slice::from_ref(moe), 1);
+            return self.iq3_experts(_slot, std::slice::from_ref(moe), 1);
         }
         let route = self.act_range().start + moe.sel_off as usize;
+        let q4_sensor = self.generation && self.device.moe_hook_active(self.weight, _slot, true);
+        let act_off = self.act_range().start + moe.act_off as usize;
         if let Some(hot) = self.device.stage_experts(
             self.model,
             self.weight,
@@ -1881,16 +1950,32 @@ impl<'a> Step<'a> {
         )? {
             let args = super::abi::HotArgs { hot, moe: *moe };
             self.go("k_moe_gu_hot", &args, (FF / 4, TOPK, 1), 128)?;
+            if q4_sensor {
+                self.device.run_q4_moe_sensors_decode(
+                    self.weight,
+                    _slot,
+                    route as u32,
+                    act_off as u32,
+                )?;
+            }
             return self.go("k_moe_down_hot", &args, (E / 4, 1, 1), 64);
         }
         self.go("k_moe_gu", moe, (FF / 4, TOPK, 1), 128)?;
+        if q4_sensor {
+            self.device.run_q4_moe_sensors_decode(
+                self.weight,
+                _slot,
+                route as u32,
+                act_off as u32,
+            )?;
+        }
         self.go("k_moe_down", moe, (E / 4, 1, 1), 64)
     }
 
-    fn grouped_experts(&mut self, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
+    fn grouped_experts(&mut self, _slot: usize, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
         #[cfg(feature = "iq3")]
         if self.model.is_iq3() {
-            return self.iq3_experts(routed, post_rows);
+            return self.iq3_experts(_slot, routed, post_rows);
         }
         let count = routed.len();
         debug_assert_eq!(post_rows, count);
@@ -1974,7 +2059,7 @@ impl<'a> Step<'a> {
     }
 
     #[cfg(feature = "iq3")]
-    fn iq3_experts(&mut self, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
+    fn iq3_experts(&mut self, slot: usize, routed: &[MoeArgs], post_rows: usize) -> Result<()> {
         let RuntimeExperts::Iq3(experts) = &self.model.layers[self.weight].experts else {
             unreachable!("IQ3 dispatch requires IQ3 operands")
         };
@@ -1987,14 +2072,15 @@ impl<'a> Step<'a> {
         };
         let oldest = first_arena * stride;
         let first = routed[0];
-        let post = controller::iq3_bundle(self.prefill, self.generation, count, true).then_some(
-            PostOffsets {
-                history: first.cs_off,
-                convw: first.convw_off,
-                residual: oldest as u32 + first.res_off as u32,
-                out: oldest as u32 + first.out_off,
-            },
-        );
+        let wsp_active = self.device.moe_hook_active(self.weight, slot, self.generation);
+        let post = (!wsp_active
+            && controller::iq3_bundle(self.prefill, self.generation, count, true))
+        .then_some(PostOffsets {
+            history: first.cs_off,
+            convw: first.convw_off,
+            residual: oldest as u32 + first.res_off as u32,
+            out: oldest as u32 + first.out_off,
+        });
         // A group ends in arena zero; a singleton stays on its active row.
         debug_assert!(routed
             .iter()
@@ -2002,6 +2088,7 @@ impl<'a> Step<'a> {
         self.device.iq3_experts(
             self.model,
             self.weight,
+            slot,
             experts,
             ExpertRows {
                 x: oldest + first.x_off as usize,

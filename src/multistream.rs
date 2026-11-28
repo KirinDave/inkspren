@@ -9,7 +9,6 @@ use crate::engine::{
 };
 use crate::metal::{Buf, Enc};
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
-use std::collections::HashMap;
 use std::time::Instant;
 
 pub const MS_CHANNELS: usize = 7;
@@ -560,56 +559,23 @@ pub struct MsAdapter {
     layers: Vec<LayerLora>,
 }
 
-struct TensorInfo {
-    dtype: String,
-    shape: Vec<usize>,
-    offset: usize,
-    nbytes: usize,
-}
-
 impl MsAdapter {
     pub fn load(eng: &Engine, path: &str) -> Result<MsAdapter, String> {
         let t0 = Instant::now();
         let raw = std::fs::read(path).map_err(|e| format!("read adapter {path}: {e}"))?;
-        if raw.len() < 12 || &raw[0..8] != b"IMSA0001" {
-            return Err(format!("invalid .imsa magic in {path}"));
-        }
-        let hlen = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
-        let data_start = 12 + hlen;
-        if data_start > raw.len() {
-            return Err(format!("truncated .imsa header in {path}"));
-        }
-        let hdr_str = std::str::from_utf8(&raw[12..data_start]).map_err(|e| e.to_string())?;
-        let hdr = parse_json(hdr_str)?;
+        let parsed = crate::multistream_imsa::Adapter::parse(raw)?;
 
-        let silence_id = hdr.get("silence_token_id").and_then(|v| v.as_u64()).unwrap_or(200007) as u32;
-        let tool_id = hdr.get("tool_token_id").and_then(|v| v.as_u64()).unwrap_or(200049) as u32;
-        let peer_id = hdr.get("peer_token_id").and_then(|v| v.as_u64()).unwrap_or(200009) as u32;
-        let eom_id = hdr.get("end_message_token_id").and_then(|v| v.as_u64()).unwrap_or(200010) as u32;
-        let lora_rank = hdr.get("lora_rank").and_then(|v| v.as_u64()).unwrap_or(32) as u32;
-        let lora_alpha = hdr.get("lora_alpha").and_then(|v| v.as_f64()).unwrap_or(64.0) as f32;
-        let has_tool_adapter = hdr.get("has_tool_adapter").and_then(|v| v.as_bool()).unwrap_or(false);
-        let has_peer_adapter = hdr.get("has_peer_adapter").and_then(|v| v.as_bool()).unwrap_or(false);
-        let native_framing = hdr.get("native_framing").and_then(|v| v.as_bool()).unwrap_or(false);
-        let preamble = hdr.get("preamble").and_then(|v| v.as_str()).unwrap_or("").to_string();
-
-        let mut tmap: HashMap<String, TensorInfo> = HashMap::new();
-        if let Some(arr) = hdr.get("tensors").and_then(|v| v.as_arr()) {
-            for item in arr {
-                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let dtype = item.get("dtype").and_then(|v| v.as_str()).unwrap_or("f32").to_string();
-                let shape: Vec<usize> = item
-                    .get("shape")
-                    .and_then(|v| v.as_arr())
-                    .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect())
-                    .unwrap_or_default();
-                let offset = item.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                let nbytes = item.get("nbytes").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                tmap.insert(name, TensorInfo { dtype, shape, offset, nbytes });
-            }
-        }
-
-        let payload = &raw[data_start..];
+        let silence_id = parsed.silence_id;
+        let tool_id = parsed.tool_id;
+        let peer_id = parsed.peer_id;
+        let eom_id = parsed.eom_id;
+        let lora_rank = parsed.lora_rank;
+        let lora_alpha = parsed.lora_alpha;
+        let has_tool_adapter = parsed.has_tool_adapter;
+        let has_peer_adapter = parsed.has_peer_adapter;
+        let native_framing = parsed.native_framing;
+        let preamble = parsed.preamble.clone();
+        let payload = parsed.payload.as_slice();
         let ad_buf = eng.gpu.buffer_with(payload);
 
         // Clone base Engine.pb into adapter's own mutable pb_buf and patch updated structural fp32 tensors
@@ -625,8 +591,9 @@ impl MsAdapter {
         let pb_ptr = pb_buf.contents().as_ptr() as *mut u8;
 
         let slice_of = |name: &str| -> Option<&[u8]> {
-            let ti = tmap.get(name)?;
-            Some(&payload[ti.offset..ti.offset + ti.nbytes])
+            let ti = parsed.tensor(name)?;
+            let off = ti.offset as usize;
+            Some(&payload[off..off + ti.nbytes])
         };
 
         let patch_f32 = |dst_off: u32, bytes: &[u8]| unsafe {
@@ -691,22 +658,23 @@ impl MsAdapter {
             }
         }
 
-        // 3. Collect LoRA pairs
+        // 3. Collect LoRA pairs from the shared validated IMSA parser
         let get_lora = |prefix: &str| -> LoraPair {
-            let (Some(ta), Some(tb)) = (tmap.get(&format!("{prefix}.lora_a")), tmap.get(&format!("{prefix}.lora_b"))) else {
+            let Some(p0) = parsed.lora(prefix, 0) else {
                 return LoraPair::default();
             };
-            assert_eq!(ta.dtype, "f16", "{prefix}.lora_a must be f16");
-            assert_eq!(tb.dtype, "f16", "{prefix}.lora_b must be f16");
-            assert_eq!(ta.shape.len(), 3);
-            assert_eq!(tb.shape.len(), 3);
+            let num_passes = if parsed.lora(prefix, 1).is_some_and(|p1| p1.a_off != p0.a_off) {
+                3
+            } else {
+                1
+            };
             LoraPair {
-                a_off: ta.offset as u32,
-                b_off: tb.offset as u32,
-                num_passes: ta.shape[0] as u32,
-                rank: ta.shape[1] as u32,
-                in_dim: ta.shape[2] as u32,
-                out_dim: tb.shape[1] as u32,
+                a_off: p0.a_off,
+                b_off: p0.b_off,
+                num_passes,
+                rank: p0.rank,
+                in_dim: p0.in_dim,
+                out_dim: p0.out_dim,
             }
         };
 
@@ -743,18 +711,15 @@ impl MsAdapter {
             }
         };
 
-        let ch_emb_off = tmap.get("channel_embedding.weight").map(|t| t.offset as u32).unwrap_or(u32::MAX);
-        let out_ch_emb_off = tmap.get("output_channel_embedding.weight").map(|t| t.offset as u32).unwrap_or(u32::MAX);
-        let out_head_w1_off = tmap.get("output_channel_head.w1").map(|t| t.offset as u32).unwrap_or(u32::MAX);
-        let out_head_b1_off = tmap.get("output_channel_head.b1").map(|t| t.offset as u32).unwrap_or(u32::MAX);
-        let out_head_w2_off = tmap.get("output_channel_head.w2").map(|t| t.offset as u32).unwrap_or(u32::MAX);
-        let out_head_rank = tmap
-            .get("output_channel_head.w1")
-            .and_then(|t| t.shape.get(1).copied())
-            .unwrap_or(0) as u32;
-        let sil_emb_off = tmap.get("silence_adapter.embed_delta").map(|t| t.offset as u32).unwrap_or(u32::MAX);
-        let tool_emb_off = tmap.get("tool_adapter.embed_delta").map(|t| t.offset as u32).unwrap_or(u32::MAX);
-        let peer_emb_off = tmap.get("peer_adapter.embed_delta").map(|t| t.offset as u32).unwrap_or(u32::MAX);
+        let ch_emb_off = parsed.tensor("channel_embedding.weight").map(|t| t.offset).unwrap_or(u32::MAX);
+        let out_ch_emb_off = parsed.tensor("output_channel_embedding.weight").map(|t| t.offset).unwrap_or(u32::MAX);
+        let out_head_w1_off = parsed.tensor("output_channel_head.w1").map(|t| t.offset).unwrap_or(u32::MAX);
+        let out_head_b1_off = parsed.tensor("output_channel_head.b1").map(|t| t.offset).unwrap_or(u32::MAX);
+        let out_head_w2_off = parsed.tensor("output_channel_head.w2").map(|t| t.offset).unwrap_or(u32::MAX);
+        let out_head_rank = parsed.out_head_rank;
+        let sil_emb_off = parsed.tensor("silence_adapter.embed_delta").map(|t| t.offset).unwrap_or(u32::MAX);
+        let tool_emb_off = parsed.tensor("tool_adapter.embed_delta").map(|t| t.offset).unwrap_or(u32::MAX);
+        let peer_emb_off = parsed.tensor("peer_adapter.embed_delta").map(|t| t.offset).unwrap_or(u32::MAX);
 
         let sil_unembed_delta = f32_vec("silence_adapter.unembed_delta");
         let sil_unembed_bias = f32_vec("silence_adapter.unembed_bias").first().copied().unwrap_or(0.0);
@@ -791,8 +756,8 @@ impl MsAdapter {
             eom_id,
             lora_alpha,
             lora_rank,
-            has_tool_adapter: has_tool_adapter || !tool_unembed_delta.is_empty(),
-            has_peer_adapter: has_peer_adapter || !peer_unembed_delta.is_empty(),
+            has_tool_adapter,
+            has_peer_adapter,
             out_head_rank,
             native_framing,
             preamble,
@@ -932,146 +897,8 @@ impl MsArena {
     }
 }
 
-// ----------------------------------------------------------------------------- Multi-Stream Sampler
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct MsSamplerCfg {
-    pub temp: f32,
-    pub top_k: usize,
-    pub top_p: f32,
-    pub silence_penalty: f32,
-    pub seed: u64,
-    rng_state: u64,
-}
-
-impl MsSamplerCfg {
-    pub fn new(temp: f32, top_k: usize, top_p: f32, silence_penalty: f32, seed: u64) -> Self {
-        Self {
-            temp,
-            top_k: top_k.max(1),
-            top_p: top_p.clamp(0.01, 1.0),
-            silence_penalty,
-            seed,
-            rng_state: seed ^ 0x9E37_79B9_7F4A_7C15,
-        }
-    }
-
-    fn next_f32(&mut self) -> f32 {
-        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.rng_state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        (z >> 40) as f32 / (1u64 << 24) as f32
-    }
-
-    /// Sample one token from pre-softcap raw logits (after silence/tool deltas are added).
-    /// Returns (token_id, silence_prob_estimate).
-    fn sample_one(
-        &mut self,
-        logits: &mut [f32],
-        softcap: f32,
-        silence_id: u32,
-    ) -> (u32, f32) {
-        let sil_idx = silence_id as usize;
-        let apply_cap = |x: f32| if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x };
-
-        if self.temp <= 0.0 {
-            let mut best_i = 0u32;
-            let mut best_v = f32::NEG_INFINITY;
-            let mut best_non_sil_v = f32::NEG_INFINITY;
-            let mut sil_v = f32::NEG_INFINITY;
-            for (i, &raw) in logits.iter().enumerate() {
-                let mut v = apply_cap(raw);
-                if i == sil_idx {
-                    v -= self.silence_penalty;
-                    sil_v = v;
-                } else if v > best_non_sil_v {
-                    best_non_sil_v = v;
-                }
-                if v > best_v {
-                    best_v = v;
-                    best_i = i as u32;
-                }
-            }
-            let diff = (best_non_sil_v - sil_v).clamp(-30.0, 30.0);
-            let sil_p = 1.0 / (1.0 + diff.exp());
-            return (best_i, sil_p);
-        }
-
-        // Top-k over capped logits (with silence_penalty applied to silence_id)
-        let k = self.top_k.min(logits.len()).min(128);
-        let mut cand: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
-        let mut floor = f32::NEG_INFINITY;
-        let mut sil_val = f32::NEG_INFINITY;
-        for (i, &raw) in logits.iter().enumerate() {
-            let mut v = apply_cap(raw);
-            if i == sil_idx {
-                v -= self.silence_penalty;
-                sil_val = v;
-            }
-            if v <= floor && cand.len() == k {
-                continue;
-            }
-            if cand.len() < k {
-                cand.push((v, i as u32));
-                if cand.len() == k {
-                    floor = cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
-                }
-            } else {
-                let j = cand.iter().position(|c| c.0 == floor).unwrap();
-                cand[j] = (v, i as u32);
-                floor = cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
-            }
-        }
-        cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        let t = self.temp.max(1e-5);
-        let m = cand[0].0 / t;
-        let mut probs: Vec<f32> = cand.iter().map(|&(v, _)| (v / t - m).exp()).collect();
-        let sum: f32 = probs.iter().sum();
-        for p in probs.iter_mut() {
-            *p /= sum;
-        }
-        let sil_p = cand
-            .iter()
-            .zip(probs.iter())
-            .find(|(c, _)| c.1 == silence_id)
-            .map(|(_, &p)| p)
-            .unwrap_or_else(|| ((sil_val / t - m).exp() / sum).clamp(0.0, 1.0));
-
-        // Top-p truncation
-        let mut cum = 0.0f32;
-        let mut n = probs.len();
-        for (i, &p) in probs.iter().enumerate() {
-            cum += p;
-            if cum >= self.top_p {
-                n = i + 1;
-                break;
-            }
-        }
-        let tot: f32 = probs[..n].iter().sum();
-        let mut r = self.next_f32() * tot;
-        for i in 0..n {
-            r -= probs[i];
-            if r <= 0.0 {
-                return (cand[i].1, sil_p);
-            }
-        }
-        (cand[n - 1].1, sil_p)
-    }
-}
-
-// ----------------------------------------------------------------------------- Tick Result
-#[derive(Clone, Debug)]
-pub struct TickOut {
-    pub tick: u32,
-    pub inputs: [Option<u32>; 3],
-    pub emitted: [u32; 4], // [thinking, user_output, agent_msg_output, tool_calls]
-    pub sil_probs: [f32; 4],
-    pub n_kv: usize,
-    pub active_m: usize,
-    pub elapsed_ms: f64,
-}
+// ----------------------------------------------------------------------------- Multi-Stream Sampler & Tick Result (shared in multistream_tick)
+pub use crate::multistream_tick::{MsSamplerCfg, TickOut};
 
 struct PreambleSnapshot {
     n_kv: usize,
@@ -1236,6 +1063,9 @@ impl<'a> MsEngine<'a> {
     }
 
     pub fn reset(&mut self) {
+        if let Some(p) = self.eng.patches.borrow().as_ref() {
+            p.reset();
+        }
         if let Some(snap) = &self.preamble_snap {
             let n_kv = snap.n_kv;
             let row_bytes = n_kv * HD * 2;
@@ -1728,6 +1558,7 @@ impl<'a> MsEngine<'a> {
             pad2: 0,
         };
         self.go(e, "k_ms_kv_attn", &aa, (NKV, m, 1), 128);
+        eng.encode_pre_attn_out_proj(e, ip, slot, true, d.agh, (NH * HD) as u32, m, true);
 
         // ---- 4. wo GEMM -> d.wo_y + wo LoRA + column-mode attn_sconv + optional residual -> vec(mid)
         let block_start = ip % BLOCK == 0;

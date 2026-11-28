@@ -1,6 +1,6 @@
 use super::driver::{self, Buffer, Function, LaunchConfig, PushKernelArg, Stream};
 use super::model::{RuntimeModel, E};
-use crate::gguf::{T_Q5_K, T_Q6_K};
+use crate::gguf::{T_Q4_K, T_Q5_K, T_Q6_K};
 use crate::policy::Compiled;
 use crate::{Result, Tokenizer};
 use std::sync::Arc;
@@ -23,6 +23,37 @@ pub(super) struct Head {
 }
 
 impl Head {
+    pub(super) fn attach_from_json(
+        stream: &Arc<Stream>,
+        model: &RuntimeModel,
+        tokenizer: &Tokenizer,
+        path: &str,
+    ) -> Result<Box<Self>> {
+        let json = std::fs::read_to_string(path)
+            .map_err(|e| format!("read policy circuit {path:?}: {e}"))?;
+        let policy = crate::policy::Policy::parse(&json)
+            .map_err(|e| format!("parse policy circuit {path:?}: {e}"))?;
+        let compiled = policy.compiled();
+        let layout = workspace(
+            [
+                compiled.inputs,
+                compiled.rules,
+                compiled.gates,
+                compiled.outputs,
+            ],
+            std::array::from_fn(|i| compiled.matrices[i].len()),
+        )?;
+        let widths = &compiled.groups;
+        if widths.is_empty()
+            || widths.iter().any(|&n| !(1..=26).contains(&n))
+            || widths.iter().sum::<usize>() != compiled.outputs
+        {
+            return Err("unsupported native policy output fields".into());
+        }
+        let codes = code_ids(tokenizer, *widths.iter().max().unwrap(), model.n_vocab)?;
+        Ok(Box::new(Self::new(stream, model, &compiled, layout, &codes)?))
+    }
+
     fn new(
         stream: &Arc<Stream>,
         model: &RuntimeModel,
@@ -38,9 +69,10 @@ impl Head {
         ];
         let tensor = model.g.tensor("output.weight");
         let direction_symbol = match tensor.ty {
+            T_Q4_K => "k_policy_q4_directions",
             T_Q5_K => "k_policy_q5_directions",
             T_Q6_K => "k_policy_q6_directions",
-            _ => return Err("policy requires a Q5_K or Q6_K output projection".into()),
+            _ => return Err("policy requires a Q4_K, Q5_K, or Q6_K output projection".into()),
         };
         if codes.is_empty() || codes.len() > 26 || tensor.ne.first().copied() != Some(E as u64) {
             return Err("policy direction layout is not supported".into());
@@ -379,7 +411,12 @@ impl NativePolicy {
                 .engine
                 .device
                 .verify_policy(arena, n_vocab, winner)?;
-            choices.push(category(&self.codes[..width], winner, field)?);
+            let choice = category(&self.codes[..width], winner, field)?;
+            let _ = session
+                .engine
+                .device
+                .record_policy_verdict(choice as f32);
+            choices.push(choice);
             start += width;
         }
         Ok(choices)

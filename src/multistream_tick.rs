@@ -410,6 +410,144 @@ impl TickState {
     }
 }
 
+/// Backend-neutral sampler for 7-channel Multi-Stream inference (shared by Metal & ROCm/CUDA).
+#[derive(Clone, Debug)]
+pub struct MsSamplerCfg {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub silence_penalty: f32,
+    pub seed: u64,
+    rng_state: u64,
+}
+
+impl MsSamplerCfg {
+    pub fn new(temp: f32, top_k: usize, top_p: f32, silence_penalty: f32, seed: u64) -> Self {
+        Self {
+            temp,
+            top_k: top_k.max(1),
+            top_p: top_p.clamp(0.01, 1.0),
+            silence_penalty,
+            seed,
+            rng_state: seed ^ 0x9E37_79B9_7F4A_7C15,
+        }
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        (z >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Sample one token from pre-softcap raw logits (after silence/tool/peer deltas are added).
+    /// Returns `(token_id, silence_prob_estimate)`.
+    pub fn sample_one(
+        &mut self,
+        logits: &mut [f32],
+        softcap: f32,
+        silence_id: u32,
+    ) -> (u32, f32) {
+        let sil_idx = silence_id as usize;
+        let apply_cap = |x: f32| if softcap > 0.0 { softcap * (x / softcap).tanh() } else { x };
+
+        if self.temp <= 0.0 {
+            let mut best_i = 0u32;
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_non_sil_v = f32::NEG_INFINITY;
+            let mut sil_v = f32::NEG_INFINITY;
+            for (i, &raw) in logits.iter().enumerate() {
+                let mut v = apply_cap(raw);
+                if i == sil_idx {
+                    v -= self.silence_penalty;
+                    sil_v = v;
+                } else if v > best_non_sil_v {
+                    best_non_sil_v = v;
+                }
+                if v > best_v {
+                    best_v = v;
+                    best_i = i as u32;
+                }
+            }
+            let diff = (best_non_sil_v - sil_v).clamp(-30.0, 30.0);
+            let sil_p = 1.0 / (1.0 + diff.exp());
+            return (best_i, sil_p);
+        }
+
+        let k = self.top_k.min(logits.len()).min(128);
+        let mut cand: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
+        let mut floor = f32::NEG_INFINITY;
+        let mut sil_val = f32::NEG_INFINITY;
+        for (i, &raw) in logits.iter().enumerate() {
+            let mut v = apply_cap(raw);
+            if i == sil_idx {
+                v -= self.silence_penalty;
+                sil_val = v;
+            }
+            if v <= floor && cand.len() == k {
+                continue;
+            }
+            if cand.len() < k {
+                cand.push((v, i as u32));
+                if cand.len() == k {
+                    floor = cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+                }
+            } else {
+                let j = cand.iter().position(|c| c.0 == floor).unwrap();
+                cand[j] = (v, i as u32);
+                floor = cand.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+            }
+        }
+        cand.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let t = self.temp.max(1e-5);
+        let m = cand[0].0 / t;
+        let mut probs: Vec<f32> = cand.iter().map(|&(v, _)| (v / t - m).exp()).collect();
+        let sum: f32 = probs.iter().sum();
+        for p in probs.iter_mut() {
+            *p /= sum;
+        }
+        let sil_p = cand
+            .iter()
+            .zip(probs.iter())
+            .find(|(c, _)| c.1 == silence_id)
+            .map(|(_, &p)| p)
+            .unwrap_or_else(|| ((sil_val / t - m).exp() / sum).clamp(0.0, 1.0));
+
+        let mut cum = 0.0f32;
+        let mut n = probs.len();
+        for (i, &p) in probs.iter().enumerate() {
+            cum += p;
+            if cum >= self.top_p {
+                n = i + 1;
+                break;
+            }
+        }
+        let tot: f32 = probs[..n].iter().sum();
+        let mut r = self.next_f32() * tot;
+        for i in 0..n {
+            r -= probs[i];
+            if r <= 0.0 {
+                return (cand[i].1, sil_p);
+            }
+        }
+        (cand[n - 1].1, sil_p)
+    }
+}
+
+/// Output of one 7-channel Multi-Stream tick (shared by Metal & ROCm/CUDA WebUI).
+#[derive(Clone, Debug)]
+pub struct TickOut {
+    pub tick: u32,
+    pub inputs: [Option<u32>; 3],
+    pub emitted: [u32; 4], // [thinking, user_output, agent_msg_output, tool_calls]
+    pub sil_probs: [f32; 4],
+    pub n_kv: usize,
+    pub active_m: usize,
+    pub elapsed_ms: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

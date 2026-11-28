@@ -38,4 +38,26 @@ __device__ __forceinline__ void load_q5k_lane(const block_q5_K &b, uint lane, fl
     }
 }
 
+__device__ __forceinline__ ScaleMin q4k_scale_min(const block_q4_K &b, uint group, float d, float dmin) {
+    const uchar *s = b.scales;
+    const uint scale = group < 4 ? s[group] & 63u : (s[group + 4] & 15u) | (s[group - 4] >> 6u) << 4u;
+    const uint min = group < 4 ? s[group + 4] & 63u : (s[group + 4] >> 4u) | (s[group] >> 6u) << 4u;
+    return {d * scale, dmin * min};
+}
+
+__device__ __forceinline__ void load_q4k_lane(const block_q4_K &b, uint lane, float *tile) {
+    const uint group = 2 * (lane / 8), col = 4 * (lane % 8);
+    const float d = __half2float(b.d), dmin = __half2float(b.dmin);
+    const auto lo = q4k_scale_min(b, group, d, dmin), hi = q4k_scale_min(b, group + 1, d, dmin);
+    float *out = tile + 32 * group + col;
+    const uchar *packed = b.qs + 16 * group + col;
+    #pragma unroll
+    for (uint j = 0; j < 4; ++j) {
+        const uint q0 = packed[j] & 15u;
+        const uint q1 = packed[j] >> 4u;
+        out[j] = lo.scale * q0 - lo.min;
+        out[j + 32] = hi.scale * q1 - hi.min;
+    }
+}
+
 } // namespace ink_quant

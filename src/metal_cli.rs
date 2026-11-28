@@ -476,6 +476,11 @@ impl InferenceSession for Session<'_> {
     fn prefill(&mut self, toks: &[u32]) -> crate::Result<u32> { Ok(Session::prefill(self, toks)) }
     fn generate(&mut self, first: u32, max: usize, sampler: &mut Sampler, on_token: impl FnMut(u32) -> bool) -> crate::Result<()> {
         Session::generate(self, first, max, sampler, on_token);
+        if let Some(trace) = self.eng.read_implant_trace() {
+            if trace.any_fired() {
+                eprintln!("\n[implant] fired: {trace}");
+            }
+        }
         Ok(())
     }
     fn stats(&self) -> Stats { self.stats.into() }
@@ -501,6 +506,23 @@ pub(crate) fn command(cmd: &str, o: &Opts) -> crate::Result<()> {
     engine::KV_DISK.store(o.kv_disk, std::sync::atomic::Ordering::Relaxed);
     if matches!(cmd, "run" | "chat" | "bench") {
         let eng = Engine::load(&o.model, o.ctx);
+        let fp = inkling::implant::ModelFingerprint::from_gguf(&eng.g);
+        let plan = inkling::implant::PatchPlan::resolve_for_cli(cmd, &o.patches, o.no_patch, &fp)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        if !o.quiet {
+            for (name, reason) in &plan.skipped {
+                eprintln!("[implant] skipped {name:?} (incompatible): {reason}");
+            }
+            if !plan.is_empty() {
+                eprintln!(
+                    "[implant] active: {} (cache_key=0x{:016x})",
+                    plan.summary(),
+                    plan.cache_key()
+                );
+            }
+        }
+        eng.attach_patches(plan)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         if cmd == "bench" { if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); } }
         if cmd == "run" && std::env::var_os("INK_KV_PREALLOC").is_some() {
             let cap = o.ctx.ok_or("INK_KV_PREALLOC requires an explicit --ctx")?;

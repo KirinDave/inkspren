@@ -16,6 +16,8 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ("routed_gu", "routed_gu", &[]),
     ("routed_down_q8", "routed_down_q8", &[]),
     ("routed_mmvq", "routed_mmvq", &[]),
+    ("wsp_sparse", "wsp_sparse", &[]),
+    ("persona_lora", "persona_lora", &[]),
     ("attention", "attention", &[]),
     ("kv8_attention", "attention", &["-DINK_KV8"]),
     (

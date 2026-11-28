@@ -61,6 +61,9 @@ options:
   --kv-disk         (Metal) keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
                     temporary file and is read back for every token (slower generation)
   --port PORT       serve on 127.0.0.1 (default 8899; 0 selects a free port)
+  --patch SPEC      attach a runtime model implant/patch (repeatable: loop-escape, loopcd,
+                    policy:<path>, imsa:<path>, persona:<p0>,<p1>, manifest:<path.json>, off)
+  --no-patch        disable default runtime implants (e.g. loop-escape)
   --raw             do not apply the chat template; print special tokens";
 
 #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
@@ -104,6 +107,8 @@ pub(crate) struct Opts {
         any(feature = "rocm", feature = "cuda")
     ))]
     pub(crate) gpu_profile: Option<gpu::Profile>,
+    pub(crate) patches: Vec<String>,
+    pub(crate) no_patch: bool,
     pub(crate) model: String, pub(crate) prompt: String, pub(crate) n: usize, pub(crate) ctx: Option<usize>, pub(crate) raw: bool, pub(crate) effort: String, pub(crate) reference: String, pub(crate) quiet: bool, pub(crate) stop: usize,
     pub(crate) system: String, pub(crate) temp: f32, pub(crate) top_p: f32, pub(crate) top_k: usize, pub(crate) seed: u64, pub(crate) hide_thinking: bool, pub(crate) n_set: bool,
 }
@@ -201,7 +206,7 @@ fn parse() -> (String, Opts) {
         kv_v8_on_spill: false,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         kv4: None,
-        kv8: false, kv_disk: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
+        kv8: false, kv_disk: false, patches: Vec::new(), no_patch: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
     while let Some(a) = args.next() {
@@ -250,6 +255,8 @@ fn parse() -> (String, Opts) {
                     std::process::exit(2);
                 }));
             }
+            "--patch" => o.patches.push(v()),
+            "--no-patch" => o.no_patch = true,
             "--raw" => o.raw = true,
             #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
             "--port" if cmd == "serve" => o.port = v().parse().unwrap_or_else(|_| { eprintln!("--port expects an integer from 0 to 65535"); std::process::exit(2) }),

@@ -1,23 +1,29 @@
 use super::device::multistream::AdapterKernels;
 use super::model::{EXT, NKV};
 
-pub(super) mod adapter;
+pub(in crate::gpu) mod adapter;
 #[cfg(test)]
 pub(super) mod prefix_trace;
 #[cfg(test)]
 pub(super) mod tests;
 use super::*;
 use adapter::BoundAdapter;
-use inkling::multistream_tick::{ChannelLayout, Row, TickState};
-use serde_json::{Value, json};
+use inkling::implant::{FireTrace, ModelFingerprint, PatchPlan};
+use inkling::multistream_tick::{ChannelLayout, MsSamplerCfg, Row, TickOut, TickState, OUTPUTS};
+use inkling::webui::{AdapterMeta, MultistreamBackend};
+use serde_json::{json, Value};
 
 const INKLING_SILENCE: u32 = 200007;
 const INKLING_EOM: u32 = 200010;
+const INKLING_TOOL: u32 = 200049;
+const INKLING_PEER: u32 = 200009;
 
-pub(super) struct NativeAdapter {
+pub(in crate::gpu) struct NativeAdapter {
+    pub path: String,
     pub spec: BoundAdapter,
     pub kernels: AdapterKernels,
 }
+
 // This opt-in dense FP16 schedule uses u32 device offsets; it never spills.
 const MAX_KEYS: usize = 32768;
 
@@ -55,12 +61,14 @@ pub(super) struct Multistream {
     scheduling: Scheduling,
     cap: usize,
     broken: bool,
-    adapter: Option<NativeAdapter>,
+    extra_patches: Vec<String>,
+    no_patch: bool,
     #[cfg(test)]
     prefix_trace: Option<prefix_trace::PrefixTrace>,
 }
 
 impl Multistream {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn load(
         path: &str,
         adapter: Option<&str>,
@@ -69,6 +77,20 @@ impl Multistream {
         layout: Option<ChannelLayout>,
         scheduling: Scheduling,
     ) -> Result<Self> {
+        Self::load_with_patches(path, adapter, cap, ordinal, layout, scheduling, &[], true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn load_with_patches(
+        path: &str,
+        adapter: Option<&str>,
+        cap: usize,
+        ordinal: usize,
+        layout: Option<ChannelLayout>,
+        scheduling: Scheduling,
+        explicit_patches: &[String],
+        no_patch: bool,
+    ) -> Result<Self> {
         if !(64..=MAX_KEYS).contains(&cap) {
             return Err(format!("multistream --max-kv must be between 64 and {MAX_KEYS}").into());
         }
@@ -76,27 +98,62 @@ impl Multistream {
             return Err("an IMSA adapter owns its channel layout".into());
         }
         let model = RuntimeModel::load_runtime(path)?;
-        let adapter = adapter
-            .map(|path| -> Result<_> {
-                Ok(inkling::multistream_imsa::Adapter::parse(fs::read(path)?)?)
+        let parsed = adapter
+            .map(|p| -> Result<_> {
+                Ok((
+                    p.to_string(),
+                    inkling::multistream_imsa::Adapter::parse(fs::read(p)?)?,
+                ))
             })
             .transpose()?;
-        Self::load_bound(model, adapter, cap, ordinal, layout, scheduling)
+        Self::load_bound_inner(
+            model,
+            parsed,
+            cap,
+            ordinal,
+            layout,
+            scheduling,
+            explicit_patches,
+            no_patch,
+        )
     }
 
+    #[cfg(test)]
     fn load_bound(
-        mut model: RuntimeModel,
+        model: RuntimeModel,
         adapter: Option<inkling::multistream_imsa::Adapter>,
         cap: usize,
         ordinal: usize,
         layout: Option<ChannelLayout>,
         scheduling: Scheduling,
     ) -> Result<Self> {
-        let spec = adapter
-            .map(|raw| BoundAdapter::bind(raw, &mut model))
-            .transpose()?;
-        let silence = spec.as_ref().map_or(INKLING_SILENCE, |a| a.raw.silence_id);
-        let adapter_bytes = spec.as_ref().map_or(0, |a| a.raw.payload.len());
+        Self::load_bound_inner(
+            model,
+            adapter.map(|raw| ("<bound>".to_string(), raw)),
+            cap,
+            ordinal,
+            layout,
+            scheduling,
+            &[],
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_bound_inner(
+        model: RuntimeModel,
+        adapter: Option<(String, inkling::multistream_imsa::Adapter)>,
+        cap: usize,
+        ordinal: usize,
+        layout: Option<ChannelLayout>,
+        scheduling: Scheduling,
+        explicit_patches: &[String],
+        no_patch: bool,
+    ) -> Result<Self> {
+        let silence = adapter
+            .as_ref()
+            .map_or(INKLING_SILENCE, |(_, raw)| raw.silence_id);
+        let adapter_bytes = adapter.as_ref().map_or(0, |(_, raw)| raw.payload.len());
         let tokenizer = Tokenizer::load(&model.g);
         if (silence as usize >= model.n_vocab)
             || !tokenizer.is_special(silence)
@@ -104,9 +161,9 @@ impl Multistream {
         {
             return Err("model lacks the Inkling multistream silence token".into());
         }
-        let layout = spec
+        let layout = adapter
             .as_ref()
-            .map(|a| a.raw.layout.clone())
+            .map(|(_, raw)| raw.layout.clone())
             .or(layout)
             .unwrap_or_else(ChannelLayout::legacy);
         let channels = layout.channels().len();
@@ -133,14 +190,7 @@ impl Multistream {
             return Err("multistream requires native IQ3 experts".into());
         }
         device.load_multistream_attention()?;
-        let adapter = spec
-            .map(|spec| {
-                device
-                    .load_multistream_adapter(&spec.raw.payload)
-                    .map(|kernels| NativeAdapter { spec, kernels })
-            })
-            .transpose()?;
-        device.stream.synchronize()?;
+
         let mut ms = Self {
             model,
             device,
@@ -152,12 +202,47 @@ impl Multistream {
             scheduling,
             cap,
             broken: false,
-            adapter,
+            extra_patches: explicit_patches.to_vec(),
+            no_patch,
             #[cfg(test)]
             prefix_trace: None,
         };
+        ms.install_plan_with_raw(adapter, explicit_patches, no_patch)?;
+        ms.device.stream.synchronize()?;
         ms.warm_preamble()?;
         Ok(ms)
+    }
+
+    fn install_plan_with_raw(
+        &mut self,
+        adapter: Option<(String, inkling::multistream_imsa::Adapter)>,
+        explicit_patches: &[String],
+        no_patch: bool,
+    ) -> Result<()> {
+        let fp = ModelFingerprint::from_gguf(&self.model.g);
+        let non_imsa: Vec<String> = explicit_patches
+            .iter()
+            .filter(|s| !s.trim().starts_with("imsa:"))
+            .cloned()
+            .collect();
+        let plan = PatchPlan::resolve_for_cli("multistream", &non_imsa, no_patch, &fp)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        for (name, reason) in &plan.skipped {
+            eprintln!("[implant] skipped {name:?} (incompatible): {reason}");
+        }
+        self.device.set_patch_plan(&self.model, plan)?;
+        if let Some((path, raw)) = adapter {
+            self.device.attach_imsa_raw(&self.model, path, raw)?;
+        }
+        let active = self.device.patch_plan();
+        if !active.is_empty() {
+            eprintln!(
+                "[implant] active: {} (cache_key=0x{:016x})",
+                active.summary(),
+                self.device.patch_cache_key()
+            );
+        }
+        Ok(())
     }
 
     #[cfg(feature = "rocm")]
@@ -169,15 +254,23 @@ impl Multistream {
         self.clock.layout()
     }
 
+    #[cfg(feature = "rocm")]
+    pub(super) fn clone_tokenizer(&self) -> Tokenizer {
+        Tokenizer::load(&self.model.g)
+    }
+
     pub(super) fn report_config(&self) -> Value {
+        let ad = self.device.imsa_adapter();
         json!({"backend":driver::BACKEND_NAME,"guidance":if self.arena.loopcd_reference.is_some(){"Hidden"}else{"Off"},
             "profile":"Fast","mode":if self.layout() == &ChannelLayout::legacy() {"seven-channel"} else {"multistream"},"channels":self.layout().json(),"kv":"fp16-compact","scheduling":self.scheduling.name(),"n_vocab":self.model.n_vocab,
-            "silence_id":self.silence(),"eom_id":self.adapter.as_ref().map_or(INKLING_EOM,|a|a.spec.raw.eom_id),"eos_id":self.tokenizer.eos,
-            "max_kv":self.cap,"adapter":self.adapter.as_ref().map(|a|json!({"native_framing":a.spec.raw.native_framing,"lora_alpha":a.spec.raw.lora_alpha})),
+            "silence_id":self.silence(),"eom_id":ad.map_or(INKLING_EOM,|a|a.spec.raw.eom_id),"eos_id":self.tokenizer.eos,
+            "max_kv":self.cap,"adapter":ad.map(|a|json!({"native_framing":a.spec.raw.native_framing,"lora_alpha":a.spec.raw.lora_alpha})),
+            "patch_cache_key":format!("0x{:016x}", self.device.patch_cache_key()),
             "output_initialisation":"silence-feedback; greedy independent outputs"})
     }
 
     pub(super) fn reset(&mut self) -> Result<()> {
+        self.device.reset_implants()?;
         self.device.reset()?;
         self.device.stream.synchronize()?;
         self.clock.reset();
@@ -186,26 +279,32 @@ impl Multistream {
     }
 
     fn silence(&self) -> u32 {
-        self.adapter
-            .as_ref()
+        self.device
+            .imsa_adapter()
             .map_or(INKLING_SILENCE, |a| a.spec.raw.silence_id)
     }
 
     fn warm_preamble(&mut self) -> Result<()> {
-        if let Some(adapter) = &self.adapter {
-            if adapter.spec.raw.native_framing {
-                let ids = self.tokenizer.encode(&adapter.spec.raw.preamble, true);
-                let mut input = vec![None; self.layout().inputs().len()];
-                let silence = vec![self.silence(); self.layout().outputs().len()];
-                for id in ids {
-                    input[0] = Some(id);
-                    self.step_inner(&input, Some(&silence), false)?;
-                }
+        let preamble = self.device.imsa_adapter().and_then(|ad| {
+            if ad.spec.raw.native_framing && !ad.spec.raw.preamble.is_empty() {
+                Some(ad.spec.raw.preamble.clone())
+            } else {
+                None
+            }
+        });
+        if let Some(pre) = preamble {
+            let ids = self.tokenizer.encode(&pre, true);
+            let mut input = vec![None; self.layout().inputs().len()];
+            let silence = vec![self.silence(); self.layout().outputs().len()];
+            for id in ids {
+                input[0] = Some(id);
+                self.step_inner(&input, Some(&silence), false)?;
             }
         }
         Ok(())
     }
 
+    #[cfg(feature = "rocm")]
     pub(super) fn step(&mut self, inputs: &[Option<u32>]) -> Result<TickReceipt> {
         Ok(self.step_inner(inputs, None, true)?.0)
     }
@@ -216,6 +315,17 @@ impl Multistream {
         forced: Option<&[u32]>,
         project: bool,
     ) -> Result<(TickReceipt, Vec<Vec<f32>>)> {
+        let (receipt, logits, _sil_probs) = self.step_with_sampler(inputs, forced, None, project)?;
+        Ok((receipt, logits))
+    }
+
+    fn step_with_sampler(
+        &mut self,
+        inputs: &[Option<u32>],
+        forced: Option<&[u32]>,
+        sampler: Option<&mut MsSamplerCfg>,
+        project: bool,
+    ) -> Result<(TickReceipt, Vec<Vec<f32>>, Vec<f32>)> {
         if inputs.len() != self.layout().inputs().len()
             || forced.is_some_and(|ids| ids.len() != self.layout().outputs().len())
         {
@@ -260,7 +370,7 @@ impl Multistream {
         {
             step.prefix_trace = self.prefix_trace.take();
         }
-        let logits = step.multistream_tick(&plan, self.adapter.as_ref(), project, strict)?;
+        let mut logits = step.multistream_tick(&plan, project, strict)?;
         #[cfg(test)]
         {
             self.prefix_trace = step.prefix_trace.take();
@@ -270,9 +380,23 @@ impl Multistream {
                 trace.attach_logits(plan.first_output, &logits, targets, silence)?;
             }
         }
-        let emitted = match forced {
-            Some(ids) => ids.to_vec(),
-            None => sample_heads(&logits, self.model.softcap)?,
+        let mut sil_probs = vec![0.0f32; self.layout().outputs().len()];
+        let sil = self.silence();
+        let emitted = match (forced, sampler) {
+            (Some(ids), _) => ids.to_vec(),
+            (None, Some(s)) => {
+                let mut next = vec![sil; logits.len()];
+                for (i, row) in logits.iter_mut().enumerate() {
+                    if row.iter().any(|v| !v.is_finite()) {
+                        return Err("non-finite multistream logits".into());
+                    }
+                    let (tok, sp) = s.sample_one(row, self.model.softcap, sil);
+                    next[i] = tok;
+                    sil_probs[i] = sp;
+                }
+                next
+            }
+            (None, None) => sample_heads(&logits, self.model.softcap)?,
         };
         self.broken = false;
         self.clock.commit(plan.clone(), &emitted);
@@ -282,7 +406,128 @@ impl Multistream {
             rows: plan.rows,
             emitted,
         };
-        Ok((receipt, logits))
+        Ok((receipt, logits, sil_probs))
+    }
+}
+
+impl MultistreamBackend for Multistream {
+    fn adapter_meta(&self) -> AdapterMeta {
+        if let Some(ad) = self.device.imsa_adapter() {
+            let name = std::path::Path::new(&ad.path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("adapter")
+                .to_string();
+            AdapterMeta {
+                name,
+                silence_id: ad.spec.raw.silence_id,
+                eom_id: ad.spec.raw.eom_id,
+                tool_id: ad.spec.raw.tool_id,
+                peer_id: ad.spec.raw.peer_id,
+                native_framing: ad.spec.raw.native_framing,
+                preamble: ad.spec.raw.preamble.clone(),
+            }
+        } else {
+            AdapterMeta {
+                name: "base".to_string(),
+                silence_id: INKLING_SILENCE,
+                eom_id: INKLING_EOM,
+                tool_id: INKLING_TOOL,
+                peer_id: INKLING_PEER,
+                native_framing: false,
+                preamble: String::new(),
+            }
+        }
+    }
+
+    fn cur_tick(&self) -> u32 {
+        self.clock.tick()
+    }
+
+    fn kv_len(&self) -> usize {
+        self.clock.key_ticks().len()
+    }
+
+    fn kv_near_full(&self) -> bool {
+        self.clock.key_ticks().len() + self.layout().channels().len() >= self.cap
+    }
+
+    fn mem_bytes(&self) -> usize {
+        let kv_bytes = self.clock.key_ticks().len() * N_SLOT * 2 * NKV * model::HD * size_of::<u16>();
+        let ad_bytes = self
+            .device
+            .imsa_adapter()
+            .map_or(0, |a| a.spec.raw.payload.len());
+        kv_bytes + ad_bytes + self.arena.allocation_words() * size_of::<f32>()
+    }
+
+    fn reset(&mut self) -> std::result::Result<(), String> {
+        Multistream::reset(self).map_err(|e| e.to_string())
+    }
+
+    fn warm_preamble(&mut self, preamble_toks: &[u32]) -> std::result::Result<(), String> {
+        let mut input = vec![None; self.layout().inputs().len()];
+        let silence = vec![self.silence(); self.layout().outputs().len()];
+        for &id in preamble_toks {
+            input[0] = Some(id);
+            self.step_inner(&input, Some(&silence), false)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn swap_adapter(&mut self, path: &str) -> std::result::Result<(), String> {
+        let raw = inkling::multistream_imsa::Adapter::parse(
+            fs::read(path).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        if raw.layout != *self.layout() {
+            return Err(format!(
+                "adapter {path} has a different channel layout than the active session"
+            ));
+        }
+        let silence = raw.silence_id;
+        let layout = raw.layout.clone();
+        let extra = self.extra_patches.clone();
+        let no_patch = self.no_patch;
+        self.install_plan_with_raw(Some((path.to_string(), raw)), &extra, no_patch)
+            .map_err(|e| e.to_string())?;
+        self.clock = TickState::with_layout(silence, self.cap, EXT, layout);
+        Multistream::reset(self).map_err(|e| e.to_string())
+    }
+
+    fn step_tick(
+        &mut self,
+        inputs: [Option<u32>; 3],
+        sampler: &mut MsSamplerCfg,
+    ) -> std::result::Result<TickOut, String> {
+        if self.layout().inputs().len() != 3 || self.layout().outputs().len() != OUTPUTS {
+            return Err("WebUI requires the 7-channel multistream layout (3 inputs, 4 outputs)".into());
+        }
+        let t0 = Instant::now();
+        let (receipt, _, sil_probs_vec) = self
+            .step_with_sampler(&inputs, None, Some(sampler), true)
+            .map_err(|e| e.to_string())?;
+        let emitted: [u32; OUTPUTS] = receipt
+            .emitted
+            .try_into()
+            .map_err(|_| "unexpected multistream output count")?;
+        let sil_probs: [f32; OUTPUTS] = sil_probs_vec
+            .try_into()
+            .map_err(|_| "unexpected multistream silence-prob count")?;
+        Ok(TickOut {
+            tick: receipt.tick,
+            inputs,
+            emitted,
+            sil_probs,
+            n_kv: receipt.n_kv,
+            active_m: receipt.rows.len(),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1e3,
+        })
+    }
+
+    fn read_implant_trace(&self) -> Option<FireTrace> {
+        self.device.read_implant_trace().ok()
     }
 }
 

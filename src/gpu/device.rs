@@ -493,6 +493,7 @@ struct WideScratch {
 pub(super) struct Device {
     // Drop graph handles before the functions, stream, or captured allocations.
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
+    pub(super) implants: super::implant::GpuPatchStack,
     pub stream: Arc<Stream>,
     ctx: Arc<Context>,
     sysfs: PathBuf,
@@ -753,9 +754,14 @@ impl Device {
             };
             #[cfg(not(feature = "iq3"))]
             let (embedding, weights) = load_q4()?;
+            let implants = super::implant::GpuPatchStack::new(
+                &stream,
+                inkling::implant::PatchPlan::default(),
+            )?;
             Ok(Self {
                 decode_graphs: (prefill_width == 256)
                     .then(|| Box::new(std::array::from_fn(|_| None))),
+                implants,
                 pb: stream.clone_htod(&model.pb)?,
                 act: stream.alloc_zeros(act)?,
                 policy_head: None,
@@ -1314,11 +1320,406 @@ impl Device {
         false
     }
 
+    pub(super) fn patch_plan(&self) -> &inkling::implant::PatchPlan {
+        self.implants.plan()
+    }
+
+    pub(super) fn set_patch_plan(
+        &mut self,
+        model: &RuntimeModel,
+        plan: inkling::implant::PatchPlan,
+    ) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        self.implants.set_plan(&stream, Some(model), plan)?;
+        self.implants.sync_pb(&stream, model, &mut self.pb)?;
+        Ok(())
+    }
+
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    pub(super) fn attach_imsa_raw(
+        &mut self,
+        model: &RuntimeModel,
+        path: String,
+        raw: inkling::multistream_imsa::Adapter,
+    ) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        self.implants
+            .attach_imsa_raw(&stream, model, &mut self.pb, path, raw)
+    }
+
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    pub(super) fn imsa_adapter(&self) -> Option<&super::multistream::NativeAdapter> {
+        self.implants.imsa()
+    }
+
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    pub(super) fn has_imsa(&self) -> bool {
+        self.implants.has_imsa()
+    }
+
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    pub(super) fn ms_embed_imsa(
+        &mut self,
+        rows: std::ops::Range<usize>,
+        args: &multistream::Embed,
+    ) -> Result<()> {
+        let ad = self.implants.imsa().ok_or("missing IMSA adapter")?;
+        let mut dst = self.act.slice_mut(rows);
+        let mut call = self.stream.launch_builder(&ad.kernels.embed);
+        call.arg(self.embedding.tile())
+            .arg(&self.pb)
+            .arg(&mut dst)
+            .arg(&ad.kernels.payload)
+            .arg(args);
+        unsafe {
+            call.launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    pub(super) fn ms_lora_imsa(
+        &mut self,
+        rows: std::ops::Range<usize>,
+        args: &multistream::Lora,
+        add_b: bool,
+    ) -> Result<()> {
+        let ad = self.implants.imsa().ok_or("missing IMSA adapter")?;
+        let mut dst = self.act.slice_mut(rows);
+        let mut call = self.stream.launch_builder(&ad.kernels.lora_a);
+        call.arg(&mut dst).arg(&ad.kernels.payload).arg(args);
+        unsafe {
+            call.launch(LaunchConfig {
+                grid_dim: (args.rank, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        if add_b {
+            let mut call = self.stream.launch_builder(&ad.kernels.lora_b);
+            call.arg(&mut dst).arg(&ad.kernels.payload).arg(args);
+            unsafe {
+                call.launch(LaunchConfig {
+                    grid_dim: (args.out_dim.div_ceil(256), 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    pub(super) fn ms_prepare_output_imsa(
+        &mut self,
+        rows: std::ops::Range<usize>,
+        args: &multistream::Output,
+    ) -> Result<()> {
+        let ad = self.implants.imsa().ok_or("missing IMSA adapter")?;
+        let mut dst = self.act.slice_mut(rows);
+        let mut call = self.stream.launch_builder(&ad.kernels.output);
+        call.arg(&mut dst).arg(&ad.kernels.payload).arg(args);
+        unsafe {
+            call.launch(LaunchConfig {
+                grid_dim: (1, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    pub(super) fn ms_ctrl_gf_imsa(
+        &mut self,
+        rows: std::ops::Range<usize>,
+        args: &multistream::CtrlGf,
+    ) -> Result<()> {
+        let ad = self.implants.imsa().ok_or("missing IMSA adapter")?;
+        let mut dst = self.act.slice_mut(rows);
+        let mut call = self.stream.launch_builder(&ad.kernels.ctrl_gf);
+        call.arg(&self.pb)
+            .arg(&mut dst)
+            .arg(&ad.kernels.payload)
+            .arg(args);
+        unsafe {
+            call.launch(LaunchConfig {
+                grid_dim: ((super::model::E / 256) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn set_patch_param(
+        &mut self,
+        model: &RuntimeModel,
+        patch_name: &str,
+        key: &str,
+        value: f32,
+    ) -> Result<bool> {
+        let stream = Arc::clone(&self.stream);
+        self.implants.set_param(
+            &stream,
+            Some(model),
+            Some(&mut self.pb),
+            patch_name,
+            key,
+            value,
+        )
+    }
+
+    pub(super) fn record_policy_verdict(&mut self, verdict: f32) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        self.implants.record_policy_verdict(&stream, verdict)
+    }
+
+    pub(super) fn has_persona_attn_proj(&self, layer: usize) -> bool {
+        self.implants.has_persona_attn_proj(layer)
+    }
+
+    pub(super) fn has_persona_wo(&self, layer: usize) -> bool {
+        self.implants.has_persona_wo(layer)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_post_attn_proj(
+        &mut self,
+        layer: usize,
+        row_base: u32,
+        row_stride: u32,
+        tokens: u32,
+        xin: [u32; 3],
+        q_off: u32,
+        gate_off: u32,
+        rel_off: u32,
+        sink_off: u32,
+        k_off: u32,
+        v_off: u32,
+    ) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        unsafe {
+            self.implants.run_post_attn_proj(
+                &stream,
+                &mut self.act,
+                layer,
+                row_base,
+                row_stride,
+                tokens,
+                xin,
+                q_off,
+                gate_off,
+                rel_off,
+                sink_off,
+                k_off,
+                v_off,
+            )
+        }
+    }
+
+    pub(super) fn run_post_attn_out_proj(
+        &mut self,
+        layer: usize,
+        x_base_off: u32,
+        y_base_off: u32,
+        row_stride: u32,
+        tokens: u32,
+    ) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        unsafe {
+            self.implants.run_post_attn_out_proj(
+                &stream,
+                &mut self.act,
+                layer,
+                x_base_off,
+                y_base_off,
+                row_stride,
+                tokens,
+            )
+        }
+    }
+
+    pub(super) fn reset_implants(&mut self) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        self.implants.reset_session(&stream)
+    }
+
+    pub(super) fn read_implant_trace(&self) -> Result<inkling::implant::FireTrace> {
+        self.implants.read_fire_trace(&self.stream)
+    }
+
+    pub(super) fn patch_cache_key(&self) -> u64 {
+        self.implants.cache_key()
+    }
+
+    pub(super) fn loopcd_alpha(&self) -> f32 {
+        self.implants.loopcd_alpha().unwrap_or(0.30)
+    }
+
+    pub(super) fn moe_hook_active(&self, layer: usize, slot: usize, generation: bool) -> bool {
+        if self.implants.moe_hook_active(layer, slot, generation) {
+            return true;
+        }
+        #[cfg(feature = "iq3")]
+        if self.wsp_active(layer, slot, generation) {
+            return true;
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_pre_attn_out_proj(
+        &mut self,
+        layer: usize,
+        slot: usize,
+        generation: bool,
+        base_off: u32,
+        row_stride: u32,
+        tokens: u32,
+    ) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        unsafe {
+            self.implants.run_pre_attn_out_proj(
+                &stream,
+                &mut self.act,
+                layer,
+                slot,
+                generation,
+                base_off,
+                row_stride,
+                tokens,
+            )?;
+        }
+        #[cfg(feature = "iq3")]
+        self.apply_wsp_attn_heads(layer, slot, generation, base_off, row_stride, tokens)?;
+        Ok(())
+    }
+
+    pub(super) fn run_q4_moe_sensors_decode(
+        &mut self,
+        layer: usize,
+        slot: usize,
+        routes_off: u32,
+        act_off: u32,
+    ) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        unsafe {
+            self.implants.run_moe_sensors_decode(
+                &stream,
+                &self.act,
+                &self.act,
+                layer,
+                slot,
+                routes_off,
+                act_off,
+            )
+        }
+    }
+
     #[cfg(feature = "iq3")]
+    pub(super) fn wsp_active(&self, layer: usize, slot: usize, generation: bool) -> bool {
+        if let WeightStorage::Iq3 { backend, .. } = &self.weights {
+            let native = match backend.as_ref() {
+                Iq3Backend::Native(native) => Some(native),
+                #[cfg(feature = "rocm-iq3")]
+                Iq3Backend::Hybrid { native, .. } if generation => Some(native),
+                #[cfg(feature = "rocm-iq3")]
+                _ => None,
+            };
+            if let Some(native) = native {
+                return native
+                    .wsp
+                    .config()
+                    .visit_params(layer, slot, generation)
+                    .is_some();
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "iq3")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_wsp_attn_heads(
+        &mut self,
+        layer: usize,
+        slot: usize,
+        generation: bool,
+        base_off: u32,
+        row_stride: u32,
+        tokens: u32,
+    ) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        if let WeightStorage::Iq3 { backend, .. } = &mut self.weights {
+            if let Some(native) = backend.native() {
+                unsafe {
+                    native.wsp.apply_attn_heads(
+                        &stream,
+                        &mut self.act,
+                        layer,
+                        slot,
+                        generation,
+                        base_off,
+                        row_stride,
+                        tokens,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "iq3"))]
+    pub(super) fn set_wsp_config(&mut self, cfg: super::wsp_sparse::WspConfig) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        if let WeightStorage::Iq3 { backend, .. } = &mut self.weights {
+            if let Some(native) = backend.native() {
+                native.wsp.set_config(&stream, cfg)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "iq3"))]
+    pub(super) fn reset_wsp_stats(&mut self) -> Result<()> {
+        let stream = Arc::clone(&self.stream);
+        if let WeightStorage::Iq3 { backend, .. } = &mut self.weights {
+            if let Some(native) = backend.native() {
+                native.wsp.reset_stats(&stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, feature = "iq3"))]
+    pub(super) fn read_wsp_stats(&self) -> Result<super::wsp_sparse::WspStats> {
+        if let WeightStorage::Iq3 { backend, .. } = &self.weights {
+            let native = match backend.as_ref() {
+                Iq3Backend::Native(native) => Some(native),
+                #[cfg(feature = "rocm-iq3")]
+                Iq3Backend::Hybrid { native, .. } => Some(native),
+                #[cfg(feature = "rocm-iq3")]
+                Iq3Backend::Reference(_) => None,
+            };
+            if let Some(native) = native {
+                return native.wsp.read_stats(&self.stream);
+            }
+        }
+        Ok(super::wsp_sparse::WspStats::default())
+    }
+
+    #[cfg(feature = "iq3")]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn iq3_experts(
         &mut self,
         model: &RuntimeModel,
         layer: usize,
+        slot: usize,
         experts: &Iq3Experts,
         rows: ExpertRows,
         post: Option<PostOffsets>,
@@ -1360,6 +1761,8 @@ impl Device {
             // Staged addresses and kernels share this stream, outside decode graph capture.
             return unsafe {
                 native.submit(
+                    layer,
+                    slot,
                     weights,
                     &self.pb,
                     experts,
@@ -1372,6 +1775,7 @@ impl Device {
                     post_rows,
                     generation,
                     scratch,
+                    &mut self.implants,
                 )
             };
         }
@@ -1636,7 +2040,10 @@ impl Device {
         if !self.serve_graphs_enabled {
             return false;
         }
-        self.wide.is_none() && self.decode_graphs.is_some() && self.stable_weight_set(weight)
+        self.wide.is_none()
+            && self.decode_graphs.is_some()
+            && self.stable_weight_set(weight)
+            && !self.implants.has_persona()
     }
 
     // The six operands are only used on this native stream or via the bridge's

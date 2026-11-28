@@ -31,6 +31,10 @@ extern "C" __global__ void k_policy_eval(const float* weights, const float* inpu
         scores[i] = affine(readout + size_t(i) * (gates + 1), values, gates);
 }
 
+__device__ __forceinline__ void load_lane(const ink_quant::block_q4_K& b, unsigned lane, float* out) {
+    ink_quant::load_q4k_lane(b, lane, out);
+}
+
 __device__ __forceinline__ void load_lane(const ink_quant::block_q5_K& b, unsigned lane, float* out) {
     ink_quant::load_q5k_lane(b, lane, out);
 }
@@ -68,6 +72,11 @@ __device__ __forceinline__ void directions(const Block* packed, float* result, u
     }
     const float inv_rms = rsqrtf(partial[0] / embed);
     for (unsigned i = lane; i < embed; i += 32) result[size_t(r) * embed + i] = row[i] * inv_rms;
+}
+
+extern "C" __global__ void k_policy_q4_directions(const ink_quant::block_q4_K* packed, float* result, unsigned embed) {
+    extern __shared__ float scratch[];
+    directions(packed, result, embed, scratch);
 }
 
 extern "C" __global__ void k_policy_q5_directions(const ink_quant::block_q5_K* packed, float* result, unsigned embed) {

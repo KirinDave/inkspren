@@ -13,6 +13,7 @@ mod driver;
 mod embedding;
 #[cfg(feature = "iq3")]
 mod expert_spill;
+pub(super) mod implant;
 #[cfg(feature = "rocm-iq3")]
 mod iq3_bridge;
 #[cfg(feature = "iq3")]
@@ -47,6 +48,11 @@ mod routed_mmvq_compare;
 mod schedule;
 #[cfg(feature = "serve")]
 mod serve;
+#[cfg(all(test, feature = "serve", feature = "iq3"))]
+mod wsp_eval;
+#[cfg(feature = "iq3")]
+mod wsp_sparse;
+mod wsp_tables;
 
 use self::arena::Arena;
 use self::cache::{Geometry, Layout};
@@ -371,7 +377,48 @@ impl Engine {
             self.device.stream.synchronize()?;
             self.pager = None;
         }
+        self.device.reset_implants()?;
         self.device.reset()
+    }
+
+    pub(crate) fn attach_patches(
+        &mut self,
+        cmd: &str,
+        explicit: &[String],
+        no_patch: bool,
+        quiet: bool,
+    ) -> Result<()> {
+        let fp = inkling::implant::ModelFingerprint::from_gguf(&self.model.g);
+        let plan = inkling::implant::PatchPlan::resolve_for_cli(cmd, explicit, no_patch, &fp)
+            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+        if !quiet {
+            for (name, reason) in &plan.skipped {
+                eprintln!("[implant] skipped {name:?} (incompatible): {reason}");
+            }
+            if !plan.is_empty() {
+                eprintln!(
+                    "[implant] active: {} (cache_key=0x{:016x})",
+                    plan.summary(),
+                    plan.cache_key()
+                );
+            }
+        }
+        // Attach compiled policy state-machine circuit if requested in the PatchPlan.
+        let policy_path = plan.patches().find_map(|p| match p {
+            inkling::implant::PatchSpec::PolicyCircuit { path, .. } => Some(path.clone()),
+            _ => None,
+        });
+        if let Some(path) = policy_path {
+            let tk = Tokenizer::load(&self.model.g);
+            let head = policy_head::Head::attach_from_json(
+                &self.device.stream,
+                &self.model,
+                &tk,
+                &path,
+            )?;
+            self.device.policy_head = Some(head);
+        }
+        self.device.set_patch_plan(&self.model, plan)
     }
 
     #[cfg(feature = "serve")]
@@ -816,6 +863,12 @@ impl InferenceSession for Session<'_> {
             .finish_hot_turn(result.is_ok() && self.pending == Some(self.eos));
         result?;
         self.stats.gen_time += started.elapsed();
+        if !self.engine.device.implants.plan().is_empty() {
+            let trace = self.engine.device.read_implant_trace()?;
+            if trace.any_fired() {
+                eprintln!("[implant] fired: {trace}");
+            }
+        }
         Ok(())
     }
 
@@ -1021,6 +1074,7 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         encoding,
     )?;
     engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
+    engine.attach_patches(cmd, &options.patches, options.no_patch, options.quiet)?;
     #[cfg(feature = "rocm")]
     if options.kv4.is_some() {
         if engine.model.is_iq3() && !engine.device.uses_native_iq3_prefill() {
@@ -1126,6 +1180,7 @@ fn ordinary_chat(
             eprintln!("[model reloaded; context cleared]");
         }
         engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
+        engine.attach_patches("chat", &options.patches, options.no_patch, options.quiet)?;
         report_policy(&engine);
         let tk = Tokenizer::load(&engine.model.g);
         let allow_reload = !engine.model.is_iq3();

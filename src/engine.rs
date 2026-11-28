@@ -400,6 +400,7 @@ pub struct Engine {
     pub(crate) qcap: RefCell<Option<(Buf, usize)>>,
     pub prune: RefCell<Option<Prune>>,
     pub persona: RefCell<Option<crate::persona::PersonaHook>>,
+    pub patches: RefCell<Option<crate::metal_implant::MetalPatchStack>>,
     pub layers: Vec<Layer>,
     pub(crate) loops: Vec<LoopW>,
     pub(crate) tok_embd: QW, pub(crate) tok_norm: u32, pub(crate) output: QW, pub(crate) output_norm: u32, pub(crate) output_res_query: u32,
@@ -510,7 +511,7 @@ impl Engine {
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"));
+        let src = format!("{}{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}", if kv8 { "#define KV8 1\n" } else { "" }, include_str!("kernels.metal"), include_str!("prefill.metal"), include_str!("batch.metal"), include_str!("batch_opt.metal"), include_str!("kv_share.metal"), include_str!("bench_kernels.metal"), include_str!("multistream.metal"), include_str!("persona.metal"), include_str!("implant.metal"));
         let kvb = if kv8 { 1 } else { 2 };
         let gpu = Gpu::new(&src, KERNELS);
         let w = gpu.buffer_nocopy(g.map, g.map_len);
@@ -568,7 +569,7 @@ impl Engine {
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
             g, gpu, w, pb: pbuf, act: std::cell::RefCell::new(act), kv_swa: std::cell::RefCell::new(kv_swa), kv_full: std::cell::RefCell::new(kv_full),
-            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
+            swa_cap: std::cell::Cell::new(cap0), full_cap: std::cell::Cell::new(cap0), slot_kind, tier, qcap: RefCell::new(None), prune: RefCell::new(None), persona: RefCell::new(None), patches: RefCell::new(None), cs, toks, ctr, layers, loops, tok_embd, tok_norm, output, output_norm, output_res_query,
             ar, kv8, kvb, ba: Default::default(), chunk, tensor: std::env::var("INK_NO_TENSOR").is_err(),
             hgemm: std::env::var("INK_NO_HGEMM").is_err() && std::env::var("INK_NO_TENSOR").is_err(),
             sep_comb: std::env::var("INK_FUSE_COMB").is_err(), sep_topk: std::env::var("INK_SEP_TOPK").is_ok(),
@@ -1214,6 +1215,9 @@ impl Engine {
 
     pub fn reset(&self) {
         self.tier_reset();
+        if let Some(p) = self.patches.borrow().as_ref() {
+            p.reset();
+        }
         unsafe { std::ptr::write_bytes(self.cs.contents().as_ptr() as *mut u8, 0, self.cs.length()); }
     }
 
@@ -1757,6 +1761,62 @@ impl Engine {
     pub fn persona_blend_key(&self) -> (u32, u32, u8) {
         self.persona.borrow().as_ref().map_or((0, 0, 0), |p| p.blend_key())
     }
+    pub fn attach_patches(&self, plan: crate::implant::PatchPlan) -> Result<(), String> {
+        let stack = crate::metal_implant::MetalPatchStack::new(self, plan)?;
+        *self.patches.borrow_mut() = Some(stack);
+        Ok(())
+    }
+    pub fn patch_cache_key(&self) -> u64 {
+        self.patches.borrow().as_ref().map_or(0, |p| p.cache_key())
+    }
+    pub fn set_patch_param(&self, patch_name: &str, key: &str, value: f32) -> Result<bool, String> {
+        if let Some(p) = self.patches.borrow_mut().as_mut() {
+            p.set_param(self, patch_name, key, value)
+        } else {
+            Ok(false)
+        }
+    }
+    pub fn read_implant_trace(&self) -> Option<crate::implant::FireTrace> {
+        self.patches.borrow().as_ref().map(|p| p.read_fire_trace())
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_pre_attn_out_proj(
+        &self,
+        e: &Enc,
+        layer: usize,
+        slot: usize,
+        generation: bool,
+        base_off: u32,
+        row_stride: u32,
+        tokens: usize,
+        is_half: bool,
+    ) {
+        if let Some(p) = self.patches.borrow().as_ref() {
+            p.encode_pre_attn_out_proj(
+                self,
+                e,
+                layer,
+                slot,
+                generation,
+                base_off,
+                row_stride,
+                tokens,
+                is_half,
+            );
+        }
+    }
+    pub(crate) fn encode_moe_sensors_decode(
+        &self,
+        e: &Enc,
+        layer: usize,
+        slot: usize,
+        routes_off: u32,
+        act_off: u32,
+    ) {
+        if let Some(p) = self.patches.borrow().as_ref() {
+            p.encode_moe_sensors_decode(self, e, layer, slot, routes_off, act_off);
+        }
+    }
     pub(crate) fn act_buf(&self) -> std::cell::Ref<'_, Buf> {
         self.act.borrow()
     }
@@ -2020,6 +2080,7 @@ impl Engine {
             let ca = CombineArgs { part_off: ar.part, nsplit: nsplit as u32, gate_off: ar.gate, out_off: ar.attn_g };
             self.go(e, C_COMB, "k_attn_combine", &ca, (NH, 1, 1), 128);
         }
+        self.encode_pre_attn_out_proj(e, ip, slot, true, ar.attn_g, 0, 1, false);
         // ---- output projection + post-conv (+ residual unless this layer starts a new block)
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone(); live.push(cur); live.extend_from_slice(pinned);
@@ -2090,6 +2151,8 @@ impl Engine {
             e.dispatch((FF / 4, TOPK, 1), 128);
             e.barrier();
 
+            self.encode_moe_sensors_decode(e, ip, slot, sel, ar.act);
+
             p.encode_moe_a_dec(self, e, ip, true, sel, ar.act, ar.plora_tmp);
             let la_dn = p.moe_b_args(ip, true, ar.plora_tmp);
             e.pso(&self.gpu.pso("k_moe_down_lora"));
@@ -2099,6 +2162,7 @@ impl Engine {
             e.barrier();
         } else {
             self.go(e, C_GU, "k_moe_gu", &ma, (FF / 4, TOPK, 1), 128);
+            self.encode_moe_sensors_decode(e, ip, slot, sel, ar.act);
             self.go(e, C_DOWN, "k_moe_down", &ma, (E / 4, 1, 1), 64);
         }
         self.last_out.set(out); self.last_mid.set(mid);
@@ -2370,9 +2434,12 @@ impl Engine {
             let ah = AttnBArgs { t: nn_, p0: (p0 + ts) as u32, qp_off: sh(b.qp, NH * HD / 2), rp_off: sh(b.rp, NH * NREL), sink_off: sh(b.sink, NH),
                                  gate_off: sh(b.gate, if qgh { NH * HD / 2 } else { NH * HD }), out_off: sh(b.agh, NH * HD / 2), ghalf: qgh as u32, ..aa };
             self.go(e, C_ATTN, "k_attn_h", &ah, (n.div_ceil(32), NH, 1), 256);
+            self.encode_pre_attn_out_proj(e, ip, slot, false, sh(b.agh, NH * HD / 2), (NH * HD) as u32, n, true);
+        } else {
+            if self.tensor { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
+            else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
+            self.encode_pre_attn_out_proj(e, ip, slot, false, b.attn_g, (NH * HD) as u32, t, false);
         }
-        else if self.tensor { self.go(e, C_ATTN, "k_attn_bt", &aa, (t.div_ceil(32), NH, 1), 256); }
-        else { self.go(e, C_ATTN, "k_attn_b", &aa, (t.div_ceil(8), NKV, 1), 128); }
         // ---- output projection + post-conv (+ residual)
         if self.hgemm {
             if !hatt { self.tohalf(e, C_WO, b.attn_g, NH * HD, b.agh, NH * HD, NH * HD, t, None); e.barrier(); }

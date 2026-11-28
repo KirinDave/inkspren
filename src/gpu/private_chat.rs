@@ -25,6 +25,7 @@ struct Checkpoint<S> {
     tokens: Box<[u32]>,
     layout: Layout,
     mode: Guidance,
+    patch_key: u64,
     state: S,
 }
 
@@ -47,8 +48,12 @@ impl<S> Slot<S> {
         }
     }
 
-    fn evict_other_mode(&mut self, mode: Guidance) -> bool {
-        if self.0.as_ref().is_some_and(|entry| entry.mode != mode) {
+    fn evict_other_mode(&mut self, mode: Guidance, patch_key: u64) -> bool {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|entry| entry.mode != mode || entry.patch_key != patch_key)
+        {
             self.clear();
             return true;
         }
@@ -64,6 +69,7 @@ impl<S> Slot<S> {
         prefix: &[u32],
         layout: Layout,
         mode: Guidance,
+        patch_key: u64,
         build: impl FnOnce() -> Result<(T, S)>,
     ) -> Result<T> {
         self.clear();
@@ -72,6 +78,7 @@ impl<S> Slot<S> {
             tokens: prefix.into(),
             layout,
             mode,
+            patch_key,
             state,
         });
         Ok(result)
@@ -118,7 +125,11 @@ impl<'a> PrivateChat<'a> {
     }
 
     fn prefill_first(&mut self, tokens: &[u32]) -> Result<u32> {
-        if self.slot.evict_other_mode(self.session.engine.guidance()) {
+        let patch_key = self.session.engine.device.patch_cache_key();
+        if self
+            .slot
+            .evict_other_mode(self.session.engine.guidance(), patch_key)
+        {
             self.outcome = PrefixOutcome::ModeMismatch;
             self.session.reset()?;
             return self.session.prefill(tokens);
@@ -163,7 +174,7 @@ impl<'a> PrivateChat<'a> {
             Self::prefill_and_read(session, 0, tokens)?
         } else {
             self.slot
-                .replace(prefix, layout, session.engine.guidance(), || {
+                .replace(prefix, layout, session.engine.guidance(), patch_key, || {
                     session.prefill_range(0, prefix, false, None::<&fn() -> bool>)?;
                     let state = session
                         .engine
@@ -277,7 +288,7 @@ mod tests {
         assert_eq!(split_prompt(&[1, 2], 3), None);
         assert_eq!(split_prompt(&[1, 2, 3], 3), None);
         let (prefix, _) = split_prompt(&[1, 2, 3, 4], 3).unwrap();
-        slot.replace(prefix, LAYOUT, Guidance::Off, || Ok(((), 64)))?;
+        slot.replace(prefix, LAYOUT, Guidance::Off, 0, || Ok(((), 64)))?;
         let (prefix, suffix) = split_prompt(&[1, 2, 3, 5, 6], 3).unwrap();
         assert_eq!(suffix, &[5, 6]);
         assert_eq!(
@@ -308,20 +319,22 @@ mod tests {
             (Guidance::Hidden, Guidance::Off),
         ] {
             let mut slot = Slot(None);
-            slot.replace(&[1, 2], LAYOUT, saved, || Ok(((), 64)))?;
-            assert!(!slot.evict_other_mode(saved));
+            slot.replace(&[1, 2], LAYOUT, saved, 0x1234, || Ok(((), 64)))?;
+            assert!(!slot.evict_other_mode(saved, 0x1234));
             assert_eq!(
                 slot.lookup(&[1, 2], &LAYOUT, |state| *state == 64),
                 PrefixOutcome::Hit
             );
-            assert!(slot.evict_other_mode(target));
+            assert!(slot.evict_other_mode(target, 0x1234));
             assert_eq!(
                 slot.lookup(&[1, 2], &LAYOUT, |_| panic!(
                     "evicted state must not be inspected"
                 )),
                 PrefixOutcome::Empty
             );
-            assert!(!slot.evict_other_mode(target));
+            assert!(!slot.evict_other_mode(target, 0x1234));
+            slot.replace(&[1, 2], LAYOUT, saved, 0x1234, || Ok(((), 64)))?;
+            assert!(slot.evict_other_mode(saved, 0x9999));
         }
         Ok(())
     }
@@ -342,20 +355,20 @@ mod tests {
         };
         let mut slot = Slot(None);
         let other = Slot::<State<'_>>(None);
-        slot.replace(&[1], LAYOUT, Guidance::Off, || Ok(((), allocate())))?;
+        slot.replace(&[1], LAYOUT, Guidance::Off, 0, || Ok(((), allocate())))?;
         assert_eq!(other.lookup(&[1], &LAYOUT, |_| true), PrefixOutcome::Empty);
-        let failed: Result<()> = slot.replace(&[2], LAYOUT, Guidance::Off, || {
+        let failed: Result<()> = slot.replace(&[2], LAYOUT, Guidance::Off, 0, || {
             let _pending = allocate();
             Err("interrupted before suffix completion".into())
         });
         assert!(failed.is_err());
         assert_eq!(slot.lookup(&[2], &LAYOUT, |_| true), PrefixOutcome::Empty);
         assert_eq!(live.get(), 0);
-        slot.replace(&[2], LAYOUT, Guidance::Off, || Ok(((), allocate())))?;
+        slot.replace(&[2], LAYOUT, Guidance::Off, 0, || Ok(((), allocate())))?;
         slot.clear();
         assert_eq!(slot.lookup(&[2], &LAYOUT, |_| true), PrefixOutcome::Empty);
         assert_eq!(live.get(), 0);
-        slot.replace(&[2], LAYOUT, Guidance::Off, || Ok(((), allocate())))?;
+        slot.replace(&[2], LAYOUT, Guidance::Off, 0, || Ok(((), allocate())))?;
         drop(slot);
         assert_eq!(live.get(), 0);
         Ok(())

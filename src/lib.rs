@@ -2,6 +2,7 @@
 
 pub mod gguf;
 pub mod guidance;
+pub mod implant;
 pub mod multistream_imsa;
 pub mod multistream_tick;
 pub mod policy;
@@ -10,6 +11,7 @@ pub mod sampler;
 pub mod tokenizer;
 pub mod traversal;
 pub mod unicode_tables;
+pub mod webui;
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub mod batch;
@@ -26,6 +28,8 @@ pub mod kv_share;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub mod metal;
 #[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod metal_implant;
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub mod multistream;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub mod offload;
@@ -33,8 +37,6 @@ pub mod offload;
 pub mod persona;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub mod session;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod webui;
 
 // The companion and executable have one native engine source. Without the
 // opt-in feature the executable owns the entry and the library stays portable.

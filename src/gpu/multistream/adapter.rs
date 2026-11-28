@@ -16,7 +16,7 @@ pub(in crate::gpu) fn adapter_pass(slot: usize) -> usize {
 }
 
 impl BoundAdapter {
-    pub(super) fn bind(raw: Adapter, model: &mut RuntimeModel) -> Result<Self> {
+    pub(in crate::gpu) fn validate(raw: Adapter, model: &RuntimeModel) -> Result<Self> {
         let mut controls = [raw.silence_id, raw.tool_id, raw.peer_id, raw.eom_id];
         controls.sort_unstable();
         if controls.windows(2).any(|pair| pair[0] == pair[1]) {
@@ -54,16 +54,16 @@ impl BoundAdapter {
                 }
             }
         }
-        let mut patch = |name: &str, offset: u32, shape: &[usize]| -> Result<()> {
+        let check_pb = |name: &str, offset: u32, shape: &[usize]| -> Result<()> {
             if let Some(t) = raw.tensor(name) {
                 if t.dtype != Dtype::F32 || t.shape != shape {
                     return Err(
                         format!("IMSA {name} must be f32 {shape:?}, got {:?}", t.shape).into(),
                     );
                 }
-                let start = t.offset as usize;
-                model.pb[offset as usize..offset as usize + t.nbytes]
-                    .copy_from_slice(&raw.payload[start..start + t.nbytes]);
+                if offset as usize + t.nbytes > model.pb.len() {
+                    return Err(format!("IMSA {name} runs past parameter buffer").into());
+                }
             }
             Ok(())
         };
@@ -94,15 +94,15 @@ impl BoundAdapter {
                 ("attn_sconv", layer.attn_post_conv, E),
                 ("mlp_sconv", layer.ffn_post_conv, E),
             ] {
-                patch(&format!("{p}.{name}.weight"), dst, &[dim, 4])?;
+                check_pb(&format!("{p}.{name}.weight"), dst, &[dim, 4])?;
             }
-            patch(
+            check_pb(
                 &format!("attn_res_mlp_queries.{ip}"),
                 layer.ffn_res_query,
                 &[E],
             )?;
             if ip > 0 && layer.attn_res_query >= 0 {
-                patch(
+                check_pb(
                     &format!("attn_res_attn_queries.{}", ip - 1),
                     layer.attn_res_query as u32,
                     if layer.n_attn_q == 1 {
@@ -137,7 +137,7 @@ impl BoundAdapter {
                 }
             }
         }
-        patch("attn_res_output_query", model.output_res_query, &[E])?;
+        check_pb("attn_res_output_query", model.output_res_query, &[E])?;
         let q = raw.tensor("middle_cycle_cross_pass_queries");
         let kv = raw.tensor("middle_cycle_cross_pass_kv_queries");
         match (q, kv) {
@@ -147,15 +147,6 @@ impl BoundAdapter {
                     t.dtype != Dtype::F32 || t.nbytes != 2 * (LOOP_END - LOOP_START) * E * 4
                 }) {
                     return Err("invalid IMSA cross-pass message query shape".into());
-                }
-                for (i, w) in model.loops.iter().enumerate() {
-                    for (j, (t, lane)) in [(q, 0), (kv, 0), (kv, 1), (q, 1)].into_iter().enumerate()
-                    {
-                        let start = t.offset as usize + (2 * i + lane) * E * 4;
-                        let dst = w.msg_query as usize + j * E * 4;
-                        model.pb[dst..dst + E * 4]
-                            .copy_from_slice(&raw.payload[start..start + E * 4]);
-                    }
                 }
             }
             _ => return Err("IMSA must supply paired cross-pass message query tensors".into()),
@@ -176,6 +167,48 @@ impl BoundAdapter {
             Some((delta, bias))
         });
         Ok(Self { raw, deltas })
+    }
+
+    pub(in crate::gpu) fn apply_pb(&self, model: &RuntimeModel, live_pb: &mut [u8]) {
+        let mut patch = |name: &str, offset: u32| {
+            if let Some(t) = self.raw.tensor(name) {
+                let start = t.offset as usize;
+                live_pb[offset as usize..offset as usize + t.nbytes]
+                    .copy_from_slice(&self.raw.payload[start..start + t.nbytes]);
+            }
+        };
+        for (ip, layer) in model.layers.iter().enumerate() {
+            let p = format!("layers.{ip}");
+            for (name, dst) in [
+                ("k_sconv", layer.k_conv),
+                ("v_sconv", layer.v_conv),
+                ("attn_sconv", layer.attn_post_conv),
+                ("mlp_sconv", layer.ffn_post_conv),
+            ] {
+                patch(&format!("{p}.{name}.weight"), dst);
+            }
+            patch(&format!("attn_res_mlp_queries.{ip}"), layer.ffn_res_query);
+            if ip > 0 && layer.attn_res_query >= 0 {
+                patch(
+                    &format!("attn_res_attn_queries.{}", ip - 1),
+                    layer.attn_res_query as u32,
+                );
+            }
+        }
+        patch("attn_res_output_query", model.output_res_query);
+        if let (Some(q), Some(kv)) = (
+            self.raw.tensor("middle_cycle_cross_pass_queries"),
+            self.raw.tensor("middle_cycle_cross_pass_kv_queries"),
+        ) {
+            for (i, w) in model.loops.iter().enumerate() {
+                for (j, (t, lane)) in [(q, 0), (kv, 0), (kv, 1), (q, 1)].into_iter().enumerate() {
+                    let start = t.offset as usize + (2 * i + lane) * E * 4;
+                    let dst = w.msg_query as usize + j * E * 4;
+                    live_pb[dst..dst + E * 4]
+                        .copy_from_slice(&self.raw.payload[start..start + E * 4]);
+                }
+            }
+        }
     }
 
     pub(in crate::gpu) fn offset(&self, name: &str) -> u32 {
