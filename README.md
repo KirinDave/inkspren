@@ -80,7 +80,8 @@ summaries to select up to 24 older pages per KV head and query group. Recent
 pages are always read. Sparse mode caps its selector workspace at 262,144
 context rows; that cap does not apply to other modes.
 
-KV4 currently requires native ROCm `run` with the Fast profile. Its KV4 pages
+KV4 requires native ROCm `run` with the Fast profile. Long prompts use wider
+prefill batches when there is room after allocating the KV cache. The KV4 pages
 must fit on the GPU. It cannot be combined with `--kv8`, `--kv-v8-on-spill`,
 checkpoints, slots, cartridges, or exact forks. The default remains FP16.
 

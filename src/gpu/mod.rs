@@ -257,6 +257,10 @@ impl Engine {
 
     fn reserve(&mut self, n: usize) -> Result<()> {
         self.check_position(n)?;
+        #[cfg(feature = "rocm")]
+        if self.pager_policy.kv4.is_some() {
+            return self.cache.reserve_swa(n, &mut self.device);
+        }
         if self.pager.is_none() {
             let _ = self.cache.reserve_dense(
                 n,
@@ -447,16 +451,29 @@ impl Engine {
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize) -> Result<bool> {
         let iq3 = self.model.is_iq3();
         if !prefill::wide_prefill_eligible(self.prefill, new_ids)
-            || !self.dense_covers(end)
             || (iq3 && !self.device.supports_wide_iq3())
         {
             return Ok(false);
         }
+        #[cfg(feature = "rocm")]
+        let pager_bytes = if self.pager_policy.kv4.is_some() {
+            self.prepare_wht_prefill(end - new_ids, end)?
+        } else if self.dense_covers(end) {
+            0
+        } else {
+            return Ok(false);
+        };
+        #[cfg(not(feature = "rocm"))]
+        let pager_bytes = if self.dense_covers(end) {
+            0
+        } else {
+            return Ok(false);
+        };
         let row_bytes = self.model.tok_embd.row_bytes as usize;
         let vocab_pad = self.model.output.rows as usize;
         let guidance = self.guidance();
         let arena = |width| Arena::new(8, vocab_pad, width, guidance);
-        let mut live = self.device.cache_headroom(0)?;
+        let mut live = self.device.pager_headroom(pager_bytes, 0)?;
         let new_ids = if iq3 {
             new_ids.min(prefill::MAX_IQ3_WIDE)
         } else {
@@ -474,7 +491,7 @@ impl Engine {
                 != widths(live.with_reclaim(reclaim).available()).next()
         {
             self.device.release_hot_pairs()?;
-            live = self.device.cache_headroom(0)?;
+            live = self.device.pager_headroom(pager_bytes, 0)?;
         }
         for width in widths(live.available()) {
             if self
@@ -490,6 +507,26 @@ impl Engine {
             }
         }
         Ok(false)
+    }
+
+    #[cfg(feature = "rocm")]
+    fn prepare_wht_prefill(&mut self, start: usize, end: usize) -> Result<usize> {
+        self.prepare_range(start, end)?;
+        self.reserve_token_tape(end)?;
+        let next = (end + 1).min(self.position_limit());
+        let pager = self.pager.as_mut().unwrap();
+        let overhead = pager.allocated_workspace().0;
+        let pool = pager.wht.as_mut().unwrap();
+        // Admit pages, tables, summaries and the anticipated decode workspace
+        // before optional prefill scratch competes for the remaining VRAM.
+        for slot in (0..N_SLOT).filter(|&slot| self.cache.is_full(slot)) {
+            pool.reserve(&self.device, overhead, slot, end)?;
+        }
+        if next > end {
+            pool.reserve_decode_partial(&self.device, overhead, next)?;
+        }
+        self.device.stream.synchronize()?;
+        Ok(pager.allocated_device_bytes())
     }
 
     fn prefill_with_lease(
