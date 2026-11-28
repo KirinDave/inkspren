@@ -17,6 +17,19 @@ from residency import Residency
 
 
 class EpisodeTests(unittest.TestCase):
+    def test_routed_dispatch_default_does_not_change_unmanaged_or_staged_paths(self):
+        for fused, budget, cache, expected in (
+            (True, 8192, 4, "auto"),
+            (True, 256, 4, "auto"),
+            (True, None, 4, "serial"),
+            (False, 8192, 4, "serial"),
+            (True, 8192, 0, "serial"),
+        ):
+            options = {"fused": fused, "device_budget_mib": budget, "cache_gib": cache}
+            self.assertEqual(train.routed_dispatch(None, **options), expected)
+            for override in ("serial", "grouped", "auto"):
+                self.assertEqual(train.routed_dispatch(override, **options), override)
+
     def test_order_and_step_counts(self):
         p = argparse.ArgumentParser()
         source, traces = [Path("a"), Path("b")], [Path("A"), Path("B")]

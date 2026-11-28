@@ -274,6 +274,12 @@ def train_episode(
     return counts, updates
 
 
+def routed_dispatch(requested, *, fused, device_budget_mib, cache_gib):
+    if requested is not None:
+        return requested
+    return "auto" if fused and device_budget_mib is not None and cache_gib else "serial"
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--model", required=True, type=Path)
@@ -333,8 +339,13 @@ def main():
         p.error("decoded Store requires pinned --ggml-library and --ggml-sha256 only")
     if not packed and (args.packed_projection or args.routed_dispatch):
         p.error("packed projection and routed dispatch require --weight-store packed")
-    dispatch = args.routed_dispatch or "serial"
     fused = args.packed_projection == "fused"
+    dispatch = routed_dispatch(
+        args.routed_dispatch,
+        fused=fused,
+        device_budget_mib=args.device_budget_mib,
+        cache_gib=args.cache_gib,
+    )
     runtime = torch.version.hip or torch.version.cuda
     kind = "ROCm" if torch.version.hip else "CUDA" if torch.version.cuda else None
     args.out.mkdir()
