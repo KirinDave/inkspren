@@ -3,11 +3,13 @@ use super::model::{EXT, NKV};
 
 pub(super) mod adapter;
 #[cfg(test)]
+pub(super) mod prefix_trace;
+#[cfg(test)]
 pub(super) mod tests;
 use super::*;
 use adapter::BoundAdapter;
 use inkling::multistream_tick::{ChannelLayout, Row, TickState};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const INKLING_SILENCE: u32 = 200007;
 const INKLING_EOM: u32 = 200010;
@@ -54,6 +56,8 @@ pub(super) struct Multistream {
     cap: usize,
     broken: bool,
     adapter: Option<NativeAdapter>,
+    #[cfg(test)]
+    prefix_trace: Option<prefix_trace::PrefixTrace>,
 }
 
 impl Multistream {
@@ -71,12 +75,25 @@ impl Multistream {
         if adapter.is_some() && layout.is_some() {
             return Err("an IMSA adapter owns its channel layout".into());
         }
-        let mut model = RuntimeModel::load_runtime(path)?;
-        let spec = adapter
-            .map(|path| -> Result<BoundAdapter> {
-                let raw = inkling::multistream_imsa::Adapter::parse(fs::read(path)?)?;
-                BoundAdapter::bind(raw, &mut model)
+        let model = RuntimeModel::load_runtime(path)?;
+        let adapter = adapter
+            .map(|path| -> Result<_> {
+                Ok(inkling::multistream_imsa::Adapter::parse(fs::read(path)?)?)
             })
+            .transpose()?;
+        Self::load_bound(model, adapter, cap, ordinal, layout, scheduling)
+    }
+
+    fn load_bound(
+        mut model: RuntimeModel,
+        adapter: Option<inkling::multistream_imsa::Adapter>,
+        cap: usize,
+        ordinal: usize,
+        layout: Option<ChannelLayout>,
+        scheduling: Scheduling,
+    ) -> Result<Self> {
+        let spec = adapter
+            .map(|raw| BoundAdapter::bind(raw, &mut model))
             .transpose()?;
         let silence = spec.as_ref().map_or(INKLING_SILENCE, |a| a.raw.silence_id);
         let adapter_bytes = spec.as_ref().map_or(0, |a| a.raw.payload.len());
@@ -136,11 +153,14 @@ impl Multistream {
             cap,
             broken: false,
             adapter,
+            #[cfg(test)]
+            prefix_trace: None,
         };
         ms.warm_preamble()?;
         Ok(ms)
     }
 
+    #[cfg(feature = "rocm")]
     pub(super) fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
     }
@@ -236,7 +256,20 @@ impl Multistream {
         );
         let strict =
             (self.scheduling == Scheduling::Strict).then_some(self.clock.layout().channels().len());
+        #[cfg(test)]
+        {
+            step.prefix_trace = self.prefix_trace.take();
+        }
         let logits = step.multistream_tick(&plan, self.adapter.as_ref(), project, strict)?;
+        #[cfg(test)]
+        {
+            self.prefix_trace = step.prefix_trace.take();
+            let silence = self.silence();
+            if let Some(trace) = &mut self.prefix_trace {
+                let targets = forced.ok_or("prefix trace requires teacher-forced outputs")?;
+                trace.attach_logits(plan.first_output, &logits, targets, silence)?;
+            }
+        }
         let emitted = match forced {
             Some(ids) => ids.to_vec(),
             None => sample_heads(&logits, self.model.softcap)?,

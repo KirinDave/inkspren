@@ -16,7 +16,7 @@ use std::ops::Range;
 
 mod controller;
 mod loopcd;
-#[cfg(feature = "rocm")]
+#[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
 mod multistream;
 mod packed_dense;
 mod tail;
@@ -46,12 +46,14 @@ pub(super) struct Step<'a> {
     recording: Option<(GraphBuilder, DecodeBindings)>,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
     ms_rows: Option<&'a [inkling::multistream_tick::Row]>,
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
     ms_adapter: Option<&'a super::multistream::NativeAdapter>,
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
     ms_visit: Option<Visit>,
+    #[cfg(all(test, any(feature = "rocm", feature = "cuda-iq3")))]
+    pub(super) prefix_trace: Option<super::multistream::prefix_trace::PrefixTrace>,
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
     shared_history: Option<&'a super::concurrent_state::sharing::Master>,
 }
@@ -79,12 +81,14 @@ impl<'a> Step<'a> {
             recording: None,
             prefill,
             ms_strict_width: None,
-            #[cfg(feature = "rocm")]
+            #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
             ms_rows: None,
-            #[cfg(feature = "rocm")]
+            #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
             ms_adapter: None,
-            #[cfg(feature = "rocm")]
+            #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
             ms_visit: None,
+            #[cfg(all(test, any(feature = "rocm", feature = "cuda-iq3")))]
+            prefix_trace: None,
             #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
             shared_history: None,
         }
@@ -898,7 +902,7 @@ impl<'a> Step<'a> {
     }
 
     fn ctrl_norm(&mut self, jobs: &[CtrlJob], tokens: usize, site: controller::Site) -> Result<()> {
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
         if self.ms_adapter.is_some() {
             return self.ms_controllers(jobs, tokens);
         }
@@ -1971,7 +1975,7 @@ impl<'a> Step<'a> {
             token_count: post_rows as u32,
             sum_off: self.ar.part,
         };
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
         if self.ms_rows.is_some() {
             return self.post_expert_rows(&args);
         }
@@ -1987,7 +1991,7 @@ impl<'a> Step<'a> {
         Ok(())
     }
     fn post_expert_rows(&mut self, args: &MoeBatchArgs) -> Result<()> {
-        #[cfg(feature = "rocm")]
+        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
         if let Some(rows) = self.ms_rows {
             for (i, row) in rows.iter().enumerate() {
                 self.arena_index = rows.len() - i - 1;

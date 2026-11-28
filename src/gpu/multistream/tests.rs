@@ -244,7 +244,7 @@ pub(in crate::gpu) fn observe_rows(
     })
 }
 
-#[cfg(feature = "iq3")]
+#[cfg(all(feature = "iq3", feature = "rocm"))]
 pub(in crate::gpu) fn observe_expert_dispatch(matrix: bool, indirect: bool) {
     OBSERVE.with_borrow_mut(|record| {
         if let Some(last) = record.as_mut().and_then(|xs| xs.last_mut()) {

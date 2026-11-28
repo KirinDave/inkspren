@@ -23,7 +23,7 @@ use crate::gpu::driver::{
 };
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
-#[cfg(feature = "rocm")]
+#[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
 pub(super) mod multistream;
 mod q4_integer;
 use q4_integer::{q4_integer_enabled, q4_integer_words, Q4Integer};
@@ -1680,7 +1680,7 @@ impl Device {
         graph.add(&self.functions[name], config, &bindings.ptrs, args)
     }
 
-    #[cfg(feature = "rocm")]
+    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
     pub(super) fn load_multistream_attention(&mut self) -> Result<()> {
         let module = crate::gpu::driver::load_module(
             &self.ctx, include_bytes!(concat!(env!("OUT_DIR"), "/attention.module")),

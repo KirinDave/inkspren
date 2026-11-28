@@ -1,8 +1,12 @@
 use super::*;
 use crate::gpu::device::multistream::{CtrlGf, Embed, Lora, Output};
 use crate::gpu::multistream::NativeAdapter;
+#[cfg(test)]
+use crate::gpu::multistream::prefix_trace::{
+    ControllerCapture, StateVector, TARGET_LAYER, TARGET_SLOT, TargetCapture,
+};
 use inkling::multistream_imsa::LoraPass;
-use inkling::multistream_tick::{TickPlan, MAX_CHANNELS};
+use inkling::multistream_tick::{MAX_CHANNELS, TickPlan};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -32,7 +36,7 @@ impl<'a> Step<'a> {
         off: u32,
         len: usize,
     ) -> Result<()> {
-        use super::super::multistream::tests::{observe_rows, RowSample};
+        use super::super::multistream::tests::{RowSample, observe_rows};
         observe_rows(visit, phase, || {
             plan.rows
                 .iter()
@@ -61,6 +65,10 @@ impl<'a> Step<'a> {
         strict_width: Option<usize>,
     ) -> Result<Vec<Vec<f32>>> {
         let count = plan.rows.len();
+        #[cfg(test)]
+        if let Some(trace) = &mut self.prefix_trace {
+            trace.begin_tick(plan);
+        }
         self.ms_rows = Some(&plan.rows);
         self.ms_strict_width = strict_width;
         self.ms_adapter = adapter;
@@ -139,6 +147,14 @@ impl<'a> Step<'a> {
                 }
                 self.visit += 1;
                 let (mid, wo) = self.attention_output_layout(visit, cur, blocks, &mut va, pinned);
+                #[cfg(test)]
+                let trace_target = visit.layer == TARGET_LAYER
+                    && visit.slot == TARGET_SLOT
+                    && self.prefix_trace.is_some();
+                #[cfg(test)]
+                if trace_target {
+                    self.ms_trace_target(plan, wo, blocks, msg)?;
+                }
                 for (i, row) in plan.rows.iter().enumerate() {
                     self.arena_index = count - 1 - i;
                     let mut out = wo;
@@ -169,6 +185,10 @@ impl<'a> Step<'a> {
                 #[cfg(test)]
                 self.ms_observe(plan, Some(visit), "attention", Arena::vec(mid), E)?;
                 let x = self.ffn_prep(blocks, mid, msg.is_some(), count)?;
+                #[cfg(test)]
+                if trace_target {
+                    self.ms_trace_controller(plan)?;
+                }
                 self.router_projection(visit.layer, x, count)?;
                 let (out, ma) = self.route_args(visit, blocks, mid, x, &mut va, pinned);
                 #[cfg(test)]
@@ -180,7 +200,19 @@ impl<'a> Step<'a> {
                 self.grouped_experts(&routed[..count], count)?;
                 #[cfg(test)]
                 self.ms_observe(plan, Some(visit), "expert", Arena::vec(out), E)?;
+                #[cfg(test)]
+                if self.prefix_trace.is_some() && (trace_target || (18..24).contains(&visit.layer))
+                {
+                    self.ms_trace_output(plan, visit, out)?;
+                }
                 self.loopcd_after(visit, count, blocks, out)?;
+                #[cfg(test)]
+                if visit.layer == TARGET_LAYER
+                    && visit.slot == TARGET_LAYER
+                    && self.prefix_trace.is_some()
+                {
+                    self.ms_trace_loopcd(plan)?;
+                }
                 Ok(out)
             })?;
         let mut logits = Vec::with_capacity(plan.output_rows().len());
@@ -226,6 +258,147 @@ impl<'a> Step<'a> {
             scale: ad.spec.raw.lora_alpha / p.rank as f32,
         };
         self.device.ms_lora(&ad.kernels, self.act_range(), &args, b)
+    }
+
+    #[cfg(test)]
+    fn ms_trace_rows(&self, plan: &TickPlan, offset: u32, width: usize) -> Result<Vec<Vec<f32>>> {
+        let count = plan.rows.len();
+        let stride = self.ar.stride as usize;
+        let mut values = vec![vec![0.0; width]; count];
+        for (i, value) in values.iter_mut().enumerate() {
+            let row = count - 1 - i;
+            let start = row * stride + offset as usize;
+            self.device
+                .stream
+                .memcpy_dtoh(&self.device.act.slice(start..start + width), value)?;
+        }
+        self.device.stream.synchronize()?;
+        Ok(values)
+    }
+
+    #[cfg(test)]
+    fn ms_trace_states(&self, plan: &TickPlan, handles: &[usize]) -> Result<Vec<Vec<StateVector>>> {
+        let mut rows: Vec<Vec<StateVector>> = (0..plan.rows.len())
+            .map(|_| Vec::with_capacity(handles.len()))
+            .collect();
+        for &handle in handles {
+            for (row, values) in
+                rows.iter_mut()
+                    .zip(self.ms_trace_rows(plan, Arena::vec(handle), E)?)
+            {
+                row.push(StateVector { handle, values });
+            }
+        }
+        Ok(rows)
+    }
+
+    #[cfg(test)]
+    fn ms_trace_target(
+        &mut self,
+        plan: &TickPlan,
+        wo: Seg,
+        blocks: &[usize],
+        message: Option<(usize, usize)>,
+    ) -> Result<()> {
+        assert_eq!(
+            (self.weight, self.ms_visit.unwrap().slot),
+            (TARGET_LAYER, TARGET_SLOT)
+        );
+        assert_eq!((wo.k as usize, wo.nrows as usize), (3072, E));
+        let message = message.expect("third pass has prior-pass messages");
+        let input = self.ms_trace_rows(plan, wo.in_off, wo.k as usize)?;
+        let residual = if wo.res_off < 0 {
+            None
+        } else {
+            let handle = wo.res_off as usize / E;
+            Some((handle, self.ms_trace_rows(plan, wo.res_off as u32, E)?))
+        };
+        let depth = self.ms_trace_states(plan, blocks)?;
+        let prior = self.ms_trace_states(plan, &[message.0, message.1])?;
+        let mlp_message = self.ms_trace_rows(plan, self.ar.msg[3], E)?;
+
+        let raw = Seg { epi: 0, ..wo };
+        for i in 0..plan.rows.len() {
+            self.arena_index = plan.rows.len() - 1 - i;
+            self.mv(&[raw])?;
+        }
+        let base = self.ms_trace_rows(plan, raw.out_off, raw.nrows as usize)?;
+
+        let mut captures = Vec::with_capacity(plan.rows.len());
+        for (i, ((((wo_input, base_wo), depth), message_bank), mlp_message)) in input
+            .into_iter()
+            .zip(base)
+            .zip(depth)
+            .zip(prior)
+            .zip(mlp_message)
+            .enumerate()
+        {
+            let message_bank: [StateVector; 2] = message_bank.try_into().unwrap();
+            captures.push(TargetCapture {
+                wo_input,
+                base_wo,
+                residual: residual.as_ref().map(|(handle, values)| StateVector {
+                    handle: *handle,
+                    values: values[i].clone(),
+                }),
+                depth,
+                message_bank,
+                mlp_message,
+            });
+        }
+        self.prefix_trace.as_mut().unwrap().set_target(captures);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn ms_trace_controller(&mut self, plan: &TickPlan) -> Result<()> {
+        let ar = self.ar;
+        let u = self.ms_trace_rows(plan, ar.fin, E)?;
+        let message = self.ms_trace_rows(plan, ar.msg[3], E)?;
+        let normalized = self.ms_trace_rows(plan, ar.cat[3], 2 * E)?;
+        let output = self.ms_trace_rows(plan, ar.finc, E)?;
+        let values = u
+            .into_iter()
+            .zip(message)
+            .zip(normalized)
+            .zip(output)
+            .map(|(((u, message), normalized), output)| ControllerCapture {
+                u,
+                message,
+                normalized,
+                output,
+            })
+            .collect();
+        self.prefix_trace.as_mut().unwrap().set_controller(values);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn ms_trace_output(&mut self, plan: &TickPlan, visit: Visit, handle: usize) -> Result<()> {
+        let values = self.ms_trace_rows(plan, Arena::vec(handle), E)?;
+        self.prefix_trace
+            .as_mut()
+            .unwrap()
+            .push_output(visit.layer, visit.slot, handle, values);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn ms_trace_loopcd(&mut self, plan: &TickPlan) -> Result<()> {
+        let reference = self
+            .ar
+            .loopcd_reference
+            .expect("Hidden guidance has a LoopCD reference bank");
+        let midpoint = self.ms_trace_rows(plan, reference, E)?;
+        let endpoint = self.ms_trace_rows(plan, reference + E as u32, E)?;
+        self.prefix_trace.as_mut().unwrap().set_loopcd(
+            midpoint
+                .into_iter()
+                .zip(endpoint)
+                .map(|p| [p.0, p.1])
+                .collect(),
+        );
+        Ok(())
     }
 
     pub(super) fn ms_controllers(&mut self, jobs: &[CtrlJob], tokens: usize) -> Result<()> {
@@ -332,6 +505,10 @@ impl<'a> Step<'a> {
         let mut logits = self.device.read_logits(ar, self.model.n_vocab)?;
         let hidden = self.device.ms_hidden(region.start + ar.fout as usize)?;
         ad.spec.patch_logits(&hidden, &mut logits);
+        #[cfg(test)]
+        if let Some(trace) = &mut self.prefix_trace {
+            trace.record_pre_readout(output_slot, hidden)?;
+        }
         Ok(logits)
     }
 }
