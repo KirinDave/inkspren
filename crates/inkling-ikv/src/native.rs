@@ -9,6 +9,8 @@ use inkling::{
 use serde_json::json;
 use std::{io::Write, ops::Range, path::Path, time::Instant};
 
+#[cfg(test)]
+mod parser_test;
 mod verify;
 
 const PREFIX: &str = "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>";
@@ -43,6 +45,8 @@ struct Args {
     model: String,
     input: Option<String>,
     output: Option<String>,
+    sources: Vec<String>,
+    follow_ups: Vec<String>,
     carts: Vec<String>,
     question: String,
     system: String,
@@ -65,7 +69,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> StateResult<Args> {
         };
         match arg.as_str() {
             "-m" | "--model" => o.model = value()?,
-            "-i" | "--input" | "--source" => o.input = Some(value()?),
+            "-i" | "--input" => o.input = Some(value()?),
+            "--source" => o.sources.push(value()?),
+            "--follow-up" => o.follow_ups.push(value()?),
             "-o" | "--output" => o.output = Some(value()?),
             "--ikv" => o.carts.push(value()?),
             "-q" | "--question" | "-p" => o.question = value()?,
@@ -92,6 +98,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> StateResult<Args> {
             }
             _ => return Err(format!("unsupported option {arg}").into()),
         }
+    }
+    if o.follow_ups.iter().any(|q| q.is_empty()) {
+        return Err("empty follow-up".into());
     }
     if o.model.is_empty() || !o.hidden {
         return Err("both -m MODEL and --loopcd hidden are required".into());
@@ -166,43 +175,61 @@ fn pack(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
     Ok(())
 }
 
-fn source_input(o: &Args, tk: &Tokenizer) -> StateResult<Option<(String, String, Vec<u32>)>> {
-    o.input
-        .as_deref()
-        .map(|p| {
-            let text = std::fs::read_to_string(p)?;
-            let name = Path::new(p)
-                .file_name()
-                .and_then(|x| x.to_str())
-                .ok_or("source path has no UTF-8 file name")?
-                .to_owned();
-            let doc = ikv::format_file_document(&name, &text);
-            let ids = tk.encode(&doc, false);
-            Ok((name, text, ids))
+struct Source {
+    name: String,
+    text: String,
+    ids: Vec<u32>,
+    hash: u64,
+}
+
+impl Source {
+    fn load(path: &str, tk: &Tokenizer) -> StateResult<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|x| x.to_str())
+            .ok_or("source path has no UTF-8 file name")?
+            .to_owned();
+        let doc = ikv::format_file_document(&name, &text);
+        Ok(Self {
+            name,
+            text,
+            ids: tk.encode(&doc, false),
+            hash: ikv::fnv1a_bytes(doc.as_bytes()),
         })
-        .transpose()
+    }
 }
 
 fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
     if o.question.is_empty() {
         return Err("read requires --question TEXT".into());
     }
-    let source = source_input(o, tk)?;
-    if o.raw && source.is_none() {
+    let sources = o
+        .input
+        .iter()
+        .chain(&o.sources)
+        .map(|p| Source::load(p, tk))
+        .collect::<StateResult<Vec<_>>>()?;
+    if o.raw && sources.is_empty() {
         return Err("--raw-source needs --source FILE".into());
     }
-    if o.prompt_lines.is_some() && (source.is_none() || o.carts.len() > 1) {
+    if o.raw && !o.carts.is_empty() {
+        return Err("--raw-source does not mount cartridges".into());
+    }
+    if o.prompt_lines.is_some() && (sources.len() != 1 || o.carts.len() > 1) {
         return Err("--lines needs one --source and at most one --ikv".into());
     }
     if !o.raw && (o.carts.is_empty() || !o.explicit_import) {
         return Err("explicit --ikv import needs --import-known-cartridge and same weights/guidance/layout provenance".into());
     }
+    if !o.raw && !sources.is_empty() && o.carts.len() != sources.len() {
+        return Err("use one --source per --ikv, in matching attachment order".into());
+    }
     let bounds = o
         .prompt_lines
         .as_ref()
         .map(|spec| {
-            let (_, text, _) = source.as_ref().expect("validated source");
-            resolve_line_range(text, spec)
+            resolve_line_range(&sources[0].text, spec)
                 .map(|(_, _, b, e)| b..e)
                 .ok_or("empty source range")
         })
@@ -220,21 +247,24 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
             o.system
         )
     };
-    let mut raw_ids = tk.encode(&sys, true);
-    let sys_count = raw_ids.len();
-    engine.prefill(&raw_ids)?;
+    let system_ids = tk.encode(&sys, true);
+    let sys_count = system_ids.len();
+    let mut raw_source_count = 0;
+    engine.prefill(&system_ids)?;
     let mut mounts = Vec::new();
     if o.raw {
-        let (_, text, ids) = source.as_ref().expect("validated source");
-        let selection = bounds
-            .as_ref()
-            .map_or_else(|| ids.clone(), |r| tk.encode(&text[r.clone()], false));
-        if !selection.is_empty() {
-            engine.prefill(&selection)?;
+        for source in &sources {
+            let selection = bounds.as_ref().map_or_else(
+                || source.ids.clone(),
+                |r| tk.encode(&source.text[r.clone()], false),
+            );
+            if !selection.is_empty() {
+                engine.prefill(&selection)?;
+            }
+            raw_source_count += selection.len();
         }
-        raw_ids.extend(selection);
     } else {
-        for path in &o.carts {
+        for (i, path) in o.carts.iter().enumerate() {
             let open = Instant::now();
             let cart = MountedIkv::open(path)?;
             let open_ms = ms(open);
@@ -242,19 +272,25 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
                 return Err("cartridge vocabulary does not match model".into());
             }
             let original = cart.read_all_tokens()?;
-            if let Some((name, text, ids)) = &source {
-                let doc = ikv::format_file_document(name, text);
-                if o.carts.len() != 1
-                    || cart.header.content_hash != ikv::fnv1a_bytes(doc.as_bytes())
-                    || original != *ids
+            if let Some(source) = sources.get(i) {
+                if cart.header.source_name != source.name
+                    || cart.header.content_hash != source.hash
+                    || original != source.ids
                 {
                     return Err("cartridge miss: framed source edition or canonical token tape changed; use --raw-source".into());
                 }
             }
             let (r, lead, tail) = if let Some(r) = &bounds {
-                let (name, text, ids) = source.as_ref().expect("validated source");
-                let mapped = ikv::map_file_byte_span_in_tokens(ids, tk, name, text, r.start, r.end)
-                    .ok_or("cannot map exact source slice")?;
+                let source = &sources[0];
+                let mapped = ikv::map_file_byte_span_in_tokens(
+                    &source.ids,
+                    tk,
+                    &source.name,
+                    &source.text,
+                    r.start,
+                    r.end,
+                )
+                .ok_or("cannot map exact source slice")?;
                 (
                     mapped.t_start..mapped.t_end,
                     mapped.lead_text,
@@ -300,8 +336,7 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
             if !tail_ids.is_empty() {
                 engine.prefill(&tail_ids)?;
             }
-            raw_ids.extend(&lead_ids);
-            raw_ids.extend(&tail_ids);
+            raw_source_count += lead_ids.len() + tail_ids.len();
             mounts.push(json!({"status":if mounted.is_empty(){"raw-boundary-only"}else{"explicit-import"},"source":cart.header.source_name,"content_hash":format!("{:016x}",cart.header.content_hash),
                 "frame_tokens":original.len(),"source_token_range":[r.start,r.end],"destination_token_range":[start,start+mounted.len()],"mounted_ids":mounted,
                 "source_byte_range":bounds.as_ref().map(|r|[r.start,r.end]),"raw_lead":lead,"raw_tail":tail,"raw_lead_ids":lead_ids,"raw_tail_ids":tail_ids,
@@ -314,17 +349,66 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
     } else {
         format!("\n{}<|end_message|>", o.question)
     };
-    let q = tk.encode(&question, true);
+    let sources_json = sources.iter().map(|s|json!({"name":s.name,"content_hash":format!("{:016x}",s.hash),"framed_tokens":s.ids.len()})).collect::<Vec<_>>();
+    let max = o.max.unwrap_or(256);
+    let mut ended = generate(
+        engine,
+        tk,
+        tk.encode(&question, true),
+        t,
+        max,
+        json!({
+            "operation":"read","mode":if o.raw {"raw-source"}else{"explicit-import"},"approximate":!o.raw,"mounts":mounts,
+            "sources":sources_json,"raw_system_tokens":sys_count,"raw_source_tokens":raw_source_count,"turn":1
+        }),
+    )?;
+    for (i, question) in o.follow_ups.iter().enumerate() {
+        if !ended {
+            return Err(
+                "previous answer did not end naturally; no retained follow-up was run".into(),
+            );
+        }
+        let started = Instant::now();
+        let mut q = vec![tk.eos];
+        q.extend(tk.encode("<|message_user|><|content_text|>", true));
+        q.extend(tk.encode(question, false));
+        q.extend(tk.encode("<|end_message|>", true));
+        ended = generate(
+            engine,
+            tk,
+            q,
+            started,
+            max,
+            json!({
+                "operation":"read","mode":"retained","turn":i+2,"mounts":[],"raw_system_tokens":0,"raw_source_tokens":0,"terminal_ids_replayed":1
+            }),
+        )?;
+    }
+    if !o.follow_ups.is_empty() {
+        receipt(
+            json!({"operation":"task-total","turns":o.follow_ups.len()+1,
+        "elapsed_ms":ms(t),"final_position":engine.position(),"final_eos":ended,"profile":"fast","guidance":"hidden"}),
+        );
+    }
+    Ok(())
+}
+
+fn generate(
+    engine: &mut Native,
+    tk: &Tokenizer,
+    q: Vec<u32>,
+    t: Instant,
+    max: usize,
+    mut fields: serde_json::Value,
+) -> StateResult<bool> {
+    let before = engine.position();
     let mut token = engine.prefill(&q)?;
     let prefill_ms = ms(t);
     let dec = Instant::now();
     let mut out = std::io::stdout().lock();
     let mut renderer = Renderer::new(false, false);
     let mut selected = Vec::new();
-    let cap = o
-        .max
-        .unwrap_or(256)
-        .min(engine.limit().saturating_sub(engine.position()));
+    let cap = max.min(engine.limit().saturating_sub(engine.position()));
     let mut first_visible = None;
     for i in 0..cap {
         selected.push(token);
@@ -346,12 +430,39 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
     renderer.end(&mut out);
     writeln!(out)?;
     let eos = selected.last() == Some(&tk.eos);
-    receipt(
-        json!({"operation":"read","mode":if o.raw {"raw-source"}else{"explicit-import"},"approximate":!o.raw,"mounts":mounts,
-        "raw_system_tokens":sys_count,"raw_source_tokens":raw_ids.len()-sys_count,"raw_question_tokens":q.len(),"prefill_ms":prefill_ms,
-        "first_visible_ms":first_visible,"decode_ms":ms(dec),"e2e_ms":ms(t),"selected_ids":selected,"eos":eos,"cap":cap,"profile":"fast","guidance":"hidden"}),
-    );
-    Ok(())
+    let [full_cache_bytes, sliding_cache_bytes] = engine.cache_bytes();
+    let measured = json!({"raw_question_tokens":q.len(),"prefill_ms":prefill_ms,"first_visible_ms":first_visible,
+        "decode_ms":ms(dec),"e2e_ms":ms(t),"selected_ids":selected,"eos":eos,"cap":cap,
+        "position_before_question":before,"resident_position":engine.position(),
+        "allocated_full_kv_bytes":full_cache_bytes,"allocated_sliding_kv_bytes":sliding_cache_bytes,"process_rss_peak_bytes":peak_rss(),
+        "profile":"fast","guidance":"hidden"});
+    fields
+        .as_object_mut()
+        .expect("turn fields are an object")
+        .extend(
+            measured
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
+    receipt(fields);
+    Ok(eos)
+}
+
+fn peak_rss() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|l| {
+            let kb = l
+                .strip_prefix("VmHWM:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()?;
+            kb.checked_mul(1024)
+        })
 }
 
 fn receipt(value: serde_json::Value) {

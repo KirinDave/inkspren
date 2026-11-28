@@ -2,7 +2,11 @@ use super::*;
 use std::fs::OpenOptions;
 
 pub(super) fn run(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
-    let source = o.input.as_deref().ok_or("verify requires --source FILE")?;
+    let source = o
+        .sources
+        .first()
+        .or(o.input.as_ref())
+        .ok_or("verify requires --source FILE")?;
     let output = Path::new(o.output.as_deref().ok_or("verify requires -o FILE")?);
     let (doc, name, files, _) = ikv::collect_input_document(source)?;
     let ids = tk.encode(&doc, false);

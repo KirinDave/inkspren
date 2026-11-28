@@ -19,7 +19,9 @@ inkling-ikv read -m MODEL --loopcd hidden --source west.txt --ikv west.ikv \
 ```
 
 `read` accepts `--lines FIRST:LAST` (1-based, inclusive; needs a matching `--source`)
-and repeated `--ikv` for multi-file reads. `--raw-source` reads the specified source
+and repeated `--ikv` with corresponding `--source` arguments for multi-file reads.
+`--follow-up TEXT` adds a user turn to the same loaded session after a natural EOS;
+files are neither mounted nor prefetched again. `--raw-source` reads the specified sources
 without mounting. `inspect FILE` needs neither ROCm nor a model. The native path
 uses dense FP16 live state; `pack` uses FP16 wire storage unless `--kv-bits 4` or
 `--kv-bits 3` is set explicitly.

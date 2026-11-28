@@ -76,6 +76,12 @@ impl Native {
     pub fn limit(&self) -> usize {
         self.engine.position_limit()
     }
+    pub fn cache_bytes(&self) -> [usize; 2] {
+        [
+            self.engine.device.full.buffer().num_bytes(),
+            self.engine.device.swa.buffer().num_bytes(),
+        ]
+    }
     pub fn slot_map(&self) -> [bool; N_SLOT] {
         std::array::from_fn(|s| self.engine.cache.is_full(s))
     }
