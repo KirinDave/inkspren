@@ -6,6 +6,7 @@ namespace {
 constexpr uint QTile = 16, KTile = 64, Wave = 32, Waves = 4, Fragment = 8;
 constexpr float PScale = 2048.0f;
 
+#if !defined(__CUDACC__)
 __device__ __forceinline__ F32x8 matrix(F16x8 a, F16x8 b, F32x8 c) {
     return ink_wmma_f32_16x16x16_f16(a, b, c);
 }
@@ -20,10 +21,12 @@ struct TensorLds {
     // Pad the feature rows so key-strided V loads don't all use one LDS bank.
     F16x8 value[KTile][HD / Fragment + 1];
 };
+#endif
 
+template<class Lds>
 __device__ __forceinline__ void pack_queries(
     const FullAttentionArgs &chunk, const uchar *pb, float *act, uint head,
-    uint start, uint valid, uint warp, uint lane, TensorLds &lds
+    uint start, uint valid, uint warp, uint lane, Lds &lds
 ) {
     const auto &a = chunk.attn;
     const auto *qclip = reinterpret_cast<const float *>(pb + a.qclip_w) + head * HD;
@@ -105,6 +108,9 @@ __device__ __forceinline__ F16x8 history8(const half *row, uint fragment) {
 }
 } // namespace
 
+#if defined(__CUDACC__)
+#include "cuda_tensor_attention.h"
+#else
 // Each CTA owns a full causal key traversal for 16 rows of one Q head. In the gfx12
 // layout the B column stays fixed across a C lane's eight registers. Use Q as B in
 // K·Q^T, then P^T as B in V^T·P^T, so each lane's output registers share a query.
@@ -235,6 +241,8 @@ __device__ __forceinline__ void tensor_attention(
         }
     }
 }
+
+#endif
 
 #ifdef INK_SWA_TENSOR
 INK_KERNEL(k_swa_attn_tensor) {
