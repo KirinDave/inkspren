@@ -81,9 +81,12 @@ pages are always read. Both modes grow with the input; pass `-c` to set an
 explicit context limit.
 
 KV4 requires native ROCm `run` with the Fast profile. Long prompts use wider
-prefill batches when there is room after allocating the KV cache. The KV4 pages
-must fit on the GPU. It cannot be combined with `--kv8`, `--kv-v8-on-spill`,
-checkpoints, slots, cartridges, or exact forks. The default remains FP16.
+prefill batches when there is room after allocating the KV cache. Under VRAM
+pressure, sealed older pages move to RAM, then to a private temporary file in
+the cache directory. `full` streams every backed page; `sparse` fetches only
+selected pages and uses the same summaries for unselected pages. KV4 cannot
+be combined with `--kv8`, `--kv-v8-on-spill`, checkpoints, slots, cartridges,
+or exact forks. The default remains FP16.
 
 ### Local chat
 

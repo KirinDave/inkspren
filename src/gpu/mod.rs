@@ -340,7 +340,12 @@ impl Engine {
             use cache::pager::wht::{Mode, Pool, Selection};
             self.device.load_wht()?;
             let mut pager = pager;
-            let mut pool = Pool::new(Mode::Kv4);
+            let mut pool = Pool::new(
+                Mode::Kv4,
+                self.position_limit(),
+                (0..N_SLOT).filter(|&slot| self.cache.is_full(slot)).count(),
+                self.pager_policy.page_device_cap,
+            )?;
             if selection == Kv4Selection::Sparse {
                 pool.selection = Some(Selection::new(
                     &self.device,
@@ -465,7 +470,10 @@ impl Engine {
         }
         #[cfg(feature = "rocm")]
         let pager_bytes = if self.pager_policy.kv4.is_some() {
-            self.prepare_wht_prefill(end - new_ids, end)?
+            let Some(bytes) = self.prepare_wht_prefill(end - new_ids, end)? else {
+                return Ok(false);
+            };
+            bytes
         } else if self.dense_covers(end) {
             0
         } else {
@@ -518,23 +526,29 @@ impl Engine {
     }
 
     #[cfg(feature = "rocm")]
-    fn prepare_wht_prefill(&mut self, start: usize, end: usize) -> Result<usize> {
+    fn prepare_wht_prefill(&mut self, start: usize, end: usize) -> Result<Option<usize>> {
         self.prepare_range(start, end)?;
         self.reserve_token_tape(end)?;
         let next = (end + 1).min(self.position_limit());
         let pager = self.pager.as_mut().unwrap();
         let overhead = pager.allocated_workspace().0;
         let pool = pager.wht.as_mut().unwrap();
+        let slots = (0..N_SLOT).filter(|&slot| self.cache.is_full(slot));
+        if !pool.can_reserve_prefill(&self.device, overhead, slots.clone(), end, next)? {
+            return Ok(None);
+        }
         // Admit pages, tables, summaries and the anticipated decode workspace
         // before optional prefill scratch competes for the remaining VRAM.
-        for slot in (0..N_SLOT).filter(|&slot| self.cache.is_full(slot)) {
-            pool.reserve(&self.device, overhead, slot, end)?;
+        for slot in slots {
+            if !pool.reserve_prefill(&self.device, overhead, slot, end)? {
+                return Ok(None);
+            }
         }
         if next > end {
             pool.reserve_decode_partial(&self.device, overhead, next)?;
         }
         self.device.stream.synchronize()?;
-        Ok(pager.allocated_device_bytes())
+        Ok(Some(pager.allocated_device_bytes()))
     }
 
     fn prefill_with_lease(
@@ -822,9 +836,12 @@ impl InferenceSession for Session<'_> {
         if let Some(pager) = &self.engine.pager {
             #[cfg(feature = "rocm")]
             if let Some(pool) = &pager.wht {
+                let [ram, disk] = pool.backing_bytes();
                 return format!(
-                    "{note} | KV4 {:.1} MiB GPU payload, {:.1} MiB pager total",
+                    "{note} | KV4 {:.1} MiB GPU, {:.1} MiB RAM, {:.1} MiB file payload; {:.1} MiB GPU pager total",
                     mib(pool.bytes()),
+                    ram as f64 / 1048576.0,
+                    disk as f64 / 1048576.0,
                     mib(pager.allocated_device_bytes())
                 );
             }

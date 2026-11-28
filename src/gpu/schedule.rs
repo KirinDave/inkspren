@@ -264,7 +264,7 @@ impl<'a> Step<'a> {
         act: std::ops::Range<usize>,
     ) -> Result<()> {
         use super::cache::pager::wht::{
-            fold_shape, FoldArgs, SparseArgs, WhtArgs, PAGE_ROWS, QUERY_GROUP,
+            FetchArgs, FoldArgs, PAGE_ROWS, Page, QUERY_GROUP, SparseArgs, WhtArgs, fold_shape,
         };
         use super::driver::Buffer;
         use super::driver::{DevicePtr, DevicePtrMut};
@@ -330,17 +330,18 @@ impl<'a> Step<'a> {
             super::cache::pager::wht::Mode::K3V2 => "k_wht_fold_pages",
         };
         let visit = &mut pool.visits[slot];
-        let logical = 0..end.div_ceil(PAGE_ROWS);
-        let table = visit.table.as_ref().unwrap().slice(logical.clone());
+        let logical_pages = end.div_ceil(PAGE_ROWS);
+        let hot = visit.first_device..logical_pages;
+        let table = visit.table.as_ref().unwrap().slice(hot.clone());
         let (table, table_guard) = table.device_ptr(&stream);
-        let (_, tiles) = fold_shape(logical.len(), rows);
+        let (_, tiles) = fold_shape(logical_pages, rows);
         let (partial, partial_guard) = if tiles > 1 {
             let (ptr, guard) = pool.partial.as_mut().unwrap().device_ptr_mut(&stream);
             (ptr as usize, Some(guard))
         } else {
             (0, None)
         };
-        let attend = |device: &mut Device, sparse: Option<SparseArgs>| -> Result<()> {
+        let mut attend = |device: &mut Device, sparse: Option<SparseArgs>| -> Result<()> {
             let groups = rows.div_ceil(QUERY_GROUP);
             let scored = sparse.filter(|a| a.top > 0 && a.top < a.far);
             if let Some(a) = scored {
@@ -358,7 +359,7 @@ impl<'a> Step<'a> {
                 sparse,
                 table as usize,
                 partial,
-                logical.clone(),
+                hot.clone(),
                 rows,
                 true,
             )]);
@@ -373,22 +374,75 @@ impl<'a> Step<'a> {
                     None,
                 )?;
             }
-            issue(
-                device,
-                fold_kernel,
-                &append,
-                (rows as u32, NKV as u32, tiles as u32),
-                None,
-            )?;
-            if tiles > 1 {
+            let fold = |device: &mut Device,
+                        table: usize,
+                        range: std::ops::Range<usize>,
+                        emit|
+             -> Result<()> {
+                let (_, tiles) = fold_shape(range.len(), rows);
+                let args = ArgPack::new(&[FoldArgs::new(
+                    prepared, sparse, table, partial, range, rows, emit,
+                )]);
                 issue(
                     device,
-                    "k_wht_merge_pages",
-                    &append,
-                    (1, NH as u32, 1),
+                    fold_kernel,
+                    &args,
+                    (rows as u32, NKV as u32, tiles as u32),
                     None,
                 )?;
+                if tiles > 1 {
+                    issue(device, "k_wht_merge_pages", &args, (1, NH as u32, 1), None)?;
+                }
+                Ok(())
+            };
+            if hot.start != 0 {
+                let cold = &mut pool.cold;
+                let union = if let Some(a) = scored {
+                    assert!(hot.start <= a.far as usize);
+                    let words = hot.start.div_ceil(32);
+                    let fetch = pool.fetch.as_mut().unwrap();
+                    let wait = std::time::Instant::now();
+                    let (ptr, guard) = fetch.device_ptr_mut(&stream);
+                    issue(
+                        device,
+                        "k_wht_fetch_union",
+                        &ArgPack::new(&[FetchArgs::new(a, ptr as usize, words)]),
+                        (words.div_ceil(128) as u32, 1, 1),
+                        None,
+                    )?;
+                    drop(guard);
+                    let union = stream.clone_dtoh(&fetch.slice(..words))?;
+                    stream.synchronize()?;
+                    cold.traffic.selector_readback += (words * size_of::<u32>()) as u64;
+                    cold.traffic.selector_wait += wait.elapsed();
+                    Some(union)
+                } else {
+                    None
+                };
+                use super::cache::pager::wht::cold::FETCH_PAGES;
+                for (batch, start) in (0..hot.start).step_by(FETCH_PAGES).enumerate() {
+                    let stop = (start + FETCH_PAGES).min(hot.start);
+                    let mut places = [None; FETCH_PAGES];
+                    for logical in start..stop {
+                        let selected = union
+                            .as_ref()
+                            .map_or(sparse.map_or(true, |a| a.top >= a.far), |mask| {
+                                mask[logical / 32] & (1 << (logical % 32)) != 0
+                            });
+                        if selected {
+                            let Page::Backed(place) = visit.pages[logical] else {
+                                unreachable!("cold prefix")
+                            };
+                            places[logical - start] = Some(place);
+                        }
+                    }
+                    let staged = cold.fetch_batch(device, &places[..stop - start], batch % 2)?;
+                    let (ptr, guard) = staged.device_ptr(&stream);
+                    fold(device, ptr as usize, start..stop, false)?;
+                    drop(guard);
+                }
             }
+            fold(device, table as usize, hot.clone(), true)?;
             Ok(())
         };
         if let Some(s) = &mut pool.selection {

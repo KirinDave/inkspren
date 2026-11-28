@@ -1,12 +1,18 @@
-use super::{table_capacity, Device, DevicePage, Result};
+pub(in crate::gpu) mod cold;
+
+use super::{Device, DevicePage, Result, table_capacity};
 use crate::gpu::abi::Argument;
 use crate::gpu::cache::DedicatedBuffer;
 use crate::gpu::driver::{Buffer, DevicePtrMut};
-use crate::gpu::model::{EXT, HD, NH, NKV, N_SLOT};
+use crate::gpu::model::{EXT, HD, N_SLOT, NH, NKV};
 use crate::gpu::paged_attention::PagedArgs;
 
 pub(in crate::gpu) const PAGE_ROWS: usize = 128;
 pub(in crate::gpu) const QUERY_GROUP: usize = 16;
+
+fn far_pages(first_query: usize) -> usize {
+    first_query.saturating_add(1).saturating_sub(EXT) / PAGE_ROWS
+}
 
 const SUMMARY_PAGE_BYTES: usize = NKV * 416;
 
@@ -89,6 +95,27 @@ impl FoldArgs {
             begin: range.start as u32,
             end: range.end as u32,
             emit: u32::from(emit),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(in crate::gpu) struct FetchArgs {
+    sparse: SparseArgs,
+    target: [u32; 2],
+    words: u32,
+}
+const _: () = assert!(size_of::<FetchArgs>() == 784 && align_of::<FetchArgs>() == 4);
+// Initialized words; the output buffer remains owned through readback.
+unsafe impl Argument for FetchArgs {}
+
+impl FetchArgs {
+    pub fn new(sparse: SparseArgs, target: usize, words: usize) -> Self {
+        Self {
+            sparse,
+            target: address(target),
+            words: words as u32,
         }
     }
 }
@@ -206,6 +233,33 @@ impl Selection {
         .ok_or(error)?)
     }
 
+    fn scratch_growth(&self, end: usize) -> Option<usize> {
+        let logical = end.div_ceil(PAGE_ROWS);
+        (self.top > 0
+            && logical > self.top
+            && self.scratch.as_ref().is_none_or(|s| s.pages < logical))
+        .then(|| allocation_pages(logical, self.capacity))
+    }
+
+    fn summary_growth(&self, slot: usize, end: usize) -> usize {
+        let complete = end / PAGE_ROWS;
+        if complete == 0
+            || self.summaries[slot]
+                .as_ref()
+                .is_some_and(|a| a.buffer().len() >= complete * SUMMARY_WORDS)
+        {
+            0
+        } else {
+            allocation_pages(complete, self.capacity) * SUMMARY_WORDS
+        }
+    }
+
+    fn scratch_growth_bytes(&self, end: usize) -> usize {
+        self.scratch_growth(end).map_or(0, |pages| {
+            ScratchLayout::new(pages, !self.anchors.is_empty()).words() * size_of::<u32>()
+        })
+    }
+
     fn grow(
         &mut self,
         device: &Device,
@@ -216,11 +270,7 @@ impl Selection {
     ) -> Result<()> {
         let logical = end.div_ceil(PAGE_ROWS);
         assert!(logical <= self.capacity);
-        if self.top > 0
-            && logical > self.top
-            && self.scratch.as_ref().is_none_or(|s| s.pages < logical)
-        {
-            let pages = allocation_pages(logical, self.capacity);
+        if let Some(pages) = self.scratch_growth(end) {
             let layout = ScratchLayout::new(pages, !self.anchors.is_empty());
             let bytes = layout.words() * size_of::<u32>();
             device.check_required_kv(occupied, bytes)?;
@@ -248,18 +298,11 @@ impl Selection {
             occupied += bytes;
         }
 
-        let complete = end / PAGE_ROWS;
-        if complete == 0 {
+        let bound = self.summary_growth(slot, end);
+        if bound == 0 {
             return Ok(());
         }
         let owner = &mut self.summaries[slot];
-        if owner
-            .as_ref()
-            .is_some_and(|a| a.buffer().len() >= complete * SUMMARY_WORDS)
-        {
-            return Ok(());
-        }
-        let bound = allocation_pages(complete, self.capacity) * SUMMARY_WORDS;
         device.check_required_kv(occupied, bound * size_of::<u32>())?;
         let mut next = Self::allocate(device, bound, "WHT summary allocation failed")?;
         if let Some(old) = owner.as_ref() {
@@ -290,7 +333,7 @@ impl Selection {
         base: WhtArgs,
         issue: impl FnOnce(&mut Device, SparseArgs) -> Result<T>,
     ) -> Result<T> {
-        let far = first.saturating_add(1).saturating_sub(EXT) / PAGE_ROWS;
+        let far = far_pages(first);
         let stream = device.stream.clone();
         let (summary, sw) = self.summaries[slot].as_mut().map_or((0, None), |owner| {
             let (ptr, guard) = owner.buffer_mut().device_ptr_mut(&stream);
@@ -364,10 +407,16 @@ const _: () = assert!(size_of::<WhtArgs>() == 724 && align_of::<WhtArgs>() == 4)
 // The layout consists of initialized 32-bit words and contains no pointers.
 unsafe impl Argument for WhtArgs {}
 
+pub(in crate::gpu) enum Page {
+    Device(DevicePage),
+    Backed(cold::Location),
+}
+
 #[derive(Default)]
 pub(in crate::gpu) struct Visit {
     pub(in crate::gpu) rows: usize,
-    pub(in crate::gpu) pages: Vec<DevicePage>,
+    pub(in crate::gpu) pages: Vec<Page>,
+    pub(in crate::gpu) first_device: usize,
     pub(in crate::gpu) table: Option<Buffer<u64>>,
 }
 
@@ -377,17 +426,30 @@ pub(in crate::gpu) struct Pool {
     pages: usize,
     pub partial: Option<Buffer<f32>>,
     pub selection: Option<Selection>,
+    pub cold: cold::Cold,
+    pub fetch: Option<Buffer<u32>>,
+    payload_cap: Option<usize>,
 }
 
 impl Pool {
-    pub fn new(mode: Mode) -> Self {
-        Self {
+    pub fn new(
+        mode: Mode,
+        limit: usize,
+        visits: usize,
+        payload_cap: Option<usize>,
+    ) -> Result<Self> {
+        let bytes =
+            u64::try_from(limit.div_ceil(PAGE_ROWS))? * visits as u64 * mode.page_bytes() as u64;
+        Ok(Self {
             mode,
             visits: std::array::from_fn(|_| Visit::default()),
             pages: 0,
             partial: None,
             selection: None,
-        }
+            cold: cold::Cold::new(cold::Backing::new(mode.page_bytes(), bytes, bytes, None)),
+            fetch: None,
+            payload_cap,
+        })
     }
 
     pub fn bytes(&self) -> usize {
@@ -398,6 +460,8 @@ impl Pool {
         self.bytes()
             + self.selection.as_ref().map_or(0, Selection::bytes)
             + self.partial.as_ref().map_or(0, Buffer::num_bytes)
+            + self.fetch.as_ref().map_or(0, Buffer::num_bytes)
+            + self.cold.workspace()[0]
             + self
                 .visits
                 .iter()
@@ -427,6 +491,115 @@ impl Pool {
         Ok(())
     }
 
+    pub fn backing_bytes(&self) -> [u64; 2] {
+        self.cold.bytes()
+    }
+
+    fn page_growth(&self, slot: usize, end: usize) -> Result<(usize, usize)> {
+        let visit = &self.visits[slot];
+        let logical = end.div_ceil(PAGE_ROWS);
+        let count = logical.saturating_sub(visit.pages.len());
+        let table = if visit.table.as_ref().is_none_or(|t| t.len() < logical) {
+            table_capacity(logical)?
+        } else {
+            0
+        };
+        Ok((count, table))
+    }
+
+    fn eviction_slot(&self) -> Option<usize> {
+        self.visits
+            .iter()
+            .enumerate()
+            .filter(|(_, visit)| visit.first_device < far_pages(visit.rows))
+            .min_by_key(|(_, visit)| visit.first_device)
+            .map(|(slot, _)| slot)
+    }
+
+    fn evict(&mut self, device: &Device, overhead: usize) -> Result<Option<DevicePage>> {
+        let Some(slot) = self.eviction_slot() else {
+            return Ok(None);
+        };
+        let charge = overhead + self.allocation();
+        let visit = &mut self.visits[slot];
+        let entry = &mut visit.pages[visit.first_device];
+        let Page::Device(owner) = entry else {
+            unreachable!("hot range starts here")
+        };
+        let location = self.cold.spill(device, owner, charge)?;
+        let Page::Device(owner) = std::mem::replace(entry, Page::Backed(location)) else {
+            unreachable!()
+        };
+        self.pages -= 1;
+        visit.first_device += 1;
+        Ok(Some(owner))
+    }
+
+    fn payload_room(&self, available: usize) -> usize {
+        let bytes = self.payload_cap.map_or(available, |cap| {
+            available.min(cap.saturating_sub(self.bytes()))
+        });
+        bytes / self.mode.page_bytes()
+    }
+
+    pub fn can_reserve_prefill(
+        &self,
+        device: &Device,
+        overhead: usize,
+        slots: impl Iterator<Item = usize>,
+        end: usize,
+        next: usize,
+    ) -> Result<bool> {
+        // Wide scratch is optional. Admit it only after reserving a fully resident
+        // prefill; otherwise let real chunk boundaries seal pages before recycling.
+        if self.cold.bytes() != [0, 0] {
+            return Ok(false);
+        }
+        let mut payload = 0;
+        let mut workspace =
+            self.next_partial_bytes(next) + self.fetch_growth(end)? * size_of::<u32>();
+        if let Some(selection) = &self.selection {
+            workspace += selection.scratch_growth_bytes(end);
+        }
+        for slot in slots {
+            let (count, table) = self.page_growth(slot, end)?;
+            payload += count;
+            workspace += table * size_of::<u64>();
+            workspace += self
+                .selection
+                .as_ref()
+                .map_or(0, |s| s.summary_growth(slot, end) * size_of::<u32>());
+        }
+        let free = device
+            .pager_headroom(
+                overhead + self.allocation(),
+                self.cold.staging_pending_bytes(),
+            )?
+            .available();
+        Ok(workspace <= free && payload <= self.payload_room(free - workspace))
+    }
+
+    fn fetch_growth(&self, end: usize) -> Result<usize> {
+        // Bound union capacity by occupied rows, including a prefix that may be evicted now.
+        let words = far_pages(end).div_ceil(32);
+        if self.selection.is_some()
+            && words != 0
+            && self.fetch.as_ref().is_none_or(|f| f.len() < words)
+        {
+            table_capacity(words)
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn next_partial_bytes(&self, end: usize) -> usize {
+        if self.partial.is_none() && end.div_ceil(PAGE_ROWS) > B1_PAGES_PER_TILE {
+            B1_PARTIAL_WORDS * size_of::<f32>()
+        } else {
+            0
+        }
+    }
+
     pub fn reserve(
         &mut self,
         device: &Device,
@@ -434,34 +607,79 @@ impl Pool {
         slot: usize,
         end: usize,
     ) -> Result<()> {
-        let rows = end - self.visits[slot].rows;
-        if rows == 1 {
+        assert!(self.reserve_pages(device, overhead, slot, end, true)?);
+        Ok(())
+    }
+
+    pub fn reserve_prefill(
+        &mut self,
+        device: &Device,
+        overhead: usize,
+        slot: usize,
+        end: usize,
+    ) -> Result<bool> {
+        self.reserve_pages(device, overhead, slot, end, false)
+    }
+
+    fn reserve_pages(
+        &mut self,
+        device: &Device,
+        overhead: usize,
+        slot: usize,
+        end: usize,
+        spill: bool,
+    ) -> Result<bool> {
+        let previous = self.visits[slot].rows;
+        let (count, table_len) = self.page_growth(slot, end)?;
+        let partial = if end - previous == 1 {
+            self.next_partial_bytes(end)
+        } else {
+            0
+        };
+        let selection = self.selection.as_ref().map_or(0, |s| {
+            s.scratch_growth_bytes(end) + s.summary_growth(slot, end) * size_of::<u32>()
+        });
+        let fetch_len = self.fetch_growth(end)?;
+        let bytes =
+            table_len * size_of::<u64>() + partial + selection + fetch_len * size_of::<u32>();
+        if count == 0 && bytes == 0 {
+            return Ok(true);
+        }
+        let free = loop {
+            let free = device
+                .pager_headroom(
+                    overhead + self.allocation(),
+                    self.cold.staging_pending_bytes(),
+                )?
+                .available();
+            if free >= bytes {
+                break free;
+            }
+            if !spill {
+                return Ok(false);
+            }
+            if let Some(owner) = self.evict(device, overhead)? {
+                owner.retire()?;
+            } else {
+                // Estimates guide placement; mandated metadata still gets an actual attempt.
+                break free;
+            }
+        };
+        if fetch_len != 0 {
+            device.check_required_kv(overhead + self.allocation(), fetch_len * size_of::<u32>())?;
+            self.fetch = Some(device.stream.alloc_zeros(fetch_len)?);
+        }
+        if partial != 0 {
             self.reserve_decode_partial(device, overhead, end)?;
         }
         let occupied = overhead + self.allocation();
         if let Some(s) = &mut self.selection {
-            s.grow(device, occupied, slot, self.visits[slot].rows, end)?;
+            s.grow(device, occupied, slot, previous, end)?;
         }
-        let logical = end.div_ceil(PAGE_ROWS);
-        let count = logical.saturating_sub(self.visits[slot].pages.len());
-        if count == 0 {
-            return Ok(());
-        }
-        let table = &self.visits[slot].table;
-        let need_table = table.as_ref().map_or(true, |t| t.len() < logical);
-        let table_len = if need_table {
-            table_capacity(logical)?
-        } else {
-            0
-        };
-        let page_bytes = self.mode.page_bytes();
-        device.check_required_kv(
-            overhead + self.allocation(),
-            count * page_bytes + table_len * size_of::<u64>(),
-        )?;
-        let visit = &mut self.visits[slot];
-        if need_table {
+        if table_len != 0 {
+            device.check_required_kv(overhead + self.allocation(), table_len * size_of::<u64>())?;
             let mut next = device.stream.alloc_zeros(table_len)?;
+            let visit = &mut self.visits[slot];
             if let Some(previous) = &visit.table {
                 device
                     .stream
@@ -469,25 +687,63 @@ impl Pool {
             }
             visit.table = Some(next);
         }
-        let table = visit
-            .table
-            .as_mut()
-            .expect("WHT table initialized by reserve");
+        let mut new_pages = self.payload_room(free.saturating_sub(bytes));
+        let page_words = self.mode.page_bytes() / size_of::<u16>();
         for _ in 0..count {
-            let page = DevicePage::allocate_words(
-                &device.stream,
-                page_bytes / size_of::<u16>(),
-                #[cfg(test)]
-                false,
-            )?
-            .ok_or("WHT page allocation failed")?;
-            // Keep the owner even if same-stream publication fails after submission.
+            let mut page = None;
+            let attempted = new_pages != 0;
+            if attempted {
+                new_pages -= 1;
+                page = DevicePage::allocate_words(
+                    &device.stream,
+                    page_words,
+                    #[cfg(test)]
+                    false,
+                )?;
+            }
+            let page = match page {
+                Some(page) => page,
+                None if !spill => return Ok(false),
+                None => {
+                    // Commit the old packed bytes before moving the live range.
+                    // The same-stream append can then reassign that exact allocation.
+                    new_pages = 0;
+                    match self.evict(device, overhead)? {
+                        Some(owner) => owner,
+                        None if !attempted && self.payload_room(usize::MAX) > 0 => {
+                            device.check_required_kv(
+                                overhead + self.allocation(),
+                                self.mode.page_bytes() + self.cold.staging_pending_bytes(),
+                            )?;
+                            DevicePage::allocate_words(
+                                &device.stream,
+                                page_words,
+                                #[cfg(test)]
+                                false,
+                            )?
+                            .ok_or("HIP could not allocate a required recent WHT page")?
+                        }
+                        None => {
+                            return Err("WHT cannot fit its recent and new pages on device".into());
+                        }
+                    }
+                }
+            };
+            let visit = &mut self.visits[slot];
             let index = visit.pages.len();
-            visit.pages.push(page);
+            visit.pages.push(Page::Device(page));
             self.pages += 1;
-            device.publish_page_encoding(visit.pages[index].buffer(), table, index, false)?;
+            let Page::Device(page) = &visit.pages[index] else {
+                unreachable!()
+            };
+            device.publish_page_encoding(
+                page.buffer(),
+                visit.table.as_mut().unwrap(),
+                index,
+                false,
+            )?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -540,4 +796,22 @@ fn summary_growth_copies_only_initialized_complete_pages() {
         assert_eq!(&next[..prefix.end], &previous);
         assert!(next[prefix.end..].iter().all(|&v| v == u32::MAX));
     }
+}
+
+#[test]
+fn cold_recycling_protects_the_first_query_window_and_uncommitted_rows() -> Result<()> {
+    let mut pool = Pool::new(Mode::Kv4, 16_384, 2, None)?;
+    pool.visits[0].rows = EXT + PAGE_ROWS - 2;
+    assert_eq!(pool.eviction_slot(), None);
+    pool.visits[0].rows += 1;
+    assert_eq!(pool.eviction_slot(), Some(0));
+    pool.visits[0].first_device = 1;
+    assert_eq!(pool.eviction_slot(), None);
+    pool.visits[1].rows = EXT + PAGE_ROWS - 1;
+    assert_eq!(pool.eviction_slot(), Some(1));
+    pool.visits[1].first_device = 1;
+    assert_eq!(pool.eviction_slot(), None);
+    pool.visits[0].rows += PAGE_ROWS;
+    assert_eq!(pool.eviction_slot(), Some(0));
+    Ok(())
 }

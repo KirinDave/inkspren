@@ -630,3 +630,26 @@ INK_KERNEL(k_wht_merge_pages) {
     __shared__ float scratch[HD];
     resolve_range(act, f, h, tid, high, mass, value, scratch);
 }
+
+namespace {
+struct FetchArgs {
+    SparseArgs sparse;
+    WideWords target;
+    uint words;
+};
+static_assert(sizeof(FetchArgs) == 784 && alignof(FetchArgs) == 4);
+} // namespace
+
+// Fold masks remain per query group/KV head; only the requested cold payloads
+// are unioned. One readback for this visit, before any backing transfer.
+INK_KERNEL(k_wht_fetch_union) {
+    const auto f = arg<FetchArgs>(packed_args);
+    const uint word = blockIdx.x * blockDim.x + threadIdx.x;
+    if (word >= f.words) return;
+    const auto &s = f.sparse;
+    const uint groups = (s.base.chunk.tokens + sp::subgroup - 1) / sp::subgroup;
+    uint bits = 0;
+    for (uint q = 0; q < groups; ++q)
+        for (uint g = 0; g < NKV; ++g) bits |= mask_for(s, q, g)[word];
+    reinterpret_cast<uint *>(f.target.value())[word] = bits;
+}
