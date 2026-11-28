@@ -1,4 +1,4 @@
-//! Backend-neutral 7-channel tick planner.
+//! Backend-neutral ordered-channel tick planner.
 //!
 //! This is the CPU half of the Metal multi-stream engine: the channel layout,
 //! Option-B active-token ordering, dense output feedback, sparse input silence
@@ -33,6 +33,140 @@ pub const CHANNEL_NAMES: [&str; CHANNELS] = [
     "agent_msg_output",
     "tool_calls",
 ];
+
+pub const MAX_CHANNELS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Input,
+    Output,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Channel {
+    pub name: String,
+    pub direction: Direction,
+}
+
+/// Stable full-channel indices are schema positions. Input and output axes
+/// independently preserve their relative order in the same schema.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelLayout {
+    channels: Vec<Channel>,
+    inputs: Vec<usize>,
+    outputs: Vec<usize>,
+}
+
+impl ChannelLayout {
+    pub fn new(channels: Vec<Channel>) -> std::result::Result<Self, String> {
+        if channels.len() > MAX_CHANNELS {
+            return Err(format!(
+                "channel layout supports at most {MAX_CHANNELS} channels"
+            ));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        let mut inputs = Vec::new();
+        let mut outputs = Vec::new();
+        for (i, c) in channels.iter().enumerate() {
+            let name = c.name.as_bytes();
+            if name.is_empty()
+                || name.len() > 32
+                || !name[0].is_ascii_alphabetic()
+                || !name
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            {
+                return Err(format!("invalid channel name {:?}", c.name));
+            }
+            if !names.insert(name) {
+                return Err(format!("duplicate channel name {:?}", c.name));
+            }
+            match c.direction {
+                Direction::Input => inputs.push(i),
+                Direction::Output => outputs.push(i),
+            }
+        }
+        if inputs.is_empty() || outputs.is_empty() {
+            return Err("channel layout needs at least one input and one output".into());
+        }
+        Ok(Self {
+            channels,
+            inputs,
+            outputs,
+        })
+    }
+
+    pub fn legacy() -> Self {
+        Self::new(
+            CHANNEL_NAMES
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| Channel {
+                    name: name.into(),
+                    direction: if i < INPUTS {
+                        Direction::Input
+                    } else {
+                        Direction::Output
+                    },
+                })
+                .collect(),
+        )
+        .expect("valid legacy multistream layout")
+    }
+
+    pub fn from_json(value: &serde_json::Value) -> std::result::Result<Self, String> {
+        let rows = value
+            .as_array()
+            .ok_or("channels must be an ordered array")?;
+        if rows.len() > MAX_CHANNELS {
+            return Err(format!(
+                "channel layout supports at most {MAX_CHANNELS} channels"
+            ));
+        }
+        let mut channels = Vec::with_capacity(rows.len());
+        for row in rows {
+            let fields = row.as_object().ok_or("channel must be an object")?;
+            let direction = match fields.get("direction").and_then(serde_json::Value::as_str) {
+                Some("input") => Direction::Input,
+                Some("output") => Direction::Output,
+                _ => return Err("channel direction must be input or output".into()),
+            };
+            let name = fields
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("channel must have a string name")?;
+            if fields.len() != 2 {
+                return Err("channel must contain only name and direction".into());
+            }
+            channels.push(Channel {
+                name: name.into(),
+                direction,
+            });
+        }
+        Self::new(channels)
+    }
+
+    pub fn json(&self) -> Vec<serde_json::Value> {
+        self.channels
+            .iter()
+            .map(|c| {
+                serde_json::json!({"name":c.name,"direction":match c.direction {
+                    Direction::Input => "input", Direction::Output => "output",
+                }})
+            })
+            .collect()
+    }
+
+    pub fn channels(&self) -> &[Channel] {
+        &self.channels
+    }
+    pub fn inputs(&self) -> &[usize] {
+        &self.inputs
+    }
+    pub fn outputs(&self) -> &[usize] {
+        &self.outputs
+    }
+}
 
 /// The shared KV cache cannot hold this tick's non-silent tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +217,7 @@ pub struct TickPlan {
     /// Keys written by earlier ticks: the first key of this tick's appended range.
     pub past_keys: usize,
     /// First key inside the attention window, so attentive rows read
-    /// `[window_start, key_count)` and see every key appended this tick.
+    /// `[window_start, past_keys)` plus their own freshly computed K/V.
     pub window_start: usize,
     /// Index of the first output row; `rows[first_output..]` is dense.
     pub first_output: usize,
@@ -97,7 +231,7 @@ impl TickPlan {
     }
 }
 
-/// Tick state of one 7-channel stream: channel positions, the shared key history
+/// Tick state of one multistream session: channel positions, the shared key history
 /// and last tick's sampled outputs.
 #[derive(Debug)]
 pub struct TickState {
@@ -107,8 +241,9 @@ pub struct TickState {
     tick: u32,
     /// Tick of every non-silent key, in append order (bounded by `max_kv`).
     keys: Vec<u32>,
-    positions: [u32; CHANNELS],
-    feedback: [u32; OUTPUTS],
+    positions: Vec<u32>,
+    feedback: Vec<u32>,
+    layout: ChannelLayout,
 }
 
 impl TickState {
@@ -119,6 +254,10 @@ impl TickState {
     /// Panics when `window` is zero or wider than a `u32` tick count.
     #[must_use]
     pub fn new(silence: u32, max_kv: usize, window: usize) -> Self {
+        Self::with_layout(silence, max_kv, window, ChannelLayout::legacy())
+    }
+
+    pub fn with_layout(silence: u32, max_kv: usize, window: usize, layout: ChannelLayout) -> Self {
         let window = u32::try_from(window).expect("window must fit u32 ticks");
         assert!(window > 0, "attention window must be non-empty");
         Self {
@@ -127,8 +266,9 @@ impl TickState {
             window,
             tick: 0,
             keys: Vec::new(),
-            positions: [0; CHANNELS],
-            feedback: [silence; OUTPUTS],
+            positions: vec![0; layout.channels().len()],
+            feedback: vec![silence; layout.outputs().len()],
+            layout,
         }
     }
 
@@ -140,15 +280,21 @@ impl TickState {
     ///
     /// Returns [`KvFull`] when this tick's non-silent tokens do not fit the
     /// remaining KV capacity; the state is left untouched.
-    pub fn plan(&self, inputs: [Option<u32>; INPUTS]) -> Result<TickPlan> {
+    pub fn plan(&self, inputs: impl AsRef<[Option<u32>]>) -> Result<TickPlan> {
+        let inputs = inputs.as_ref();
+        assert_eq!(
+            inputs.len(),
+            self.layout.inputs().len(),
+            "input axis must match layout"
+        );
         let pending = |token: u32, channel: usize| Row {
             token,
             channel,
             position: self.positions[channel],
             key: None,
         };
-        let mut rows = Vec::with_capacity(CHANNELS);
-        for (channel, input) in inputs.into_iter().enumerate() {
+        let mut rows = Vec::with_capacity(self.layout.channels().len());
+        for (&channel, &input) in self.layout.inputs().iter().zip(inputs) {
             if let Some(token) = input {
                 if token != self.silence {
                     rows.push(pending(token, channel));
@@ -156,8 +302,8 @@ impl TickState {
             }
         }
         let first_output = rows.len();
-        for (offset, &token) in self.feedback.iter().enumerate() {
-            rows.push(pending(token, INPUTS + offset));
+        for (&channel, &token) in self.layout.outputs().iter().zip(&self.feedback) {
+            rows.push(pending(token, channel));
         }
 
         let past_keys = self.keys.len();
@@ -189,7 +335,13 @@ impl TickState {
 
     /// Publish a planned tick: append its keys, advance the positions of every
     /// channel it touched, and hold `emitted` as next tick's output feedback.
-    pub fn commit(&mut self, plan: TickPlan, emitted: [u32; OUTPUTS]) {
+    pub fn commit(&mut self, plan: TickPlan, emitted: impl AsRef<[u32]>) {
+        let emitted = emitted.as_ref();
+        assert_eq!(
+            emitted.len(),
+            self.feedback.len(),
+            "output axis must match layout"
+        );
         debug_assert_eq!(plan.tick, self.tick, "stale plan");
         debug_assert_eq!(plan.past_keys, self.keys.len(), "stale plan");
         debug_assert!(plan.key_count <= self.max_kv, "commit past KV capacity");
@@ -198,7 +350,7 @@ impl TickState {
         for row in plan.rows {
             self.positions[row.channel] += 1;
         }
-        self.feedback = emitted;
+        self.feedback.copy_from_slice(emitted);
         self.tick += 1;
     }
 
@@ -206,8 +358,8 @@ impl TickState {
     pub fn reset(&mut self) {
         self.tick = 0;
         self.keys.clear();
-        self.positions = [0; CHANNELS];
-        self.feedback = [self.silence; OUTPUTS];
+        self.positions.fill(0);
+        self.feedback.fill(self.silence);
     }
 
     /// Adopt history held outside the planner, such as keys restored with a
@@ -216,7 +368,13 @@ impl TickState {
     /// # Panics
     ///
     /// Panics when the restored history does not fit `max_kv`.
-    pub fn resume(&mut self, tick: u32, key_ticks: &[u32], positions: [u32; CHANNELS]) {
+    pub fn resume(&mut self, tick: u32, key_ticks: &[u32], positions: impl AsRef<[u32]>) {
+        let positions = positions.as_ref();
+        assert_eq!(
+            positions.len(),
+            self.positions.len(),
+            "position axis must match layout"
+        );
         assert!(
             key_ticks.len() <= self.max_kv,
             "history exceeds KV capacity"
@@ -225,8 +383,12 @@ impl TickState {
         self.tick = tick;
         self.keys.clear();
         self.keys.extend_from_slice(key_ticks);
-        self.positions = positions;
-        self.feedback = [self.silence; OUTPUTS];
+        self.positions.copy_from_slice(positions);
+        self.feedback.fill(self.silence);
+    }
+
+    pub fn layout(&self) -> &ChannelLayout {
+        &self.layout
     }
 
     /// Current tick, equal to the number of committed ticks since `new` or `reset`.
@@ -586,6 +748,82 @@ mod tests {
 
             assert_eq!(state.tick(), expected_tick + 1);
             assert_eq!(state.key_ticks(), key_ticks.as_slice());
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn layout(directions: &[Direction]) -> ChannelLayout {
+        ChannelLayout::new(
+            directions
+                .iter()
+                .enumerate()
+                .map(|(i, &direction)| Channel {
+                    name: format!("c{i}"),
+                    direction,
+                })
+                .collect(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn alternate_channels_use_only_their_declared_rows_keys_and_feedback() {
+        use Direction::{Input as I, Output as O};
+        for directions in [&[O, I, O, O][..], &[I, O, I, I, O, I, O, I, I, O][..]] {
+            let shape = layout(directions);
+            let input_order = shape.inputs().to_vec();
+            let output_order = shape.outputs().to_vec();
+            let mut clock = TickState::with_layout(99, 64, 8, shape.clone());
+            assert_eq!(
+                ChannelLayout::from_json(&json!(shape.json())).unwrap(),
+                shape
+            );
+            let inputs = vec![Some(21); input_order.len()];
+            let first = clock.plan(&inputs).unwrap();
+            assert_eq!(
+                first.rows.iter().map(|r| r.channel).collect::<Vec<_>>(),
+                [input_order.as_slice(), output_order.as_slice()].concat()
+            );
+            assert_eq!(first.first_output, input_order.len());
+            assert!(first
+                .output_rows()
+                .iter()
+                .all(|r| r.position == 0 && r.key.is_none() && r.token == 99));
+            let outputs: Vec<u32> = (0..output_order.len() as u32).map(|i| 41 + i).collect();
+            clock.commit(first, &outputs);
+            let second = clock.plan(vec![Some(99); input_order.len()]).unwrap();
+            assert_eq!(second.past_keys, input_order.len());
+            assert_eq!(second.first_output, 0);
+            for (i, row) in second.output_rows().iter().enumerate() {
+                assert_eq!(
+                    (row.channel, row.position, row.token, row.key),
+                    (output_order[i], 1, outputs[i], Some(input_order.len() + i))
+                );
+            }
+            clock.reset();
+            assert_eq!(clock.plan(&inputs).unwrap().past_keys, 0);
+        }
+    }
+
+    #[test]
+    fn schema_rejects_ambiguous_or_unbounded_axes() {
+        let channel = |name: &str, direction| json!({"name": name, "direction": direction});
+        for bad in [
+            json!(null),
+            json!([channel("x", "input")]),
+            json!([channel("x", "input"), channel("x", "output")]),
+            json!([channel("bad name", "input"), channel("y", "output")]),
+            json!([channel("x", "thinking"), channel("y", "output")]),
+            json!((0..=MAX_CHANNELS)
+                .map(|i| channel(&format!("c{i}"), if i == 0 { "input" } else { "output" }))
+                .collect::<Vec<_>>()),
+        ] {
+            assert!(ChannelLayout::from_json(&bad).is_err());
         }
     }
 }

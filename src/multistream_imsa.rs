@@ -12,13 +12,14 @@
 //! delta adapters. Matching descriptors against the live base model (engine dims, layer
 //! counts, `in_dim`/`out_dim` versus the bound weights) belongs to the caller.
 
+use crate::multistream_tick::ChannelLayout;
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Channels in one multistream tick: three inputs plus four outputs.
-pub const CHANNELS: usize = 7;
+pub use crate::multistream_tick::CHANNELS;
 /// Output channels (thinking, user, agent, tool calls); output-head slots `0..4`.
-pub const OUTPUTS: usize = 4;
+pub use crate::multistream_tick::OUTPUTS;
 /// LoRA pass multiplicity of the looped core; a pair is single-pass or all-pass.
 pub const LORA_PASSES: usize = 3;
 /// Largest output-head bottleneck rank the consuming kernels accept (`k_ms_out_prep`).
@@ -88,6 +89,7 @@ struct LoraPair {
 pub struct Adapter {
     /// Binary payload; every `Tensor::offset` indexes this buffer, never the file.
     pub payload: Vec<u8>,
+    pub layout: ChannelLayout,
     pub preamble: String,
     pub native_framing: bool,
     pub silence_id: u32,
@@ -175,12 +177,18 @@ impl Adapter {
         let has_peer_adapter = opt_bool(&hdr, "has_peer_adapter", false)?;
         let native_framing = opt_bool(&hdr, "native_framing", false)?;
         let preamble = opt_str(&hdr, "preamble", "")?;
+        let layout = match hdr.get("channels") {
+            None => ChannelLayout::legacy(),
+            Some(channels) => {
+                ChannelLayout::from_json(channels).map_err(|e| format!("imsa: {e}"))?
+            }
+        };
 
         let tensors = tensor_map(&hdr, &payload)?;
         let loras = lora_pairs(&tensors)?;
         let mut dims: Vec<(String, usize)> = Vec::new();
-        let out_head_rank = check_output_head(&tensors, &mut dims)?;
-        check_channel_embeddings(&tensors, &mut dims)?;
+        let out_head_rank = check_output_head(&tensors, &mut dims, layout.outputs().len())?;
+        check_channel_embeddings(&tensors, &mut dims, layout.channels().len())?;
         check_deltas(&tensors, &mut dims)?;
         check_structural(&tensors)?;
         check_model_dims(&dims)?;
@@ -191,6 +199,7 @@ impl Adapter {
             has_peer_adapter: has_peer_adapter
                 || tensors.contains_key("peer_adapter.unembed_delta"),
             payload,
+            layout,
             preamble,
             native_framing,
             silence_id,
@@ -469,42 +478,42 @@ fn lora_pairs(tensors: &BTreeMap<String, Tensor>) -> Result<BTreeMap<String, Lor
 
 // ----------------------------------------------------------------------------- named tensors
 
-/// Both embeddings are `[CHANNELS, dim]`; the output embedding is indexed by channel id
-/// 3..6 (thinking, user, agent, tool calls), per `k_ms_out_prep`.
+/// Both embeddings have the full declared channel axis, indexed by the schema position.
 fn check_channel_embeddings(
     tensors: &BTreeMap<String, Tensor>,
     dims: &mut Vec<(String, usize)>,
+    channels: usize,
 ) -> Result<(), String> {
     for name in [
         "channel_embedding.weight",
         "output_channel_embedding.weight",
     ] {
         if let Some(t) = tensors.get(name) {
-            let dim = embedding_dim(t, name)?;
+            let dim = embedding_dim(t, name, channels)?;
             dims.push((name.to_string(), dim));
         }
     }
     Ok(())
 }
 
-fn embedding_dim(t: &Tensor, name: &str) -> Result<usize, String> {
+fn embedding_dim(t: &Tensor, name: &str, channels: usize) -> Result<usize, String> {
     if t.dtype != Dtype::F32 {
         return Err(format!("tensor {name} must be f32, got {:?}", t.dtype));
     }
-    if t.shape.len() != 2 || t.shape[0] != CHANNELS {
+    if t.shape.len() != 2 || t.shape[0] != channels {
         return Err(format!(
-            "tensor {name}: expected shape [{CHANNELS}, dim], got {:?}",
+            "tensor {name}: expected shape [{channels}, dim], got {:?}",
             t.shape
         ));
     }
     Ok(t.shape[1])
 }
 
-/// The gated output head: `w1 [OUTPUTS, R, dim]`, `b1 [OUTPUTS, R]`, `w2 [OUTPUTS, dim, R]`,
-/// slot `0..4` mapping to channels 3..6. All three halves or none.
+/// The gated output head is indexed by the packed output ordinal, not the full channel id.
 fn check_output_head(
     tensors: &BTreeMap<String, Tensor>,
     dims: &mut Vec<(String, usize)>,
+    outputs: usize,
 ) -> Result<u32, String> {
     let w1 = tensors.get("output_channel_head.w1");
     let b1 = tensors.get("output_channel_head.b1");
@@ -523,9 +532,9 @@ fn check_output_head(
             return Err(format!("tensor {name} must be f32, got {:?}", t.dtype));
         }
     }
-    if w1.shape.len() != 3 || w1.shape[0] != OUTPUTS {
+    if w1.shape.len() != 3 || w1.shape[0] != outputs {
         return Err(format!(
-            "tensor output_channel_head.w1: expected shape [{OUTPUTS}, rank, dim], got {:?}",
+            "tensor output_channel_head.w1: expected shape [{outputs}, rank, dim], got {:?}",
             w1.shape
         ));
     }
@@ -535,19 +544,19 @@ fn check_output_head(
             "tensor output_channel_head.w1: rank {rank} outside 1..={MAX_HEAD_RANK}"
         ));
     }
-    if b1.shape.len() != 2 || b1.shape[0] != OUTPUTS || b1.shape[1] != rank {
+    if b1.shape.len() != 2 || b1.shape[0] != outputs || b1.shape[1] != rank {
         return Err(format!(
-            "tensor output_channel_head.b1: expected shape [{OUTPUTS}, {rank}], got {:?}",
+            "tensor output_channel_head.b1: expected shape [{outputs}, {rank}], got {:?}",
             b1.shape
         ));
     }
     if w2.shape.len() != 3
-        || w2.shape[0] != OUTPUTS
+        || w2.shape[0] != outputs
         || w2.shape[2] != rank
         || w2.shape[1] != w1.shape[2]
     {
         return Err(format!(
-            "tensor output_channel_head.w2: expected shape [{OUTPUTS}, {}, {rank}], got {:?}",
+            "tensor output_channel_head.w2: expected shape [{outputs}, {}, {rank}], got {:?}",
             w1.shape[2], w2.shape
         ));
     }
