@@ -3,7 +3,7 @@
 namespace {
 __device__ __forceinline__ U8x8 bytes(const uchar *p) {
     U8x8 result;
-    memcpy(&result, p, sizeof(result));
+    ink_memcpy(&result, p, sizeof(result));
     return result;
 }
 
@@ -64,8 +64,8 @@ __device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, ui
         accumulate<0, TwoTiles>(*w, frag, d, dm, x + k, x2 + k, c, c2);
     }
     float *y = A + (token + col) * stride + s.out_off + row0 + frag;
-    memcpy(y, &c, sizeof(c));
-    if constexpr (TwoTiles) memcpy(y + 16 * stride, &c2, sizeof(c2));
+    ink_memcpy(y, &c, sizeof(c));
+    if constexpr (TwoTiles) ink_memcpy(y + 16 * stride, &c2, sizeof(c2));
 }
 
 template<class Block>

@@ -39,7 +39,7 @@ __device__ __forceinline__ I32x8 integer_wmma(I32x2 a, I32x2 b, I32x8 acc) {
 __device__ __forceinline__ uint32_t quantize_q8_part(const float *group_start, Q8Group &out, uint32_t part) {
     constexpr uint32_t threads_per_group = 8;
     float values[4];
-    memcpy(values, group_start + part * 4, sizeof(values));
+    ink_memcpy(values, group_start + part * 4, sizeof(values));
     float max_abs = 0.0f;
     uint32_t invalid = 0;
     #pragma unroll

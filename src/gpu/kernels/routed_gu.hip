@@ -221,7 +221,7 @@ constexpr uint32_t tensor_min = 8;
 
 __device__ __forceinline__ F16x8 half_fragment(const float *input) {
     F32x8 values;
-    memcpy(&values, input, sizeof(values));
+    ink_memcpy(&values, input, sizeof(values));
     return ink_f32x8_to_f16x8(values);
 }
 

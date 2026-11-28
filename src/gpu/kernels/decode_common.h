@@ -139,16 +139,20 @@ template <class T>
 __device__ __forceinline__ T arg(const ArgPack &pack, uint index = 0) {
     static_assert(sizeof(T) <= sizeof(ArgPack));
     T value;
-    memcpy(&value, pack.bytes + sizeof(T) * index, sizeof(T));
+    ink_memcpy(&value, pack.bytes + sizeof(T) * index, sizeof(T));
     return value;
 }
 
 template <class To, class From>
 __device__ __forceinline__ To as_type(From value) {
     static_assert(sizeof(To) == sizeof(From));
+#if defined(__HIPCC__) && !defined(__CUDACC__)
+    return __builtin_bit_cast(To, value);
+#else
     To out;
-    memcpy(&out, &value, sizeof(To));
+    ink_memcpy(&out, &value, sizeof(To));
     return out;
+#endif
 }
 
 __device__ inline float bf16f(ushort value) { return __uint_as_float(uint(value) << 16); }

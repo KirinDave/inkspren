@@ -3,7 +3,7 @@
 namespace {
 __device__ __forceinline__ F16x8 weights(const int8_t *q, ink_f16 scale) {
     I8x8 packed;
-    memcpy(&packed, q, sizeof(packed));
+    ink_memcpy(&packed, q, sizeof(packed));
     return ink_i8x8_scaled_to_f16x8(packed, scale);
 }
 
@@ -40,8 +40,8 @@ __device__ __forceinline__ void project(
     // Operand A is one packed weight row per lane pair; B is one physical
     // token. C holds eight contiguous output channels for that same token.
     float *y = A + (token + col) * stride + s.out_off + row0 + frag;
-    memcpy(y, &c, sizeof(c));
-    if constexpr (TwoTiles) memcpy(y + 16 * stride, &c2, sizeof(c2));
+    ink_memcpy(y, &c, sizeof(c));
+    if constexpr (TwoTiles) ink_memcpy(y + 16 * stride, &c2, sizeof(c2));
 }
 } // namespace
 

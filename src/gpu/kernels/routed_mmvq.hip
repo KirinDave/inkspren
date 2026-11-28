@@ -26,7 +26,7 @@ __device__ __forceinline__ void quantize(const float *x, Q8_1 *out) {
     const uint32_t group = blockIdx.x * 16 + threadIdx.x / 8;
     if (group >= Width / 32) return;
     float values[4];
-    memcpy(values, x + group * 32 + 4 * part, sizeof(values));
+    ink_memcpy(values, x + group * 32 + 4 * part, sizeof(values));
     float high = 0.0f;
     uint32_t bad = 0;
     for (float v : values) {

@@ -17,6 +17,14 @@
 
 #ifdef INK_GPU_CC
 
+__device__ __forceinline__ void ink_memcpy(void *dst, const void *src, size_t bytes) {
+#if defined(__HIPCC__) && !defined(__CUDACC__)
+    __builtin_memcpy(dst, src, bytes);
+#else
+    memcpy(dst, src, bytes);
+#endif
+}
+
 #if defined(__CUDACC__)
 using ink_f16 = __half;
 
