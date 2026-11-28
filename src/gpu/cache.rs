@@ -182,14 +182,16 @@ impl Geometry {
         }
     }
 
-    #[cfg(all(test, feature = "serve", feature = "iq3"))]
+    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
     pub(super) fn private_tail_geometry(&self, tail_rows: usize) -> Self {
         Self {
             encoding: self.encoding,
             cap: Self::capacities(tail_rows),
             count: self.count,
             slots: self.slots,
+            #[cfg(test)]
             growth: Vec::new(),
+            #[cfg(test)]
             growth_d2d: 0,
         }
     }

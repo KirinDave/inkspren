@@ -66,7 +66,7 @@ const MODULES: &[(&[u8], &[&str])] = &[
         &[
             "k_attn",
             "k_attn_combine",
-            #[cfg(all(test, feature = "serve", feature = "iq3"))]
+            #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
             "k_attn_shared",
         ],
     ),
@@ -1842,7 +1842,7 @@ impl Device {
 
 #[cfg(feature = "serve")]
 mod parked_prefix;
-#[cfg(all(test, feature = "serve", feature = "iq3"))]
+#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
 mod shared_history;
 
 // The K and V heads are strided by allocated capacity. Copy only live rows,

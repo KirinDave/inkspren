@@ -1,8 +1,9 @@
-use super::{fork, Engine, Live};
+use super::{Engine, Limits, Live, Side};
 use crate::gpu::model::{EXT, HD, NKV, N_SLOT};
 use crate::gpu::{reload, Guidance, InferenceSession, Profile, SessionKind, Tokenizer};
 use crate::Result;
 use serde_json::{json, Value};
+use std::num::NonZeroUsize;
 use std::{
     env, fs,
     hash::{Hash, Hasher},
@@ -226,65 +227,59 @@ fn native_hidden_two_live_exact_fork() -> Result<()> {
         "dense_final_bytes":[ref_a.bytes,ref_b.bytes], "reference_selected":[&ref_a.selected,&ref_b.selected]}),
     )?;
     let before_seed = device_free(&engine)?;
-    let seed = prefill(&mut engine, tk.eos, &prefix)?;
-    let seed_free = device_free(&engine)?;
-    let (before_hash, hash_bytes) = fingerprint_master(&engine, &seed)?;
-    let master_bytes = seed.buffers.bytes();
-    let [mut branch_a, mut branch_b] = fork(
-        &engine,
-        seed,
-        &prefix,
-        [a.len() + CAP, b.len() + CAP],
-        512 << 20,
-    )?;
-    let weak = std::sync::Arc::downgrade(&branch_a.master);
-    assert!(std::sync::Arc::ptr_eq(&branch_a.master, &branch_b.master));
+    let limits = Limits {
+        tail_rows: [a.len() + CAP, b.len() + CAP].map(|n| NonZeroUsize::new(n).unwrap()),
+        device_bytes: NonZeroUsize::new(512 << 20).unwrap(),
+    };
+    let mut fork = engine.fork_exact(&prefix, tk.eos, limits)?;
+    let shared = &fork.active(Side::A)?.master;
+    let weak = std::sync::Arc::downgrade(shared);
+    assert!(std::sync::Arc::ptr_eq(
+        shared,
+        &fork.active(Side::B)?.master
+    ));
     assert_eq!(weak.strong_count(), 2);
-    let a_bytes = branch_a.live.buffers.bytes();
-    let b_bytes = branch_b.live.buffers.bytes();
-    let seed_d2d = [branch_a.seed_d2d, branch_b.seed_d2d];
+    let (before_hash, hash_bytes) = fingerprint_master(fork.engine, &shared.0)?;
+    let master_bytes = shared.0.buffers.bytes();
+    let a_bytes = fork.active(Side::A)?.live.buffers.bytes();
+    let b_bytes = fork.active(Side::B)?.live.buffers.bytes();
+    let seed_d2d = shared.0.buffers.history_conv().num_bytes() + prefix.len() * 4;
     mark(
         &mut log,
         json!({"event":"fork", "master_bytes":master_bytes, "private_bytes":[a_bytes,b_bytes],
-        "seeding_h2d_bytes":0,"seeding_d2d_bytes":seed_d2d,"seeding_kv_copy_bytes":0,"authority_d2h_bytes":prefix.len()*4,
+        "seeding_h2d_bytes":0,"seeding_d2d_bytes":[seed_d2d,seed_d2d],"seeding_kv_copy_bytes":0,"authority_d2h_bytes":prefix.len()*4,
         "master_refs":weak.strong_count(), "master_kv_probe_d2h_bytes":hash_bytes,
-        "free_bytes_hip_pci":{"before_seed":before_seed,"with_seed":seed_free,"both_live":device_free(&engine)?}}),
+        "free_bytes_hip_pci":{"before_seed":before_seed,"both_live":device_free(fork.engine)?}}),
     )?;
-    for i in 0..a.len().max(b.len()) {
-        for (ids, branch, reference) in [(&a, &mut branch_a, &ref_a), (&b, &mut branch_b, &ref_b)] {
-            let Some(&id) = ids.get(i) else {
-                continue;
-            };
-            let emit = i + 1 == ids.len();
-            branch.step(&mut engine, tk.eos, id, emit, false)?;
-            if emit {
-                let head = engine.logits()?;
-                assert_eq!(head.len(), reference.head.len());
-                assert!(head
-                    .iter()
-                    .zip(&reference.head)
-                    .all(|(a, b)| a.to_bits() == *b));
-            }
-        }
+    assert!(fork.selected(Side::A).is_err());
+    for (side, ids, reference) in [(Side::A, &a, &ref_a), (Side::B, &b, &ref_b)] {
+        fork.start(side, ids)?;
+        let head = fork.engine.logits()?;
+        assert_eq!(head.len(), reference.head.len());
+        assert!(head
+            .iter()
+            .zip(&reference.head)
+            .all(|(a, b)| a.to_bits() == *b));
+        assert!(fork.start(side, ids).is_err());
     }
     let mut selection = [Vec::new(), Vec::new()];
     for i in 0..DROP_AFTER {
-        for (n, branch, reference) in [(0, &mut branch_a, &ref_a), (1, &mut branch_b, &ref_b)] {
-            let id = branch.live.pending.unwrap();
+        for (side, reference) in [(Side::A, &ref_a), (Side::B, &ref_b)] {
+            let id = fork.selected(side)?;
             assert_eq!(id, reference.selected[i]);
-            selection[n].push(id);
-            // A is cancelled with the final selected ID pending, as in its matched capped control.
-            if n == 1 || i + 1 != DROP_AFTER {
+            selection[side as usize].push(id);
+            if matches!(side, Side::B) || i + 1 != DROP_AFTER {
                 assert_ne!(id, tk.eos);
-                branch.step(&mut engine, tk.eos, id, true, true)?;
+                fork.advance(side)?;
             }
         }
     }
-    let a_state = state(&engine, &branch_a.live, prefix.len(), true)?;
+    let a_state = state(fork.engine, &fork.active(Side::A)?.live, prefix.len(), true)?;
     compare_state(&a_state, &ref_a.state);
-    let before_drop_a = device_free(&engine)?;
-    drop(branch_a);
-    let after_drop_a = device_free(&engine)?;
+    let before_drop_a = device_free(fork.engine)?;
+    fork.retire(Side::A);
+    let after_drop_a = device_free(fork.engine)?;
+    assert!(fork.advance(Side::A).is_err());
     assert_eq!(weak.strong_count(), 1);
     mark(
         &mut log,
@@ -294,27 +289,27 @@ fn native_hidden_two_live_exact_fork() -> Result<()> {
         "free_bytes_hip_pci":{"before":before_drop_a,"after":after_drop_a}}),
     )?;
     for i in DROP_AFTER..CAP {
-        let id = branch_b.live.pending.unwrap();
+        let id = fork.selected(Side::B)?;
         assert_eq!(id, ref_b.selected[i]);
         selection[1].push(id);
         if id == tk.eos || i + 1 == CAP {
             break;
         }
-        branch_b.step(&mut engine, tk.eos, id, true, true)?;
+        fork.advance(Side::B)?;
     }
-    let b_state = state(&engine, &branch_b.live, prefix.len(), true)?;
+    let b_state = state(fork.engine, &fork.active(Side::B)?.live, prefix.len(), true)?;
     compare_state(&b_state, &ref_b.state);
     assert_eq!(selection, [ref_a.selected, ref_b.selected]);
-    let (after_hash, after_bytes) = fingerprint_master(&engine, &branch_b.master.seed)?;
+    let (after_hash, after_bytes) =
+        fingerprint_master(fork.engine, &fork.active(Side::B)?.master.0)?;
     assert_eq!((after_hash, after_bytes), (before_hash, hash_bytes));
-    let generation_forwards = [selection[0].len() - 1, selection[1].len() - 1];
     let private_rows = [
-        a.len() + generation_forwards[0],
-        b.len() + generation_forwards[1],
+        a.len() + selection[0].len() - 1,
+        b.len() + selection[1].len() - 1,
     ];
-    let before_drop_b = device_free(&engine)?;
-    drop(branch_b);
-    let after_drop_b = device_free(&engine)?;
+    let before_drop_b = device_free(fork.engine)?;
+    fork.retire(Side::B);
+    let after_drop_b = device_free(fork.engine)?;
     assert!(weak.upgrade().is_none());
     mark(
         &mut log,

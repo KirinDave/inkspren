@@ -5,7 +5,7 @@ use super::model::{NCH, N_SLOT};
 use super::{Engine, Geometry, Session, Stats};
 use crate::Result;
 
-#[cfg(all(test, feature = "iq3"))]
+#[cfg(feature = "rocm-iq3")]
 pub(super) mod sharing;
 
 pub(super) struct Live {

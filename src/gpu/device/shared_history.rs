@@ -18,6 +18,7 @@ impl SequenceBuffers {
         &self.toks
     }
 
+    #[cfg(test)]
     pub(in crate::gpu) fn history_conv(&self) -> &Buffer<f32> {
         &self.cs
     }
@@ -27,12 +28,12 @@ impl SequenceBuffers {
         device: &Device,
         master: &Self,
         seam: usize,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         device.stream.memcpy_dtod(&master.cs, &mut self.cs)?;
         device
             .stream
             .memcpy_dtod(&master.toks.slice(..seam), &mut self.toks.slice_mut(..seam))?;
-        Ok(self.cs.num_bytes() + seam * size_of::<i32>())
+        Ok(())
     }
 }
 

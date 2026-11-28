@@ -1,23 +1,20 @@
-//! Explicit local device fork. Mutable branches never expose their compact tail as dense `Live`.
+//! One caller, one engine and immutable device history shared by two bounded tails.
 use super::{Engine, Live, Stats};
 use crate::gpu::abi::{AttnArgs, SharedAttentionArgs};
 use crate::gpu::cache::Encoding;
-use crate::gpu::driver::{Buffer, Stream};
-use crate::gpu::{schedule::Step, Guidance};
+use crate::gpu::driver::Buffer;
+use crate::gpu::schedule::Step;
 use crate::Result;
-use std::sync::Arc;
+use std::{num::NonZeroUsize, sync::Arc, time::Instant};
 
+#[cfg(test)]
 mod witness;
 
-pub(in crate::gpu) struct Master {
-    seed: Live,
-    stream: Arc<Stream>,
-    guidance: Guidance,
-}
+pub(in crate::gpu) struct Master(Live);
 
 impl Master {
     pub(in crate::gpu) fn bank(&self, sliding: bool) -> &Buffer<u16> {
-        self.seed.buffers.history_bank(sliding)
+        self.0.buffers.history_bank(sliding)
     }
 
     pub(in crate::gpu) fn attention_args(
@@ -25,9 +22,9 @@ impl Master {
         mut private_tail: AttnArgs,
         slot: usize,
     ) -> SharedAttentionArgs {
-        let seam = self.seed.pos as u32;
+        let seam = self.0.pos as u32;
         private_tail.idx0 = seam;
-        let (master_k_base, master_v_base, master_cap) = self.seed.cache.slot(slot);
+        let (master_k_base, master_v_base, master_cap) = self.0.cache.slot(slot);
         SharedAttentionArgs {
             private_tail,
             seam,
@@ -42,7 +39,6 @@ struct Branch {
     live: Live,
     master: Arc<Master>,
     end: usize,
-    seed_d2d: usize,
 }
 
 impl Branch {
@@ -54,12 +50,6 @@ impl Branch {
         emit: bool,
         generation: bool,
     ) -> Result<()> {
-        if !Arc::ptr_eq(&self.master.stream, &engine.device.stream)
-            || self.master.guidance != engine.guidance()
-            || self.live.pos >= self.end
-        {
-            return Err("shared branch used outside its engine or reserved tail".into());
-        }
         let master = &self.master;
         engine.with_live(&mut self.live, eos, |s| {
             let pos = s.pos;
@@ -80,88 +70,187 @@ impl Branch {
     }
 }
 
-fn fork(
-    engine: &Engine,
-    seed: Live,
-    expected: &[u32],
-    tail_rows: [usize; 2],
-    budget_bytes: usize,
-) -> Result<[Branch; 2]> {
-    if seed.pager.is_some()
-        || seed.cache.encoding() != Encoding::Fp16
-        || seed.pending.is_some()
-        || seed.pos == 0
-        || seed.pos != expected.len()
-        || !seed.cache.has_prefix_room(seed.pos)
-    {
-        return Err("a fork needs a nonempty committed dense FP16 prefix".into());
+#[derive(Clone, Copy)]
+pub(in crate::gpu) enum Side {
+    A = 0,
+    B = 1,
+}
+
+impl Side {
+    pub(in crate::gpu) const BOTH: [Self; 2] = [Self::A, Self::B];
+}
+
+pub(in crate::gpu) struct Limits {
+    pub tail_rows: [NonZeroUsize; 2],
+    pub device_bytes: NonZeroUsize,
+}
+
+pub(in crate::gpu) struct Fork<'e> {
+    engine: &'e mut Engine,
+    slots: [Option<Branch>; 2],
+    eos: u32,
+}
+
+impl Fork<'_> {
+    fn active(&self, side: Side) -> Result<&Branch> {
+        self.slots[side as usize]
+            .as_ref()
+            .ok_or_else(|| "fork branch has retired".into())
     }
-    if tail_rows.contains(&0)
-        || tail_rows
+
+    pub(in crate::gpu) fn start(&mut self, side: Side, suffix: &[u32]) -> Result<()> {
+        let b = self.active(side)?;
+        if b.live.pos != b.master.0.pos {
+            return Err("fork branch already started".into());
+        }
+        if suffix.is_empty() || suffix.len() > b.end - b.live.pos {
+            return Err("fork branch suffix does not fit its reserved tail".into());
+        }
+        if suffix
             .iter()
-            .any(|&n| n > engine.position_limit().saturating_sub(seed.pos))
-    {
-        return Err("shared branch tail exceeds its context limit".into());
+            .any(|&id| id as usize >= self.engine.model.n_vocab)
+        {
+            return Err("fork branch suffix has an invalid token ID".into());
+        }
+        for (i, &id) in suffix.iter().enumerate() {
+            self.step(side, id, i + 1 == suffix.len(), false)?;
+        }
+        Ok(())
     }
-    let geometries = tail_rows.map(|n| seed.cache.private_tail_geometry(n));
-    if geometries
-        .iter()
-        .flat_map(|g| g.allocation())
-        .any(|words| u32::try_from(words).is_err())
-    {
-        return Err("private history exceeds the native row-address limit".into());
+
+    /// Read the selected ID without forwarding it. At a cap, the caller can retire it unforwarded.
+    pub(in crate::gpu) fn selected(&self, side: Side) -> Result<u32> {
+        self.active(side)?
+            .live
+            .pending
+            .ok_or_else(|| "fork branch has not started".into())
     }
-    let charges = std::array::from_fn::<_, 2, _>(|i| {
-        geometries[i].allocation().iter().sum::<usize>() * size_of::<u16>()
-            + engine
+
+    pub(in crate::gpu) fn advance(&mut self, side: Side) -> Result<()> {
+        let id = self.selected(side)?;
+        if id == self.eos || self.active(side)?.live.pos == self.active(side)?.end {
+            return Err("fork branch is at EOS or its reserved tail limit".into());
+        }
+        self.step(side, id, true, true)
+    }
+
+    pub(in crate::gpu) fn retire(&mut self, side: Side) {
+        self.slots[side as usize] = None;
+    }
+
+    fn step(&mut self, side: Side, id: u32, emit: bool, generation: bool) -> Result<()> {
+        let result = self.slots[side as usize].as_mut().unwrap().step(
+            self.engine,
+            self.eos,
+            id,
+            emit,
+            generation,
+        );
+        if result.is_err() {
+            // The failing forward may have already written a subset of visits.
+            self.retire(side);
+        }
+        result
+    }
+}
+
+impl Engine {
+    pub(in crate::gpu) fn fork_exact(
+        &mut self,
+        prefix: &[u32],
+        eos: u32,
+        limits: Limits,
+    ) -> Result<Fork<'_>> {
+        if self.cache.encoding() != Encoding::Fp16
+            || !self.device.uses_native_iq3_prefill()
+            || !self.prefill.is_fast()
+        {
+            return Err("fork-exact requires native Fast IQ3 with FP16 history".into());
+        }
+        let seam = prefix.len();
+        let rows = limits.tail_rows.map(NonZeroUsize::get);
+        if seam == 0
+            || rows
+                .iter()
+                .any(|&n| n > self.position_limit().saturating_sub(seam))
+        {
+            return Err("fork-exact prefix and tail limits exceed the context or are empty".into());
+        }
+        let extent = [seam, rows[0], rows[1]];
+        let tape = [seam, seam + rows[0], seam + rows[1]].map(|n| n + 1);
+        let [seed_cache, cache_a, cache_b] = extent.map(|n| self.cache.private_tail_geometry(n));
+        let allocation = [
+            seed_cache.allocation(),
+            cache_a.allocation(),
+            cache_b.allocation(),
+        ];
+        if allocation
+            .iter()
+            .flatten()
+            .any(|&words| u32::try_from(words).is_err())
+        {
+            return Err("fork-exact exceeds the native row-address limit".into());
+        }
+        let bytes = allocation.iter().flatten().sum::<usize>() * size_of::<u16>()
+            + tape
+                .iter()
+                .map(|&tokens| self.device.sequence_fixed_bytes(tokens))
+                .sum::<usize>();
+        if bytes > limits.device_bytes.get() {
+            return Err(format!(
+                "fork-exact needs {bytes} bytes, exceeding its device-state budget"
+            )
+            .into());
+        }
+        self.device.enter_sequence_mode()?;
+        let mut seed = Live {
+            cache: seed_cache,
+            pager: None,
+            buffers: self.device.new_sequence(allocation[0], tape[0])?,
+            pos: 0,
+            pending: None,
+            stats: Stats::default(),
+        };
+        self.with_live(&mut seed, eos, |s| -> Result<()> {
+            let started = Instant::now();
+            assert!(s.prefill_range(0, prefix, false, None::<&fn() -> bool>)?);
+            s.commit_prefill(seam, seam, started);
+            Ok(())
+        })?;
+        let stream = &self.device.stream;
+        let authoritative = stream.clone_dtoh(&seed.buffers.history_tape().slice(..seam))?;
+        if !authoritative
+            .iter()
+            .map(|&id| id as u32)
+            .eq(prefix.iter().copied())
+        {
+            return Err("fork-exact master tape does not match the canonical prefix".into());
+        }
+        let master = Arc::new(Master(seed));
+        let make_branch = |cache, index: usize| -> Result<Option<Branch>> {
+            let mut buffers = self
                 .device
-                .sequence_fixed_bytes(seed.pos + tail_rows[i] + 1)
-    });
-    if seed
-        .buffers
-        .bytes()
-        .checked_add(charges[0])
-        .and_then(|n| n.checked_add(charges[1]))
-        .is_none_or(|n| n > budget_bytes)
-    {
-        return Err("shared master and two private tails exceed the device byte budget".into());
-    }
-    let stream = &engine.device.stream;
-    let tape = stream.clone_dtoh(&seed.buffers.history_tape().slice(..seed.pos))?;
-    if !tape
-        .iter()
-        .map(|&id| id as u32)
-        .eq(expected.iter().copied())
-    {
-        return Err("shared master tape does not match the authorized prefix".into());
-    }
-    let master = Arc::new(Master {
-        seed,
-        stream: Arc::clone(stream),
-        guidance: engine.guidance(),
-    });
-    let mut geometries = geometries.into_iter().zip(tail_rows);
-    let mut allocate = || -> Result<Branch> {
-        let (cache, rows) = geometries.next().unwrap();
-        let pos = master.seed.pos;
-        let end = pos + rows;
-        let mut buffers = engine.device.new_sequence(cache.allocation(), end + 1)?;
-        let seed_d2d = buffers.seed_history_branch(&engine.device, &master.seed.buffers, pos)?;
-        Ok(Branch {
-            live: Live {
-                cache,
-                pager: None,
-                buffers,
-                pos,
-                pending: None,
-                stats: Stats::default(),
-            },
-            master: Arc::clone(&master),
-            end,
-            seed_d2d,
+                .new_sequence(allocation[index + 1], tape[index + 1])?;
+            buffers.seed_history_branch(&self.device, &master.0.buffers, seam)?;
+            Ok(Some(Branch {
+                live: Live {
+                    cache,
+                    pager: None,
+                    buffers,
+                    pos: seam,
+                    pending: None,
+                    stats: Stats::default(),
+                },
+                master: Arc::clone(&master),
+                end: seam + rows[index],
+            }))
+        };
+        let slots = [make_branch(cache_a, 0)?, make_branch(cache_b, 1)?];
+        stream.synchronize()?;
+        Ok(Fork {
+            engine: self,
+            slots,
+            eos,
         })
-    };
-    let branches = [allocate()?, allocate()?];
-    stream.synchronize()?;
-    Ok(branches)
+    }
 }
