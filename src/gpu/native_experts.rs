@@ -386,9 +386,13 @@ impl NativeExperts {
         })
     }
 
-    pub(super) fn first_live(&self, tokens: usize, post_rows: usize) -> usize {
-        if self.matrix.is_some() && tokens >= MATRIX_MIN {
-            tokens - post_rows
+    pub(super) fn matrix_enabled(&self, rows: ExpertRows) -> bool {
+        !rows.sibling_independent && rows.tokens >= MATRIX_MIN && self.matrix.is_some()
+    }
+
+    fn first_live(&self, rows: ExpertRows, post_rows: usize) -> usize {
+        if self.matrix_enabled(rows) {
+            rows.tokens - post_rows
         } else {
             0
         }
@@ -402,7 +406,7 @@ impl NativeExperts {
         wide: Option<&WideExpertScratch>,
     ) -> Result<usize> {
         rows.validate(len, wide.map_or(self.capacity, |w| w.capacity))?;
-        Ok(self.first_live(rows.tokens, post_rows))
+        Ok(self.first_live(rows, post_rows))
     }
 
     pub(super) fn future_workspace_bytes(&self) -> usize {
@@ -461,7 +465,8 @@ impl NativeExperts {
         wide: Option<&mut WideExpertScratch>,
     ) -> Result<()> {
         use super::model::GateUpProjection::*;
-        let first = self.first_live(rows.tokens, post_rows);
+        let first = self.first_live(rows, post_rows);
+        let matrix_enabled = self.matrix_enabled(rows);
         let stream = &self.stream;
         let (capacity, assignments_buf, tiles_buf, count_buf, act_buf, projected_buf) = (
             self.capacity,
@@ -564,7 +569,9 @@ impl NativeExperts {
         let proj_y = if grouped { tiles } else { TOPK as u32 };
         let inv_beta = beta.recip();
         let inv_linear_beta = linear_beta.recip();
-        let matrix = self.matrix.as_ref().filter(|_| rows.tokens >= MATRIX_MIN);
+        let matrix = self.matrix.as_ref().filter(|_| matrix_enabled);
+        #[cfg(all(test, feature = "rocm"))]
+        super::multistream::tests::observe_expert_dispatch(matrix_enabled, indirect);
         let q8 = matrix
             .and_then(|m| m.q8_gu.as_ref())
             .filter(|q| q.all_formats || gi == 3);
@@ -983,6 +990,7 @@ mod tests {
                         y: base + y,
                         stride: -(stride as i32),
                         tokens: 1,
+                        sibling_independent: false,
                     },
                     None,
                     false,
@@ -1015,6 +1023,7 @@ mod tests {
                     y: oldest + y,
                     stride: -(stride as i32),
                     tokens: batch,
+                    sibling_independent: false,
                 },
                 None,
                 false,
@@ -1107,6 +1116,7 @@ mod tests {
                             y: first + Y,
                             stride,
                             tokens: BATCH,
+                            sibling_independent: false,
                         },
                         model.situ_beta,
                         model.situ_lbeta,

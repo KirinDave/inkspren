@@ -45,6 +45,7 @@ pub(super) struct Step<'a> {
     generation: bool,
     recording: Option<(GraphBuilder, DecodeBindings)>,
     prefill: PrefillPolicy,
+    ms_strict_width: Option<usize>,
     #[cfg(feature = "rocm")]
     ms_rows: Option<&'a [inkling::multistream_tick::Row]>,
     #[cfg(feature = "rocm")]
@@ -77,6 +78,7 @@ impl<'a> Step<'a> {
             generation: false,
             recording: None,
             prefill,
+            ms_strict_width: None,
             #[cfg(feature = "rocm")]
             ms_rows: None,
             #[cfg(feature = "rocm")]
@@ -898,7 +900,7 @@ impl<'a> Step<'a> {
     fn ctrl_norm(&mut self, jobs: &[CtrlJob], tokens: usize, site: controller::Site) -> Result<()> {
         #[cfg(feature = "rocm")]
         if self.ms_adapter.is_some() {
-            return self.ms_controllers(jobs,tokens);
+            return self.ms_controllers(jobs, tokens);
         }
         let fused = match controller::select(self.prefill, self.generation, tokens, site) {
             controller::Norm::Split => None,
@@ -1127,7 +1129,7 @@ impl<'a> Step<'a> {
             let (query, kv) = segs.split_at(4);
             self.attention_projection_tiles(kv, rows)?;
             self.attention_projection_tiles(query, query_rows)
-        } else if self.prefill.is_fast() && rows >= 4 {
+        } else if self.prefill.is_fast() && self.ms_strict_width.unwrap_or(rows) >= 4 {
             self.attention_projection_tiles(&segs, rows)
         } else {
             self.mv_rows(&segs, rows)
@@ -1153,7 +1155,7 @@ impl<'a> Step<'a> {
 
     fn mv_q8_projection(&mut self, segs: &[Seg], tokens: usize) -> Result<()> {
         let (arenas, stride) = self.act_rows(tokens);
-        let covered = if stride.is_multiple_of(4) {
+        let covered = if self.ms_strict_width.is_none() && stride.is_multiple_of(4) {
             tokens / 16 * 16
         } else {
             0
@@ -1848,7 +1850,8 @@ impl<'a> Step<'a> {
             let hot =
                 self.device
                     .stage_expert_batch(self.model, self.weight, args, self.ar.logits)?;
-            let integer = self.device.q4_integer_gu(self.weight, args, hot)?;
+            let integer = self.ms_strict_width.is_none()
+                && self.device.q4_integer_gu(self.weight, args, hot)?;
             if let Some(hot) = hot {
                 let hot = super::abi::HotArgs { hot, moe: args };
                 if !integer {
@@ -1948,6 +1951,7 @@ impl<'a> Step<'a> {
                 y: oldest + self.ar.part as usize,
                 stride: -(stride as i32),
                 tokens: count,
+                sibling_independent: self.ms_strict_width.is_some(),
             },
             post,
             self.generation,
@@ -1967,6 +1971,10 @@ impl<'a> Step<'a> {
             token_count: post_rows as u32,
             sum_off: self.ar.part,
         };
+        #[cfg(feature = "rocm")]
+        if self.ms_rows.is_some() {
+            return self.post_expert_rows(&args);
+        }
         if count > 1 && self.prefill.is_fast() {
             return self.post_expert_rows(&args);
         }

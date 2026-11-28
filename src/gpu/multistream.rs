@@ -3,7 +3,7 @@ use super::model::{EXT, NKV};
 
 pub(super) mod adapter;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 use super::*;
 use adapter::BoundAdapter;
 use inkling::multistream_tick::{ChannelLayout, Row, TickState};
@@ -26,6 +26,22 @@ pub(super) struct TickReceipt {
     pub rows: Vec<Row>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum Scheduling {
+    #[default]
+    Adaptive,
+    Strict,
+}
+
+impl Scheduling {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Adaptive => "adaptive",
+            Self::Strict => "strict",
+        }
+    }
+}
+
 pub(super) struct Multistream {
     model: RuntimeModel,
     device: Device,
@@ -34,6 +50,7 @@ pub(super) struct Multistream {
     prefill: PrefillPolicy,
     tokenizer: Tokenizer,
     clock: TickState,
+    scheduling: Scheduling,
     cap: usize,
     broken: bool,
     adapter: Option<NativeAdapter>,
@@ -46,6 +63,7 @@ impl Multistream {
         cap: usize,
         ordinal: usize,
         layout: Option<ChannelLayout>,
+        scheduling: Scheduling,
     ) -> Result<Self> {
         if !(64..=MAX_KEYS).contains(&cap) {
             return Err(format!("multistream --max-kv must be between 64 and {MAX_KEYS}").into());
@@ -114,6 +132,7 @@ impl Multistream {
             prefill,
             tokenizer,
             clock: TickState::with_layout(silence, cap, EXT, layout),
+            scheduling,
             cap,
             broken: false,
             adapter,
@@ -132,7 +151,7 @@ impl Multistream {
 
     pub(super) fn report_config(&self) -> Value {
         json!({"backend":driver::BACKEND_NAME,"guidance":if self.arena.loopcd_reference.is_some(){"Hidden"}else{"Off"},
-            "profile":"Fast","mode":if self.layout() == &ChannelLayout::legacy() {"seven-channel"} else {"multistream"},"channels":self.layout().json(),"kv":"fp16-compact","n_vocab":self.model.n_vocab,
+            "profile":"Fast","mode":if self.layout() == &ChannelLayout::legacy() {"seven-channel"} else {"multistream"},"channels":self.layout().json(),"kv":"fp16-compact","scheduling":self.scheduling.name(),"n_vocab":self.model.n_vocab,
             "silence_id":self.silence(),"eom_id":self.adapter.as_ref().map_or(INKLING_EOM,|a|a.spec.raw.eom_id),"eos_id":self.tokenizer.eos,
             "max_kv":self.cap,"adapter":self.adapter.as_ref().map(|a|json!({"native_framing":a.spec.raw.native_framing,"lora_alpha":a.spec.raw.lora_alpha})),
             "output_initialisation":"silence-feedback; greedy independent outputs"})
@@ -215,7 +234,9 @@ impl Multistream {
             self.arena,
             self.prefill,
         );
-        let logits = step.multistream_tick(&plan, self.adapter.as_ref(), project)?;
+        let strict =
+            (self.scheduling == Scheduling::Strict).then_some(self.clock.layout().channels().len());
+        let logits = step.multistream_tick(&plan, self.adapter.as_ref(), project, strict)?;
         let emitted = match forced {
             Some(ids) => ids.to_vec(),
             None => sample_heads(&logits, self.model.softcap)?,

@@ -25,6 +25,7 @@ pub(super) struct ExpertRows {
     pub y: usize,
     pub stride: i32,
     pub tokens: usize,
+    pub sibling_independent: bool,
 }
 
 impl ExpertRows {
@@ -102,6 +103,7 @@ mod tests {
                 y: oldest + arena.part as usize,
                 stride: -(stride as i32),
                 tokens: count,
+                sibling_independent: false,
             };
             assert!(rows.validate(count * stride, count).is_ok());
             assert!(rows.validate(count * stride, 32).is_err());

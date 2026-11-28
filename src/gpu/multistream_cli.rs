@@ -23,7 +23,7 @@
 //! own frame ids. Sampled emissions re-enter only through the engine's dense
 //! output feedback; nothing here feeds an expected emission back as input.
 
-use super::multistream::{Multistream, TickReceipt};
+use super::multistream::{Multistream, Scheduling, TickReceipt};
 use super::{Result, Tokenizer};
 use inkling::multistream_tick::ChannelLayout;
 use serde_json::{json, Value};
@@ -36,12 +36,13 @@ const DEFAULT_MAX_KV: usize = 4096;
 const MAX_LINE_BYTES: usize = 256 * 1024;
 
 const USAGE: &str = "usage: inkling multistream --model PATH (--adapter PATH | --base) \
-[--layout PATH] [--ticks PATH] [--max-ticks N] [--max-kv N] [--device N]
+[--layout PATH] [--scheduling adaptive|strict] [--ticks PATH] [--max-ticks N] [--max-kv N] [--device N]
 
   --model PATH     GGUF model (required)
   --adapter PATH   .imsa adapter carrying the learned multistream deltas
   --base           explicit no learned deltas (exclusive with --adapter)
   --layout PATH    ordered channel JSON array for --base (default: legacy seven)
+  --scheduling     adaptive (default) or strict per-row arithmetic
   --ticks PATH     tick script, one JSON object per line ('-' reads stdin)
   --max-ticks N    scripts: fail past N ticks; stdin: stop after N ticks
   --max-kv N       shared KV capacity in keys (default 4096)
@@ -58,6 +59,7 @@ struct Args {
     model: String,
     adapter: Option<String>,
     layout: Option<PathBuf>,
+    scheduling: Scheduling,
     ticks: Option<PathBuf>,
     max_ticks: Option<u32>,
     max_kv: usize,
@@ -85,6 +87,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         args.max_kv,
         args.device,
         args.layout.as_deref().map(read_layout).transpose()?,
+        args.scheduling,
     )?;
     let mut driver = Driver::new(engine, args.max_ticks);
     let input: Box<dyn BufRead> = match &args.ticks {
@@ -135,6 +138,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
     let mut adapter = None;
     let mut base = false;
     let mut layout = None;
+    let mut scheduling = None;
     let mut ticks = None;
     let mut max_ticks = None;
     let mut max_kv = None;
@@ -146,6 +150,13 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
             "--base" if !base => base = true,
             "--layout" if layout.is_none() => {
                 layout = Some(PathBuf::from(value(&arg, args.next())?))
+            }
+            "--scheduling" if scheduling.is_none() => {
+                scheduling = Some(match value(&arg, args.next())?.as_str() {
+                    "adaptive" => Scheduling::Adaptive,
+                    "strict" => Scheduling::Strict,
+                    _ => return Err("--scheduling must be adaptive or strict".into()),
+                });
             }
             "--ticks" if ticks.is_none() => {
                 ticks = Some(PathBuf::from(value(&arg, args.next())?));
@@ -185,6 +196,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
         model: model.ok_or_else(|| format!("--model PATH is required; {USAGE}"))?,
         adapter,
         layout,
+        scheduling: scheduling.unwrap_or_default(),
         ticks,
         max_ticks,
         max_kv: max_kv.unwrap_or(DEFAULT_MAX_KV),
@@ -672,6 +684,21 @@ mod tests {
         assert_eq!(args.adapter, None);
         assert_eq!(args.max_kv, DEFAULT_MAX_KV);
         assert_eq!(args.device, 0);
+        assert_eq!(args.scheduling, Scheduling::Adaptive);
+        assert_eq!(
+            parse_args(lines(&["--model", "m", "--base", "--scheduling", "strict"]))
+                .unwrap()
+                .scheduling,
+            Scheduling::Strict
+        );
+        assert!(parse_args(lines(&[
+            "--model",
+            "m",
+            "--base",
+            "--scheduling",
+            "unknown"
+        ]))
+        .is_err());
 
         let args = parse_args(lines(&[
             "--device",

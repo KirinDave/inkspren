@@ -39,7 +39,11 @@ impl Step<'_> {
     ) -> Result<()> {
         let (arenas, stride) = self.act_rows(tokens);
         let covered = covered_rows(tokens, stride);
-        if covered == 0 || self.generation || !self.prefill.is_fast() || !self.device.packed_dense()
+        if covered == 0
+            || self.ms_strict_width.is_some()
+            || self.generation
+            || !self.prefill.is_fast()
+            || !self.device.packed_dense()
         {
             return self.mv_qk_vector(segs, tokens, arenas, stride, kind);
         }

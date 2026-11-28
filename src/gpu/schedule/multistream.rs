@@ -23,14 +23,46 @@ impl Step<'_> {
 }
 
 impl<'a> Step<'a> {
+    #[cfg(test)]
+    fn ms_observe(
+        &self,
+        plan: &TickPlan,
+        visit: Option<Visit>,
+        phase: &'static str,
+        off: u32,
+        len: usize,
+    ) -> Result<()> {
+        use super::super::multistream::tests::{observe_rows, RowSample};
+        observe_rows(visit, phase, || {
+            plan.rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    let start = (plan.rows.len() - 1 - i) * self.ar.stride as usize + off as usize;
+                    let values = self
+                        .device
+                        .stream
+                        .clone_dtoh(&self.device.act.slice(start..start + len))?;
+                    Ok(RowSample::new(
+                        row.channel,
+                        &values,
+                        matches!(phase, "router" | "routes"),
+                    ))
+                })
+                .collect()
+        })
+    }
+
     pub(in crate::gpu) fn multistream_tick(
         &mut self,
         plan: &'a TickPlan,
         adapter: Option<&'a NativeAdapter>,
         project: bool,
+        strict_width: Option<usize>,
     ) -> Result<Vec<Vec<f32>>> {
         let count = plan.rows.len();
         self.ms_rows = Some(&plan.rows);
+        self.ms_strict_width = strict_width;
         self.ms_adapter = adapter;
         self.reuse_experts = true;
         let ids: Vec<_> = plan.rows.iter().map(|row| row.token).collect();
@@ -59,6 +91,8 @@ impl<'a> Step<'a> {
                 self.embed(0, i)?;
             }
         }
+        #[cfg(test)]
+        self.ms_observe(plan, None, "embed", Arena::vec(0), E)?;
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let (cur, mut blocks) =
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
@@ -132,12 +166,20 @@ impl<'a> Step<'a> {
                     }
                     self.mv(&[out])?;
                 }
+                #[cfg(test)]
+                self.ms_observe(plan, Some(visit), "attention", Arena::vec(mid), E)?;
                 let x = self.ffn_prep(blocks, mid, msg.is_some(), count)?;
                 self.router_projection(visit.layer, x, count)?;
                 let (out, ma) = self.route_args(visit, blocks, mid, x, &mut va, pinned);
+                #[cfg(test)]
+                self.ms_observe(plan, Some(visit), "router", ma.logits_off, NEXP)?;
                 self.router_topk(&ma, count)?;
+                #[cfg(test)]
+                self.ms_observe(plan, Some(visit), "routes", ma.sel_off, 2 * TOPK)?;
                 let routed = [ma; MAX_CHANNELS];
                 self.grouped_experts(&routed[..count], count)?;
+                #[cfg(test)]
+                self.ms_observe(plan, Some(visit), "expert", Arena::vec(out), E)?;
                 self.loopcd_after(visit, count, blocks, out)?;
                 Ok(out)
             })?;
