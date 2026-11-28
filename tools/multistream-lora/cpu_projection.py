@@ -1,4 +1,4 @@
-"""An opt-in exact-format, CPU BLAS projection for cold bounded operands."""
+"""Benchmark CPU BLAS projection with exact-format bounded operands."""
 
 import time
 from math import prod
@@ -83,20 +83,3 @@ class CpuProjection:
             "cpu_projection_compute_seconds": self.compute_seconds,
             "cpu_projection_transfer_seconds": self.transfer_seconds,
         }
-
-
-class CpuFrozenLinear(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x, store, name, index):
-        ctx.store, ctx.name, ctx.index = store, name, index
-        return store.cpu_projection.project(store, x, name, index)
-
-    @staticmethod
-    def backward(ctx, grad):
-        # The chosen path stays with the operation through backward even if
-        # later forwards have caused unrelated residency changes.
-        store = ctx.store
-        dx = store.cpu_projection.project(
-            store, grad, ctx.name, ctx.index, adjoint=True
-        )
-        return dx, None, None, None

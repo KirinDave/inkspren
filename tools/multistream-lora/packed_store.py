@@ -6,7 +6,6 @@ from math import prod
 from pathlib import Path
 
 import torch
-from cpu_projection import CpuFrozenLinear
 from suffix import FrozenLinear
 from weights import _TYPES
 
@@ -128,12 +127,10 @@ class PackedStore:
         module,
         *,
         residency=None,
-        cpu_projection=None,
     ):
         self.reader, self.device = reader, torch.device(device)
         self.ops = Module(module, self.device)
         self.residency = residency
-        self.cpu_projection = cpu_projection
         if residency is not None:
             residency.bind_store(self._trim, self._recycle, lambda: self.cache_bytes)
         self.limit = cache_bytes
@@ -282,13 +279,7 @@ class PackedStore:
         return self._projection(dy, weight, True)
 
     def linear(self, x, name, index=None):
-        cpu = self.cpu_projection
-        operation = (
-            CpuFrozenLinear
-            if cpu and (name, index) not in self.cache and cpu.wants(x, name, index)
-            else FrozenLinear
-        )
-        return operation.apply(x, self, name, index)
+        return FrozenLinear.apply(x, self, name, index)
 
     def counters(self):
         return {
@@ -307,7 +298,6 @@ class PackedStore:
             "packed_evictions": self.evicted,
             "packed_evicted_bytes": self.evicted_bytes,
             **(self.residency.counters() if self.residency else {}),
-            **(self.cpu_projection.counters() if self.cpu_projection else {}),
         }
 
     def close(self):
