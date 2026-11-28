@@ -1333,7 +1333,6 @@ fn run_suite(
             fnv1a_bytes(f.doc.as_bytes()),
             &p,
             KV_FMT_WHT_K3V2,
-            true,
         )?;
         k3v2_disk_bytes += m.ikv_file_bytes;
         raw_fp16_bytes += m.raw_fp16_bytes;
@@ -1425,7 +1424,6 @@ fn run_suite(
                 fnv1a_bytes(f.doc.as_bytes()),
                 &p,
                 KV_FMT_WHT_KV4,
-                true,
             )?;
             kv4_disk_bytes += m.ikv_file_bytes;
             kv4_paths.push(p);

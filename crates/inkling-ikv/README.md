@@ -6,6 +6,11 @@ Pre-compiled `.ikv` KV-cache cartridges, instant multi-file stitching, and a liv
 
 Compile source files or document archives **once** (offline or while the GPU is idle) into content-hashed, 4 KiB-aligned `IKV1` cartridges on disk, then stitch whole files or arbitrary `sed`/`head`/`tail`/`cat` line ranges directly into live KV context in milliseconds — skipping full prompt prefill.
 
+Independent file packs, including TUI background packs, prefill the canonical
+sink prefix before the framed source. The cartridge stores only the source
+tokens and corresponding rows and sets the IKV1 `PREFIX_CONDITIONED` flag.
+That flag does not establish the artifact's exact model or history lineage.
+
 ## ROCm (explicit opt-in)
 
 The Linux companion uses the same native ROCm runtime as `inkling`. Build from this
@@ -53,7 +58,7 @@ Silicon results, not measurements or defaults for ROCm.
 **Defaults & pitfalls:**
 - Keep **`--pool-bits 4`** (live `WHT-KV4` pool) whenever mounting `.ikv` cartridges — `--pool-bits 3` double-quantizes 2-bit Values (`16.3×` worse slice KL).
 - Keep **`--temp 1.0`** (Inkling's default) for agent loops; `--greedy` (`--temp 0`) tends to loop on overlapping slices and scored worst in `matrix_v2`.
-- Keep **`--seam 0`** (cartridges strip an 8-token BOS sink prefix offline, halving blind stitch KL to `0.015`).
+- Keep **`--seam 0`** (upstream measured blind stitch KL of `0.015` with sink-conditioned packs).
 
 ## Storage Codecs (`--kv-bits`)
 

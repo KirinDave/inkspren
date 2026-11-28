@@ -46,6 +46,8 @@ fn main() -> std::process::ExitCode {
         }
         Some("--help" | "-h") | None => {
             println!("usage: inkling-ikv inspect CARTRIDGE [CARTRIDGE ...]");
+            #[cfg(all(feature = "native", target_os = "linux", target_arch = "x86_64"))]
+            println!("       inkling-ikv pack -m MODEL --loopcd hidden -i INPUT -o FILE [--kv-bits 3|4|16]\n\npack conditions file KV on the canonical sink and archives only the file rows.");
             std::process::ExitCode::SUCCESS
         }
         Some(command) => {

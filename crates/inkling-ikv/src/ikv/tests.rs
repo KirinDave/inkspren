@@ -60,6 +60,7 @@ fn roundtrip_exported_planes_and_preserve_previous_file_on_refusal() {
         )
         .unwrap();
         let cart = MountedIkv::open(&dest).unwrap();
+        assert_ne!(cart.header.flags & IKV_FLAG_PREFIX_CONDITIONED, 0);
         assert_eq!(cart.header.source_name, "écho.txt");
         assert_eq!(cart.read_all_tokens().unwrap(), sequence);
         let (k, v, pages, bytes) = cart.decode_full_kv_range(61, 66).unwrap();
@@ -123,4 +124,17 @@ fn roundtrip_exported_planes_and_preserve_previous_file_on_refusal() {
             assert_eq!(MountedIkv::open(&dest).unwrap().header.content_hash, 37);
         }
     }
+}
+
+#[test]
+#[ignore = "reads the pinned GGUF tokenizer specified by INK_TEST_MODEL, without a device"]
+fn canonical_file_prefix_preserves_the_upstream_framing() -> StateResult<()> {
+    let g = inkling::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
+    let tk = Tokenizer::load(&g);
+    let ids = canonical_file_prefix(&tk);
+    let decoded: Vec<u8> = ids.iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+    assert_eq!(decoded, CANONICAL_SINK_PREFIX.as_bytes());
+    assert_eq!(ids.iter().filter(|&&id| tk.is_special(id)).count(), 5);
+    println!("canonical sink: {} IDs", ids.len());
+    Ok(())
 }

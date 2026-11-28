@@ -16,7 +16,7 @@ usage:
   inkling-ikv harness [same options as tui]
 
 commands:
-  pack        pre-compile a file or directory into a 4 KiB-aligned .ikv KV cartridge
+  pack        pre-compile files behind the canonical sink; archive only the file rows
   read        mount & stitch one or more .ikv cartridges and answer a question immediately
   inspect     inspect .ikv header metadata, sections & compression stats (< 1 ms, no model needed)
   check       run GPU roundtrip parity & 3-file multi-cartridge stitching verification

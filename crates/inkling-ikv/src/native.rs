@@ -14,7 +14,6 @@ mod parser_test;
 mod verify;
 
 const PREFIX: &str = "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>";
-const SINK: &str = "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Reference files:\n";
 
 struct Export<'a> {
     engine: &'a Native,
@@ -56,7 +55,6 @@ struct Args {
     prompt_lines: Option<SliceSpec>,
     explicit_import: bool,
     raw: bool,
-    sink: bool,
     hidden: bool,
 }
 
@@ -89,7 +87,6 @@ fn parse(mut args: impl Iterator<Item = String>) -> StateResult<Args> {
             }
             "--import-known-cartridge" => o.explicit_import = true,
             "--raw-source" => o.raw = true,
-            "--prefix-conditioned" => o.sink = true,
             "--loopcd" => {
                 o.hidden = value()? == "hidden";
                 if !o.hidden {
@@ -143,9 +140,7 @@ fn pack(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
     let (doc, name, files, _) = ikv::collect_input_document(file)?;
     let ids = tk.encode(&doc, false);
     let hash = ikv::fnv1a_bytes(doc.as_bytes());
-    if o.sink {
-        engine.prefill(&tk.encode(SINK, true))?;
-    }
+    engine.prefill(&ikv::canonical_file_prefix(tk))?;
     let origin = engine.position();
     engine.prefill(&ids)?;
     let prefill_ms = ms(started);
@@ -159,7 +154,7 @@ fn pack(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
         engine.vocab() as u32,
         &ids,
         ikv::kv_bits_to_format(bits),
-        o.sink,
+        true,
         &src,
         || {
             if ikv::collect_input_document(file)?.0 != doc {

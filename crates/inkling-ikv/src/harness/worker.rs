@@ -2026,7 +2026,6 @@ fn run_worker_thread(
             content_hash,
             &out_path_str,
             kv_format,
-            true,
             IDLE_PACK_CHUNK_TOKS,
             &fg_urgent,
             |done, total| {
@@ -2144,7 +2143,6 @@ fn compile_single_file_foreground(
         content_hash,
         &out_path_str,
         kv_format,
-        true,
     );
 
     if let Some(bk) = temp_backup {
@@ -2551,7 +2549,6 @@ mod gpu_verify_tests {
                     h,
                     &out_p.to_string_lossy(),
                     3,
-                    true,
                 )
                 .expect("pack fallback ikv");
                 eng.shrink_kv();
@@ -2826,14 +2823,15 @@ mod gpu_verify_tests {
             crate::ikv::fnv1a_bytes(doc.as_bytes()),
             &tmp_ikv_str,
             KV_FMT_WHT_K3V2,
-            true,
         )
         .expect("pack tui.rs .ikv");
         eng.shrink_kv();
 
         let cart = MountedIkv::open(&tmp_ikv_str).expect("open packed tui.rs .ikv");
+        assert_ne!(cart.header.flags & crate::ikv::IKV_FLAG_PREFIX_CONDITIONED, 0);
         cart.validate_for_engine(&eng).expect("validate .ikv");
         let all_cart_toks = cart.read_all_tokens().expect("read cart tokens");
+        assert_eq!(all_cart_toks, file_toks);
         println!(
             "\n================================================================================"
         );

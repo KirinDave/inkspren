@@ -18,7 +18,7 @@
 //!   only top-K pages from NVMe.
 //! - Multi-file stitching loads Full KV for all files, skips SWA completely for earlier files outside
 //!   the live 1024-token tail window (when `recompute_seam == 0`), and optionally refreshes boundary seams
-//!   (`recompute_seam`, default 0 tokens/file) or strips a canonical sink-absorber prefix at pack time.
+//!   (`recompute_seam`, default 0 tokens/file). Independent file packs strip the canonical sink prefix.
 
 #[cfg(target_os = "macos")]
 use inkling::engine::Engine;
@@ -95,9 +95,14 @@ const MAX_SOURCE_NAME_BYTES: usize = 3800;
 
 /// Canonical ~16-token sink-absorber prefix stripped during prefix-conditioned packing.
 /// Absorbs token-0 attention sink energy and initializes conv state before token 0 of the file.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "native", test))]
 const CANONICAL_SINK_PREFIX: &str =
     "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Reference files:\n";
+
+#[cfg(any(target_os = "macos", feature = "native", test))]
+pub fn canonical_file_prefix(tk: &Tokenizer) -> Vec<u32> {
+    tk.encode(CANONICAL_SINK_PREFIX, true)
+}
 
 // =============================================================================
 // Exact Gaussian N(0, 1) Lloyd-Max tables (Max 1960, verified to 7 decimals)
@@ -1764,9 +1769,7 @@ pub(crate) enum PackOutcome {
     Preempted,
 }
 
-/// Core streaming cartridge packer: prefills `file_toks` (optionally prefixed with `CANONICAL_SINK_PREFIX`
-/// which is stripped on write), computes per-head DC key means, streams Full pages + PageSketches +
-/// SWA tail + CS tail directly to `out_path` atomically.
+/// Compile an independent file behind the canonical sink; only the file rows are archived.
 #[allow(clippy::too_many_arguments)]
 #[cfg(target_os = "macos")]
 pub(crate) fn pack_tokens_to_ikv(
@@ -1777,18 +1780,38 @@ pub(crate) fn pack_tokens_to_ikv(
     content_hash: u64,
     out_path: &str,
     kv_format: u32,
-    prefix_conditioned: bool,
 ) -> Result<PackMetrics, String> {
-    static NEVER_PREEMPT: AtomicBool = AtomicBool::new(false);
-    match pack_tokens_to_ikv_preemptible(
+    pack_tokens_with_prefix(
         eng,
-        tk,
+        &canonical_file_prefix(tk),
         file_toks,
         source_name,
         content_hash,
         out_path,
         kv_format,
-        prefix_conditioned,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "macos")]
+fn pack_tokens_with_prefix(
+    eng: &Engine,
+    prefix_toks: &[u32],
+    file_toks: &[u32],
+    source_name: &str,
+    content_hash: u64,
+    out_path: &str,
+    kv_format: u32,
+) -> Result<PackMetrics, String> {
+    static NEVER_PREEMPT: AtomicBool = AtomicBool::new(false);
+    match pack_tokens_with_prefix_preemptible(
+        eng,
+        prefix_toks,
+        file_toks,
+        source_name,
+        content_hash,
+        out_path,
+        kv_format,
         eng.chunk.min(4096),
         &NEVER_PREEMPT,
         |_, _| {},
@@ -1812,7 +1835,34 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
     content_hash: u64,
     out_path: &str,
     kv_format: u32,
-    prefix_conditioned: bool,
+    chunk_toks: usize,
+    should_preempt: &AtomicBool,
+    on_progress: impl FnMut(usize, usize),
+) -> Result<PackOutcome, String> {
+    pack_tokens_with_prefix_preemptible(
+        eng,
+        &canonical_file_prefix(tk),
+        file_toks,
+        source_name,
+        content_hash,
+        out_path,
+        kv_format,
+        chunk_toks,
+        should_preempt,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(target_os = "macos")]
+fn pack_tokens_with_prefix_preemptible(
+    eng: &Engine,
+    prefix_toks: &[u32],
+    file_toks: &[u32],
+    source_name: &str,
+    content_hash: u64,
+    out_path: &str,
+    kv_format: u32,
     chunk_toks: usize,
     should_preempt: &AtomicBool,
     mut on_progress: impl FnMut(usize, usize),
@@ -1828,11 +1878,6 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
         return Err("cannot pack an empty token sequence".into());
     }
 
-    let prefix_toks: Vec<u32> = if prefix_conditioned {
-        tk.encode(CANONICAL_SINK_PREFIX, true)
-    } else {
-        Vec::new()
-    };
     let p_len = prefix_toks.len();
     let total_len = p_len + n_toks;
     if total_len > eng.max_ctx {
@@ -1858,7 +1903,7 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
 
     let t_pf = Instant::now();
     if !prefix_toks.is_empty() {
-        eng.set_tokens(0, &prefix_toks);
+        eng.set_tokens(0, prefix_toks);
         let mut off = 0usize;
         while off < prefix_toks.len() {
             if should_preempt.load(Ordering::Acquire) {
@@ -1985,7 +2030,7 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
     if kv_format == KV_FMT_FP16 {
         flags |= IKV_FLAG_CS_FP32;
     }
-    if prefix_conditioned {
+    if !prefix_toks.is_empty() {
         flags |= IKV_FLAG_PREFIX_CONDITIONED;
     }
     if kv_format == KV_FMT_WHT_K3V2 {
@@ -3228,7 +3273,6 @@ pub fn run_kv_pack(eng: &Engine, tk: &Tokenizer, input_path: &str, out_path: &st
         content_hash,
         out_path,
         kv_format,
-        true,
     ) {
         Ok(m) => {
             let pf_tps = m.n_tokens as f64 / (m.prefill_ms / 1e3).max(1e-9);
@@ -3636,15 +3680,14 @@ pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
     );
     let rt_d = d.min(16);
     let rt_path = tmp.track(format!("/tmp/inkling_ikv_test_{pid}_rt1_fp16.ikv"));
-    let rt_pack = match pack_tokens_to_ikv(
+    let rt_pack = match pack_tokens_with_prefix(
         eng,
-        tk,
+        &[],
         &rt_file_toks,
         "roundtrip_test.rs",
         fnv1a_bytes(b"roundtrip_test.rs"),
         &rt_path,
         KV_FMT_FP16,
-        false,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -3810,21 +3853,21 @@ pub const RELEASE_FREEZE_EPOCH: &str = \"2026-11-29T18:45Z\";\n";
     ];
 
     // Pack all 3 files COMPLETELY STANDALONE (zero knowledge of system prompt or sibling files!)
-    let mut pack_set = |tag: &str, kv_fmt: u32, pc: bool| -> Result<(Vec<String>, u64, u64), String> {
+    let canonical_prefix = canonical_file_prefix(tk);
+    let mut pack_set = |tag: &str, kv_fmt: u32, prefix: &[u32]| -> Result<(Vec<String>, u64, u64), String> {
         let mut paths = Vec::with_capacity(3);
         let mut tot_disk = 0u64;
         let mut tot_raw = 0u64;
         for (i, (name, doc, toks)) in files_meta.iter().enumerate() {
             let p = tmp.track(format!("/tmp/inkling_ikv_test_{pid}_{tag}_f{i}.ikv"));
-            let m = pack_tokens_to_ikv(
+            let m = pack_tokens_with_prefix(
                 eng,
-                tk,
+                prefix,
                 toks,
                 name,
                 fnv1a_bytes(doc.as_bytes()),
                 &p,
                 kv_fmt,
-                pc,
             )?;
             tot_disk += m.ikv_file_bytes;
             tot_raw += m.raw_fp16_bytes;
@@ -3833,10 +3876,10 @@ pub const RELEASE_FREEZE_EPOCH: &str = \"2026-11-29T18:45Z\";\n";
         Ok((paths, tot_disk, tot_raw))
     };
 
-    let (p_sa_fp16, sz_sa_fp16, raw_3files) = pack_set("sa_fp16", KV_FMT_FP16, false).expect("pack sa_fp16");
-    let (p_sa_k3v2, sz_sa_k3v2, _) = pack_set("sa_k3v2", KV_FMT_WHT_K3V2, false).expect("pack sa_k3v2");
-    let (p_pc_fp16, sz_pc_fp16, _) = pack_set("pc_fp16", KV_FMT_FP16, true).expect("pack pc_fp16");
-    let (p_pc_k3v2, sz_pc_k3v2, _) = pack_set("pc_k3v2", KV_FMT_WHT_K3V2, true).expect("pack pc_k3v2");
+    let (p_sa_fp16, sz_sa_fp16, raw_3files) = pack_set("sa_fp16", KV_FMT_FP16, &[]).expect("pack sa_fp16");
+    let (p_sa_k3v2, sz_sa_k3v2, _) = pack_set("sa_k3v2", KV_FMT_WHT_K3V2, &[]).expect("pack sa_k3v2");
+    let (p_pc_fp16, sz_pc_fp16, _) = pack_set("pc_fp16", KV_FMT_FP16, &canonical_prefix).expect("pack pc_fp16");
+    let (p_pc_k3v2, sz_pc_k3v2, _) = pack_set("pc_k3v2", KV_FMT_WHT_K3V2, &canonical_prefix).expect("pack pc_k3v2");
 
     // -------------------------------------------------------------------------
     // PART 2: Ground Truth (Full Fresh Prefill of [sys | f1 | f2 | f3 | Q])
