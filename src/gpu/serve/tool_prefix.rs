@@ -99,7 +99,17 @@ pub(super) fn supported(engine: &Engine) -> bool {
         && engine.device.weight_report().2 == 0
         && engine.cache.encoding() == Encoding::Fp16
         && engine.device.patch_plan().is_empty()
-        && !engine.device.has_imsa()
+        && !tool_prefix_imsa(engine)
+}
+
+#[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+fn tool_prefix_imsa(engine: &Engine) -> bool {
+    engine.device.has_imsa()
+}
+
+#[cfg(not(any(feature = "rocm", all(test, feature = "cuda-iq3"))))]
+fn tool_prefix_imsa(_: &Engine) -> bool {
+    false
 }
 
 pub(super) struct Pack {

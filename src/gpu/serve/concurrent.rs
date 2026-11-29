@@ -21,6 +21,7 @@ struct Waiting {
     tokens: Vec<u32>,
     bounds: prefix::Boundaries,
     max_tokens: usize,
+    sampling: crate::serve::Sampling,
     charge: usize,
     pack: Option<tool_prefix::Plan>,
     tool_lookup: bool,
@@ -72,6 +73,7 @@ impl Waiting {
             tokens,
             bounds,
             max_tokens: request.max_tokens,
+            sampling: request.sampling,
             charge,
             pack,
             tool_lookup,
@@ -94,9 +96,9 @@ impl Waiting {
         let access = std::mem::take(&mut self.access);
         let claim = prefix::claim(cache, access, &self.tokens, &self.bounds, engine, self.tool_lookup);
         let sampler = Sampler::new(
-            opts.temp,
-            opts.top_k,
-            opts.top_p,
+            self.sampling.temp,
+            self.sampling.top_k,
+            self.sampling.top_p,
             engine.model.softcap,
             opts.seed,
         );
@@ -742,5 +744,5 @@ pub(super) fn run(
         packing: None,
         trace: std::env::var_os("INK_CONCURRENCY_TRACE").is_some(),
     };
-    crate::serve::run_worker(opts.port, limits, |worker| scheduler.drive(worker))
+    crate::serve::run_worker(opts.port, limits, crate::serve::Sampling::of(opts), |worker| scheduler.drive(worker))
 }

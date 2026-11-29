@@ -392,6 +392,7 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     let serial = Serial::new(options, tk, &protocol, &effort);
     crate::serve::run(
         options.port,
+        crate::serve::Sampling::of(options),
         (
             &mut *session,
             prefix::cache(options.parking.limits()?),
@@ -457,9 +458,9 @@ impl<'a> Serial<'a> {
                 self.origin.elapsed(),
             );
             let mut sampler = Sampler::new(
-                self.options.temp,
-                self.options.top_k,
-                self.options.top_p,
+                request.sampling.temp,
+                request.sampling.top_k,
+                request.sampling.top_p,
                 session.softcap(),
                 self.options.seed,
             );
@@ -562,6 +563,7 @@ impl DeviceIdle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serve::Sampling;
 
     #[test]
     fn device_idle_release_is_once_until_the_next_request_finishes() {
@@ -618,6 +620,7 @@ mod tests {
             ],
             tools: vec![],
             max_tokens: 20,
+            sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
         };
         let literal = |text: &str| text.bytes().map(u32::from).collect::<Vec<_>>();
         let Ok(prompt) = PROTOCOL.prompt(&request, "0.2", |text| Ok(literal(text))) else {
@@ -687,6 +690,7 @@ mod tests {
                 },
             ],
             max_tokens: 20,
+            sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
         };
         let Ok(prompt) = PROTOCOL.prompt(&request, "0.2", |text| {
             Ok(text.bytes().map(|b| 256 + u32::from(b)).collect())
@@ -766,6 +770,7 @@ mod tests {
             ],
             tools: vec![],
             max_tokens: 1,
+            sampling: crate::serve::Sampling::default(),
         };
         fn literal(text: &str) -> impl Iterator<Item = u32> + '_ {
             text.bytes().map(|b| 256 + u32::from(b))
@@ -839,6 +844,7 @@ mod tests {
                 input_schema: json!({"default": marker}),
             }],
             max_tokens: 20,
+            sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
         };
         let Ok(prompt) = PROTOCOL.prompt(&request, "0.2", |text| {
             assert!(!text.contains(marker));
@@ -1000,6 +1006,7 @@ mod cache_marker_tests {
             tools: vec![],
             messages: vec![Turn::User("abcde".into())],
             max_tokens: 1,
+            sampling: crate::serve::Sampling::default(),
         };
         let protocol = Protocol {
             system: 10,

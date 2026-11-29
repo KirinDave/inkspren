@@ -49,14 +49,46 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Sampling {
+    pub temp: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+}
+
+impl Sampling {
+    pub(crate) fn of(opts: &crate::cli::Opts) -> Self {
+        Self { temp: opts.temp, top_k: opts.top_k, top_p: opts.top_p }
+    }
+}
+
+impl Default for Sampling {
+    fn default() -> Self {
+        Self { temp: 1.0, top_k: 64, top_p: 0.95 }
+    }
+}
+
 pub(crate) struct Request {
     pub system: Option<String>,
     pub messages: Vec<Turn>,
     pub tools: Vec<Tool>,
     pub max_tokens: usize,
+    pub sampling: Sampling,
     pub prefix_access: PrefixAccess,
     pub cache_marks: Vec<cache_control::Mark>,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Request")
+            .field("system", &self.system)
+            .field("messages", &self.messages)
+            .field("tools", &self.tools)
+            .field("max_tokens", &self.max_tokens)
+            .field("prefix_access", &self.prefix_access)
+            .field("cache_marks", &self.cache_marks)
+            .finish_non_exhaustive()
+    }
 }
 
 pub(crate) struct Reply {
@@ -270,6 +302,7 @@ impl Job {
 #[derive(Clone)]
 struct App {
     jobs: mpsc::Sender<Job>,
+    sampling: Sampling,
     admission: Arc<Semaphore>,
     wake: Arc<Wake>,
     output_bytes: usize,
@@ -332,11 +365,12 @@ impl Worker {
 pub(crate) fn run_worker(
     port: u16,
     limits: QueueLimits,
+    sampling: Sampling,
     drive: impl FnOnce(Worker) -> crate::Result<()>,
 ) -> crate::Result<()> {
     let (sender, worker, wake) = channel(limits);
     let (shutdown, stopped) = oneshot::channel::<()>();
-    let http = spawn_http(port, limits, sender, wake, stopped)?;
+    let http = spawn_http(port, limits, sender, wake, stopped, sampling)?;
     let result = drive(worker);
     let _ = shutdown.send(());
     let http_result = http.join().map_err(|_| "Messages HTTP thread panicked")?;
@@ -365,6 +399,7 @@ fn spawn_http(
     sender: mpsc::Sender<Job>,
     wake: Arc<Wake>,
     stopped: oneshot::Receiver<()>,
+    sampling: Sampling,
 ) -> io::Result<thread::JoinHandle<io::Result<()>>> {
     thread::Builder::new()
         .name("inkling-http".into())
@@ -378,7 +413,7 @@ fn spawn_http(
                     let listener =
                         tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
                     let addr = listener.local_addr()?;
-                    let app = router_with_limits(sender, limits, wake);
+                    let app = router_with_limits(sender, limits, wake, sampling);
                     eprintln!("[inkling] Messages ready at http://{addr}/v1/messages");
                     let serve = axum::serve(listener, app).into_future();
                     match select(pin!(serve), stopped).await {
@@ -399,21 +434,23 @@ fn serial_limits() -> crate::Result<QueueLimits> {
 
 pub(crate) fn run<T>(
     port: u16,
+    sampling: Sampling,
     state: T,
     infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
     idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
 ) -> crate::Result<()> {
-    run_serial(port, serial_limits()?, state, infer, idle)
+    run_serial(port, serial_limits()?, sampling, state, infer, idle)
 }
 
 pub(crate) fn run_serial<T>(
     port: u16,
     limits: QueueLimits,
+    sampling: Sampling,
     state: T,
     infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
     idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
 ) -> crate::Result<()> {
-    run_worker(port, limits, |worker| drive_serial(worker, state, infer, idle))
+    run_worker(port, limits, sampling, |worker| drive_serial(worker, state, infer, idle))
 }
 
 /// The single-active job loop: execute one job at a time, and when none is queued,
@@ -453,7 +490,7 @@ where
 {
     let limits = serial_limits()?;
     let (sender, worker, wake) = channel(limits);
-    let router = router_with_limits(sender, limits, wake.clone());
+    let router = router_with_limits(sender, limits, wake.clone(), Sampling::default());
     Ok((router, OfflineSerial { worker, state, infer, idle }, wake))
 }
 
@@ -483,10 +520,16 @@ fn router(jobs: mpsc::Sender<Job>) -> Router {
         jobs,
         QueueLimits::new(1, 64 * 1024).unwrap(),
         Arc::new(Wake::default()),
+        Sampling::default(),
     )
 }
 
-fn router_with_limits(jobs: mpsc::Sender<Job>, limits: QueueLimits, wake: Arc<Wake>) -> Router {
+fn router_with_limits(
+    jobs: mpsc::Sender<Job>,
+    limits: QueueLimits,
+    wake: Arc<Wake>,
+    sampling: Sampling,
+) -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
         .route("/v1/models", get(models))
@@ -507,6 +550,7 @@ fn router_with_limits(jobs: mpsc::Sender<Job>, limits: QueueLimits, wake: Arc<Wa
             admission: Arc::new(Semaphore::new(limits.admitted)),
             wake,
             output_bytes: limits.output_bytes,
+            sampling,
         })
 }
 
@@ -620,7 +664,7 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
             };
             ApiError::new(err.status(), kind, err.body_text())
         })?;
-    let (request, streaming) = decode_request(&body, prefix_access)?;
+    let (request, streaming) = decode_request(&body, prefix_access, app.sampling)?;
     let tools_enabled = !request.tools.is_empty();
     let suffix = id_suffix();
     let request_id = format!("req_{suffix}");
@@ -659,7 +703,11 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
     Ok(admitted_response(response, lease))
 }
 
-fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request, bool), ApiError> {
+fn decode_request(
+    body: &Value,
+    prefix_access: PrefixAccess,
+    defaults: Sampling,
+) -> Result<(Request, bool), ApiError> {
     let obj = object(body, "request body")?;
     check_fields(
         obj,
@@ -672,6 +720,9 @@ fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request,
             "tools",
             "tool_choice",
             "cache_control",
+            "temperature",
+            "top_k",
+            "top_p",
         ],
         "request",
     )?;
@@ -710,6 +761,7 @@ fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request,
             messages,
             tools,
             max_tokens,
+            sampling: sampling(obj, defaults)?,
             prefix_access,
             cache_marks,
         },
@@ -753,6 +805,34 @@ fn text(
         marks.block(site, text.len(), cache_control::ttl(block, &field)?)?;
     }
     Ok(text)
+}
+
+fn sampling(obj: &Map<String, Value>, defaults: Sampling) -> Result<Sampling, ApiError> {
+    let temp = match obj.get("temperature") {
+        Some(value) => value
+            .as_f64()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .ok_or_else(|| ApiError::invalid("temperature must be a finite number >= 0"))?
+            as f32,
+        None => defaults.temp,
+    };
+    let top_k = match obj.get("top_k") {
+        Some(value) => value
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= usize::MAX as u64)
+            .ok_or_else(|| ApiError::invalid("top_k must be a positive integer"))?
+            as usize,
+        None => defaults.top_k,
+    };
+    let top_p = match obj.get("top_p") {
+        Some(value) => value
+            .as_f64()
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .ok_or_else(|| ApiError::invalid("top_p must be a number from 0 to 1"))?
+            as f32,
+        None => defaults.top_p,
+    };
+    Ok(Sampling { temp, top_k, top_p })
 }
 
 fn object<'a>(value: &'a Value, field: &str) -> Result<&'a Map<String, Value>, ApiError> {
@@ -1365,6 +1445,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sampling_is_per_request_with_configured_defaults() {
+        let (sender, mut worker) = mpsc::channel(4);
+        let app = router(sender);
+        for (fields, expected) in [
+            (json!({"temperature": 0.0, "top_k": 1, "top_p": 0.0}),
+             Sampling { temp: 0.0, top_k: 1, top_p: 0.0 }),
+            (json!({"temperature": 0.7, "top_k": 12, "top_p": 0.3}),
+             Sampling { temp: 0.7, top_k: 12, top_p: 0.3 }),
+            (json!({}), Sampling { temp: 1.0, top_k: 64, top_p: 0.95 }),
+        ] {
+            let mut body = valid_body();
+            body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            let response = tokio::spawn(app.clone().oneshot(post_request(body)));
+            let job = within(worker.recv()).await.unwrap();
+            assert_eq!(job.request.sampling, expected);
+            job.execute(&mut |_, _, _| Ok(reply("answer")));
+            assert_eq!(within(response).await.unwrap().unwrap().status(), StatusCode::OK);
+        }
+        for (field, value, diagnostic) in [
+            ("temperature", json!(-0.01), "temperature"),
+            ("temperature", json!("hot"), "temperature"),
+            ("top_k", json!(0), "top_k"),
+            ("top_k", json!(-1), "top_k"),
+            ("top_k", json!(1.5), "top_k"),
+            ("top_p", json!(-0.1), "top_p"),
+            ("top_p", json!(1.1), "top_p"),
+        ] {
+            let mut body = valid_body();
+            body[field] = value;
+            let response = app.clone().oneshot(post_request(body)).await.unwrap();
+            let error = assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
+            assert!(error["error"]["message"].as_str().unwrap().contains(diagnostic));
+            assert!(matches!(worker.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        }
+    }
+
+    #[tokio::test]
     async fn rejects_bad_and_unsupported_requests() {
         let (sender, mut worker) = mpsc::channel(1);
         let app = router(sender);
@@ -1401,7 +1518,7 @@ mod tests {
                 json!({"type":"tool", "name":"lookup"}),
                 "only automatic tool choice",
             ),
-            ("temperature", json!(0.5), "not supported"),
+            ("stop_sequences", json!(["END"]), "not supported"),
             ("stream", json!("false"), "boolean"),
         ] {
             let mut body = valid_body();
@@ -1839,6 +1956,7 @@ mod tests {
             messages: Vec::new(),
             tools: Vec::new(),
             max_tokens: 1,
+            sampling: Sampling { temp: 1.0, top_k: 64, top_p: 0.95 },
             prefix_access: PrefixAccess::Scoped(scope),
             cache_marks: Vec::new(),
         };
@@ -2196,6 +2314,7 @@ mod tests {
             sender,
             QueueLimits::new(3, 4096).unwrap(),
             Arc::new(Wake::default()),
+            Sampling::default(),
         );
         let a = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
         let first = within(worker.recv()).await.unwrap();
@@ -2247,6 +2366,7 @@ mod tests {
             sender,
             QueueLimits::new(2, 24).unwrap(),
             Arc::new(Wake::default()),
+            Sampling::default(),
         );
         let a = tokio::spawn(app.clone().oneshot(stream_request()));
         let (_, mut stalled, permit) = within(worker.recv()).await.unwrap().start_parts();
@@ -2308,6 +2428,7 @@ mod tests {
             sender,
             QueueLimits::new(1, 20).unwrap(),
             Arc::new(Wake::default()),
+            Sampling::default(),
         );
         let response = tokio::spawn(app.oneshot(stream_request()));
         within(worker.recv())
@@ -2366,7 +2487,7 @@ mod cache_control_tests {
             "system":[{"type":"text","text":"é","cache_control":{"type":"ephemeral"}},{"type":"text","text":"rest"}],
             "messages":[{"role":"user","content":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral"}},{"type":"text","text":" suffix","cache_control":{"type":"ephemeral"}}]}]
         });
-        let (marked, _) = decode_request(&request, PrefixAccess::Headerless).unwrap();
+        let (marked, _) = decode_request(&request, PrefixAccess::Headerless, Sampling::default()).unwrap();
         let sites: Vec<_> = marked
             .cache_marks
             .iter()
@@ -2396,7 +2517,7 @@ mod cache_control_tests {
                 .unwrap()
                 .remove("cache_control");
         }
-        let (plain, _) = decode_request(&plain, PrefixAccess::Headerless).unwrap();
+        let (plain, _) = decode_request(&plain, PrefixAccess::Headerless, Sampling::default()).unwrap();
         assert_eq!(marked.tools, plain.tools);
         assert_eq!(marked.system, plain.system);
         assert_eq!(marked.messages, plain.messages);
@@ -2412,14 +2533,14 @@ mod cache_control_tests {
             let mut bad = request.clone();
             let (obj, key) = path.rsplit_once('/').unwrap();
             bad.pointer_mut(obj).unwrap()[key] = value;
-            assert!(decode_request(&bad, PrefixAccess::Headerless).is_err());
+            assert!(decode_request(&bad, PrefixAccess::Headerless, Sampling::default()).is_err());
         }
         let mut fifth = request;
         fifth["messages"][0]["content"]
             .as_array_mut()
             .unwrap()
             .push(json!({"type":"text","text":" tail"}));
-        assert!(decode_request(&fifth, PrefixAccess::Headerless).is_err());
+        assert!(decode_request(&fifth, PrefixAccess::Headerless, Sampling::default()).is_err());
     }
 
     #[test]
@@ -2435,15 +2556,15 @@ mod cache_control_tests {
                     {"type":"tool_result","tool_use_id":"b","content":"second"},
                     {"type":"tool_result","tool_use_id":"a","content":"first"}]}]
         });
-        let (plain, _) = decode_request(&request, PrefixAccess::Headerless).unwrap();
+        let (plain, _) = decode_request(&request, PrefixAccess::Headerless, Sampling::default()).unwrap();
         assert!(matches!(&plain.messages[2], Turn::Result {text,..} if text == "first"));
         request["messages"][2]["content"][0]["cache_control"] = json!({"type":"ephemeral"});
-        assert!(decode_request(&request, PrefixAccess::Headerless).is_err());
+        assert!(decode_request(&request, PrefixAccess::Headerless, Sampling::default()).is_err());
         request["messages"][2]["content"]
             .as_array_mut()
             .unwrap()
             .swap(0, 1);
-        assert!(decode_request(&request, PrefixAccess::Headerless).is_ok());
+        assert!(decode_request(&request, PrefixAccess::Headerless, Sampling::default()).is_ok());
     }
 
     #[test]
@@ -2457,7 +2578,7 @@ mod cache_control_tests {
                     {"type":"text","text":"one","cache_control":{"type":"ephemeral"}},
                     {"type":"text","text":"two"}]}]}]
         });
-        let (decoded, _) = decode_request(&request, PrefixAccess::Headerless).unwrap();
+        let (decoded, _) = decode_request(&request, PrefixAccess::Headerless, Sampling::default()).unwrap();
         assert_eq!(
             decoded
                 .cache_marks

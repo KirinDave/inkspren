@@ -753,6 +753,7 @@ mod tests {
         let user = "Read the sealed record: Indigo-39, transfer at Rowan Annex. ".repeat(80);
         let request = |prompt: &str, branch: Option<&str>| {
             let mut request = Request {
+                sampling: crate::serve::Sampling::default(),
                 system: Some("Use the recorded value.".into()),
                 messages: vec![Turn::User(prompt.into())],
                 tools: vec![],

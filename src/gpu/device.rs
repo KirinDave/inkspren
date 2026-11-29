@@ -486,11 +486,13 @@ fn load_iq3(
     } else {
         eprintln!("[inkling] {total} packed {quant} weight bytes resident, no staging; input embedding in RAM");
     }
-    // Every later visit only forms addresses from these stacks, so the guarded
-    // geometry is proven once against the buffer it will read.
-    for (layer, set) in model.layers.iter().zip(&sets) {
-        if let (Some(weights), RuntimeExperts::Iq3(experts)) = (set, &layer.experts)
-        {
+    // Placement::plan already bound the guarded spans for cold banks. Their
+    // resident buffers contain only the dense prefix, not either expert stack.
+    for (index, (layer, set)) in model.layers.iter().zip(&sets).enumerate() {
+        if spill.as_ref().is_some_and(|spill| spill.cold(index)) {
+            continue;
+        }
+        if let (Some(weights), RuntimeExperts::Iq3(experts)) = (set, &layer.experts) {
             let (gu, down) = experts.matrices();
             stack_span(gu, E, weights.len())?;
             stack_span(down, FF, weights.len())?;
@@ -2210,7 +2212,7 @@ impl Device {
         match &self.weights {
             WeightStorage::Q4(cache) => cache.resident[weight].is_some(),
             #[cfg(feature = "iq3")]
-            WeightStorage::Iq3 { .. } => true,
+            WeightStorage::Iq3 { spill, .. } => !spill.as_ref().is_some_and(|s| s.cold(weight)),
         }
     }
 
@@ -2559,6 +2561,87 @@ fn free_vram(ctx: &Context, sysfs: &std::path::Path) -> Result<usize> {
 #[cfg(all(test, feature = "iq3"))]
 mod expert_mode_tests {
     use super::Iq3Mode;
+
+    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    #[test]
+    #[ignore = "requires gfx1201, INK_TEST_IQ3_MODEL and INK_TEST_IQ3_WEIGHT_BUDGET_BYTES"]
+    fn staged_iq3_records_only_resident_expert_banks() -> super::Result<()> {
+        use super::{reload, Encoding, WeightStorage, N_PHYS};
+        use crate::gpu::{Engine, Guidance, Profile, SessionKind};
+        use crate::traversal::physical_layer;
+
+        let path = std::env::var("INK_TEST_IQ3_MODEL")?;
+        let mut engine = Engine::load_encoded(
+            &path,
+            4096,
+            0,
+            SessionKind::Command,
+            Guidance::Hidden,
+            Profile::Fast,
+            reload::Placement::Untracked,
+            Encoding::Fp16,
+        )?;
+        let WeightStorage::Iq3 {
+            spill: Some(spill), ..
+        } = &engine.device.weights
+        else {
+            panic!("test budget did not stage any IQ3 experts");
+        };
+        let cold = std::array::from_fn::<_, N_PHYS, _>(|layer| spill.cold(layer));
+        assert!(cold.contains(&true) && cold.contains(&false));
+
+        engine.set_tokens(0, &[13])?;
+        engine.step(0, 13, true, false)?;
+        let initial = engine.device.capture_prefix_state(&engine.cache, 1)?;
+        let mut plain: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut terminals = Vec::new();
+        for capture in [false, true] {
+            engine.reset()?;
+            engine.device.serve_graphs_enabled(capture);
+            engine
+                .device
+                .restore_prefix_state(&engine.cache, &initial)?;
+            for (index, token) in [220, 33, 198].into_iter().enumerate() {
+                let pos = index + 1;
+                engine.set_tokens(pos, &[token])?;
+                engine.step_inner(pos, token, true, true, true)?;
+                let next = engine.next_token(pos + 1)?;
+                let head = engine.logits()?;
+                assert!(head.iter().all(|v| v.is_finite()));
+                if capture {
+                    let (want, words) = &plain[index];
+                    assert_eq!(next, *want, "selection at position {pos}");
+                    assert!(
+                        head.iter().map(|v| v.to_bits()).eq(words.iter().copied()),
+                        "head at position {pos}"
+                    );
+                } else {
+                    plain.push((next, head.into_iter().map(f32::to_bits).collect::<Vec<_>>()));
+                }
+                for (slot, graph) in engine.device.decode_graphs().unwrap().iter().enumerate() {
+                    assert_eq!(
+                        graph.is_some(),
+                        capture && !cold[physical_layer(slot)],
+                        "graph slot {slot}"
+                    );
+                }
+            }
+            terminals.push(engine.device.capture_prefix_state(&engine.cache, 4)?);
+        }
+        let [a, b] = terminals.as_slice() else {
+            unreachable!()
+        };
+        assert!(a.swa == b.swa, "SWA cache");
+        assert!(a.full == b.full, "Full cache");
+        assert!(
+            a.cs.iter()
+                .map(|v| v.to_bits())
+                .eq(b.cs.iter().map(|v| v.to_bits())),
+            "convolution state"
+        );
+        assert_eq!(a.toks, b.toks, "token tape");
+        Ok(())
+    }
 
     #[test]
     fn selects_the_available_expert_backends() {

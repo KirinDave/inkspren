@@ -190,6 +190,20 @@ failure, set `"is_error": true` and send the failure text as `content`. The
 server keeps it in the tool role and uses Inkling's native tool-error marker;
 `false` or omitted means a regular tool result.
 
+The optional `temperature`, `top_k`, and `top_p` fields configure sampling for that
+request independently. `temperature: 0` uses greedy selection; `top_k` must be
+positive and `top_p` must be between 0 and 1. Omitting them preserves the CLI
+sampling defaults. These settings do not change the retained prompt or another
+request's sampler. Only `tool_choice: {"type":"auto"}` is supported.
+
+`stop_sequences` is not yet wired into the worker and returns a 400 error rather
+than being silently ignored. Responses never claim a stop sequence matched.
+Other forced tool choices (`any`, `tool`, `none`), forced content/tool modes,
+images, server-side or deferred tools, and Anthropic beta options are rejected.
+This runtime supports its own trained text/tool protocol, not arbitrary forced
+logits or schema-constrained JSON. Unsupported fields must not be silently
+ignored.
+
 Send the full conversation history with each request. The loopback worker reuses
 its longest compatible checkpoint only if every saved token matches the start
 of the request, including tools, system instructions, and message framing. It
