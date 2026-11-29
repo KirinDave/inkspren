@@ -10,17 +10,17 @@
 //!   active context exceeds the cap so foreground KV is NEVER clobbered!) and compiles queued /
 //!   stale files into `.shadow-ikv/<hash>.ikv` in preemptible 256-token chunks (`< 200 ms` yield).
 
-use crate::cartridge_cli::harness::shadow::{read_indexable_file, ShadowState, ShadowStore};
-use crate::cartridge_cli::harness::telemetry::{fmt_tok_compact, TokenTelemetry};
-use inkspren::ikv::{
+use crate::ikv::harness::shadow::{read_indexable_file, ShadowState, ShadowStore};
+use crate::ikv::harness::telemetry::{fmt_tok_compact, TokenTelemetry};
+use crate::ikv::{
     self, format_file_document, kv_bits_to_format, map_byte_span_to_tokens,
     pack_tokens_to_ikv_preemptible, stitch_ikv_into_kv256k, stitch_ikv_slice_dense,
     stitch_ikv_slice_kv256k, stitch_mounted_ikvs, MountedIkv, PackOutcome, SliceStitchStats,
 };
-use inkspren::engine::{Engine, EXT, HD, NKV, N_SLOT};
-use inkspren::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
-use inkspren::sampler::Sampler;
-use inkspren::tokenizer::Tokenizer;
+use crate::engine::{Engine, EXT, HD, NKV, N_SLOT};
+use crate::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
+use crate::sampler::Sampler;
+use crate::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -465,9 +465,9 @@ fn format_effort(e: f32) -> String {
 fn build_initial_system_text(system_prompt: &str, effort: f32, no_tools: bool) -> String {
     let eff = format_effort(effort);
     let tool_specs = if no_tools {
-        crate::cartridge_cli::harness::tools::build_tool_declare_json_read_only()
+        crate::ikv::harness::tools::build_tool_declare_json_read_only()
     } else {
-        crate::cartridge_cli::harness::tools::build_tool_declare_json()
+        crate::ikv::harness::tools::build_tool_declare_json()
     };
     format!(
         "<|message_system|>tool_declare<|content_xml|>{tool_specs}<|end_message|>\
@@ -965,7 +965,7 @@ fn fg_generate(
         ^ (fg.pos as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
     let mut sampler = Sampler::new(
         fg.temp,
-        crate::cartridge_cli::harness::INKLING_DEFAULT_TOP_K,
+        crate::ikv::harness::INKLING_DEFAULT_TOP_K,
         cfg.top_p,
         eng.softcap,
         seed,
@@ -1316,7 +1316,7 @@ fn run_worker_thread(
                             "temp={:.2} (top_p={:.2}, top_k={})",
                             fg.temp,
                             cfg.top_p,
-                            crate::cartridge_cli::harness::INKLING_DEFAULT_TOP_K
+                            crate::ikv::harness::INKLING_DEFAULT_TOP_K
                         )
                     };
                     let _ = evt_tx.send(WorkerEvent::Info(format!("sampling set to {desc}")));
@@ -2169,7 +2169,7 @@ fn compile_single_file_foreground(
 #[cfg(test)]
 mod gpu_verify_tests {
     use super::*;
-    use inkspren::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
+    use crate::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 
     fn softcap(x: f32, cap: f32) -> f32 {
         if cap > 0.0 {
@@ -2309,7 +2309,7 @@ mod gpu_verify_tests {
         let eval_steps = 16usize;
         let pt = 64usize;
         let top_k_a = 8usize;
-        let nfar_a = (n_prefix + 1 - inkspren::engine::EXT) / pt;
+        let nfar_a = (n_prefix + 1 - crate::engine::EXT) / pt;
         println!(
             "  Prefix = {n_prefix} tok ({} pages, nfar={nfar_a}, top_k={top_k_a}) | Append chunk = {n_append} tok | Eval = {eval_steps} steps",
             n_prefix / pt
@@ -2517,7 +2517,7 @@ mod gpu_verify_tests {
         assert_eq!(pt_fix, 64, "Fix #1: 128K context must use page_toks=64");
         assert_eq!(top_k_fix, 128, "Fix #1: pt=64 auto top_k must be 128");
 
-        let sys_prompt = crate::cartridge_cli::harness::tools::build_system_prompt("inkling-ikv");
+        let sys_prompt = crate::ikv::harness::tools::build_system_prompt("inkling-ikv");
         let sys_text = build_initial_system_text(&sys_prompt, 0.0, false);
         let sys_toks = tk.encode(&sys_text, true);
 
@@ -2537,11 +2537,11 @@ mod gpu_verify_tests {
             } else {
                 let src_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("crates/inkling-ikv").join(rel_path);
                 let text = std::fs::read_to_string(&src_path).expect("read fallback src");
-                let doc = inkspren::ikv::format_file_document(rel_path, &text);
+                let doc = crate::ikv::format_file_document(rel_path, &text);
                 let ftoks = tk.encode(&doc, false);
-                let h = inkspren::ikv::fnv1a_bytes(text.as_bytes());
+                let h = crate::ikv::fnv1a_bytes(text.as_bytes());
                 let out_p = std::env::temp_dir().join(format!("inkling_verify_{ikv_name}"));
-                inkspren::ikv::pack_tokens_to_ikv(
+                crate::ikv::pack_tokens_to_ikv(
                     &eng,
                     &tk,
                     &ftoks,
@@ -2713,7 +2713,7 @@ mod gpu_verify_tests {
                 sess_b.pinned_pages.len()
             );
             assert!(
-                sess_b.pos + 1 - files_end_pos > inkspren::engine::EXT,
+                sess_b.pos + 1 - files_end_pos > crate::engine::EXT,
                 "All 4 files must be pushed completely beyond the 1,024-token local window"
             );
 
@@ -2789,8 +2789,8 @@ mod gpu_verify_tests {
     #[test]
     #[ignore = "requires local Inkling-2-Mini GGUF and Apple Metal GPU (run single-process)"]
     fn gpu_verify_ikv_range_slicing_kl() {
-        use crate::cartridge_cli::harness::slice::{resolve_line_range, SliceSpec};
-        use inkspren::ikv::{
+        use crate::ikv::harness::slice::{resolve_line_range, SliceSpec};
+        use crate::ikv::{
             format_file_document, map_file_byte_span_to_ikv_tokens, pack_tokens_to_ikv,
             stitch_ikv_slice_dense, stitch_ikv_slice_kv256k, KV_FMT_WHT_K3V2,
         };
@@ -2820,7 +2820,7 @@ mod gpu_verify_tests {
             &tk,
             &file_toks,
             rel_path,
-            inkspren::ikv::fnv1a_bytes(doc.as_bytes()),
+            crate::ikv::fnv1a_bytes(doc.as_bytes()),
             &tmp_ikv_str,
             KV_FMT_WHT_K3V2,
         )
@@ -2828,7 +2828,7 @@ mod gpu_verify_tests {
         eng.shrink_kv();
 
         let cart = MountedIkv::open(&tmp_ikv_str).expect("open packed tui.rs .ikv");
-        assert_ne!(cart.header.flags & inkspren::ikv::IKV_FLAG_PREFIX_CONDITIONED, 0);
+        assert_ne!(cart.header.flags & crate::ikv::IKV_FLAG_PREFIX_CONDITIONED, 0);
         cart.validate_for_engine(&eng).expect("validate .ikv");
         let all_cart_toks = cart.read_all_tokens().expect("read cart tokens");
         assert_eq!(all_cart_toks, file_toks);
@@ -2891,18 +2891,18 @@ mod gpu_verify_tests {
             eng.reserve(total, false);
 
             let t0 = Instant::now();
-            inkspren::ikv::prefill_chunks(&eng, prompt_before, 0, false);
+            crate::ikv::prefill_chunks(&eng, prompt_before, 0, false);
             let mut pos = prompt_before.len();
             if let Some((ts, te, load_eof, tail_pf)) = slice_mode {
                 let st = stitch_ikv_slice_dense(&eng, &cart, pos, ts, te, load_eof)
                     .expect("stitch_ikv_slice_dense");
                 pos = st.end_pos;
                 if !tail_pf.is_empty() {
-                    inkspren::ikv::prefill_chunks(&eng, tail_pf, pos, false);
+                    crate::ikv::prefill_chunks(&eng, tail_pf, pos, false);
                     pos += tail_pf.len();
                 }
             }
-            inkspren::ikv::prefill_chunks(&eng, q_toks, pos, true);
+            crate::ikv::prefill_chunks(&eng, q_toks, pos, true);
             pos += q_toks.len();
             let ttft_ms = t0.elapsed().as_secs_f64() * 1e3;
 
@@ -2944,7 +2944,7 @@ mod gpu_verify_tests {
             eng.tail.set(false);
             eng.reset();
             eng.reserve(sys_len_t.len().max(64) + 64, false);
-            inkspren::ikv::prefill_chunks(&eng, sys_len_t, 0, false);
+            crate::ikv::prefill_chunks(&eng, sys_len_t, 0, false);
             eng.release_batch();
             eng.tail.set(prev_tail);
             pool.calibrate_dc_mean_from_engine(sys_len_t.len());

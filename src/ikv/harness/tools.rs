@@ -2,8 +2,8 @@
 //! workspace tool implementations (`list_files`, `search_files`, `read_file`, `edit_file`,
 //! `write_file`, `delete_file`, `run_command`).
 
-use crate::cartridge_cli::harness::permissions::ToolAction;
-use crate::cartridge_cli::harness::sandbox::{wrap_shell_command, SandboxConfig};
+use crate::ikv::harness::permissions::ToolAction;
+use crate::ikv::harness::sandbox::{wrap_shell_command, SandboxConfig};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};

@@ -9,18 +9,18 @@
 //! - Cooperative tool loop: permission modals and child shell commands execute on Thread 1 / a
 //!   helper thread while Thread 2 keeps the GPU idle shadow compiler running!
 
-use crate::cartridge_cli::harness::permissions::{PermissionDecision, PermissionPolicy, SessionGrantKey};
-use crate::cartridge_cli::harness::shadow::{ShadowEntry, ShadowState, ShadowStore, MAX_SHADOW_FILE_BYTES};
-use crate::cartridge_cli::harness::slice::{
+use crate::ikv::harness::permissions::{PermissionDecision, PermissionPolicy, SessionGrantKey};
+use crate::ikv::harness::shadow::{ShadowEntry, ShadowState, ShadowStore, MAX_SHADOW_FILE_BYTES};
+use crate::ikv::harness::slice::{
     parse_shell_read_slices, resolve_line_range, ShellSlicePart, SliceSpec,
 };
-use crate::cartridge_cli::harness::telemetry::{fmt_bytes_compact, fmt_tok_compact, TokenTelemetry};
-use crate::cartridge_cli::harness::tools::{
+use crate::ikv::harness::telemetry::{fmt_bytes_compact, fmt_tok_compact, TokenTelemetry};
+use crate::ikv::harness::tools::{
     exec_delete_file, exec_edit_file, exec_list_files, exec_read_file_text_with_cap,
     exec_run_command_with_sandbox, exec_search_files, exec_write_file, extract_tool_calls,
     parse_native_tool_call, strip_tool_call_blocks, CmdOutput, ParsedToolCall, MAX_READ_BYTES,
 };
-use crate::cartridge_cli::harness::worker::{
+use crate::ikv::harness::worker::{
     IkvChainSegment, ShadowWorkerStatus, ToolResultItem, WorkerCmd, WorkerEvent, WorkerHandle,
 };
 use std::collections::VecDeque;
@@ -355,7 +355,7 @@ impl TranscriptRecorder {
         } else {
             format!(
                 "`temp={temp}`, `top_p={top_p}`, `top_k={}`",
-                crate::cartridge_cli::harness::INKLING_DEFAULT_TOP_K
+                crate::ikv::harness::INKLING_DEFAULT_TOP_K
             )
         };
         let _ = writeln!(
@@ -1881,7 +1881,7 @@ impl AgentApp {
                             "{:.2} (top_p={:.2}, top_k={})",
                             self.temp,
                             self.top_p,
-                            crate::cartridge_cli::harness::INKLING_DEFAULT_TOP_K
+                            crate::ikv::harness::INKLING_DEFAULT_TOP_K
                         )
                     };
                     self.push_line(
@@ -2377,7 +2377,7 @@ fn render_frame(app: &mut AgentApp) {
 
 fn build_sidebar_lines(
     app: &AgentApp,
-    stats: &crate::cartridge_cli::harness::shadow::ShadowStats,
+    stats: &crate::ikv::harness::shadow::ShadowStats,
     entries: &[ShadowEntry],
     sidebar_w: usize,
     body_h: usize,

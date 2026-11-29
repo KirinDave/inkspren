@@ -10,20 +10,21 @@
 //!   compilation & live `.ikv` stitch mounting (`worker.rs`)
 //! - Split-pane ANSI TUI + `--plain` REPL fallback (`tui.rs`)
 
-pub mod permissions;
-pub mod sandbox;
-pub mod shadow;
-pub use inkspren::ikv::slice;
-pub mod telemetry;
-pub mod tools;
-pub mod tui;
-pub mod worker;
+mod permissions;
+mod sandbox;
+mod shadow;
+use crate::ikv::slice;
+pub use sandbox::sandbox_exec_available;
+mod telemetry;
+mod tools;
+mod tui;
+mod worker;
 
-use crate::cartridge_cli::harness::permissions::PermissionPolicy;
-use crate::cartridge_cli::harness::shadow::ShadowStore;
-use crate::cartridge_cli::harness::tools::{build_system_prompt, build_system_prompt_read_only};
-use crate::cartridge_cli::harness::tui::{is_interactive_tty, run_plain_loop, run_tui_loop};
-use crate::cartridge_cli::harness::worker::{WorkerConfig, WorkerEvent, WorkerHandle};
+use crate::ikv::harness::permissions::PermissionPolicy;
+use crate::ikv::harness::shadow::ShadowStore;
+use crate::ikv::harness::tools::{build_system_prompt, build_system_prompt_read_only};
+use crate::ikv::harness::tui::{is_interactive_tty, run_plain_loop, run_tui_loop};
+use crate::ikv::harness::worker::{WorkerConfig, WorkerEvent, WorkerHandle};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

@@ -4359,3 +4359,8 @@ mod tests {
 }
 
 pub mod slice;
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod harness;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub mod task_bench;

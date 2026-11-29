@@ -1,6 +1,5 @@
-use super::{
-    harness, ikv, task_bench, BenchArgs, CartridgeSettings, HarnessArgs, PackArgs, ReadArgs,
-};
+use super::{BenchArgs, CartridgeSettings, HarnessArgs, PackArgs, ReadArgs};
+use inkspren::ikv::{self, harness, task_bench};
 use inkspren::{engine::Engine, tokenizer::Tokenizer};
 
 const DEFAULT_MODEL: &str =
@@ -91,7 +90,7 @@ pub(super) fn harness(args: HarnessArgs, settings: CartridgeSettings) -> crate::
         strict_edits_only: args.strict_edits_only,
         sandbox: args
             .sandbox
-            .unwrap_or_else(harness::sandbox::sandbox_exec_available),
+            .unwrap_or_else(harness::sandbox_exec_available),
         no_tools: args.no_tools,
         no_ikv: args.no_ikv,
         no_slice_ikv: args.no_slice_ikv,

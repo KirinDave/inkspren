@@ -4,15 +4,11 @@ use figue as args;
 use inkspren::guidance::Guidance;
 use std::path::PathBuf;
 
-#[cfg(all(target_os = "macos", feature = "metal"))]
-mod harness;
 use inkspren::ikv;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
 mod native;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-mod task_bench;
 
 #[derive(Debug, Facet)]
 pub(crate) struct CartridgeArgs {

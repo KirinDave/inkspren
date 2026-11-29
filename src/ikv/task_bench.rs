@@ -14,17 +14,17 @@
 //!   - Mode 3: 256K Tiered Sparse Engine (`Kv256kPool`: `WHT-K3V2` + `DC_mean` + `WHT-2bit-sketch` + `Tiered-SWA`, Top-K sparse retrieval)
 //!   - Optional Mode 4 (`--with-kv4`): Pre-Compiled `WHT-KV4` `.ikv` Multi-File Blind Stitch (`seam = 0`)
 
-use inkspren::ikv::{
+use crate::ikv::{
     fnv1a_bytes, pack_tokens_to_ikv, prefill_chunks, stitch_mounted_ikvs, MountedIkv,
     TempFileGuard, KV_FMT_WHT_K3V2, KV_FMT_WHT_KV4,
 };
-use inkspren::engine::{Engine, EXT};
-use inkspren::kv256k::{
+use crate::engine::{Engine, EXT};
+use crate::kv256k::{
     proc_phys_footprint_bytes, DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession,
 };
-use inkspren::sampler::Sampler;
-use inkspren::session::Session;
-use inkspren::tokenizer::Tokenizer;
+use crate::sampler::Sampler;
+use crate::session::Session;
+use crate::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::path::Path;
 use std::time::Instant;
