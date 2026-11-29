@@ -3,6 +3,7 @@
 // batch_opt.metal k_attn_wht_chunk and k_attn_sparse_wht_b
 // 4be5bed685e937e4cb6f0143bb17afa5cb51a763, 2026-11-28.
 #include "paged_attention.h"
+#include "kv8_device.h"
 #include "wht_sparse.h"
 
 namespace {
@@ -106,20 +107,29 @@ INK_KERNEL(k_wht_query) {
     if (h < 3) act[d.r_off + ci] = r * clamp(REL_CLIP / (sqrtf(ss) + 1e-6f), 0.0f, 1.0f) * c.tau[row];
 }
 
-// Move one complete 128-row page of already normalized native head-strided FP16 K/V
+// Move one complete 128-row page of already normalized native head-strided FP16 or KV8 K/V
 // into the pool: the slot's sign seasoning and WHT rotation are applied exactly as the
 // append path would, so folds and summaries read imported pages like any other page.
 extern "C" __global__ void k_wht_import_page(const half *source, half *target, uint visit,
-                                             size_t k_base, size_t v_base, size_t head_stride) {
+                                             size_t k_base, size_t v_base, size_t head_stride,
+                                             uint kv8) {
     const uint row = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
     const auto l = pool::Layout{page_rows, 1, pool::Mode::KV4};
     auto *codes = reinterpret_cast<uint32_t *>(target);
     auto *sc = scales(target, l);
     __shared__ float scratch[HD], reduce[4];
     pool::Wave32 wave;
-    const size_t at = size_t(g) * head_stride + size_t(row) * HD + tid;
+    const size_t row_words = kv8 ? (HD / 2) : HD;
+    const size_t row_at = size_t(g) * head_stride + size_t(row) * row_words;
     for (bool value : {false, true}) {
-        const float x = __half2float(source[(value ? v_base : k_base) + at]);
+        const half *src_row = source + (value ? v_base : k_base) + row_at;
+        float x;
+        if (kv8) {
+            const auto *p = ink_kv8::row(src_row);
+            x = float(p[tid]) * ink_kv8::scale(ink_kv8::stored_code(p));
+        } else {
+            x = __half2float(src_row[tid]);
+        }
         const float rot = pool::transform(wave, x * pool::sign(visit, g, tid), tid, scratch);
         const uint bits = value ? pool::value_bits(l.mode) : pool::key_bits(l.mode);
         pool::pack(wave, rot, bits, tid, reduce, codes + l.word(0, 0, g, value, row),

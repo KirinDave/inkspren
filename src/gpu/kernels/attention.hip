@@ -257,9 +257,9 @@ __device__ __forceinline__ void kv_prepare(
         const float kx = conv_kv(arena, PB, a.k_off, a.kconv_w, a.kdyn_off, g, c, scale, kt);
         const float vx = conv_kv(arena, PB, a.v_off, a.vconv_w, a.vdyn_off, g, c, scale, vt);
         if constexpr (Prefix) {
-            if (prefix && row == 0) {
-                prefix.first(a.cs_off / 3 + c, kt.h2);
-                prefix.first(a.cs_off / 3 + NKV * HD + c, vt.h2);
+            if (prefix && row + 3u < tokens) {
+                prefix.record(a.cs_off / 3 + c, row, kt.h2);
+                prefix.record(a.cs_off / 3 + NKV * HD + c, row, vt.h2);
             }
             if (row + 1 == prefix.keep) { kt.store(kh); vt.store(vh); }
         }
@@ -298,13 +298,94 @@ __device__ __forceinline__ void kv_prepare(
     if (!Prefix || !prefix.keep) { kt.store(kh); vt.store(vh); }
 }
 
+// Parallel 4-tap FIR short-conv + K-clip / V-RMSNorm + KV/stage write for prefill.
+// Grid: (tokens, NKV, 1), block: 128. Reads raw A[k_off/v_off] read-only (no data race);
+// followed by kv_cs_update (grid (NKV, 1, 1)) to publish the final 3 taps into CS.
+template<bool Sliding>
+__device__ __forceinline__ void kv_prepare_par(
+    AttnArgs a, uint row, uint g, uint arena_base, uint arena_stride, uint stage_off,
+    const uchar *PB, float *A, half *KV, const float *CS
+) {
+    const uint tid = threadIdx.x, c = g * HD + tid;
+    const uint sg = tid >> 5, lane = tid & 31;
+    const float *kh = CS + a.cs_off + c * 3;
+    const float *vh = kh + NKV * HD * 3;
+    auto raw_at = [&](uint r, uint off) -> float {
+        return A[(arena_base - r * arena_stride) + off + c];
+    };
+    ConvTaps kt{
+        row >= 3u ? raw_at(row - 3u, a.k_off) : kh[row],
+        row >= 2u ? raw_at(row - 2u, a.k_off) : kh[row + 1u],
+        row >= 1u ? raw_at(row - 1u, a.k_off) : kh[row + 2u],
+    };
+    ConvTaps vt{
+        row >= 3u ? raw_at(row - 3u, a.v_off) : vh[row],
+        row >= 2u ? raw_at(row - 2u, a.v_off) : vh[row + 1u],
+        row >= 1u ? raw_at(row - 1u, a.v_off) : vh[row + 2u],
+    };
+    float *arena = A + (arena_base - row * arena_stride);
+    constexpr float scale = Sliding ? 0.4472135954999579f : 1.0f / 3.0f;
+    const float kx = conv_kv(arena, PB, a.k_off, a.kconv_w, a.kdyn_off, g, c, scale, kt);
+    const float vx = conv_kv(arena, PB, a.v_off, a.vconv_w, a.vdyn_off, g, c, scale, vt);
+    __shared__ float red[4][8];
+    reduce_kv(kx, vx, red, sg, lane);
+    __syncthreads();
+    const auto [k, v] = normalize_kv(kx, vx, red);
+    if constexpr (Sliding) {
+        half *stage = reinterpret_cast<half *>(arena + stage_off);
+#ifdef INK_KV8
+        (void)ink_kv8::store(stage + g * a.istr, stage + (NKV + g) * a.istr, tid, k, v);
+#else
+        stage[c] = __float2half_rn(k);
+        stage[NKV * HD + c] = __float2half_rn(v);
+#endif
+    } else {
+        a.pos += row;
+        const uint idx = KVIDX(a.pos);
+#ifdef INK_KV8
+        (void)ink_kv8::store(KV + a.k_base + KVROW(g, idx), KV + a.v_base + KVROW(g, idx), tid, k, v);
+#else
+        KV[a.k_base + KVROW(g, idx) + tid] = __float2half_rn(k);
+        KV[a.v_base + KVROW(g, idx) + tid] = __float2half_rn(v);
+#endif
+    }
+}
+
+__device__ __forceinline__ void kv_cs_update(
+    const AttnArgs &a, uint g, uint arena_base, uint arena_stride, uint tokens,
+    const float *A, float *CS
+) {
+    const uint tid = threadIdx.x, c = g * HD + tid;
+    float *kh = CS + a.cs_off + c * 3;
+    float *vh = kh + NKV * HD * 3;
+    const float ko[3] = {kh[0], kh[1], kh[2]};
+    const float vo[3] = {vh[0], vh[1], vh[2]};
+    auto raw_at = [&](uint r, uint off) -> float {
+        return A[(arena_base - r * arena_stride) + off + c];
+    };
+#pragma unroll
+    for (uint t = 0; t < 3u; ++t) {
+        const uint src = tokens + t;
+        kh[t] = src < 3u ? ko[src] : raw_at(src - 3u, a.k_off);
+        vh[t] = src < 3u ? vo[src] : raw_at(src - 3u, a.v_off);
+    }
+}
+
 #if defined(INK_FULL_ATTN_ONLY) && !defined(INK_TENSOR_ATTN_ONLY)
 INK_KERNEL(k_full_kv_prepare) {
     const auto chunk = arg<FullAttentionArgs>(packed_args);
     kv_prepare<false>(chunk.attn, blockIdx.x, chunk.arena_base, chunk.arena_stride, chunk.tokens, 0,
                       PB, A, KV, CS);
 }
-#ifndef INK_KV8
+INK_KERNEL(k_full_kv_prepare_par) {
+    const auto chunk = arg<FullAttentionArgs>(packed_args);
+    kv_prepare_par<false>(chunk.attn, blockIdx.x, blockIdx.y, chunk.arena_base, chunk.arena_stride, 0,
+                          PB, A, KV, CS);
+}
+INK_KERNEL(k_full_kv_cs_update) {
+    const auto chunk = arg<FullAttentionArgs>(packed_args);
+    kv_cs_update(chunk.attn, blockIdx.x, chunk.arena_base, chunk.arena_stride, chunk.tokens, A, CS);
+}
 INK_KERNEL(k_full_kv_prepare_prefix) {
     const auto chunk = arg<FullAttentionArgs>(packed_args);
     kv_prepare<false, true>(chunk.attn, blockIdx.x, chunk.arena_base, chunk.arena_stride,
@@ -326,22 +407,30 @@ INK_KERNEL(k_verify_full_kv_prepare) {
     kv_prepare<false, true>(a, blockIdx.z, args.arena_base, args.arena_stride, verify_live(meta), 0,
                             PB, A, KV, CS, VerifierPrefix::read(packed_args));
 }
-#endif
 #elif defined(INK_SWA_ATTN_ONLY)
 INK_KERNEL(k_swa_kv_prepare) {
     const auto a = arg<SlidingAttentionArgs>(packed_args);
     kv_prepare<true>(a.chunk.attn, blockIdx.x, a.chunk.arena_base, a.chunk.arena_stride,
                      a.chunk.tokens, a.kv_stage_off, PB, A, KV, CS);
 }
-#ifndef INK_KV8
+INK_KERNEL(k_swa_kv_prepare_par) {
+    const auto a = arg<SlidingAttentionArgs>(packed_args);
+    kv_prepare_par<true>(a.chunk.attn, blockIdx.x, blockIdx.y, a.chunk.arena_base, a.chunk.arena_stride,
+                         a.kv_stage_off, PB, A, KV, CS);
+}
+INK_KERNEL(k_swa_kv_cs_update) {
+    const auto a = arg<SlidingAttentionArgs>(packed_args);
+    kv_cs_update(a.chunk.attn, blockIdx.x, a.chunk.arena_base, a.chunk.arena_stride,
+                 a.chunk.tokens, A, CS);
+}
 INK_KERNEL(k_swa_kv_prepare_prefix) {
     const auto a = arg<SlidingAttentionArgs>(packed_args);
     kv_prepare<true, true>(a.chunk.attn, blockIdx.x, a.chunk.arena_base, a.chunk.arena_stride,
                            a.chunk.tokens, a.kv_stage_off, PB, A, KV, CS,
                            VerifierPrefix::read(packed_args));
 }
-// Grouped dynamic sliding prepare: the full plane's row-table walk, staging each live row's FP16
-// K/V in that row's arena until every query has finished reading the old ring.
+// Grouped dynamic sliding prepare: the full plane's row-table walk, staging each live row's KV
+// in that row's arena until every query has finished reading the old ring.
 INK_KERNEL(k_verify_swa_kv_prepare) {
     const auto args = arg<VerifySlidingArgs>(packed_args);
     if (blockIdx.x != 0 || blockIdx.y != 0) return;
@@ -353,7 +442,6 @@ INK_KERNEL(k_verify_swa_kv_prepare) {
                            verify_live(meta), args.kv_stage_off, PB, A, KV, CS,
                            VerifierPrefix::read(packed_args));
 }
-#endif
 #endif
 #endif
 
@@ -576,7 +664,6 @@ INK_KERNEL(k_full_attn_chunk) {
     __shared__ AttentionLds lds;
     attn_partial<true>(a, sp, blockIdx.z, PB, chunk.arena(A, row), KV, CS, lds);
 }
-#ifndef INK_KV8
 // Grouped dynamic chunk attention: grid (width, splits, NKV), the shape the whole verify group is
 // dispatched with. Each block takes its position, log-scale, key range and split from its own row
 // of the table; a row past the live width has no split count and returns before touching A, as does
@@ -599,7 +686,6 @@ INK_KERNEL(k_verify_full_attn) {
     attn_partial<true>(a, sp, blockIdx.z, PB, A + (args.arena_base - row * args.arena_stride),
                        KV, CS, lds);
 }
-#endif
 #elif defined(INK_SWA_ATTN_ONLY)
 INK_KERNEL(k_swa_attn_chunk) {
     const auto args = arg<SlidingAttentionArgs>(packed_args);
@@ -619,7 +705,6 @@ INK_KERNEL(k_swa_attn_chunk) {
     __shared__ AttentionLds lds;
     attn_partial<true, true>(a, sp, blockIdx.z, PB, chunk.arena(A, row), KV, CS, lds, history);
 }
-#ifndef INK_KV8
 // Grouped dynamic sliding attention: same grid and row table as the full plane, with the window's
 // staged rows in this chunk's arenas, oldest at live row 0, so every row reads the chunk's own
 // history.
@@ -645,7 +730,6 @@ INK_KERNEL(k_verify_swa_attn) {
                              PB, A + (chunk.arena_base - row * chunk.arena_stride), KV, CS, lds,
                              history);
 }
-#endif
 
 // Same-stream after the query grid. Each row in this chunk maps to a distinct
 // physical slot; no old reader remains and the next chunk sees all new rows.
@@ -661,7 +745,6 @@ INK_KERNEL(k_swa_kv_commit) {
         KV[a.v_base + KVROW(g, idx) + tid] = stage[(NKV + g) * a.istr + tid];
     }
 }
-#ifndef INK_KV8
 // Grouped dynamic commit: grid rows are chunk rows and only split 0 works. A row past the live
 // width has no staged values and returns, and the eager prefix capture commits only the accepted
 // prefix, which the chunk path did by shrinking this dispatch's token count.
@@ -682,14 +765,13 @@ INK_KERNEL(k_verify_swa_kv_commit) {
         KV[a.v_base + KVROW(g, idx) + tid] = stage[(NKV + g) * a.istr + tid];
     }
 }
-#endif
 #else
 INK_KERNEL(k_attn) {
     __shared__ AttentionLds lds;
     attn_partial<false>(arg<AttnArgs>(packed_args), blockIdx.x, blockIdx.y, PB, A, KV, CS, lds);
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && !defined(INK_KV8)
+#if defined(__HIP_PLATFORM_AMD__)
 struct WholeAttentionArgs { AttnArgs attn; uint meta_lo, meta_hi; };
 static_assert(sizeof(WholeAttentionArgs) == 144);
 
@@ -793,7 +875,7 @@ INK_KERNEL(k_attn_combine) {
     attn_combine(A, arg<CombineArgs>(packed_args), blockIdx.x, threadIdx.x);
 }
 
-#if defined(__HIP_PLATFORM_AMD__) && !defined(INK_KV8)
+#if defined(__HIP_PLATFORM_AMD__)
 struct WholeCombineArgs { CombineArgs combine; uint ring, meta_lo, meta_hi; };
 static_assert(sizeof(WholeCombineArgs) == 28);
 

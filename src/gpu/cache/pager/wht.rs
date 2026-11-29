@@ -545,10 +545,10 @@ impl Pool {
     }
 
     // Imported pages are complete. Packed history ends on a page boundary;
-    // the unchanged FP16 ring owns everything after it.
+    // the unchanged recent ring (FP16 or KV8) owns everything after it.
     pub(in crate::gpu) fn import_until(
         &mut self, device: &Device, overhead: usize, slot: usize,
-        [k, v, cap]: [usize; 3], pos: usize, migrating: bool,
+        [k, v, cap]: [usize; 3], pos: usize, encoding: super::super::Encoding, migrating: bool,
     ) -> Result<()> {
         let previous = self.visits[slot].rows;
         let count = far_pages(pos);
@@ -578,7 +578,8 @@ impl Pool {
             self.fetch = Some(device.stream.alloc_zeros(len)?);
         }
         self.reserve_decode_partial(device, overhead, end)?;
-        let stride = cap * HD;
+        let vw = encoding.vector_words();
+        let stride = cap * vw;
         for index in previous / PAGE_ROWS..count {
             let physical = index * PAGE_ROWS % cap;
             assert!(physical + PAGE_ROWS <= cap);
@@ -608,7 +609,8 @@ impl Pool {
             let owner = resident.as_mut().unwrap_or(scratch);
             let summary = self.selection.as_mut().unwrap().summaries[slot].as_mut().unwrap();
             device.import_wht_page(owner.buffer_mut(), summary.buffer_mut(), slot,
-                                   [k + physical * HD, v + physical * HD, stride], index)?;
+                                   [k + physical * vw, v + physical * vw, stride], index,
+                                   encoding.is_kv8())?;
             let visit = &mut self.visits[slot];
             let page = if let Some(owner) = resident {
                 device.publish_page_encoding(owner.buffer(), visit.table.as_mut().unwrap(), index, false)?;
@@ -792,7 +794,7 @@ impl Pool {
         rows: usize,
     ) -> Result<()> {
         assert!(self.trial.is_none() && self.recent.is_none());
-        assert!((1..=4).contains(&rows));
+        assert!((1..=crate::gpu::schedule::verify_graph::WIDTH).contains(&rows));
         let end = pos + rows;
         let mut trial = Trial { pos, end, slots: [false; N_SLOT] };
         for slot in slots {

@@ -19,6 +19,7 @@ pub(super) fn select(profile: PrefillPolicy, generation: bool, rows: usize, site
     }
     match (generation, rows, site) {
         (true, 1, Site::Attention) => Norm::LastArrival,
+        (false, 2..=15, _) => Norm::LastArrival,
         (false, 16..=63, _) => Norm::Row(512),
         (false, 64..=256, _) => Norm::Row(256),
         _ => Norm::Split,
@@ -43,7 +44,8 @@ mod tests {
             }
             for (rows, expected) in [
                 (1, Norm::Split),
-                (15, Norm::Split),
+                (2, Norm::LastArrival),
+                (15, Norm::LastArrival),
                 (16, Norm::Row(512)),
                 (63, Norm::Row(512)),
                 (64, Norm::Row(256)),

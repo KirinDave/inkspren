@@ -58,7 +58,6 @@ impl Step<'_> {
     pub(super) fn can_capture_whole(&self) -> bool {
         self.prefill.is_fast()
             && self.pager.is_none()
-            && !self.cache.encoding().is_kv8()
             && self.device.can_capture_whole_decode()
     }
 
@@ -130,14 +129,25 @@ impl Step<'_> {
 
     pub(super) fn draft_tap(&mut self, tap: u32, src: u32) -> Result<()> {
         let rows = self.draft_rows;
+        self.draft_tap_at(tap, src, rows, 0)
+    }
+
+    pub(super) fn draft_tap_at(
+        &mut self,
+        tap: u32,
+        src: u32,
+        rows: usize,
+        tap_row_offset: usize,
+    ) -> Result<()> {
+        let (arenas, stride) = self.act_rows(rows);
         let args = DraftTapArgs {
             src,
-            stride: self.ar.stride,
+            stride,
             rows: rows as u32,
             tap,
-            dst: self.device.draft_taps_address(rows),
+            dst: self.device.draft_taps_address_at(tap_row_offset, rows),
         };
-        self.go_in(KernelId::DraftTap, &args, (E / 256, rows, 1), 256, self.ar.rows(0..rows), 0)
+        self.go_in(KernelId::DraftTap, &args, (E / 256, rows, 1), 256, arenas, 0)
     }
 
     pub(super) fn whole_attention(&mut self, visit: Visit, meta: [u32; 2]) -> Result<()> {

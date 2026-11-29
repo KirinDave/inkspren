@@ -55,7 +55,30 @@ pub(super) struct Seg {
 }
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(super) struct EmbedBatchArgs {
+    pub(super) row_bytes: u32,
+    pub(super) norm_off: u32,
+    pub(super) out0: u32,
+    pub(super) arena_stride: u32,
+    pub(super) tokens: u32,
+    pub(super) eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(super) struct AttnPostArgs {
+    pub(super) out_off: u32,
+    pub(super) res_off: i32,
+    pub(super) cs_off: u32,
+    pub(super) convw_off: u32,
+    pub(super) arena_stride: u32,
+    pub(super) tokens: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(super) struct AttnPostParArgs {
+    pub(super) in_off: u32,
     pub(super) out_off: u32,
     pub(super) res_off: i32,
     pub(super) cs_off: u32,
@@ -327,7 +350,8 @@ macro_rules! arguments {
 arguments!(EmbedArgs:32, MixJob:200, MvArgs:992, MvQ8Args:996, FfnRouterArgs:92, CtrlArgs:176,
            AttnArgs:136, CombineArgs:16, MoeArgs:112, MoeBatchArgs:128, NormArgs:80, ArgmaxArgs:32);
 
-arguments!(AttnPostArgs:24, CombineChunkArgs:532, FullAttentionArgs:916, SlidingAttentionArgs:920,
+arguments!(EmbedBatchArgs:24, AttnPostArgs:24, AttnPostParArgs:28, CombineChunkArgs:532,
+           FullAttentionArgs:916, SlidingAttentionArgs:920,
            HotArgs<MoeArgs>:144, HotArgs<MoeBatchArgs>:160);
 
 #[cfg(all(feature = "serve", feature = "rocm-iq3"))]

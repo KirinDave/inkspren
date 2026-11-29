@@ -37,47 +37,93 @@ __device__ __forceinline__ void project(
     if constexpr (TwoTiles) c2.store(y + 16 * stride, stride, lane);
 }
 #else
-__device__ __forceinline__ F16x8 weights(const int8_t *q, ink_f16 scale) {
-    I8x8 packed;
-    ink_memcpy(&packed, q, sizeof(packed));
-    return ink_i8x8_scaled_to_f16x8(packed, scale);
+// LDS-tiled INT8 WMMA (wmma_i32_16x16x16_iu8) for Q8_0 dense prefill projections on RDNA4.
+// Each 128-thread CTA (4 waves) computes 64 output rows x NT*16 tokens (NT in 1..4, up to 64
+// tokens/CTA), reusing quantized int8 activations across all 4 waves via 2.5 KB bank-conflict-free
+// LDS and reusing raw int8 Q8_0 weight bytes directly in INT8 WMMA with zero weight dequantization.
+__device__ __forceinline__ uint32_t pack_q8_4(float4 v, float inv_d) {
+    const uint32_t b0 = uint32_t(uint8_t(int8_t(rintf(v.x * inv_d))));
+    const uint32_t b1 = uint32_t(uint8_t(int8_t(rintf(v.y * inv_d))));
+    const uint32_t b2 = uint32_t(uint8_t(int8_t(rintf(v.z * inv_d))));
+    const uint32_t b3 = uint32_t(uint8_t(int8_t(rintf(v.w * inv_d))));
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
-__device__ __forceinline__ F16x8 activation(const float *x) {
-    const auto *p = reinterpret_cast<const float4 *>(x);
-    const float4 lo = p[0], hi = p[1];
-    F32x8 v;
-    v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
-    v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
-    return ink_f32x8_to_f16x8(v);
-}
-
-template<bool TwoTiles>
+template<uint NT>
 __device__ __forceinline__ void project(
-    const Seg &s, const uint stride, const uint row0, const uint token, const uint lane,
+    const Seg &s, const uint stride, const uint row0, const uint token0, const uint lane,
     const uchar *base, float *A
 ) {
-    const uint col = lane % 16, frag = lane / 16 * 8;
+    // Pad inner dimension to 9 dwords so lane col=0..15 hits 16 distinct LDS banks.
+    __shared__ int32_t x_q[4][16][9];
+    __shared__ float x_d[4][16];
+
+    const uint tid = threadIdx.x;
+    const uint col = lane & 15u, plane = lane >> 4;
+    const uint q_tok = tid >> 2;     // 0..31 (4 threads quantize 1 token's 32 floats)
+    const uint q_part = tid & 3u;    // 0..3  (each thread owns 8 contiguous floats)
+
     const auto *w = reinterpret_cast<const ink_quant::block_q8_0 *>(base + (row0 + col) * s.row_bytes);
-    const float *x = A + (token + col) * stride + s.in_off + frag;
-    const float *x2 = x + (TwoTiles ? 16 * stride : 0);
-    F32x8 c{}, c2{};
-    for (uint k = 0; k < s.K; k += 32, ++w) {
-        const ink_f16 d = ink_to_f16(__half2float(w->d));
-        const F16x8 w0 = weights(w->qs + frag, d);
-        const F16x8 w1 = weights(w->qs + frag + 16, d);
-        c = ink_wmma_f32_16x16x16_f16(w0, activation(x + k), c);
-        c = ink_wmma_f32_16x16x16_f16(w1, activation(x + k + 16), c);
-        if constexpr (TwoTiles) {
-            c2 = ink_wmma_f32_16x16x16_f16(w0, activation(x2 + k), c2);
-            c2 = ink_wmma_f32_16x16x16_f16(w1, activation(x2 + k + 16), c2);
+    F32x8 c[NT]{};
+
+    for (uint k = 0; k < s.K; k += 32u, ++w) {
+        // 1. Cooperatively load & quantize NT*16 tokens x 32 floats into LDS.
+        constexpr uint passes = (NT + 1u) / 2u;
+        #pragma unroll
+        for (uint p = 0; p < passes; ++p) {
+            const uint tok_idx = p * 32u + q_tok;
+            if (NT == 4u || NT == 2u || tok_idx < NT * 16u) {
+                const float *xp = A + (token0 + tok_idx) * stride + s.in_off + k + q_part * 8u;
+                const float4 v0 = *reinterpret_cast<const float4 *>(xp);
+                const float4 v1 = *reinterpret_cast<const float4 *>(xp + 4u);
+                float amax = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+                amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+                amax = fmaxf(amax, ink_shfl_xor32(amax, 1));
+                amax = fmaxf(amax, ink_shfl_xor32(amax, 2));
+                const float d = amax * (1.0f / 127.0f);
+                const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                const uint ti = tok_idx >> 4;
+                const uint tl = tok_idx & 15u;
+                x_q[ti][tl][q_part * 2u] = int32_t(pack_q8_4(v0, inv_d));
+                x_q[ti][tl][q_part * 2u + 1u] = int32_t(pack_q8_4(v1, inv_d));
+                if (q_part == 0u) x_d[ti][tl] = d;
+            }
         }
+        __syncthreads();
+
+        // 2. Load raw Q8_0 int8 weights directly (zero dequant!) and run INT8 WMMA.
+        I32x2 a0, a1;
+        ink_memcpy(&a0, w->qs + plane * 8u, sizeof(a0));
+        ink_memcpy(&a1, w->qs + 16u + plane * 8u, sizeof(a1));
+        const float my_dw = __half2float(w->d);
+        float dw[8];
+        #pragma unroll
+        for (uint i = 0; i < 8u; ++i) {
+            dw[i] = ink_shfl32(my_dw, int(plane * 8u + i));
+        }
+
+        #pragma unroll
+        for (uint t = 0; t < NT; ++t) {
+            const I32x2 b0{x_q[t][col][plane * 2u], x_q[t][col][plane * 2u + 1u]};
+            const I32x2 b1{x_q[t][col][4u + plane * 2u], x_q[t][col][4u + plane * 2u + 1u]};
+            I32x8 dots = ink_wmma_i32_16x16x16_s8(a0, b0, I32x8{});
+            dots = ink_wmma_i32_16x16x16_s8(a1, b1, dots);
+            const float xd = x_d[t][col];
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) {
+                c[t][i] = fmaf(float(dots[i]) * dw[i], xd, c[t][i]);
+            }
+        }
+        __syncthreads();
     }
-    // Operand A is one packed weight row per lane pair; B is one physical
-    // token. C holds eight contiguous output channels for that same token.
-    float *y = A + (token + col) * stride + s.out_off + row0 + frag;
-    ink_memcpy(y, &c, sizeof(c));
-    if constexpr (TwoTiles) ink_memcpy(y + 16 * stride, &c2, sizeof(c2));
+
+    // Operand A is one Q8_0 weight row per lane pair; B is one physical token.
+    // C holds eight contiguous output channels for that same token.
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
+        float *y = A + (token0 + t * 16u + col) * stride + s.out_off + row0 + plane * 8u;
+        ink_memcpy(y, &c[t], sizeof(c[t]));
+    }
 }
 #endif
 } // namespace
@@ -91,7 +137,17 @@ INK_KERNEL(k_mv_q8_wmma) {
     const Seg &s = args.seg[si];
     const uint row0 = (blockIdx.x - s.tg_start) * 64 + threadIdx.x / 32 * 16;
     const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
-    const uint token = blockIdx.y * 32, lane = threadIdx.x % 32;
+    const uint lane = threadIdx.x % 32;
+#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+    const uint token = blockIdx.y * 32;
     if (token + 32 <= batch.tokens) project<true>(s, args.tstride, row0, token, lane, base, A);
     else project<false>(s, args.tstride, row0, token, lane, base, A);
+#else
+    const uint token = blockIdx.y * 64u;
+    const uint rem = batch.tokens - token;
+    if (rem >= 64u) project<4>(s, args.tstride, row0, token, lane, base, A);
+    else if (rem >= 48u) project<3>(s, args.tstride, row0, token, lane, base, A);
+    else if (rem >= 32u) project<2>(s, args.tstride, row0, token, lane, base, A);
+    else project<1>(s, args.tstride, row0, token, lane, base, A);
+#endif
 }

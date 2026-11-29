@@ -82,7 +82,7 @@ options:
   -c, --ctx N       logical context cap (default: no configured cap)
   --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (default high)
   --system TEXT     system prompt
-  --temp T          temperature (default 1.0; 0 = greedy)
+  --temp T          temperature (default 0.7; 0 = greedy)
   --top-p P, --top-k K, --seed S
   --greedy          same as --temp 0
   --hide-thinking   do not print the reasoning stream
@@ -268,7 +268,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
         kv_exact: false,
         kv8: false, kv_disk: false, patches: Vec::new(), no_patch: false, drafter: DrafterChoice::Auto, registered_iq3: false, model: "auto".into(), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
-                       temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
+                       temp: 0.7, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
     while let Some(a) = args.next() {
         if cfg!(target_os = "linux") && cmd == "serve" && matches!(a.as_str(), "--system" | "--raw" | "-p" | "--prompt" | "-f" | "--file" | "-q" | "--hide-thinking" | "--ref" | "--stop") {
             eprintln!("{a} is not supported by serve");

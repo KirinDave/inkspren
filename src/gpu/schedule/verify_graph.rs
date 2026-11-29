@@ -1,9 +1,10 @@
-// Layer-major verification. Dense FP16 W4 can replay a whole-step graph;
-// short and paged trials run the same grouped traversal eagerly. The verifier
-// owns the bounded undo journal and commits only the accepted prefix.
+// Layer-major verification. Dense W2..W8 trials lazily capture and replay
+// whole-step HIP graphs over shared MAX_WIDTH=8 buffers; short and paged
+// trials run the same grouped traversal eagerly. The verifier owns the bounded
+// undo journal and commits only the accepted prefix.
 
 use super::{
-    Arena, ArgPack, Argument, AttnArgs, Blocks, CombineChunkArgs, EmbedArgs, FullAttentionArgs,
+    Arena, ArgPack, Argument, AttnArgs, CombineChunkArgs, EmbedArgs, FullAttentionArgs,
     GraphBuilder, KernelId, MoeArgs, NH, NKV, Result, SPLIT_TARGET, Step, Visit, full_tau,
     whole_decode::step_meta,
 };
@@ -15,7 +16,8 @@ use crate::gpu::{
 use rocmrc::hip::{result::HipError, sys};
 use std::{ops::Range, ptr::NonNull, time::Instant};
 
-pub(in crate::gpu) const WIDTH: usize = 4;
+pub(in crate::gpu) const WIDTH: usize = 8;
+pub(in crate::gpu) const JOURNAL_SLOTS: usize = WIDTH - 3;
 pub(in crate::gpu) const DETECTOR: usize = 8 + WIDTH;
 pub(in crate::gpu) const RECEIPT_WORDS: usize = DETECTOR + 1;
 
@@ -161,32 +163,36 @@ struct HeadLogits {
     first: u32,
     extra: u32,
     rows: u32,
+    width: usize,
 }
 
 impl HeadLogits {
-    fn new(ar: Arena, rows: u32) -> Option<Self> {
-        // Borrow only the space after the four live activation rows and before
+    fn new(ar: Arena, rows: u32, width: usize) -> Option<Self> {
+        // Borrow only the space after the live activation rows and before
         // the normal logits tail. This allocation is already owned by the arena.
-        let extra = q5_extra_logits(ar.stride, rows, ar.logits)?;
-        Some(Self { first: ar.logits, extra, rows })
+        let extra = q5_extra_logits(ar.stride, rows, ar.logits, width)?;
+        Some(Self { first: ar.logits, extra, rows, width })
     }
 
     fn at(self, chronological_row: usize) -> u32 {
-        match physical_row(chronological_row) {
+        match physical_row(chronological_row, self.width) {
             0 => self.first,
             row => self.extra + (row as u32 - 1) * self.rows,
         }
     }
 }
 
-fn q5_extra_logits(stride: u32, rows: u32, tail: u32) -> Option<u32> {
+fn q5_extra_logits(stride: u32, rows: u32, tail: u32, width: usize) -> Option<u32> {
+    // Always place extra verify logits past all WIDTH (8) live activation rows
+    // so a narrower width's batched head never overwrites higher rows' zeroed
+    // CtrlNormB1 arrival counters before a wider verify graph runs.
     let extra = stride.checked_mul(WIDTH as u32)?;
-    let end = extra.checked_add(rows.checked_mul(WIDTH as u32 - 1)?)?;
+    let end = extra.checked_add(rows.checked_mul(width as u32 - 1)?)?;
     (end <= tail).then_some(extra)
 }
 
-fn physical_row(chronological_row: usize) -> usize {
-    WIDTH - 1 - chronological_row
+fn physical_row(chronological_row: usize, width: usize) -> usize {
+    width - 1 - chronological_row
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -224,23 +230,24 @@ impl VerifyHead {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::gpu) struct VerifyKey {
     journal: [u32; 3],
+    width: usize,
     tapped: bool,
     head: VerifyHead,
     patch_transaction: bool,
 }
 
 impl Step<'_> {
-    fn verify_head_scratch(&self) -> Option<HeadLogits> {
-        if self.model.output.ty != crate::gguf::T_Q5_K {
+    fn verify_head_scratch(&self, width: usize) -> Option<HeadLogits> {
+        if self.model.output.ty != crate::gguf::T_Q5_K || width < 2 {
             return None;
         }
-        HeadLogits::new(self.ar, self.model.output.rows)
+        HeadLogits::new(self.ar, self.model.output.rows, width)
     }
 
     // Tapped verification has already mixed the same normalized head inputs.
     fn verify_project_logits(&mut self, logits: HeadLogits, states: &[usize]) -> Result<()> {
         if self.draft_rows == 0 {
-            self.mix_head(0..WIDTH, states)?;
+            self.mix_head(0..logits.width, states)?;
         }
         let ar = self.ar;
         let head = &self.model.output;
@@ -255,12 +262,12 @@ impl Step<'_> {
                 stride: ar.stride,
                 logits: logits.first,
                 extra_logits: logits.extra,
-                width: WIDTH as u32,
+                width: logits.width as u32,
             },
             ((logits.rows as usize).div_ceil(8), 1, 1),
             128,
             0..ar.allocation_words(),
-            4 * 256 * 4,
+            0,
         )
     }
 
@@ -270,7 +277,8 @@ impl Step<'_> {
         positions: Range<usize>,
         states: &[usize],
     ) -> Result<()> {
-        debug_assert_eq!(positions, 0..WIDTH);
+        let width = positions.len();
+        debug_assert_eq!(positions, 0..width);
         match live.head {
             VerifyHead::Sampled => Ok(()),
             VerifyHead::SampledBatch(logits) => self.verify_project_logits(logits, states),
@@ -283,7 +291,7 @@ impl Step<'_> {
             }
             VerifyHead::Greedy => {
                 for pos in positions {
-                    self.project_head(physical_row(pos), states)?;
+                    self.project_head(physical_row(pos, width), states)?;
                     self.write_argmax(pos, self.ar.logits)?;
                 }
                 Ok(())
@@ -340,15 +348,26 @@ impl Step<'_> {
         Ok(())
     }
 
-    // Caller has already packed a full-width valid proposal and saved the transaction.
+    // Caller has already packed a valid proposal of length `key.width` (2..=WIDTH) and saved the transaction.
     fn verify_graph(&mut self, pos: usize, key: VerifyKey) -> Result<()> {
+        let width = key.width;
+        assert!((2..=WIDTH).contains(&width));
+        let slot = width - 2;
         let stream = self.device.stream.clone();
         stream.context().bind_to_thread()?;
-        let metadata: [[u32; 8]; WIDTH] =
-            std::array::from_fn(|i| step_meta(pos + i, full_tau(self.model, pos + i)));
+        let metadata: [[u32; 8]; WIDTH] = std::array::from_fn(|i| {
+            if i < width {
+                step_meta(pos + i, full_tau(self.model, pos + i))
+            } else {
+                [0; 8]
+            }
+        });
         let rebuild = {
             let verify = self.device.whole_decode.verify.as_mut().unwrap();
-            stream.memcpy_htod(metadata.as_flattened(), &mut verify.metadata)?;
+            stream.memcpy_htod(
+                metadata[..width].as_flattened(),
+                &mut verify.metadata.slice_mut(..width * 8),
+            )?;
             self.verify_live = Some(LiveInputs {
                 metadata: driver::address(verify.metadata.device_ptr(&stream).0),
                 proposals: driver::address(verify.proposals.device_ptr(&stream).0),
@@ -356,15 +375,15 @@ impl Step<'_> {
                 head: key.head,
                 patch_transaction: key.patch_transaction,
             });
-            !verify.graph.as_ref().is_some_and(|(old, _)| *old == key)
+            !verify.graphs[slot].as_ref().is_some_and(|(old, _)| *old == key)
         };
         self.verifier_prefix = key.journal;
         if rebuild {
             let started = Instant::now();
             let captured = GraphBuilder::capture(&stream, || {
-                self.prefill_body(0, WIDTH, false, None, None, &[], false)?;
+                self.prefill_body(0, width, false, None, None, &[], false)?;
                 if key.patch_transaction {
-                    self.device.finish_verify_trial(WIDTH)?;
+                    self.device.finish_verify_trial(width)?;
                 }
                 Ok(())
             })
@@ -377,10 +396,10 @@ impl Step<'_> {
             match captured {
                 Ok((nodes, graph)) => {
                     let verify = self.device.whole_decode.verify.as_mut().unwrap();
-                    verify.graph = Some((key, graph));
+                    verify.graphs[slot] = Some((key, graph));
                     verify.builds += 1;
                     eprintln!(
-                        "[inkling] whole W4 HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={}",
+                        "[inkling] whole W{width} HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={}",
                         key.tapped,
                         key.head.sampled(),
                         started.elapsed().as_secs_f64() * 1000.,
@@ -396,7 +415,7 @@ impl Step<'_> {
         }
         {
             let verify = self.device.whole_decode.verify.as_mut().unwrap();
-            verify.graph.as_ref().unwrap().1.launch()?;
+            verify.graphs[slot].as_ref().unwrap().1.launch()?;
             verify.replays += 1;
         }
         Ok(())
@@ -466,7 +485,7 @@ impl Step<'_> {
         self.go_verify(
             KernelId::VerifyFullKvPrepare,
             &LiveAttention::from(args),
-            (WIDTH, 1, NKV),
+            (args.tokens as usize, 1, NKV),
             arenas,
             false,
         )
@@ -481,14 +500,15 @@ impl Step<'_> {
         swa: bool,
         kv_prepared: bool,
     ) -> Result<()> {
-        assert_eq!(positions, 0..WIDTH);
+        let width = positions.len();
+        assert_eq!(positions, 0..width);
         let args = LiveAttention::from(&self.full_attention_args(
             positions,
             visit,
             combine.arena_base,
             combine.arena_stride,
         ));
-        let queries = (WIDTH, SPLIT_TARGET, NKV);
+        let queries = (width, SPLIT_TARGET, NKV);
         if swa {
             let args = LiveSliding {
                 chunk: args,
@@ -497,7 +517,7 @@ impl Step<'_> {
             self.go_verify(
                 KernelId::VerifySwaKvPrepare,
                 &args,
-                (WIDTH, 1, NKV),
+                (width, 1, NKV),
                 arenas.clone(),
                 true,
             )?;
@@ -511,7 +531,7 @@ impl Step<'_> {
             self.go_verify(
                 KernelId::VerifySwaKvCommit,
                 &args,
-                (WIDTH, 1, NKV),
+                (width, 1, NKV),
                 arenas,
                 true,
             )
@@ -520,7 +540,7 @@ impl Step<'_> {
                 self.go_verify(
                     KernelId::VerifyFullKvPrepare,
                     &args,
-                    (WIDTH, 1, NKV),
+                    (width, 1, NKV),
                     arenas.clone(),
                     false,
                 )?;
@@ -620,8 +640,8 @@ impl Verify {
         // captured it; drop a possibly-stale executable before allocating a
         // fresh journal. `release_verify` remains the controller's orderly path.
         e.device.drop_verify_graph()?;
-        e.device.load_speculation()?;
-        e.device.load_verify_graph(&e.model, WIDTH)?;
+        e.device.load_speculation(e.cache.encoding())?;
+        e.device.load_verify_graph(&e.model, WIDTH, e.cache.encoding())?;
         let cs_words = e.device.speculation_cs().len();
         let undo = Undo::new(&e.device.stream, &e.cache, cs_words)?;
         Ok(Self {
@@ -649,7 +669,7 @@ impl Verify {
         let cs = e.device.sequence_cs_bytes();
         (swa.heads + full.heads) * WIDTH * vector * size_of::<u16>()
             + cs
-            + cs / 3
+            + (cs / 3) * JOURNAL_SLOTS
             + (WIDTH + 1) * size_of::<i32>()
     }
 
@@ -705,6 +725,7 @@ impl Verify {
                             slot,
                             [k as usize, v as usize, cap as usize],
                             pos,
+                            e.cache.encoding(),
                             false,
                         )?;
                     }
@@ -806,13 +827,13 @@ impl Verify {
         let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
         let tapped = e.device.draft_capacity().is_some();
         let patch_transaction = e.device.implants.has_verify_transaction();
-        let graph = width == WIDTH
+        let graph = (2..=WIDTH).contains(&width)
             && matches!(pager, TrialPager::Dense)
-            && !e.cache.encoding().is_kv8()
             && pos % EXT + width <= e.cache.capacities_now()[0]
             && e.device.can_capture_whole_decode();
         let key = VerifyKey {
             journal: [lo, hi, 0],
+            width,
             tapped,
             head: VerifyHead::new(sampled, None),
             patch_transaction,
@@ -823,7 +844,7 @@ impl Verify {
             if tapped {
                 step.enable_draft_taps(width);
             }
-            let head = VerifyHead::new(sampled, step.verify_head_scratch());
+            let head = VerifyHead::new(sampled, step.verify_head_scratch(width));
             match step.verify_graph(pos, VerifyKey { head, ..key }) {
                 Ok(()) => {
                     if !sampled {
@@ -866,7 +887,7 @@ impl Verify {
     }
 }
 
-// Only the physical rows touched by <=4 inputs and the fixed conv/tape state.
+// Only the physical rows touched by <=WIDTH inputs and the fixed conv/tape state.
 struct Undo {
     swa: driver::Buffer<u16>,
     full: driver::Buffer<u16>,
@@ -887,7 +908,7 @@ impl Undo {
             swa: stream.alloc_zeros(swa.heads * WIDTH * vector)?,
             full: stream.alloc_zeros(full.heads * WIDTH * vector)?,
             cs: stream.alloc_zeros(cs_words)?,
-            row0: stream.alloc_zeros(cs_words / 3)?,
+            row0: stream.alloc_zeros((cs_words / 3) * JOURNAL_SLOTS)?,
             toks: stream.alloc_zeros(WIDTH + 1)?,
         })
     }
@@ -1096,16 +1117,22 @@ fn pitched(
 fn q5_logits_fit_between_live_rows_and_the_tail() {
     let stride = 131_072;
     let rows = 201_024;
-    let extra = stride * WIDTH as u32;
-    let end = extra + rows * (WIDTH as u32 - 1);
-    assert_eq!(q5_extra_logits(stride, rows, end), Some(extra));
-    assert_eq!(q5_extra_logits(stride, rows, end - 1), None);
-    assert_eq!(q5_extra_logits(u32::MAX, rows, u32::MAX), None);
-    let logits = HeadLogits { first: end, extra, rows };
-    assert_eq!(
-        std::array::from_fn::<_, WIDTH, _>(|row| logits.at(row)),
-        [extra + 2 * rows, extra + rows, extra, end],
-    );
+    for w in 2..=WIDTH {
+        let extra = stride * WIDTH as u32;
+        let end = extra + rows * (w as u32 - 1);
+        assert_eq!(q5_extra_logits(stride, rows, end, w), Some(extra));
+        assert_eq!(q5_extra_logits(stride, rows, end - 1, w), None);
+        assert_eq!(q5_extra_logits(u32::MAX, rows, u32::MAX, w), None);
+        let logits = HeadLogits { first: end, extra, rows, width: w };
+        for row in 0..w {
+            let expected = if row + 1 == w {
+                end
+            } else {
+                extra + (w - 2 - row) as u32 * rows
+            };
+            assert_eq!(logits.at(row), expected);
+        }
+    }
     assert!(matches!(VerifyHead::new(true, None), VerifyHead::Sampled));
     assert!(matches!(VerifyHead::new(false, None), VerifyHead::Greedy));
 }
@@ -1149,7 +1176,7 @@ fn sampled_w4_head_matches_scalar_bits_and_continuation() -> Result<()> {
         src.logits = logits.at(row);
         let batch = e.device.read_logits(src, e.model.n_vocab)?;
         let ar = e.arena;
-        let physical = physical_row(row);
+        let physical = physical_row(row, WIDTH);
         let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
         step.weight = super::OUTPUT_SET;
         step.device.bind(step.model, step.weight)?;
@@ -1202,7 +1229,7 @@ mod stock_cut_tests {
     fn only_the_reached_crossing_offer_requires_scalar() {
         for safe_rows in 1..WIDTH {
             let mut receipt = [0; DETECTOR];
-            receipt[..3].copy_from_slice(&[11, 12, 13]);
+            receipt[..7].copy_from_slice(&[11, 12, 13, 14, 15, 16, 17]);
             receipt[7] = WIDTH as u32;
             let mut checked = Checked {
                 head: VerifyHead::Greedy,
@@ -1213,7 +1240,7 @@ mod stock_cut_tests {
             let cut = Some(checked.receipt[safe_rows - 1]);
             assert_eq!(checked.crossing_offer(safe_rows, cut), cut);
             assert_eq!(checked.crossing_offer(safe_rows - 1, cut), None);
-            assert_eq!(checked.crossing_offer(safe_rows, Some(14)), None);
+            assert_eq!(checked.crossing_offer(safe_rows, Some(18)), None);
             assert_eq!(checked.crossing_offer(safe_rows, None), None);
             checked.receipt[7] = safe_rows as u32;
             assert_eq!(checked.crossing_offer(safe_rows, cut), None);

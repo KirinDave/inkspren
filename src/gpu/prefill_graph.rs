@@ -123,8 +123,14 @@ pub(super) fn indirect(id: KernelId) -> bool {
         id,
         Embed
             | EmbedIq4Xs
+            | EmbedBatch
+            | EmbedIq4XsBatch
             | FullKvPrepare
+            | FullKvPreparePar
+            | FullKvCsUpdate
             | SwaKvPrepare
+            | SwaKvPreparePar
+            | SwaKvCsUpdate
             | SwaKvCommit
             | FullAttnChunk
             | SwaAttnChunk
@@ -136,41 +142,41 @@ pub(super) fn indirect(id: KernelId) -> bool {
 }
 
 impl Cache {
-    pub(super) fn new(stream: &Arc<Stream>, width: usize) -> Result<Self> {
+    pub(super) fn new(stream: &Arc<Stream>, width: usize, encoding: super::cache::Encoding) -> Result<Self> {
         use KernelId::*;
         let mut functions = Vec::new();
+        let (attn_mod, full_mod, swa_mod, tensor_mod, swa_tensor_mod) = if encoding.is_kv8() {
+            (
+                include_bytes!(concat!(env!("OUT_DIR"), "/kv8_prefill_graph_attention.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/kv8_prefill_graph_full.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/kv8_prefill_graph_swa.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/kv8_prefill_graph_tensor.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/kv8_prefill_graph_swa_tensor.module")).as_slice(),
+            )
+        } else {
+            (
+                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_attention.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_full.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_swa.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_tensor.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_swa_tensor.module")).as_slice(),
+            )
+        };
         for (bytes, names) in [
             (
                 include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_state.module")).as_slice(),
-                &[Embed, EmbedIq4Xs][..],
+                &[Embed, EmbedIq4Xs, EmbedBatch, EmbedIq4XsBatch][..],
             ),
-            (
-                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_attention.module"))
-                    .as_slice(),
-                &[Attn][..],
-            ),
-            (
-                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_full.module")).as_slice(),
-                &[FullKvPrepare, FullAttnChunk][..],
-            ),
-            (
-                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_swa.module")).as_slice(),
-                &[SwaKvPrepare, SwaKvCommit, SwaAttnChunk][..],
-            ),
+            (attn_mod, &[Attn][..]),
+            (full_mod, &[FullKvPrepare, FullKvPreparePar, FullKvCsUpdate, FullAttnChunk][..]),
+            (swa_mod, &[SwaKvPrepare, SwaKvPreparePar, SwaKvCsUpdate, SwaKvCommit, SwaAttnChunk][..]),
             (
                 include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_combine.module"))
                     .as_slice(),
                 &[AttnCombineChunk][..],
             ),
-            (
-                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_tensor.module")).as_slice(),
-                &[FullAttnTensor][..],
-            ),
-            (
-                include_bytes!(concat!(env!("OUT_DIR"), "/prefill_graph_swa_tensor.module"))
-                    .as_slice(),
-                &[SwaAttnTensor][..],
-            ),
+            (tensor_mod, &[FullAttnTensor][..]),
+            (swa_tensor_mod, &[SwaAttnTensor][..]),
         ] {
             let module = driver::load_module(stream.context(), bytes)?;
             for &id in names {

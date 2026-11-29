@@ -390,7 +390,12 @@ impl NativeExperts {
     }
 
     pub(super) fn matrix_enabled(&self, rows: ExpertRows) -> bool {
-        !rows.sibling_independent && rows.tokens >= MATRIX_MIN && self.matrix.is_some()
+        let min_tokens = if self.mmvq.is_some() {
+            super::routed_mmvq::MAX_GROUPED_TOKENS + 1
+        } else {
+            MATRIX_MIN
+        };
+        !rows.sibling_independent && rows.tokens >= min_tokens && self.matrix.is_some()
     }
 
     fn first_live(&self, rows: ExpertRows, post_rows: usize) -> usize {
@@ -611,8 +616,12 @@ impl NativeExperts {
         } else {
             proj_y
         };
-        let mmvq_gu = self.mmvq.is_some() && generation && !grouped;
-        let mmvq_down = self.mmvq.as_ref().is_some_and(|(_, full)| *full) && generation && !grouped;
+        let mmvq_grouped = grouped
+            && !matrix_enabled
+            && rows.tokens <= super::routed_mmvq::MAX_GROUPED_TOKENS;
+        let mmvq_gu = self.mmvq.is_some() && ((generation && !grouped) || mmvq_grouped);
+        let mmvq_down = self.mmvq.as_ref().is_some_and(|(_, full)| *full)
+            && ((generation && !grouped) || mmvq_grouped);
         #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
         super::mixed_iq_witness::expert(
             layer,
@@ -685,20 +694,42 @@ impl NativeExperts {
                 })?;
             }
             if let Some((mmvq, _)) = self.mmvq.as_mut().filter(|_| mmvq_gu) {
-                mmvq.gate_up(
-                    gi,
-                    MmvqWeights {
-                        stack: gu_ptr,
-                        table,
-                        scale: gscale,
-                    },
-                    &*arena,
-                    row.x,
-                    row.routes,
-                    &mut *act_buf,
-                    situ.beta,
-                    situ.linear_beta,
-                )?;
+                if grouped {
+                    mmvq.grouped_gate_up(
+                        gi,
+                        MmvqWeights {
+                            stack: gu_ptr,
+                            table,
+                            scale: gscale,
+                        },
+                        &*arena,
+                        row.x,
+                        row.stride,
+                        rows.tokens,
+                        proj_y as usize,
+                        &mut *act_buf,
+                        &*assignments_buf,
+                        &*tiles_buf,
+                        &*count_buf,
+                        situ.beta,
+                        situ.linear_beta,
+                    )?;
+                } else {
+                    mmvq.gate_up(
+                        gi,
+                        MmvqWeights {
+                            stack: gu_ptr,
+                            table,
+                            scale: gscale,
+                        },
+                        &*arena,
+                        row.x,
+                        row.routes,
+                        &mut *act_buf,
+                        situ.beta,
+                        situ.linear_beta,
+                    )?;
+                }
             } else {
                 let gu = sparse.map_or_else(
                     || self.gu[gi].kernel(grouped, indirect),
@@ -769,7 +800,23 @@ impl NativeExperts {
             }
 
             if let Some((mmvq, _)) = self.mmvq.as_mut().filter(|_| mmvq_down) {
-                if let Some((cs, offsets)) = post {
+                if grouped {
+                    mmvq.grouped_down(
+                        di,
+                        MmvqWeights {
+                            stack: down_ptr,
+                            table,
+                            scale: 0,
+                        },
+                        assignments as usize,
+                        proj_y as usize,
+                        &*act_buf,
+                        &mut *projected_buf,
+                        &*assignments_buf,
+                        &*tiles_buf,
+                        &*count_buf,
+                    )?;
+                } else if let Some((cs, offsets)) = post {
                     return mmvq.down_post(
                         di,
                         MmvqWeights {
@@ -786,19 +833,20 @@ impl NativeExperts {
                         cs,
                         offsets,
                     );
+                } else {
+                    mmvq.down(
+                        di,
+                        MmvqWeights {
+                            stack: down_ptr,
+                            table,
+                            scale: 0,
+                        },
+                        &*arena,
+                        row.routes,
+                        &*act_buf,
+                        &mut *projected_buf,
+                    )?;
                 }
-                mmvq.down(
-                    di,
-                    MmvqWeights {
-                        stack: down_ptr,
-                        table,
-                        scale: 0,
-                    },
-                    &*arena,
-                    row.routes,
-                    &*act_buf,
-                    &mut *projected_buf,
-                )?;
             } else {
                 let down = sparse.map_or_else(
                     || self.down[di].kernel(grouped, indirect),

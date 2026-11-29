@@ -328,22 +328,22 @@ impl Geometry {
     pub(super) fn recent_candidate(
         &self, device: &Device, first: usize, pos: usize, cap: usize, pager_bytes: usize,
     ) -> Result<DenseKv> {
-        assert_eq!(self.encoding, Encoding::Fp16);
         assert!(first <= pos && pos <= self.cap[1] && pos - first <= cap);
         let words = self.elements([self.cap[0], cap])[1];
         device.check_required_kv(pager_bytes, words * size_of::<u16>())?;
         let stream = &device.stream;
         let mut recent = DenseKv::allocate(stream, words)?.ok_or("could not allocate recent KV ring")?;
-        let old_stride = self.cap[1] * HD;
-        let stride = cap * HD;
+        let vw = self.encoding.vector_words();
+        let old_stride = self.cap[1] * vw;
+        let stride = cap * vw;
         for head in 0..self.count[1] * HEAD_ROWS {
             let mut at = first;
             while at < pos {
                 let ring = at % cap;
                 let end = pos.min(at + cap - ring);
-                let src = head * old_stride + at * HD;
-                let dst = head * stride + ring * HD;
-                let n = (end - at) * HD;
+                let src = head * old_stride + at * vw;
+                let dst = head * stride + ring * vw;
+                let n = (end - at) * vw;
                 stream.memcpy_dtod(
                     &device.full.buffer().slice(src..src + n),
                     &mut recent.buffer_mut().slice_mut(dst..dst + n),

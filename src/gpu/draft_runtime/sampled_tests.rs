@@ -7,6 +7,10 @@ fn sampled_walk_matches_scalar_selection_and_resume() {
         [1.1, -8.0, 1.2, 0.1, 1.2, 1.7, -1.0, 0.4],
         [1.4, 0.1, 0.3, 1.0, 1.4, 1.1, 0.8, -8.0],
         [-3.0, 1.1, 1.5, 1.5, 0.7, 1.2, 1.3, -9.0],
+        [0.5, -1.2, 1.6, 0.4, 1.3, -0.8, 0.9, -2.5],
+        [-0.7, 1.4, -0.3, 1.8, 0.2, 1.1, -1.5, 0.6],
+        [1.2, 0.8, -2.1, 0.5, 1.5, -0.4, 1.0, -3.2],
+        [-1.8, 0.9, 1.1, -0.6, 0.3, 1.6, 1.4, -5.0],
     ];
     for seed in 0..32 {
         for (temperature, top_k, top_p, softcap) in [(1.0, 4, 0.95, 0.0), (0.61, 2, 0.5, 1.3), (1.47, 8, 1.0, 0.6)] {
@@ -19,7 +23,9 @@ fn sampled_walk_matches_scalar_selection_and_resume() {
             for width in 1..=WIDTH {
                 for reject_at in 0..width {
                     for callback_stop in 0..=width {
-                        let mut proposal = [root, picks[0], picks[1], picks[2]];
+                        let mut proposal: [u32; WIDTH] = std::array::from_fn(|i| {
+                            if i == 0 { root } else { picks[i - 1] }
+                        });
                         if reject_at + 1 < width {
                             proposal[reject_at + 1] = (picks[reject_at] + 1) % ROWS[0].len() as u32;
                         }

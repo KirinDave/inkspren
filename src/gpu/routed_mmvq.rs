@@ -6,12 +6,16 @@ use std::sync::Arc;
 
 const GROUP_COLS: usize = 32;
 const GROUP_WORDS: usize = 9;
+pub(super) const MAX_GROUPED_TOKENS: usize = 8;
 
 pub(super) struct RoutedMmvq {
     quantize_x: Function,
+    quantize_x_batch: Function,
     quantize_situ: Function,
     gu: [Function; 5],
+    grouped_gu: [Function; 5],
     down: [Function; 3],
+    grouped_down: [Function; 3],
     down_post: [Function; 3],
     // GU finishes reading before down replaces the groups on the same stream.
     scratch: Buffer<u32>,
@@ -35,17 +39,24 @@ impl RoutedMmvq {
         let load = |name: &str| -> Result<Function> { Ok(module.load_function(name)?) };
         Ok(Self {
             quantize_x: load("k_mmvq_quantize_x")?,
+            quantize_x_batch: load("k_mmvq_quantize_x_batch")?,
             quantize_situ: load("k_mmvq_quantize_situ")?,
             gu: load_formats(GuFormat::ALL, |f| {
                 load(&format!("k_mmvq_gu_{}", f.suffix()))
             })?,
+            grouped_gu: load_formats(GuFormat::ALL, |f| {
+                load(&format!("k_mmvq_grouped_gu_{}", f.suffix()))
+            })?,
             down: load_formats(DownFormat::ALL, |f| {
                 load(&format!("k_mmvq_down_{}", f.suffix()))
+            })?,
+            grouped_down: load_formats(DownFormat::ALL, |f| {
+                load(&format!("k_mmvq_grouped_down_{}", f.suffix()))
             })?,
             down_post: load_formats(DownFormat::ALL, |f| {
                 load(&format!("k_mmvq_down_post_{}", f.suffix()))
             })?,
-            scratch: stream.alloc_zeros(TOPK * FF / GROUP_COLS * GROUP_WORDS)?,
+            scratch: stream.alloc_zeros(MAX_GROUPED_TOKENS * TOPK * FF / GROUP_COLS * GROUP_WORDS)?,
             stream: stream.clone(),
         })
     }
@@ -150,6 +161,86 @@ impl RoutedMmvq {
                     block_dim: (TOPK as u32 * 32, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn grouped_gate_up(
+        &mut self,
+        format: usize,
+        weights: MmvqWeights,
+        arena: &Buffer<f32>,
+        x: u32,
+        stride: i32,
+        tokens: usize,
+        proj_y: usize,
+        act: &mut Buffer<f32>,
+        perm: &Buffer<u32>,
+        tiles: &Buffer<u32>,
+        count: &Buffer<u32>,
+        beta: f32,
+        linear_beta: f32,
+    ) -> Result<()> {
+        debug_assert!((2..=MAX_GROUPED_TOKENS).contains(&tokens));
+        let stream = &self.stream;
+        unsafe {
+            stream
+                .launch_builder(&self.quantize_x_batch)
+                .arg(arena)
+                .arg(&x)
+                .arg(&stride)
+                .arg(&mut self.scratch)
+                .launch(grid((E / GROUP_COLS).div_ceil(16), tokens))?;
+            stream
+                .launch_builder(&self.grouped_gu[format])
+                .arg(&weights.stack)
+                .arg(&weights.table)
+                .arg(&weights.scale)
+                .arg(&self.scratch)
+                .arg(act)
+                .arg(perm)
+                .arg(tiles)
+                .arg(count)
+                .arg(&beta)
+                .arg(&linear_beta)
+                .arg(&beta.recip())
+                .arg(&linear_beta.recip())
+                .launch(grid(FF / 4, proj_y))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn grouped_down(
+        &mut self,
+        format: usize,
+        weights: MmvqWeights,
+        assignments: usize,
+        proj_y: usize,
+        act: &Buffer<f32>,
+        out: &mut Buffer<f32>,
+        perm: &Buffer<u32>,
+        tiles: &Buffer<u32>,
+        count: &Buffer<u32>,
+    ) -> Result<()> {
+        debug_assert!(assignments <= MAX_GROUPED_TOKENS * TOPK);
+        unsafe {
+            self.stream
+                .launch_builder(&self.quantize_situ)
+                .arg(act)
+                .arg(&mut self.scratch)
+                .launch(grid((FF / GROUP_COLS).div_ceil(16), assignments))?;
+            self.stream
+                .launch_builder(&self.grouped_down[format])
+                .arg(&weights.stack)
+                .arg(&weights.table)
+                .arg(&self.scratch)
+                .arg(out)
+                .arg(perm)
+                .arg(tiles)
+                .arg(count)
+                .launch(grid(E / 4, proj_y))?;
         }
         Ok(())
     }

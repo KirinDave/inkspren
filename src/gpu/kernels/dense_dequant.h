@@ -43,20 +43,32 @@ __device__ __forceinline__ ScaleMin q5k_scale_min(const block_q5_K &b, uint grou
 }
 
 // A wave32 lane owns four consecutive columns in each of two adjacent groups.
-__device__ __forceinline__ void load_q5k_lane(const block_q5_K &b, uint lane, float *tile) {
+__device__ __forceinline__ void load_q5k_lane_reg(const block_q5_K &b, uint lane,
+                                                  float4 &lo_out, float4 &hi_out) {
     const uint group = 2 * (lane / 8), col = 4 * (lane % 8);
     const float d = __half2float(b.d), dmin = __half2float(b.dmin);
     const auto lo = q5k_scale_min(b, group, d, dmin), hi = q5k_scale_min(b, group + 1, d, dmin);
-    float *out = tile + 32 * group + col;
     const uchar *packed = b.qs + 16 * group + col;
+    float lv[4], hv[4];
     #pragma unroll
     for (uint j = 0; j < 4; ++j) {
         const uint extra = b.qh[col + j] >> group;
         const uint q0 = (packed[j] & 15u) | ((extra & 1u) << 4u);
         const uint q1 = (packed[j] >> 4u) | ((extra & 2u) << 3u);
-        out[j] = lo.scale * q0 - lo.min;
-        out[j + 32] = hi.scale * q1 - hi.min;
+        lv[j] = fmaf(lo.scale, float(q0), -lo.min);
+        hv[j] = fmaf(hi.scale, float(q1), -hi.min);
     }
+    lo_out = make_float4(lv[0], lv[1], lv[2], lv[3]);
+    hi_out = make_float4(hv[0], hv[1], hv[2], hv[3]);
+}
+
+__device__ __forceinline__ void load_q5k_lane(const block_q5_K &b, uint lane, float *tile) {
+    float4 lo, hi;
+    load_q5k_lane_reg(b, lane, lo, hi);
+    const uint group = 2 * (lane / 8), col = 4 * (lane % 8);
+    float *out = tile + 32 * group + col;
+    out[0] = lo.x; out[1] = lo.y; out[2] = lo.z; out[3] = lo.w;
+    out[32] = hi.x; out[33] = hi.y; out[34] = hi.z; out[35] = hi.w;
 }
 
 __device__ __forceinline__ ScaleMin q4k_scale_min(const block_q4_K &b, uint group, float d, float dmin) {
@@ -66,19 +78,31 @@ __device__ __forceinline__ ScaleMin q4k_scale_min(const block_q4_K &b, uint grou
     return {d * scale, dmin * min};
 }
 
-__device__ __forceinline__ void load_q4k_lane(const block_q4_K &b, uint lane, float *tile) {
+__device__ __forceinline__ void load_q4k_lane_reg(const block_q4_K &b, uint lane,
+                                                  float4 &lo_out, float4 &hi_out) {
     const uint group = 2 * (lane / 8), col = 4 * (lane % 8);
     const float d = __half2float(b.d), dmin = __half2float(b.dmin);
     const auto lo = q4k_scale_min(b, group, d, dmin), hi = q4k_scale_min(b, group + 1, d, dmin);
-    float *out = tile + 32 * group + col;
     const uchar *packed = b.qs + 16 * group + col;
+    float lv[4], hv[4];
     #pragma unroll
     for (uint j = 0; j < 4; ++j) {
         const uint q0 = packed[j] & 15u;
         const uint q1 = packed[j] >> 4u;
-        out[j] = lo.scale * q0 - lo.min;
-        out[j + 32] = hi.scale * q1 - hi.min;
+        lv[j] = fmaf(lo.scale, float(q0), -lo.min);
+        hv[j] = fmaf(hi.scale, float(q1), -hi.min);
     }
+    lo_out = make_float4(lv[0], lv[1], lv[2], lv[3]);
+    hi_out = make_float4(hv[0], hv[1], hv[2], hv[3]);
+}
+
+__device__ __forceinline__ void load_q4k_lane(const block_q4_K &b, uint lane, float *tile) {
+    float4 lo, hi;
+    load_q4k_lane_reg(b, lane, lo, hi);
+    const uint group = 2 * (lane / 8), col = 4 * (lane % 8);
+    float *out = tile + 32 * group + col;
+    out[0] = lo.x; out[1] = lo.y; out[2] = lo.z; out[3] = lo.w;
+    out[32] = hi.x; out[33] = hi.y; out[34] = hi.z; out[35] = hi.w;
 }
 
 } // namespace ink_quant

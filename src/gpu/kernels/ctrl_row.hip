@@ -6,14 +6,8 @@ __device__ __forceinline__ void ctrl_g(const float *down, uint p, float (&g)[8])
 
 __device__ __forceinline__ float ctrl_lane(const uchar *PB, const float *A, const CtrlJob &J,
                                             uint toff, uint ch, uint p, const float (&g)[8]) {
-    ushort4 ga = *(const ushort4 *) (PB + J.gain_off + ch * 128 + p * 16);
-    ushort4 gb = *(const ushort4 *) (PB + J.gain_off + ch * 128 + p * 16 + 8);
-    ushort4 fa = *(const ushort4 *) (PB + J.forget_off + ch * 128 + p * 16);
-    ushort4 fb = *(const ushort4 *) (PB + J.forget_off + ch * 128 + p * 16 + 8);
-    float dg = bf16f(ga.x) * g[0] + bf16f(ga.y) * g[1] + bf16f(ga.z) * g[2] + bf16f(ga.w) * g[3] +
-               bf16f(gb.x) * g[4] + bf16f(gb.y) * g[5] + bf16f(gb.z) * g[6] + bf16f(gb.w) * g[7];
-    float df = bf16f(fa.x) * g[0] + bf16f(fa.y) * g[1] + bf16f(fa.z) * g[2] + bf16f(fa.w) * g[3] +
-               bf16f(fb.x) * g[4] + bf16f(fb.y) * g[5] + bf16f(fb.z) * g[6] + bf16f(fb.w) * g[7];
+    float dg = ctrl_q8_dot8(PB + J.gain_off, ch, p, g);
+    float df = ctrl_q8_dot8(PB + J.forget_off, ch, p, g);
     dg += simd_shuffle_xor(dg, 1); dg += simd_shuffle_xor(dg, 2); dg += simd_shuffle_xor(dg, 4);
     df += simd_shuffle_xor(df, 1); df += simd_shuffle_xor(df, 2); df += simd_shuffle_xor(df, 4);
     float o = 0;
@@ -63,4 +57,34 @@ __device__ __forceinline__ void ctrl_row(const uchar *PB, float *A, const CtrlAr
 INK_KERNEL(k_ctrl_norm_row) {
     __shared__ float raw[E], partials[E / 32], gain;
     ctrl_row(PB, A, arg<CtrlArgs>(packed_args), raw, partials, gain);
+}
+
+// Prefill controller post + RMSNorm after MvQ8Wmma has already projected dg/df into arena scratch:
+// J.gain_off holds dg_off in A, J.forget_off holds df_off in A. Grid: (tokens, jobs, 1), block: 256.
+INK_KERNEL(k_ctrl_post_norm) {
+    const CtrlArgs a = arg<CtrlArgs>(packed_args);
+    const uint tok = blockIdx.x, toff = tok * a.tstride;
+    const CtrlJob J = a.job[blockIdx.y];
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
+    __shared__ float sh[32];
+    float o[9];
+    float ss = 0.0f;
+#pragma unroll
+    for (uint k = 0; k < 9; ++k) {
+        const uint ch = tid + k * 256u;
+        const float u = A[J.u_off + toff + ch];
+        const float m = A[J.m_off + toff + ch];
+        const float dg = A[J.gain_off + toff + ch];
+        const float df = A[J.forget_off + toff + ch];
+        const float v = u - tanhf(df) * u + tanhf(dg) * m;
+        o[k] = v;
+        ss += v * v;
+    }
+    const float r = rsqrtf(tg_sum(ss, sh, sg, lane, 8) / E + 1e-6f);
+    const float *w = reinterpret_cast<const float *>(PB + J.norm_w);
+#pragma unroll
+    for (uint k = 0; k < 9; ++k) {
+        const uint ch = tid + k * 256u;
+        A[J.res_out + toff + ch] = rms_weighted(o[k], r, w[ch]);
+    }
 }

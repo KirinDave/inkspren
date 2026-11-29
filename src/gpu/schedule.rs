@@ -34,7 +34,7 @@ use super::model::*;
 use super::prefill::PrefillPolicy;
 use super::{ImageRows, LogitReadout};
 use super::Result;
-use crate::gguf::{T_BF16, T_Q5_K, T_Q6_K, T_Q8_0};
+use crate::gguf::{T_BF16, T_IQ3_XXS, T_IQ4_XS, T_Q4_K, T_Q5_K, T_Q6_K, T_Q8_0};
 use crate::gpu::driver::LaunchConfig;
 use crate::traversal::Visit;
 use std::ops::Range;
@@ -49,6 +49,8 @@ mod tail;
 mod whole_decode;
 #[cfg(feature = "rocm-iq3")]
 pub(super) mod verify_graph;
+#[cfg(feature = "rocm-iq3")]
+pub(super) mod wavefront;
 
 use packed_dense::Projection;
 
@@ -74,6 +76,7 @@ pub(super) struct Step<'a> {
     sliding: bool,
     visit: usize,
     arena_index: usize,
+    row_offset: usize,
     reuse_experts: bool,
     generation: bool,
     recording: Option<(GraphBuilder, DecodeBindings)>,
@@ -117,6 +120,7 @@ impl<'a> Step<'a> {
             sliding: true,
             visit: 0,
             arena_index: 0,
+            row_offset: 0,
             reuse_experts: false,
             generation: false,
             recording: None,
@@ -342,8 +346,11 @@ impl<'a> Step<'a> {
         let hybrid = pool.recent.is_some();
         let (k, v, cap) = self.cache.slot(slot);
         let [k, v, cap] = [k as usize, v as usize, cap as usize];
+        let encoding = self.cache.encoding();
+        let kv8 = encoding.is_kv8();
+        let vw = encoding.vector_words();
         if hybrid {
-            pool.import_until(self.device, overhead, slot, [k, v, cap], pos, false)?;
+            pool.import_until(self.device, overhead, slot, [k, v, cap], pos, encoding, false)?;
         } else {
             assert_eq!(pool.visits[slot].rows, pos);
             pool.reserve(self.device, overhead, slot, end)?;
@@ -393,7 +400,7 @@ impl<'a> Step<'a> {
             prepare.0,
             &prepare.1,
             (NKV as u32, 1, 1),
-            None,
+            kv8.then_some(&mut pager.current),
         )?;
         let head_grid = (rows as u32, NKV as u32, 1);
         // Compute exact recent partials before the sparse query transform overwrites Q/R.
@@ -405,8 +412,8 @@ impl<'a> Step<'a> {
             while first < pos {
                 let ring = first % cap;
                 let count = (pos - first).min(RAW_TILE).min(cap - ring);
-                let tile = HistoryTile::prefix(first, count, k + ring * HD, v + ring * HD,
-                                               cap * HD, HD);
+                let tile = HistoryTile::prefix(first, count, k + ring * vw, v + ring * vw,
+                                               cap * vw, vw);
                 issue(self.device, KernelId::PagedAttnHistory,
                       &ArgPack::new(&[base.history(tile, first == start)]), grid, None)?;
                 first += count;
@@ -564,7 +571,7 @@ impl<'a> Step<'a> {
         drop((table_guard, partial_guard));
         if let Some((args, guard)) = recent {
             issue(self.device, KernelId::WhtRecentFinish, &args, (NH as u32, rows as u32, 1), None)?;
-            let tile = HistoryTile::prefix(0, cap, k, v, cap * HD, HD);
+            let tile = HistoryTile::prefix(0, cap, k, v, cap * vw, vw);
             issue(self.device, KernelId::PagedKvCommitRecent,
                   &ArgPack::new(&[base.commit_recent(tile)]), head_grid, None)?;
             drop(guard);
@@ -599,6 +606,26 @@ impl<'a> Step<'a> {
             KernelId::Embed
         };
         self.go(kernel, &embed, (1, 1, 1), 256)
+    }
+
+    fn embed_batch(&mut self, tokens: usize) -> Result<()> {
+        let model = self.model;
+        self.weight = EMBED_SET;
+        let (arenas, arena_stride) = self.act_rows(tokens);
+        let args = EmbedBatchArgs {
+            row_bytes: model.tok_embd.row_bytes,
+            norm_off: model.tok_norm,
+            out0: Arena::vec(0),
+            arena_stride,
+            tokens: tokens as u32,
+            eps: model.eps,
+        };
+        let kernel = if model.tok_embd.ty == crate::gguf::T_IQ4_XS {
+            KernelId::EmbedIq4XsBatch
+        } else {
+            KernelId::EmbedBatch
+        };
+        self.go_in(kernel, &args, (tokens, 1, 1), 256, arenas, 0)
     }
 
     pub(super) fn decode(
@@ -791,26 +818,38 @@ impl<'a> Step<'a> {
         let group_ffn_prep = self.prefill.is_fast();
         let last = positions.end - 1;
         self.reuse_experts = true;
-        for (tile, pos) in positions.clone().enumerate() {
-            self.arena_index = last - pos;
-            if let Some((image, row)) = image_row(images, pos) {
-                // The projector row stands in for the lookup, so a placeholder id never
-                // reaches the embedding table.
-                self.media_residual(image, row)?;
-            } else {
-                #[cfg(feature = "rocm-iq3")]
-                if let Some(live) = self.verify_live {
-                    self.verify_embed(tile, live)?;
+        #[cfg(feature = "rocm-iq3")]
+        let batched_embed = images.is_empty() && self.verify_live.is_none() && positions.len() > 1;
+        #[cfg(not(feature = "rocm-iq3"))]
+        let batched_embed = images.is_empty() && positions.len() > 1;
+        if batched_embed {
+            self.arena_index = 0;
+            self.embed_batch(positions.len())?;
+            self.prefill_checkpoint(cancel)?;
+            #[cfg(feature = "rocm-iq3")]
+            self.cut_prefill_graph()?;
+        } else {
+            for (tile, pos) in positions.clone().enumerate() {
+                self.arena_index = last - pos;
+                if let Some((image, row)) = image_row(images, pos) {
+                    // The projector row stands in for the lookup, so a placeholder id never
+                    // reaches the embedding table.
+                    self.media_residual(image, row)?;
                 } else {
+                    #[cfg(feature = "rocm-iq3")]
+                    if let Some(live) = self.verify_live {
+                        self.verify_embed(tile, live)?;
+                    } else {
+                        self.embed(pos, tile)?;
+                    }
+                    #[cfg(not(feature = "rocm-iq3"))]
                     self.embed(pos, tile)?;
                 }
-                #[cfg(not(feature = "rocm-iq3"))]
-                self.embed(pos, tile)?;
-            }
-            if (tile + 1).is_multiple_of(super::prefill::FAST_PREFILL_WIDTH) || pos == last {
-                self.prefill_checkpoint(cancel)?;
-                #[cfg(feature = "rocm-iq3")]
-                self.cut_prefill_graph()?;
+                if (tile + 1).is_multiple_of(super::prefill::FAST_PREFILL_WIDTH) || pos == last {
+                    self.prefill_checkpoint(cancel)?;
+                    #[cfg(feature = "rocm-iq3")]
+                    self.cut_prefill_graph()?;
+                }
             }
         }
         let mut va = VecAlloc { next: 1, n: N_VEC };
@@ -955,7 +994,8 @@ impl<'a> Step<'a> {
         } else {
             // Physical rows run in reverse chronological order. All prep stages
             // are token-local and can index the span from its low address.
-            (self.ar.rows(0..tokens), self.ar.stride)
+            let start = self.row_offset;
+            (self.ar.rows(start..start + tokens), self.ar.stride)
         }
     }
 
@@ -1142,10 +1182,11 @@ impl<'a> Step<'a> {
     }
 
     fn seg_pb(off: u32, rows: u32, k: u32, in_off: u32, out_off: u32) -> Seg {
+        debug_assert!(k.is_multiple_of(32));
         Seg {
             w_lo: off,
-            row_bytes: k * 2,
-            wtype: T_BF16,
+            row_bytes: k / 32 * 34,
+            wtype: T_Q8_0,
             weight_src: MV_WEIGHT_PB,
             nrows: rows,
             k,
@@ -1193,19 +1234,13 @@ impl<'a> Step<'a> {
         tstride: u32,
     ) -> Result<()> {
         let (args, blocks) = self.mv_args(segs, tstride, 8);
-        // Q5_K cooperatively decodes one row block per wave into 4 KiB of LDS.
-        let shared = if segs.iter().any(|s| s.wtype == T_Q5_K) {
-            4096
-        } else {
-            0
-        };
         self.go_in(
             if tokens == 1 { KernelId::Mv } else { KernelId::MvFfnCtrl },
             &args,
             (blocks, tokens, 1),
             128,
             arenas,
-            shared,
+            0,
         )
     }
 
@@ -1271,7 +1306,11 @@ impl<'a> Step<'a> {
             .enumerate()
             .map(|(c, j)| Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[first + c], j.out_off))
             .collect();
-        self.mv_rows(&segs, tokens)
+        if self.prefill.is_fast() && tokens >= 2 {
+            self.mv_q8_projection(&segs, tokens)
+        } else {
+            self.mv_rows(&segs, tokens)
+        }
     }
 
     fn ctrl_apply(&mut self, jobs: &[CtrlJob], first: usize, tokens: usize) -> Result<()> {
@@ -1313,9 +1352,55 @@ impl<'a> Step<'a> {
         if self.ms_rows.is_some() && self.device.has_imsa() {
             return self.ms_controllers(jobs, first, tokens);
         }
+        // For prefill (T >= 16), project all gain/forget matrices through MvQ8Wmma in one
+        // batched tensor-core launch into dead arena scratch, then run one register-only
+        // post+RMSNorm pass instead of reading controller weights once per token.
+        if self.prefill.is_fast()
+            && !self.generation
+            && tokens >= 16
+            && self.ms_strict_width.is_none()
+        {
+            self.ctrl_down(jobs, first, tokens)?;
+            let ar = self.ar;
+            let scratch: [u32; 6] = match site {
+                controller::Site::Attention => [
+                    ar.q,
+                    ar.gate,
+                    ar.attn_g,
+                    ar.act,
+                    ar.act + E as u32,
+                    ar.act + (2 * E) as u32,
+                ],
+                controller::Site::Ffn => [ar.act, ar.act + E as u32, 0, 0, 0, 0],
+            };
+            debug_assert!(jobs.len() * 2 <= scratch.len());
+            let mut segs: ArrayVec<Seg, 6> = ArrayVec::new();
+            let mut post_jobs: ArrayVec<CtrlJob, 4> = ArrayVec::new();
+            for (idx, &j) in jobs.iter().enumerate() {
+                let dg_off = scratch[idx * 2];
+                let df_off = scratch[idx * 2 + 1];
+                segs.push(Self::seg_pb(j.gain_off, E as u32, 64, j.out_off, dg_off));
+                segs.push(Self::seg_pb(j.forget_off, E as u32, 64, j.out_off, df_off));
+                post_jobs.push(CtrlJob {
+                    gain_off: dg_off,
+                    forget_off: df_off,
+                    ..j
+                });
+            }
+            self.mv_q8_projection(&segs, tokens)?;
+            let (arenas, tstride) = self.act_rows(tokens);
+            return self.go_in(
+                KernelId::CtrlPostNorm,
+                &Self::ctrl_args(&post_jobs, tstride),
+                (tokens, post_jobs.len(), 1),
+                256,
+                arenas,
+                0,
+            );
+        }
         let fused = match controller::select(self.prefill, self.generation, tokens, site) {
             controller::Norm::Split => None,
-            controller::Norm::LastArrival => Some((KernelId::CtrlNormB1, (E / 32, jobs.len(), 1), 256)),
+            controller::Norm::LastArrival => Some((KernelId::CtrlNormB1, (E / 32, jobs.len(), tokens), 256)),
             controller::Norm::Row(threads) => {
                 Some((KernelId::CtrlNormRow, (tokens, jobs.len(), 1), threads))
             }
@@ -1589,7 +1674,7 @@ impl<'a> Step<'a> {
             let (query, kv) = segs.split_at(4);
             self.attention_projection_tiles(kv, rows)?;
             self.attention_projection_tiles(query, query_rows)?;
-        } else if self.prefill.is_fast() && self.ms_strict_width.unwrap_or(rows) >= 4 {
+        } else if self.prefill.is_fast() && self.ms_strict_width.unwrap_or(rows) >= 2 {
             self.attention_projection_tiles(&segs, rows)?;
         } else {
             self.mv_rows(&segs, rows)?;
@@ -1621,7 +1706,7 @@ impl<'a> Step<'a> {
         }
         let (qk, fallback): (Vec<_>, Vec<_>) = other
             .into_iter()
-            .partition(|s| matches!(s.wtype, T_Q5_K | T_Q6_K | crate::gguf::T_IQ3_XXS));
+            .partition(|s| matches!(s.wtype, T_Q4_K | T_Q5_K | T_Q6_K | T_IQ3_XXS | T_IQ4_XS | T_BF16));
         if !qk.is_empty() {
             self.mv_qk_projection(&qk, tokens, Projection::Input)?;
         }
@@ -1696,10 +1781,15 @@ impl<'a> Step<'a> {
             mv,
             tokens: tokens as u32,
         };
+        let token_tile = if cfg!(feature = "rocm") && matches!(kernel, KernelId::MvQ8Wmma) {
+            64
+        } else {
+            32
+        };
         self.go_in(
             kernel,
             &args,
-            (blocks, tokens.div_ceil(32), 1),
+            (blocks, tokens.div_ceil(token_tile), 1),
             128,
             arenas,
             0,
@@ -1726,13 +1816,17 @@ impl<'a> Step<'a> {
         arenas: Range<usize>,
         stride: u32,
     ) -> Result<()> {
-        let (mv, blocks) = self.mv_args(segs, stride, 8);
+        let grid_y = tokens.div_ceil(RHS);
+        let single_row = matches!(kernel, KernelId::MvQ8Proj)
+            && grid_y == 1
+            && segs.iter().map(|s| s.nrows).sum::<u32>() <= 256;
+        let (row_tile, threads) = if single_row { (1, 32) } else { (8, 128) };
+        let (mv, blocks) = self.mv_args(segs, stride, row_tile);
         let args = MvQ8Args {
             mv,
             tokens: tokens as u32,
         };
-        let grid_y = tokens.div_ceil(RHS);
-        self.go_in(kernel, &args, (blocks, grid_y, 1), 128, arenas, shared)
+        self.go_in(kernel, &args, (blocks, grid_y, 1), threads, arenas, shared)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1919,6 +2013,25 @@ impl<'a> Step<'a> {
         self.visit += 1;
         // Keep the original attention spans: even a span with no queries still
         // advances K/V and its convolution taps for every row.
+        #[cfg(feature = "rocm")]
+        let width = {
+            let swa = self.model.layers[visit.layer].swa;
+            let cap = self.cache.slot(visit.slot).2 as usize;
+            let tensor_wide = self.verify_live.is_none()
+                && (swa || self.pager.is_none())
+                && positions.len() >= TENSOR_QUERY_TILE
+                && if swa {
+                    cap == EXT
+                } else {
+                    positions.end <= cap
+                };
+            if tensor_wide {
+                EXT
+            } else {
+                super::prefill::ATTENTION_PREFILL_WIDTH
+            }
+        };
+        #[cfg(not(feature = "rocm"))]
         let width = super::prefill::ATTENTION_PREFILL_WIDTH;
         for (tile, start) in (positions.start..positions.end).step_by(width).enumerate() {
             let end = (start + width).min(positions.end);
@@ -1941,10 +2054,19 @@ impl<'a> Step<'a> {
             self.pre_attn_out_rows(visit, base_off, arena_stride, tokens as u32)?;
         }
         let (mid, so) = self.attention_output_layout(visit, cur, blocks, va, pinned);
-        let raw = Seg { epi: 0, ..so };
-        if self.prefill.is_fast() && raw.wtype == T_Q8_0 && tokens >= 4 {
+        #[cfg(feature = "rocm-iq3")]
+        let no_prefix = self.verifier_prefix == [0; 3];
+        #[cfg(not(feature = "rocm-iq3"))]
+        let no_prefix = true;
+        let par_post = self.prefill.is_fast() && tokens >= 16 && no_prefix;
+        let raw = Seg {
+            epi: 0,
+            out_off: if par_post { self.ar.fout } else { so.out_off },
+            ..so
+        };
+        if self.prefill.is_fast() && raw.wtype == T_Q8_0 && tokens >= 2 {
             self.mv_q8_projection(&[raw], tokens)?;
-        } else if matches!(raw.wtype, T_Q5_K | T_Q6_K) {
+        } else if matches!(raw.wtype, T_Q4_K | T_Q5_K | T_Q6_K | T_IQ3_XXS | T_IQ4_XS | T_BF16) {
             self.mv_qk_projection(&[raw], tokens, Projection::Output)?;
         } else {
             self.mv_rows(&[raw], tokens)?;
@@ -1961,21 +2083,42 @@ impl<'a> Step<'a> {
             )?;
         }
         let (arenas, arena_stride) = self.act_rows(tokens);
-        let args = AttnPostArgs {
-            out_off: so.out_off,
-            res_off: so.res_off,
-            cs_off: so.cs_off,
-            convw_off: so.convw_off,
-            arena_stride,
-            tokens: tokens as u32,
-        };
-        self.go_history(
-            [KernelId::AttnPostChunk, KernelId::AttnPostChunkPrefix],
-            &args,
-            (E / 32, 1, 1),
-            32,
-            arenas,
-        )?;
+        if par_post {
+            let args = AttnPostParArgs {
+                in_off: raw.out_off,
+                out_off: so.out_off,
+                res_off: so.res_off,
+                cs_off: so.cs_off,
+                convw_off: so.convw_off,
+                arena_stride,
+                tokens: tokens as u32,
+            };
+            self.go_in(
+                KernelId::AttnPostPar,
+                &args,
+                (E / 64, tokens.div_ceil(8), 1),
+                64,
+                arenas.clone(),
+                0,
+            )?;
+            self.go_in(KernelId::AttnPostCs, &args, (E / 64, 1, 1), 64, arenas, 0)?;
+        } else {
+            let args = AttnPostArgs {
+                out_off: so.out_off,
+                res_off: so.res_off,
+                cs_off: so.cs_off,
+                convw_off: so.convw_off,
+                arena_stride,
+                tokens: tokens as u32,
+            };
+            self.go_history(
+                [KernelId::AttnPostChunk, KernelId::AttnPostChunkPrefix],
+                &args,
+                (E / 32, 1, 1),
+                32,
+                arenas,
+            )?;
+        }
         Ok(mid)
     }
 
@@ -2111,15 +2254,29 @@ impl<'a> Step<'a> {
             combine.arena_base,
             combine.arena_stride,
         );
-        let visit_args = self.visit_args(visit);
-        for (i, pos) in positions.enumerate() {
-            let a = self.row_args(&visit_args, pos);
-            args.tau[i] = a.tau;
-            args.partition[i] = pack_partition(a.kps, a.nsplit);
-            combine.nsplit[i] = a.nsplit;
-        }
-        let max_splits = *combine.nsplit[..tokens].iter().max().unwrap() as usize;
-        let queries = (tokens, max_splits, NKV);
+        #[cfg(feature = "rocm")]
+        let rocm_tensor = tensor;
+        #[cfg(not(feature = "rocm"))]
+        let rocm_tensor = false;
+        let queries = if rocm_tensor {
+            args.tau[0] = self.model.log_alpha;
+            args.tau[1] = self.model.log_floor;
+            (0, 0, 0)
+        } else {
+            let visit_args = self.visit_args(visit);
+            for (i, pos) in positions.enumerate() {
+                let a = self.row_args(&visit_args, pos);
+                args.tau[i] = a.tau;
+                args.partition[i] = pack_partition(a.kps, a.nsplit);
+                combine.nsplit[i] = a.nsplit;
+            }
+            let max_splits = *combine.nsplit[..tokens].iter().max().unwrap() as usize;
+            (tokens, max_splits, NKV)
+        };
+        #[cfg(feature = "rocm-iq3")]
+        let par_kv = rocm_tensor && self.verifier_prefix == [0; 3];
+        #[cfg(not(feature = "rocm-iq3"))]
+        let par_kv = rocm_tensor;
         if swa {
             debug_assert!(!kv_prepared && tokens <= args.attn.cap as usize);
             let args = SlidingAttentionArgs {
@@ -2127,13 +2284,32 @@ impl<'a> Step<'a> {
                 kv_stage_off: self.ar.act,
             };
             // Keep the old ring unchanged until all causal readers finish.
-            self.go_history(
-                [KernelId::SwaKvPrepare, KernelId::SwaKvPreparePrefix],
-                &args,
-                (NKV, 1, 1),
-                128,
-                arenas.clone(),
-            )?;
+            if par_kv {
+                self.go_in(
+                    KernelId::SwaKvPreparePar,
+                    &args,
+                    (tokens, NKV, 1),
+                    128,
+                    arenas.clone(),
+                    0,
+                )?;
+                self.go_in(
+                    KernelId::SwaKvCsUpdate,
+                    &args,
+                    (NKV, 1, 1),
+                    128,
+                    arenas.clone(),
+                    0,
+                )?;
+            } else {
+                self.go_history(
+                    [KernelId::SwaKvPrepare, KernelId::SwaKvPreparePrefix],
+                    &args,
+                    (NKV, 1, 1),
+                    128,
+                    arenas.clone(),
+                )?;
+            }
             if tensor {
                 self.swa_tensor_attention(&args, arenas.clone())?;
             } else {
@@ -2142,13 +2318,32 @@ impl<'a> Step<'a> {
             self.go_in(KernelId::SwaKvCommit, &args, (tokens, NKV, 1), 128, arenas, 0)
         } else {
             if !kv_prepared {
-                self.go_history(
-                    [KernelId::FullKvPrepare, KernelId::FullKvPreparePrefix],
-                    &args,
-                    (NKV, 1, 1),
-                    128,
-                    arenas.clone(),
-                )?;
+                if par_kv {
+                    self.go_in(
+                        KernelId::FullKvPreparePar,
+                        &args,
+                        (tokens, NKV, 1),
+                        128,
+                        arenas.clone(),
+                        0,
+                    )?;
+                    self.go_in(
+                        KernelId::FullKvCsUpdate,
+                        &args,
+                        (NKV, 1, 1),
+                        128,
+                        arenas.clone(),
+                        0,
+                    )?;
+                } else {
+                    self.go_history(
+                        [KernelId::FullKvPrepare, KernelId::FullKvPreparePrefix],
+                        &args,
+                        (NKV, 1, 1),
+                        128,
+                        arenas.clone(),
+                    )?;
+                }
             }
             if tensor {
                 self.tensor_attention(&args, arenas)
@@ -2164,26 +2359,42 @@ impl<'a> Step<'a> {
         arenas: Range<usize>,
     ) -> Result<()> {
         debug_assert_eq!(args.chunk.attn.cap as usize, EXT);
+        #[cfg(feature = "rocm")]
+        let (grid, block) = (
+            (((args.chunk.tokens as usize) * (NH / NKV)).div_ceil(128), NKV),
+            256,
+        );
+        #[cfg(not(feature = "rocm"))]
+        let (grid, block) = (
+            ((args.chunk.tokens as usize).div_ceil(TENSOR_QUERY_TILE), NH),
+            128,
+        );
         self.go_in(
             KernelId::SwaAttnTensor,
             args,
-            (
-                (args.chunk.tokens as usize).div_ceil(TENSOR_QUERY_TILE),
-                NH,
-                1,
-            ),
-            128,
+            (grid.0, grid.1, 1),
+            block,
             arenas,
             0,
         )
     }
 
     fn tensor_attention(&mut self, args: &FullAttentionArgs, arenas: Range<usize>) -> Result<()> {
+        #[cfg(feature = "rocm")]
+        let (grid, block) = (
+            (((args.tokens as usize) * (NH / NKV)).div_ceil(128), NKV),
+            256,
+        );
+        #[cfg(not(feature = "rocm"))]
+        let (grid, block) = (
+            ((args.tokens as usize).div_ceil(TENSOR_QUERY_TILE), NH),
+            128,
+        );
         self.go_in(
             KernelId::FullAttnTensor,
             args,
-            ((args.tokens as usize).div_ceil(TENSOR_QUERY_TILE), NH, 1),
-            128,
+            (grid.0, grid.1, 1),
+            block,
             arenas,
             0,
         )
@@ -2241,17 +2452,18 @@ impl<'a> Step<'a> {
     }
 
     fn router_projection(&mut self, ip: usize, x_off: u32, tokens: usize) -> Result<()> {
-        self.mv_rows(
-            &[Self::seg_pb(
-                self.model.layers[ip].router,
-                NEXP as u32,
-                E as u32,
-                x_off,
-                self.ar.rlog,
-            )],
-            tokens,
-        )?;
-        Ok(())
+        let seg = Self::seg_pb(
+            self.model.layers[ip].router,
+            NEXP as u32,
+            E as u32,
+            x_off,
+            self.ar.rlog,
+        );
+        if self.prefill.is_fast() && tokens >= 2 {
+            self.mv_q8_projection(&[seg], tokens)
+        } else {
+            self.mv_rows(&[seg], tokens)
+        }
     }
 
     fn router_topk(&mut self, moe: &MoeArgs, tokens: usize) -> Result<()> {
@@ -2601,12 +2813,28 @@ impl<'a> Step<'a> {
             return Ok(());
         }
         self.arena_index = 0;
+        let arenas = self.act_rows(args.token_count as usize).0;
+        #[cfg(feature = "rocm-iq3")]
+        let no_prefix = self.verifier_prefix == [0; 3];
+        #[cfg(not(feature = "rocm-iq3"))]
+        let no_prefix = true;
+        if self.prefill.is_fast() && args.token_count >= 16 && no_prefix {
+            self.go_in(
+                KernelId::MoePostPar,
+                args,
+                (E / 64, (args.token_count as usize).div_ceil(8), 1),
+                64,
+                arenas.clone(),
+                0,
+            )?;
+            return self.go_in(KernelId::MoePostCs, args, (E / 64, 1, 1), 64, arenas, 0);
+        }
         self.go_history(
             [KernelId::MoePostChunk, KernelId::MoePostChunkPrefix],
             args,
             (E / 32, 1, 1),
             32,
-            self.ar.rows(0..args.token_count as usize),
+            arenas,
         )
     }
 }

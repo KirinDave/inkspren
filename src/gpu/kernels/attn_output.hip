@@ -22,8 +22,9 @@ __device__ __forceinline__ void attn_post_chunk(const AttnPostArgs &a, const uch
         const float conv = w[0] * h0 + w[1] * h1 + w[2] * h2 + w[3] * y;
         h0 = h1; h1 = h2; h2 = y;
         if constexpr (Prefix) {
-            if (prefix && remaining == a.tokens) prefix.first(a.cs_off / 3 + row, y);
-            if (a.tokens - remaining + 1 == prefix.keep) { h[0] = h0; h[1] = h1; h[2] = h2; }
+            const uint r = a.tokens - remaining;
+            if (prefix && r + 3u < a.tokens) prefix.record(a.cs_off / 3 + row, r, y);
+            if (r + 1u == prefix.keep) { h[0] = h0; h[1] = h1; h[2] = h2; }
         }
         float o = (y + conv) * 0.4472135954999579f;
         if (a.res_off >= 0) o += arena[a.res_off + row];
@@ -39,6 +40,60 @@ INK_KERNEL(k_attn_post_chunk_prefix) {
     attn_post_chunk<true>(arg<AttnPostArgs>(packed_args), PB, A, CS, VerifierPrefix::read(packed_args));
 }
 
+struct AttnPostParArgs {
+    uint in_off, out_off;
+    int res_off;
+    uint cs_off, convw_off, arena_stride, tokens;
+};
+static_assert(sizeof(AttnPostParArgs) == 28);
+
+// Parallel 4-tap FIR attention post-conv for prefill (reads in_off, writes disjoint out_off).
+// Grid: (E / 64, tokens.div_ceil(8), 1), block: 64.
+INK_KERNEL(k_attn_post_par) {
+    const auto a = arg<AttnPostParArgs>(packed_args);
+    const uint ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= E) return;
+    const uint t0 = blockIdx.y * 8u;
+    const uint t1 = min(a.tokens, t0 + 8u);
+    if (t0 >= t1) return;
+    const float *h = CS + a.cs_off + ch * 3;
+    const float *w = reinterpret_cast<const float *>(PB + a.convw_off) + ch * 4;
+    auto raw_at = [&](uint t) -> float {
+        return A[(a.tokens - 1u - t) * a.arena_stride + a.in_off + ch];
+    };
+    float h0 = t0 >= 3u ? raw_at(t0 - 3u) : h[t0];
+    float h1 = t0 >= 2u ? raw_at(t0 - 2u) : h[t0 + 1u];
+    float h2 = t0 >= 1u ? raw_at(t0 - 1u) : h[t0 + 2u];
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    for (uint t = t0; t < t1; ++t) {
+        float *arena = A + (a.tokens - 1u - t) * a.arena_stride;
+        const float y = arena[a.in_off + ch];
+        const float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * y;
+        h0 = h1; h1 = h2; h2 = y;
+        float o = (y + conv) * 0.4472135954999579f;
+        if (a.res_off >= 0) o += arena[a.res_off + ch];
+        arena[a.out_off + ch] = o;
+    }
+}
+
+// Publishes the final 3 raw taps from in_off into CS after k_attn_post_par.
+// Grid: (E / 64, 1, 1), block: 64.
+INK_KERNEL(k_attn_post_cs) {
+    const auto a = arg<AttnPostParArgs>(packed_args);
+    const uint ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= E) return;
+    float *h = CS + a.cs_off + ch * 3;
+    const float ho[3] = {h[0], h[1], h[2]};
+    auto raw_at = [&](uint t) -> float {
+        return A[(a.tokens - 1u - t) * a.arena_stride + a.in_off + ch];
+    };
+#pragma unroll
+    for (uint k = 0; k < 3u; ++k) {
+        const uint src = a.tokens + k;
+        h[k] = src < 3u ? ho[src] : raw_at(src - 3u);
+    }
+}
+
 INK_KERNEL(k_commit_conv_prefix) {
     const auto a = arg<uint4>(packed_args);
     const uint c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -51,6 +106,6 @@ INK_KERNEL(k_commit_conv_prefix) {
     for (uint tap = 0; tap < 3; ++tap) {
         const uint src = prefix.keep + tap;
         live[tap] = src < 3 ? original[c * 3 + src]
-                  : src < a.w ? row0[c] : tail[src - a.w];
+                  : src < a.w ? row0[c * VERIFY_JOURNAL_SLOTS + (src - 3u)] : tail[src - a.w];
     }
 }

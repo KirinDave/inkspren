@@ -1,11 +1,13 @@
 use super::native_draft::Drafter;
 use super::schedule::verify_graph::{Verify, WIDTH};
+use super::spec_width::AdaptiveSpecWidth;
 use super::{Engine, Guidance, Opts, Result, Sampler, Session};
 use crate::assets::{self, DraftKind};
 use crate::cli::{cli_runtime::InferenceSession, DrafterChoice};
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 enum Detector {
@@ -24,6 +26,7 @@ pub(super) struct DraftRuntime {
     accepted: u64,
     detector: Detector,
     mode: &'static str,
+    spec_width: AdaptiveSpecWidth,
 }
 
 impl DraftRuntime {
@@ -67,6 +70,8 @@ impl DraftRuntime {
             DraftKind::DSpark => "dspark",
             DraftKind::DFlash2 => "dflash2",
         };
+        let spec_width = AdaptiveSpecWidth::new();
+        let verifier_label = spec_width.label();
         let result = Self {
             verify,
             producer,
@@ -75,6 +80,7 @@ impl DraftRuntime {
             accepted: 0,
             detector: Detector::Ready,
             mode,
+            spec_width,
         };
         if let Err(error) = result.bind(e, 0) {
             e.device.release_verify()?;
@@ -82,7 +88,7 @@ impl DraftRuntime {
         }
         let [workspace, extra] = result.producer.lock().unwrap().bytes();
         eprintln!(
-            "[inkling] drafter={mode} verifier=W{WIDTH} tap_rows={tap_rows} producer_bytes={workspace} operand_bytes={extra}"
+            "[inkling] drafter={mode} verifier={verifier_label} tap_rows={tap_rows} producer_bytes={workspace} operand_bytes={extra}"
         );
         Ok(result)
     }
@@ -105,8 +111,8 @@ impl DraftSource {
         let paths = assets::resolve_draft(kind)?;
         let tap_rows = DraftRuntime::tap_rows(e);
         let producer = unsafe { Drafter::open(e, &paths)? };
-        e.device.load_speculation()?;
-        e.device.load_verify_graph(&e.model, WIDTH)?;
+        e.device.load_speculation(e.cache.encoding())?;
+        e.device.load_verify_graph(&e.model, WIDTH, e.cache.encoding())?;
         let mode = match kind { DraftKind::DSpark => "dspark", DraftKind::DFlash2 => "dflash2" };
         let charge = producer.context_bytes() + Verify::sequence_bytes(e)
             + super::device::whole_decode::VerifyBuffers::DEVICE_BYTES
@@ -130,6 +136,7 @@ impl DraftSource {
             accepted: 0,
             detector: Detector::Ready,
             mode: self.mode,
+            spec_width: AdaptiveSpecWidth::new(),
         };
         let stream = &e.device.stream;
         buffers.whole.verify = Some(e.device.whole_decode.verify.as_ref().expect("shared verifier table").for_sequence(stream)?);
@@ -222,6 +229,7 @@ impl Engine {
             return Ok(());
         };
         runtime.detector = Detector::Ready;
+        runtime.spec_width.reset_acceptance();
         let reset = (|| {
             if self.device.draft_capacity().is_some() {
                 self.device.align_draft_taps(0)?;
@@ -271,6 +279,7 @@ impl Engine {
             return Ok(None);
         };
         runtime.detector = Detector::Ready;
+        runtime.spec_width.reset_acceptance();
         let result = (|| {
             let Some(live) = runtime
                 .producer
@@ -308,6 +317,10 @@ impl Engine {
 
     pub(super) fn draft_counts(&self) -> Option<(&'static str, u64, u64)> {
         self.draft.as_ref().map(DraftRuntime::counts)
+    }
+
+    pub(super) fn draft_width_hist(&self) -> Option<String> {
+        self.draft.as_ref().map(|d| d.spec_width.format_hist())
     }
 }
 
@@ -353,7 +366,7 @@ impl Session<'_> {
         if self.engine.device.policy_armed() {
             return Ok(Group::Scalar);
         }
-        let limit = WIDTH.min(remaining - 1).min(ctx);
+        let max_allowed = WIDTH.min(remaining - 1).min(ctx);
         if e.draft.is_none() || e.device.draft_capacity().is_none()
             || !e.device.can_verify_native()
         {
@@ -369,6 +382,16 @@ impl Session<'_> {
             }
             runtime.detector = Detector::Ready;
             self.engine.device.check_draft_frontier(pos)?;
+            let paged = self.engine.pager.is_some();
+            let limit = runtime.spec_width.choose(pos, paged, max_allowed);
+            let builds_before = self
+                .engine
+                .device
+                .whole_decode
+                .verify
+                .as_ref()
+                .map_or(0, |v| v.builds);
+            let step_started = Instant::now();
             let rows = NonNull::new(
                 runtime
                     .producer
@@ -416,6 +439,24 @@ impl Session<'_> {
                 if grouped {
                     runtime.accepted += keep as u64;
                 }
+            }
+            if grouped {
+                let builds_after = self
+                    .engine
+                    .device
+                    .whole_decode
+                    .verify
+                    .as_ref()
+                    .map_or(0, |v| v.builds);
+                let step_ms = step_started.elapsed().as_secs_f64() * 1000.0;
+                runtime.spec_width.observe(
+                    pos,
+                    paged,
+                    checked.width,
+                    keep,
+                    step_ms,
+                    builds_after > builds_before,
+                );
             }
             Ok(match next {
                 None => Group::Stopped,

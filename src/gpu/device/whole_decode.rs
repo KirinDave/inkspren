@@ -2,12 +2,16 @@ use super::{Device, RuntimeModel, WeightStorage};
 use crate::gpu::{decode_graph::DecodeGraph, Result};
 
 #[cfg(feature = "rocm-iq3")]
-use crate::gpu::schedule::verify_graph::VerifyKey;
+use crate::gpu::schedule::verify_graph::{VerifyKey, WIDTH as VERIFY_MAX_WIDTH};
+
+#[cfg(feature = "rocm-iq3")]
+pub(in crate::gpu) const VERIFY_GRAPH_SLOTS: usize = VERIFY_MAX_WIDTH - 1;
 
 #[cfg(feature = "rocm-iq3")]
 pub(in crate::gpu) struct VerifyBuffers {
-    // Drop the executable before it can lose any of its operands.
-    pub graph: Option<(VerifyKey, DecodeGraph)>,
+    // Drop executables before they can lose any of their operands.
+    // Indexed by `width - 2` for widths `2..=VERIFY_MAX_WIDTH`.
+    pub graphs: [Option<(VerifyKey, DecodeGraph)>; VERIFY_GRAPH_SLOTS],
     pub table: std::sync::Arc<crate::gpu::driver::Buffer<u8>>,
     pub proposals: crate::gpu::driver::Buffer<u32>,
     pub metadata: crate::gpu::driver::Buffer<u32>,
@@ -16,16 +20,28 @@ pub(in crate::gpu) struct VerifyBuffers {
     pub replays: u64,
 }
 
+#[cfg(feature = "rocm-iq3")]
+impl VerifyBuffers {
+    pub(in crate::gpu) fn has_graphs(&self) -> bool {
+        self.graphs.iter().any(Option::is_some)
+    }
+
+    pub(in crate::gpu) fn clear_graphs(&mut self) {
+        self.graphs = std::array::from_fn(|_| None);
+    }
+}
+
 #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
 impl VerifyBuffers {
-    pub(in crate::gpu) const DEVICE_BYTES: usize = (4 + 8 * 4 + crate::gpu::schedule::verify_graph::RECEIPT_WORDS) * size_of::<u32>();
+    pub(in crate::gpu) const DEVICE_BYTES: usize =
+        (VERIFY_MAX_WIDTH + 8 * VERIFY_MAX_WIDTH + crate::gpu::schedule::verify_graph::RECEIPT_WORDS) * size_of::<u32>();
 
     pub(in crate::gpu) fn for_sequence(&self, stream: &std::sync::Arc<crate::gpu::driver::Stream>) -> Result<Self> {
         Ok(Self {
-            graph: None,
+            graphs: std::array::from_fn(|_| None),
             table: self.table.clone(),
-            proposals: stream.alloc_zeros(4)?,
-            metadata: stream.alloc_zeros(8 * 4)?,
+            proposals: stream.alloc_zeros(VERIFY_MAX_WIDTH)?,
+            metadata: stream.alloc_zeros(8 * VERIFY_MAX_WIDTH)?,
             receipt: stream.alloc_zeros(crate::gpu::schedule::verify_graph::RECEIPT_WORDS)?,
             builds: 0,
             replays: 0,
@@ -92,31 +108,31 @@ impl Device {
                 .whole_decode
                 .verify
                 .as_ref()
-                .is_some_and(|v| v.graph.is_some());
+                .is_some_and(VerifyBuffers::has_graphs);
         if has_graph {
             self.stream.synchronize()?;
             self.whole_decode.graphs = std::array::from_fn(|_| None);
             #[cfg(feature = "rocm-iq3")]
             if let Some(v) = &mut self.whole_decode.verify {
-                v.graph = None;
+                v.clear_graphs();
             }
         }
         Ok(())
     }
 
-    // Invalidate a possibly-stale captured verify graph: its pack bakes the
-    // journal row0 pointer of the Verify that captured it.
+    // Invalidate possibly-stale captured verify graphs: their packs bake the
+    // journal row0 pointer of the Verify that captured them.
     #[cfg(feature = "rocm-iq3")]
     pub(in crate::gpu) fn drop_verify_graph(&mut self) -> Result<()> {
         if self
             .whole_decode
             .verify
             .as_ref()
-            .is_some_and(|v| v.graph.is_some())
+            .is_some_and(VerifyBuffers::has_graphs)
         {
             self.stream.synchronize()?;
             if let Some(v) = &mut self.whole_decode.verify {
-                v.graph = None;
+                v.clear_graphs();
             }
         }
         Ok(())
@@ -129,7 +145,7 @@ impl Device {
         self.stream.synchronize()?;
         self.whole_decode.graphs = std::array::from_fn(|_| None);
         if let Some(v) = &mut self.whole_decode.verify {
-            v.graph = None;
+            v.clear_graphs();
         }
         self.whole_decode.enabled = false;
         Ok(())

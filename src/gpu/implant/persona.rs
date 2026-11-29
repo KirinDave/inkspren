@@ -12,7 +12,7 @@ const MAX_TMP_TOKENS: usize = 4096;
 
 /// Whole-step speculative trials replay at most this many rows; the grouped MoE
 /// down twins are sized and bounded for them.
-const MAX_TRIAL_ROWS: u32 = 4;
+const MAX_TRIAL_ROWS: u32 = 8;
 
 pub(crate) struct GpuPersona {
     ad0: PersonaArchive,

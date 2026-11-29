@@ -195,6 +195,141 @@ GU(iq2_xs)
 GU(iq2_s)
 GU(iq1_s)
 
+namespace {
+template <Format F, uint32_t TileW>
+__device__ __forceinline__ void contribution_multi(
+    const uint8_t *block, const Q8_1 *const (&xs)[TileW], uint32_t group_idx,
+    uint32_t count, uint32_t lane, float (&acc)[TileW]
+) {
+    const uint32_t part = lane % 4;
+    if constexpr (F == Format::iq1_s) {
+        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
+        const auto code = ink_quant::iq1_s_octet(block, lane, d);
+        const uint32_t w0 = ink_quant::iq1_s_word(code, 0);
+        const uint32_t w1 = ink_quant::iq1_s_word(code, 1);
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            if (i >= count) break;
+            const Q8_1 &q = xs[i][group_idx];
+            int sum = dot4(w1, q.q[2 * part + 1], dot4(w0, q.q[2 * part]));
+            sum += ink_subwarp_xor<4>(sum, 1);
+            const int other = ink_subwarp_xor<4>(sum, 2);
+            if (part == 0) acc[i] += (code.scale * q8_d(q)) * float(sum + other);
+        }
+    } else {
+        const auto code = unpack<F>(block, lane);
+        const uint64_t packed = grid<F>(code.grid);
+        const auto w0 = signed_codebook_word(uint32_t(packed), code.signs);
+        const auto w1 = signed_codebook_word(uint32_t(packed >> 32), code.signs >> 4);
+        const int ls = int(code.twice_scale / 2);
+        int ls1 = 0;
+        if constexpr (F != Format::iq2_xxs && F != Format::iq3_xxs) {
+            ls1 = int(unpack<F>(block, lane + 2).twice_scale / 2);
+        }
+        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            if (i >= count) break;
+            const Q8_1 &q = xs[i][group_idx];
+            int sum = dot4(w1, q.q[2 * part + 1], dot4(w0, q.q[2 * part]));
+            sum += ink_subwarp_xor<4>(sum, 1);
+            const int other = ink_subwarp_xor<4>(sum, 2);
+            if (part == 0) {
+                int adjusted;
+                if constexpr (F == Format::iq2_xxs) {
+                    adjusted = (sum + other) * (2 * ls + 1) / 8;
+                } else if constexpr (F == Format::iq3_xxs) {
+                    const int combined = sum + other;
+                    adjusted = (ls * combined + combined / 2) / 2;
+                } else {
+                    adjusted = (sum * ls + other * ls1 + (sum + other) / 2) / 4;
+                }
+                acc[i] += (d * q8_d(q)) * float(adjusted);
+            }
+        }
+    }
+}
+
+template <Format F>
+__device__ __forceinline__ void grouped_gate_up(
+    const uint8_t *stack, const ExpertAddress *addresses, const float *scales,
+    const Q8_1 *qx, float *act, const uint32_t *perm, const Tile *tiles, const uint32_t *tile_count,
+    float beta, float lbeta, float inv_beta, float inv_lbeta
+) {
+    const uint32_t ti = blockIdx.y;
+    if (ti >= *tile_count) return;
+    const Tile tile = tiles[ti];
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t row = blockIdx.x * waves + threadIdx.x / 32;
+    const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[tile.expert].gu)
+                                 : stack + tile.expert * expert_bytes<F>;
+    uint32_t asgn[4]{};
+    const Q8_1 *xs[4]{};
+    #pragma unroll
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (i < tile.count) {
+            asgn[i] = perm[tile.first + i];
+            xs[i] = qx + (asgn[i] / slots) * (width / 32);
+        }
+    }
+    float g[4]{}, u[4]{};
+    if (base) {
+        const auto *gate = base + row * row_bytes<F>;
+        const auto *up = gate + hidden * row_bytes<F>;
+        #pragma unroll
+        for (uint32_t b = 0; b < width / block_cols; ++b) {
+            const uint32_t g_idx = b * 8 + lane / 4;
+            contribution_multi<F, 4>(gate + b * block_bytes<F>, xs, g_idx, tile.count, lane, g);
+            contribution_multi<F, 4>(up + b * block_bytes<F>, xs, g_idx, tile.count, lane, u);
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i >= tile.count) break;
+            g[i] = simd_sum(g[i]);
+            u[i] = simd_sum(u[i]);
+        }
+    }
+    if (lane == 0) {
+        const float s = scales ? scales[tile.expert] : 1.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i >= tile.count) break;
+            float value = invalid();
+            if (base) {
+                const float gv = g[i] * s, uv = u[i] * s;
+                if (isfinite(gv) && isfinite(uv)) {
+                    const float sigmoid = 1.0f / (1.0f + expf(-gv));
+                    value = (beta * tanhf(gv * inv_beta) * sigmoid) * (lbeta * tanhf(uv * inv_lbeta));
+                }
+            }
+            act[asgn[i] * hidden + row] = value;
+        }
+    }
+}
+} // namespace
+
+extern "C" __global__ __launch_bounds__(128) void k_mmvq_quantize_x_batch(
+    const float *arena, uint32_t x, int32_t stride, Q8_1 *q) {
+    const uint32_t tok = blockIdx.y;
+    quantize<width>(arena + x + int64_t(tok) * stride, q + tok * (width / 32));
+}
+
+#define GROUPED_GU(F) \
+extern "C" __global__ __launch_bounds__(128) void k_mmvq_grouped_gu_##F( \
+    const uint8_t *stack, const ExpertAddress *table, const float *scales, \
+    const Q8_1 *qx, float *act, const uint32_t *perm, const Tile *tiles, const uint32_t *count, \
+    float beta, float lbeta, float inv_beta, float inv_lbeta) { \
+    grouped_gate_up<Format::F>(stack, table, scales, qx, act, perm, tiles, count, \
+                               beta, lbeta, inv_beta, inv_lbeta); \
+}
+
+GROUPED_GU(iq3_xxs)
+GROUPED_GU(iq2_xxs)
+GROUPED_GU(iq2_xs)
+GROUPED_GU(iq2_s)
+GROUPED_GU(iq1_s)
+#undef GROUPED_GU
+
 
 namespace {
 template <Down F>
@@ -330,3 +465,129 @@ DOWN_POST(iq4_nl)
 DOWN_POST(nvfp4)
 DOWN_POST(q2_0)
 #undef DOWN_POST
+
+namespace {
+template <Down F, uint32_t TileW>
+__device__ __forceinline__ void down_group_multi(
+    const uint8_t *w, const Q8_1 *const (&xs)[TileW], uint32_t group,
+    uint32_t count, float (&acc)[TileW]
+) {
+#if defined(__gfx1201__)
+    if constexpr (F == Down::q2_0) {
+        const uint8_t *block = w + (group / 2) * down_block_bytes<F>;
+        uint32_t packed[2];
+        ink_memcpy(packed, block + 2 + (group % 2) * 8, sizeof(packed));
+        uint32_t wl[4], wh[4];
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            wl[i] = q2_signed_word((packed[0] >> (8 * i)) & 255);
+            wh[i] = q2_signed_word((packed[1] >> (8 * i)) & 255);
+        }
+        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
+        #pragma unroll
+        for (uint32_t t = 0; t < TileW; ++t) {
+            if (t >= count) break;
+            const Q8_1 &q = xs[t][group];
+            int low = 0, high = 0;
+            #pragma unroll
+            for (uint32_t i = 0; i < 4; ++i) {
+                low = dot4(wl[i], q.q[i], low);
+                high = dot4(wh[i], q.q[i + 4], high);
+            }
+            acc[t] += (d * q8_d(q)) * float(low + high);
+        }
+        return;
+    }
+#endif
+    const uint8_t *block = w + (group * 32 / down_block_cols<F>) * down_block_bytes<F>;
+    const uint32_t first = group * 32 % down_block_cols<F>;
+    uint32_t wp[8];
+    #pragma unroll
+    for (uint32_t part = 0; part < 8; ++part) {
+        wp[part] = down_q8_word<F>(block, first / 4 + part);
+    }
+    float d0 = 0.0f, d1 = 0.0f;
+    if constexpr (F == Down::nvfp4) {
+        d0 = nvfp4_scale(block[first / 16]);
+        d1 = nvfp4_scale(block[first / 16 + 1]);
+    } else {
+        d0 = __half2float(__ushort_as_half(uint16_t(le16(block))));
+    }
+    #pragma unroll
+    for (uint32_t t = 0; t < TileW; ++t) {
+        if (t >= count) break;
+#if defined(__CUDACC__)
+        const Q8_1 q = load_down_group(*reinterpret_cast<const DownQ8Planes *>(xs[t]), group);
+#else
+        const Q8_1 &q = xs[t][group];
+#endif
+        int low = 0, high = 0;
+        #pragma unroll
+        for (uint32_t part = 0; part < 4; ++part) {
+            low = dot4(wp[part], q.q[part], low);
+            high = dot4(wp[part + 4], q.q[part + 4], high);
+        }
+        const float dq = q8_d(q);
+        if constexpr (F == Down::nvfp4) {
+            acc[t] += (d0 * dq) * float(low) + (d1 * dq) * float(high);
+        } else {
+            acc[t] += (d0 * dq) * float(low + high);
+        }
+    }
+}
+
+template <Down F>
+__device__ __forceinline__ void grouped_down(
+    const uint8_t *stack, const ExpertAddress *addresses, const Q8_1 *q, float *out,
+    const uint32_t *perm, const Tile *tiles, const uint32_t *tile_count
+) {
+    const uint32_t ti = blockIdx.y;
+    if (ti >= *tile_count) return;
+    const Tile tile = tiles[ti];
+    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t row = blockIdx.x * waves + threadIdx.x / 32;
+    const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[tile.expert].down)
+                                 : stack + tile.expert * width * down_row_bytes<F>;
+    uint32_t asgn[4]{};
+    const Q8_1 *xs[4]{};
+    #pragma unroll
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (i < tile.count) {
+            asgn[i] = perm[tile.first + i];
+            xs[i] = q + asgn[i] * (hidden / 32);
+        }
+    }
+    float sum[4]{};
+    if (base) {
+        const uint8_t *w = base + row * down_row_bytes<F>;
+        down_group_multi<F, 4>(w, xs, lane, tile.count, sum);
+        if (lane < hidden / 32 - 32) {
+            down_group_multi<F, 4>(w, xs, lane + 32, tile.count, sum);
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i >= tile.count) break;
+            sum[i] = simd_sum(sum[i]);
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (i >= tile.count) break;
+            out[asgn[i] * width + row] = base ? sum[i] : invalid();
+        }
+    }
+}
+} // namespace
+
+#define GROUPED_DOWN(F) \
+extern "C" __global__ __launch_bounds__(128) void k_mmvq_grouped_down_##F( \
+    const uint8_t *stack, const ExpertAddress *table, const Q8_1 *q, float *out, \
+    const uint32_t *perm, const Tile *tiles, const uint32_t *count) { \
+    grouped_down<Down::F>(stack, table, q, out, perm, tiles, count); \
+}
+
+GROUPED_DOWN(iq4_nl)
+GROUPED_DOWN(nvfp4)
+GROUPED_DOWN(q2_0)
+#undef GROUPED_DOWN

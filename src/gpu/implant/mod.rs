@@ -25,7 +25,7 @@ const MAX_AMP_TOKENS: usize = 4096;
 
 /// Verify-trial staging width for the writer sidecar; must equal
 /// `verify_graph::WIDTH` (checked where the trial is compiled).
-const STAGE_WIDTH: usize = 4;
+const STAGE_WIDTH: usize = 8;
 #[cfg(feature = "rocm-iq3")]
 const _: () = assert!(STAGE_WIDTH == crate::gpu::schedule::verify_graph::WIDTH);
 

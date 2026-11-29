@@ -65,6 +65,69 @@ impl Sampler {
         }
         self.cand
             .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.sample_sorted_candidates()
+    }
+
+    /// Exact fast path over GPU-extracted top candidates (`[count, gmax, Z, bad, (raw, id)...]`).
+    /// Returns `None` when the 256-slot cutoff buffer overflowed or didn't cover `top_k`/`top_p`,
+    /// signaling the caller to fall back to a full-row CPU readback.
+    pub fn sample_candidates(&mut self, buf: &[u32]) -> Option<u32> {
+        if buf.len() < 516 {
+            return None;
+        }
+        let count = buf[0] as usize;
+        let gmax = f32::from_bits(buf[1]);
+        let z = f32::from_bits(buf[2]);
+        let bad = buf[3];
+        if bad != 0 || count == 0 || count > 256 || !gmax.is_finite() || !z.is_finite() || z <= 0.0 {
+            return None;
+        }
+        self.cand.clear();
+        for i in 0..count {
+            let raw = f32::from_bits(buf[4 + 2 * i]);
+            let id = buf[4 + 2 * i + 1];
+            self.cand.push((raw, id));
+        }
+        self.cand
+            .sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        if self.top_k <= count {
+            self.cand.truncate(self.top_k);
+            return Some(self.sample_sorted_candidates());
+        }
+        // top_k > count: safe when top_p < 1.0 and our candidates already cover top_p * Z.
+        if self.top_p < 1.0 {
+            let c = self.softcap;
+            let t = self.temp;
+            for slot in &mut self.cand {
+                slot.0 = (if c > 0.0 { c * (slot.0 / c).tanh() } else { slot.0 }) / t;
+            }
+            let m = gmax / t;
+            let mut cum = 0.0f32;
+            let mut n = 0usize;
+            for (i, slot) in self.cand.iter_mut().enumerate() {
+                slot.0 = (slot.0 - m).exp();
+                cum += slot.0;
+                if cum >= self.top_p * z {
+                    n = i + 1;
+                    break;
+                }
+            }
+            if n > 0 {
+                let total: f32 = self.cand[..n].iter().map(|slot| slot.0).sum();
+                let mut r = self.next_f32() * total;
+                for slot in &self.cand[..n] {
+                    r -= slot.0;
+                    if r <= 0.0 {
+                        return Some(slot.1);
+                    }
+                }
+                return Some(self.cand[n - 1].1);
+            }
+        }
+        None
+    }
+
+    fn sample_sorted_candidates(&mut self) -> u32 {
         // Softcap, temperature and softmax happen in the candidate slots themselves.
         let c = self.softcap;
         let t = self.temp;

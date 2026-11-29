@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 /// Verify-trial staging width; must equal `verify_graph::WIDTH` where the trial
 /// runs.
-pub(super) const STAGE_WIDTH: usize = 4;
+pub(super) const STAGE_WIDTH: usize = 8;
 #[cfg(feature = "rocm-iq3")]
 const _: () = assert!(STAGE_WIDTH == crate::gpu::schedule::verify_graph::WIDTH);
 
@@ -386,8 +386,8 @@ mod tests {
         // The committed prefix equals the live diagnostics of exactly those rows:
         // every committed visit evaluated once per slot and triggered per nonzero amp.
         assert_eq!(pub_counts[0], 3, "one visit for each committed row");
-        assert_eq!(live_diag.0[0], 4, "one live launch evaluates once per row");
-        assert_eq!(&snapshots[3 * WRITER_PLANES..], &want);
+        assert_eq!(live_diag.0[0], width as u32, "one live launch evaluates once per row");
+        assert_eq!(&snapshots[3 * WRITER_PLANES..4 * WRITER_PLANES], &want);
         stack.reset_session(&stream)?;
         stream.memcpy_htod(&[0u32], &mut receipt.slice_mut(DETECTOR..=DETECTOR))?;
         stack.writer_trial_fold(&stream, &receipt, width as u32, false)?;

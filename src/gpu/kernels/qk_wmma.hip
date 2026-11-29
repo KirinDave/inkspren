@@ -5,6 +5,17 @@ namespace {
 #if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
 using namespace ink_cuda_dense;
 
+__device__ __forceinline__ uint32_t dequant_pair(const ink_quant::block_q4_K &b, uint k16, uint frag, float d, float dm) {
+    const uint j = k16 / 2;
+    const auto sm = ink_quant::q4k_scale_min(b, j, d, dm);
+    const uint l = k16 % 2 * 16 + frag;
+    const auto get = [&](uint i) {
+        const uint q = (b.qs[j / 2 * 32 + i] >> (j % 2 * 4)) & 15;
+        return float(q) * sm.scale - sm.min;
+    };
+    return pair(get(l), get(l + 1));
+}
+
 __device__ __forceinline__ uint32_t dequant_pair(const ink_quant::block_q5_K &b, uint k16, uint frag, float d, float dm) {
     const uint j = k16 / 2;
     const auto sm = ink_quant::q5k_scale_min(b, j, d, dm);
@@ -46,7 +57,7 @@ __device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, ui
     for (uint k = 0; k < s.K; k += 256, ++w0, ++w1) {
         const float d0 = __half2float(w0->d), d1 = __half2float(w1->d);
         float dm0 = 0, dm1 = 0;
-        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K>) {
+        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K> || std::is_same_v<Block, ink_quant::block_q4_K>) {
             dm0 = __half2float(w0->dmin);
             dm1 = __half2float(w1->dmin);
         }
@@ -71,6 +82,16 @@ __device__ __forceinline__ U8x8 bytes(const uchar *p) {
     U8x8 result;
     ink_memcpy(&result, p, sizeof(result));
     return result;
+}
+
+template<uint K16>
+__device__ __forceinline__ F16x8 fragment(const ink_quant::block_q4_K &b, uint frag, float d, float dm) {
+    constexpr uint j = K16 / 2;
+    const auto sm = ink_quant::q4k_scale_min(b, j, d, dm);
+    const uint l = K16 % 2 * 16 + frag;
+    const U8x8 q = (bytes(b.qs + j / 2 * 32 + l) >> (j % 2 * 4)) & 15;
+    const F32x8 fq = ink_u8x8_to_f32x8(q);
+    return ink_f32x8_to_f16x8(fq * sm.scale - sm.min);
 }
 
 // Within a K block all eight lanes' values belong to the same scale group.
@@ -136,7 +157,7 @@ __device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, ui
     for (uint k = 0; k < s.K; k += 256, ++w) {
         const float d = __half2float(w->d);
         float dm = 0;
-        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K>) dm = __half2float(w->dmin);
+        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K> || std::is_same_v<Block, ink_quant::block_q4_K>) dm = __half2float(w->dmin);
         accumulate<0, TwoTiles>(*w, frag, d, dm, x + k, x2 + k, c, c2);
     }
     float *y = A + (token + col) * stride + s.out_off + row0 + frag;
@@ -164,7 +185,8 @@ INK_KERNEL(k_mv_qk_wmma) {
     const uint row0 = (blockIdx.x - s.tg_start) * 64 + threadIdx.x / 32 * 16;
     const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
     const uint token = blockIdx.y * 32, lane = threadIdx.x % 32;
-    if (s.wtype == 13) project<ink_quant::block_q5_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
+    if (s.wtype == 12) project<ink_quant::block_q4_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
+    else if (s.wtype == 13) project<ink_quant::block_q5_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
     else if (s.wtype == 18) project<ink_quant::block_iq3_xxs>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
     else if (s.wtype == 23) project<ink_quant::block_iq4_xs>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
     else project<ink_quant::block_q6_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);

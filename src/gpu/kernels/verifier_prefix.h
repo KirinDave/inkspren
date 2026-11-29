@@ -1,5 +1,7 @@
 #pragma once
 
+constexpr uint VERIFY_JOURNAL_SLOTS = 5u;
+
 struct VerifierPrefix {
     uint lo, hi, keep;
 
@@ -12,8 +14,8 @@ struct VerifierPrefix {
     __device__ __forceinline__ explicit operator bool() const {
         return lo != 0 || hi != 0;
     }
-    __device__ __forceinline__ void first(uint channel, float raw) const {
+    __device__ __forceinline__ void record(uint channel, uint row, float raw) const {
         auto *out = reinterpret_cast<float *>(uint64_t(lo) | (uint64_t(hi) << 32));
-        out[channel] = raw;
+        out[channel * VERIFY_JOURNAL_SLOTS + row] = raw;
     }
 };

@@ -123,7 +123,6 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
     float values[8]{};
     if (base) {
         const auto *w = base + (first_row + column) * down_row_bytes<F>;
-        const auto *output_rows = base + (first_row + plane * 8) * down_row_bytes<F>;
         const auto *x = q8 + assignment * q8_groups;
         for (uint32_t k = 0; k < q8_groups; ++k) {
             constexpr uint32_t bytes = down_block_bytes<F>;
@@ -137,10 +136,10 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
                 const auto b0 = live ? q8_words(x[k], plane) : I32x2{};
                 const auto b1 = live ? q8_words(x[k], 2 + plane) : I32x2{};
                 const auto dots = integer_wmma(a1, b1, integer_wmma(a0, b0, I32x8{}));
+                const float my_dw = __half2float(__ushort_as_half(uint16_t(le16(block))));
                 #pragma unroll
                 for (uint32_t i = 0; i < 8; ++i) {
-                    const auto *scale = output_rows + i * down_row_bytes<F> + (k / groups_per_block) * bytes;
-                    const float dw = __half2float(__ushort_as_half(uint16_t(le16(scale))));
+                    const float dw = ink_shfl32(my_dw, int(plane * 8 + i));
                     values[i] += (float(dots[i]) * dw) * d;
                 }
             } else {
@@ -151,10 +150,10 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
                     const auto a = down_fragment<F>(block, sub * 4 + plane * 2);
                     const auto b = live ? q8_words(x[k], half * 2 + plane) : I32x2{};
                     const auto dots = integer_wmma(a, b, I32x8{});
+                    const float my_dw = nvfp4_scale(block[sub]);
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) {
-                        const auto *scale = output_rows + i * down_row_bytes<F> + (k / 2) * bytes;
-                        const float dw = nvfp4_scale(scale[sub]);
+                        const float dw = ink_shfl32(my_dw, int(plane * 8 + i));
                         values[i] += (float(dots[i]) * dw) * d;
                     }
                 }
@@ -188,7 +187,6 @@ __device__ __forceinline__ void project_pair(const uint8_t *stack, const ExpertA
     float values[2][8]{};
     if (base) {
         const auto *w = base + (first_row + column) * down_row_bytes<F>;
-        const auto *output_rows = base + (first_row + plane * 8) * down_row_bytes<F>;
         for (uint32_t k = 0; k < q8_groups; ++k) {
             const Q8Group &x0 = q8[assignments[0] * q8_groups + k];
             const Q8Group &x1 = q8[assignments[1] * q8_groups + k];
@@ -203,10 +201,10 @@ __device__ __forceinline__ void project_pair(const uint8_t *stack, const ExpertA
                     integer_wmma(a0, q8_words(x0, plane), I32x8{}));
                 const auto dots1 = integer_wmma(a1, q8_words(x1, 2 + plane),
                     integer_wmma(a0, q8_words(x1, plane), I32x8{}));
+                const float my_dw = __half2float(__ushort_as_half(uint16_t(le16(block))));
                 #pragma unroll
                 for (uint32_t i = 0; i < 8; ++i) {
-                    const auto *scale = output_rows + i * down_row_bytes<F> + (k / groups_per_block) * bytes;
-                    const float dw = __half2float(__ushort_as_half(uint16_t(le16(scale))));
+                    const float dw = ink_shfl32(my_dw, int(plane * 8 + i));
                     values[0][i] += (float(dots0[i]) * dw) * x0.d;
                     values[1][i] += (float(dots1[i]) * dw) * x1.d;
                 }
@@ -218,10 +216,10 @@ __device__ __forceinline__ void project_pair(const uint8_t *stack, const ExpertA
                     const auto a = down_fragment<F>(block, sub * 4 + plane * 2);
                     const auto dots0 = integer_wmma(a, q8_words(x0, half * 2 + plane), I32x8{});
                     const auto dots1 = integer_wmma(a, q8_words(x1, half * 2 + plane), I32x8{});
+                    const float my_dw = nvfp4_scale(block[sub]);
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) {
-                        const auto *scale = output_rows + i * down_row_bytes<F> + (k / 2) * bytes;
-                        const float dw = nvfp4_scale(scale[sub]);
+                        const float dw = ink_shfl32(my_dw, int(plane * 8 + i));
                         values[0][i] += (float(dots0[i]) * dw) * x0.d;
                         values[1][i] += (float(dots1[i]) * dw) * x1.d;
                     }

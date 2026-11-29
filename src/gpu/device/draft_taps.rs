@@ -1,6 +1,6 @@
 use super::Device;
 use crate::gpu::{
-    driver::{Buffer, DevicePtr, Stream},
+    driver::{Buffer, DevicePtr, DevicePtrMut, Stream},
     model::E,
     Result,
 };
@@ -54,7 +54,7 @@ impl Device {
             self.whole_decode.graphs[2..].fill_with(|| None);
             #[cfg(feature = "rocm-iq3")]
             if let Some(v) = &mut self.whole_decode.verify {
-                v.graph = None;
+                v.clear_graphs();
             }
             self.draft_taps = None;
         }
@@ -89,15 +89,51 @@ impl Device {
     }
 
     pub(in crate::gpu) fn draft_taps_address(&self, rows: usize) -> [u32; 2] {
+        self.draft_taps_address_at(0, rows)
+    }
+
+    pub(in crate::gpu) fn draft_taps_address_at(&self, row_offset: usize, rows: usize) -> [u32; 2] {
         let tap = self.draft_taps.as_ref().unwrap();
-        assert!(rows > 0 && rows <= tap.rows.len() / TAP_ROW_WORDS);
-        let address = crate::gpu::driver::address(tap.rows.device_ptr(&self.stream).0);
+        assert!(rows > 0 && row_offset + rows <= tap.rows.len() / TAP_ROW_WORDS);
+        let base = crate::gpu::driver::address(tap.rows.device_ptr(&self.stream).0);
+        let address = base + (row_offset * TAP_ROW_WORDS * size_of::<u16>()) as u64;
         [address as u32, (address >> 32) as u32]
     }
 
     pub(in crate::gpu) fn publish_draft(&mut self, start: usize, ids: &[u32]) -> Result<()> {
+        self.publish_draft_at(start, ids, 0)
+    }
+
+    pub(in crate::gpu) fn publish_draft_at(
+        &mut self,
+        start: usize,
+        ids: &[u32],
+        row_offset: usize,
+    ) -> Result<()> {
         self.check_draft_frontier(start)?;
         if let Some(tap) = &mut self.draft_taps {
+            if row_offset != 0 {
+                let words = ids.len() * TAP_ROW_WORDS;
+                let src_start = row_offset * TAP_ROW_WORDS;
+                assert!(src_start >= words && src_start + words <= tap.rows.len());
+                // Disjoint device-to-device copy via raw pointers on the same stream.
+                let (ptr, _guard) = tap.rows.device_ptr_mut(&self.stream);
+                let dst = crate::gpu::driver::address(ptr) as *mut std::ffi::c_void;
+                let src = (crate::gpu::driver::address(ptr) + (src_start * size_of::<u16>()) as u64)
+                    as *const std::ffi::c_void;
+                let status = unsafe {
+                    rocmrc::hip::sys::hipMemcpyAsync(
+                        dst,
+                        src,
+                        words * size_of::<u16>(),
+                        rocmrc::hip::sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
+                        self.stream.hip_stream(),
+                    )
+                };
+                if status != rocmrc::hip::sys::hipError_t::hipSuccess {
+                    return Err(crate::gpu::driver::Error(status).into());
+                }
+            }
             (tap.consume)(&self.stream, start, ids, &tap.rows)?;
             tap.next += ids.len();
         }

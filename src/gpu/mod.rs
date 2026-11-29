@@ -12,6 +12,8 @@ mod decode_graph;
 mod draft_runtime;
 #[cfg(feature = "rocm-iq3")]
 mod native_draft;
+#[cfg(feature = "rocm-iq3")]
+mod spec_width;
 mod device;
 mod driver;
 mod embedding;
@@ -436,7 +438,6 @@ impl Engine {
         self.device.stream.synchronize()?;
         self.device.release_hot_pairs()?;
         let encoding = self.cache.encoding();
-        assert_eq!(encoding, cache::Encoding::Fp16);
         self.device.load_paged(encoding, false)?;
         self.device.load_wht()?;
         let full = |slot| self.cache.is_full(slot);
@@ -456,7 +457,7 @@ impl Engine {
         for slot in visits {
             let shape = self.cache.slot(slot);
             pool.import_until(&self.device, overhead, slot,
-                              [shape.0 as usize, shape.1 as usize, shape.2 as usize], pos, true)?;
+                              [shape.0 as usize, shape.1 as usize, shape.2 as usize], pos, encoding, true)?;
         }
         let first = far_pages(pos) * PAGE_ROWS;
         let recent_bytes = (0..N_SLOT).filter(|&slot| full(slot)).count()
@@ -469,7 +470,8 @@ impl Engine {
         self.device.stream.synchronize()?;
         // No source owners are retired until every imported page and the tail are ready.
         let [ram, file] = pool.backing_bytes();
-        eprintln!("[inkling] Full KV migrated at row {pos}: sparse before {first}, FP16 recent from {first}, {ram} RAM + {file} file B, {:.3} s", started.elapsed().as_secs_f64());
+        let recent_label = if encoding.is_kv8() { "KV8" } else { "FP16" };
+        eprintln!("[inkling] Full KV migrated at row {pos}: sparse before {first}, {recent_label} recent from {first}, {ram} RAM + {file} file B, {:.3} s", started.elapsed().as_secs_f64());
         pager.wht = Some(pool);
         self.cache.install_recent(&mut self.device, recent, RECENT_ROWS);
         self.pager = Some(pager);
@@ -704,6 +706,20 @@ impl Engine {
     }
 
     fn sample_at(&mut self, sampler: &mut Sampler, offset: u32) -> Result<u32> {
+        if sampler.temp > 0.0 {
+            let input = device::SelectionInput::SampleCands {
+                offset,
+                count: self.model.n_vocab,
+                softcap: sampler.softcap,
+                temp: sampler.temp,
+            };
+            let device::Selected::SampleCands(cands) = self.device.select(input)? else {
+                unreachable!()
+            };
+            if let Some(tok) = sampler.sample_candidates(cands) {
+                return Ok(tok);
+            }
+        }
         let input = device::SelectionInput::Logits { offset, count: self.model.n_vocab };
         let device::Selected::Logits(logits) = self.device.select(input)? else {
             unreachable!()
@@ -766,8 +782,8 @@ impl Engine {
                 .try_wide_prefill(arena(width), width, row_bytes)?
             {
                 #[cfg(feature = "rocm-iq3")]
-                if _text_only && self.pager.is_none() && !self.cache.encoding().is_kv8() {
-                    if let Err(error) = self.device.start_prefill_graphs(new_ids, pager_bytes) {
+                if _text_only && self.pager.is_none() {
+                    if let Err(error) = self.device.start_prefill_graphs(new_ids, pager_bytes, self.cache.encoding()) {
                         driver::before_cleanup(error.as_ref());
                         self.device.finish_wide_prefill(self.arena, false)?;
                         return Err(error);
@@ -897,7 +913,32 @@ impl Engine {
         let checkpoint = cancelled
             .filter(|_| width > self.prefill_width)
             .map(|check| check as &dyn Fn() -> bool);
-        for start in (pos..end).step_by(step_width) {
+        #[cfg(feature = "rocm-iq3")]
+        let mut cursor = pos;
+        #[cfg(not(feature = "rocm-iq3"))]
+        let cursor = pos;
+        #[cfg(feature = "rocm-iq3")]
+        match self.try_prefill_wavefront(
+            pos,
+            tokens,
+            arena,
+            step_width,
+            emit_last,
+            readout.is_some(),
+            images,
+            checkpoint,
+        ) {
+            Err(error) if error.is::<prefill::Cancelled>() => return Ok(false),
+            Err(error) => return Err(error),
+            Ok(Some(consumed)) => {
+                cursor += consumed;
+                if cursor == end {
+                    return Ok(true);
+                }
+            }
+            Ok(None) => {}
+        }
+        for start in (cursor..end).step_by(step_width) {
             if cancelled.is_some_and(|check| check()) {
                 return Ok(false);
             }
@@ -957,6 +998,102 @@ impl Engine {
             }
         }
         Ok(true)
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    #[allow(clippy::too_many_arguments)]
+    fn try_prefill_wavefront(
+        &mut self,
+        pos: usize,
+        tokens: &[u32],
+        arena: Arena,
+        step_width: usize,
+        emit_last: bool,
+        has_readout: bool,
+        images: &[ImageRows],
+        checkpoint: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<usize>> {
+        // When the wide arena already holds >= 2048 tokens sequentially, or holds the
+        // entire prompt in one sequential chunk, sequential reads all 48 layers at full
+        // width (beating wf_chunk = width/3 on prelude/coda). Wavefront activates via
+        // INK_WAVEFRONT=1 or when sequential must split across chunks with step_width < 2048.
+        let wf_env = std::env::var_os("INK_WAVEFRONT");
+        if wf_env.as_deref() == Some(std::ffi::OsStr::new("0")) {
+            return Ok(None);
+        }
+        let force_wf = wf_env.as_deref() == Some(std::ffi::OsStr::new("1"));
+        if !force_wf && (step_width >= 2048 || tokens.len() <= step_width) {
+            return Ok(None);
+        }
+        if !self.prefill.is_fast()
+            || !self.model.uses_packed_iq()
+            || !self.device.uses_native_iq3_prefill()
+            || self.pager.is_some()
+            || has_readout
+            || !images.is_empty()
+            || self.device.implants.has_persona()
+            || self.device.implants.has_imsa()
+        {
+            return Ok(None);
+        }
+        // Choose largest wf_chunk in {1024, 512, 256} where 3 * wf_chunk fits inside
+        // the leased wide arena (step_width) and we have at least 2 chunks to overlap.
+        let max_wf = (step_width / 3).min(model::EXT);
+        let mut wf_chunk = if max_wf >= 1024 && tokens.len() >= 2048 {
+            1024
+        } else if max_wf >= 512 && tokens.len() >= 1024 {
+            512
+        } else if max_wf >= 256 && tokens.len() >= 512 {
+            256
+        } else {
+            return Ok(None);
+        };
+        let end = pos + tokens.len();
+        self.prepare_range(pos, end)?;
+        if self.pager.is_some() {
+            return Ok(None);
+        }
+        let has_loopcd = arena.loopcd_reference.is_some();
+        let mut ring = None;
+        while wf_chunk >= 256 {
+            if tokens.len() >= 2 * wf_chunk {
+                let words = schedule::wavefront::ring_words(wf_chunk, has_loopcd);
+                if let Some(buf) = cache::DedicatedBuffer::allocate_words(&self.device.stream, words)? {
+                    ring = Some(buf);
+                    break;
+                }
+            }
+            wf_chunk /= 2;
+        }
+        let Some(ring) = ring else {
+            return Ok(None);
+        };
+        // Keep every wavefront chunk >= 16 tokens so tensor attention always engages.
+        let rem = tokens.len() % wf_chunk;
+        let wf_len = if rem > 0 && rem < 16 {
+            tokens.len() - rem
+        } else {
+            tokens.len()
+        };
+        let wf_emit = emit_last && wf_len == tokens.len();
+        let tapped = self.device.draft_capacity().is_some();
+        let mut step = Step::new(
+            &self.model,
+            &mut self.device,
+            &self.cache,
+            arena,
+            self.prefill,
+        );
+        step.prefill_wavefront(
+            pos,
+            &tokens[..wf_len],
+            wf_chunk,
+            &ring,
+            wf_emit,
+            tapped,
+            checkpoint,
+        )?;
+        Ok(Some(wf_len))
     }
 }
 
@@ -1143,8 +1280,14 @@ impl Session<'_> {
             return Ok(None);
         }
         // A sampled turn draws from the logits that are still live, so the argmax id
-        // is only read back when it is the id to emit.
-        let first = if greedy { Some(self.engine.next_token(end)?) } else { None };
+        // is only read back when it is the id to emit. Still synchronize before
+        // stopping the prefill clock so GPU prefill work does not leak into decode_ms.
+        let first = if greedy {
+            Some(self.engine.next_token(end)?)
+        } else {
+            self.engine.device.stream.synchronize()?;
+            None
+        };
         if is_cancelled() {
             return Ok(None);
         }
@@ -1256,7 +1399,12 @@ impl InferenceSession for Session<'_> {
             let draft = before_draft.zip(self.engine.draft_counts());
             if self.engine.device.whole_decode.enabled || graph != 0 || draft.is_some() {
                 let (mode, windows, accepted) = draft.map_or(("off", 0, 0), |((_, w0, a0), (mode, w1, a1))| (mode, w1-w0, a1-a0));
-                eprintln!("[inkling] decode: drafter={mode} W4_windows={windows} W4_kept={accepted} whole_B1={graph} committed={} retained_input_end={before_pos} pending={} decode_ms={:.3}", self.pos-before_pos, self.pending.map_or(0, |id| id), elapsed.as_secs_f64()*1000.);
+                let widths = self.engine.draft_width_hist();
+                if let Some(hist) = widths.as_deref() {
+                    eprintln!("[inkling] decode: drafter={mode} windows={windows} kept={accepted} widths={hist} whole_B1={graph} committed={} retained_input_end={before_pos} pending={} decode_ms={:.3}", self.pos-before_pos, self.pending.map_or(0, |id| id), elapsed.as_secs_f64()*1000.);
+                } else {
+                    eprintln!("[inkling] decode: drafter={mode} W4_windows={windows} W4_kept={accepted} whole_B1={graph} committed={} retained_input_end={before_pos} pending={} decode_ms={:.3}", self.pos-before_pos, self.pending.map_or(0, |id| id), elapsed.as_secs_f64()*1000.);
+                }
             }
         }
         if !self.engine.device.implants.plan().is_empty() {
@@ -1448,8 +1596,8 @@ fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)>
     if options.kv_disk {
         return Err("--kv-disk is a Metal-only option".into());
     }
-    let encoding = cache_encoding(cmd, options.kv8, options.kv_v8_on_spill)?;
     let profile = Profile::select(cmd, options.gpu_profile);
+    let encoding = cache_encoding(cmd, options, profile)?;
     validate_kv4_options(cmd, options, profile)?;
     let device = driver::device_ordinal()?;
     let kind = match cmd {
@@ -1507,8 +1655,8 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     }
     if cmd == "chat" && options.reuse_prefix_tokens.is_none() && !options.local_slots {
         if options.kv_disk { return Err("--kv-disk is a Metal-only option".into()); }
-        let encoding = cache_encoding(cmd, options.kv8, options.kv_v8_on_spill)?;
         let profile = Profile::select(cmd, options.gpu_profile);
+        let encoding = cache_encoding(cmd, options, profile)?;
         validate_kv4_options(cmd, options, profile)?;
         return ordinary_chat(options, driver::device_ordinal()?, profile, encoding);
     }
@@ -1568,14 +1716,34 @@ fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<(
     Ok(())
 }
 
-fn cache_encoding(cmd: &str, kv8: bool, v8_on_spill: bool) -> Result<cache::Encoding> {
-    if kv8 && v8_on_spill {
+fn default_auto_sparse_kv8(cmd: &str, options: &Opts, profile: Profile) -> bool {
+    #[cfg(feature = "rocm-iq3")]
+    {
+        matches!(cmd, "run" | "chat" | "serve")
+            && profile == Profile::Fast
+            && options.guidance == Guidance::Hidden
+            && !options.kv_exact
+            && !options.kv8
+            && !options.kv_v8_on_spill
+            && options.kv4.is_none()
+            && !options.local_slots
+            && options.reuse_prefix_tokens.is_none()
+    }
+    #[cfg(not(feature = "rocm-iq3"))]
+    {
+        let _ = (cmd, options, profile);
+        false
+    }
+}
+
+fn cache_encoding(cmd: &str, options: &Opts, profile: Profile) -> Result<cache::Encoding> {
+    if options.kv8 && options.kv_v8_on_spill {
         return Err("--kv8 and --kv-v8-on-spill are mutually exclusive".into());
     }
-    if kv8 && !matches!(cmd, "run" | "chat" | "serve") {
+    if options.kv8 && !matches!(cmd, "run" | "chat" | "serve") {
         return Err("--kv8 is available for native GPU run, chat, and serve".into());
     }
-    Ok(if kv8 {
+    Ok(if options.kv8 || default_auto_sparse_kv8(cmd, options, profile) {
         cache::Encoding::Kv8
     } else {
         cache::Encoding::Fp16

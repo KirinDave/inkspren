@@ -151,6 +151,67 @@ INK_KERNEL(k_embed_iq4_xs) {
     }
 }
 
+struct EmbedBatchArgs {
+    uint row_bytes, norm_off, out0, arena_stride, tokens;
+    float eps;
+};
+static_assert(sizeof(EmbedBatchArgs) == 24);
+
+// Batched prefill embedding: grid = (tokens, 1, 1), block = 256.
+// Tile row `tile` lives at W + tile * row_bytes and writes to arena row (tokens - 1 - tile).
+INK_KERNEL(k_embed_batch) {
+    const auto a = arg<EmbedBatchArgs>(packed_args);
+    const uint tile = blockIdx.x;
+    if (tile >= a.tokens) return;
+    const uint tid = threadIdx.x, sg = tid / 32, lane = tid % 32;
+    __shared__ float sh[32];
+    const auto *row = reinterpret_cast<const ink_quant::block_q4_K *>(W + ulong(tile) * a.row_bytes);
+    float v[9];
+    float ss = 0.0f;
+    for (int k = 0; k < 9; ++k) {
+        const int j = tid, pair = j / 64, l = j % 64;
+        const ink_quant::block_q4_K &b = row[k];
+        const int sub = pair * 2 + (l >= 32 ? 1 : 0);
+        const uchar q = b.qs[pair * 32 + (l & 31)];
+        const int qv = l >= 32 ? (q >> 4) : (q & 0xF);
+        float sc, m;
+        scale_min_k4(sub, b.scales, sc, m);
+        v[k] = __half2float(b.d) * sc * qv - __half2float(b.dmin) * m;
+        ss += v[k] * v[k];
+    }
+    const float r = rsqrtf(tg_sum(ss, sh, sg, lane, 8) / E + a.eps);
+    const float *w = reinterpret_cast<const float *>(PB + a.norm_off);
+    float *dst = A + size_t(a.tokens - 1u - tile) * a.arena_stride + a.out0;
+    for (int k = 0; k < 9; ++k) {
+        const int i = tid + k * 256;
+        dst[i] = v[k] * r * w[i];
+    }
+}
+
+INK_KERNEL(k_embed_iq4_xs_batch) {
+    const auto a = arg<EmbedBatchArgs>(packed_args);
+    const uint tile = blockIdx.x;
+    if (tile >= a.tokens) return;
+    const uint tid = threadIdx.x, sg = tid / 32, lane = tid % 32;
+    __shared__ float sh[32];
+    const auto *row = reinterpret_cast<const ink_quant::block_iq4_xs *>(W + ulong(tile) * a.row_bytes);
+    float values[E / 256];
+    float ss = 0.0f;
+    for (uint k = 0; k < E / 256; ++k) {
+        const auto *block = reinterpret_cast<const uint8_t *>(row + k);
+        const float scale = ink_quant::iq4_xs_scale(block, tid / 32, __half2float(row[k].d));
+        values[k] = scale * ink_quant::iq4_xs_level(block, tid);
+        ss += values[k] * values[k];
+    }
+    const float r = rsqrtf(tg_sum(ss, sh, sg, lane, 8) / E + a.eps);
+    const float *norm = reinterpret_cast<const float *>(PB + a.norm_off);
+    float *dst = A + size_t(a.tokens - 1u - tile) * a.arena_stride + a.out0;
+    for (uint k = 0; k < E / 256; ++k) {
+        const uint i = k * 256 + tid;
+        dst[i] = values[k] * r * norm[i];
+    }
+}
+
 // depth attention ("block attention residuals"): out_q = sum_i softmax_i(q . n_i / sqrt(E)) n_i, n_i = rmsnorm(s_i)
 // optionally followed by RMSNorm with a weight. q_off < 0: identity (out = raw s_0). One TG per job, 768 threads.
 
@@ -264,14 +325,17 @@ INK_KERNEL(k_ctrl_apply) {
     const uint p = lane % 8;
     float g[8];
     for (int i = 0; i < 8; i++) g[i] = A[J.out_off + toff + p * 8 + i];
-    ushort4 ga = *(const ushort4 *) (PB + J.gain_off + ch * 128 + p * 16);
-    ushort4 gb = *(const ushort4 *) (PB + J.gain_off + ch * 128 + p * 16 + 8);
-    ushort4 fa = *(const ushort4 *) (PB + J.forget_off + ch * 128 + p * 16);
-    ushort4 fb = *(const ushort4 *) (PB + J.forget_off + ch * 128 + p * 16 + 8);
-    float dg = bf16f(ga.x) * g[0] + bf16f(ga.y) * g[1] + bf16f(ga.z) * g[2] + bf16f(ga.w) * g[3] +
-               bf16f(gb.x) * g[4] + bf16f(gb.y) * g[5] + bf16f(gb.z) * g[6] + bf16f(gb.w) * g[7];
-    float df = bf16f(fa.x) * g[0] + bf16f(fa.y) * g[1] + bf16f(fa.z) * g[2] + bf16f(fa.w) * g[3] +
-               bf16f(fb.x) * g[4] + bf16f(fb.y) * g[5] + bf16f(fb.z) * g[6] + bf16f(fb.w) * g[7];
+    auto q8_dot8 = [&](uint off) -> float {
+        const auto *blk = reinterpret_cast<const ink_quant::block_q8_0 *>(
+            PB + off + size_t(ch) * 68u + (p >> 2) * 34u);
+        const float d = __half2float(blk->d);
+        int8_t q[8];
+        ink_memcpy(q, blk->qs + (p & 3u) * 8u, 8);
+        return (q[0] * g[0] + q[1] * g[1] + q[2] * g[2] + q[3] * g[3] +
+                q[4] * g[4] + q[5] * g[5] + q[6] * g[6] + q[7] * g[7]) * d;
+    };
+    float dg = q8_dot8(J.gain_off);
+    float df = q8_dot8(J.forget_off);
     dg += simd_shuffle_xor(dg, 1); dg += simd_shuffle_xor(dg, 2); dg += simd_shuffle_xor(dg, 4);
     df += simd_shuffle_xor(df, 1); df += simd_shuffle_xor(df, 2); df += simd_shuffle_xor(df, 4);
     float o = 0;
@@ -390,4 +454,124 @@ INK_KERNEL(k_gather_routes) {
     if (i >= args.token_count * TOPK) return;
     const uint row = i / TOPK;
     A[args.sum_off + i] = args.arena(A, row)[args.moe.sel_off + i % TOPK];
+}
+
+struct RingXferArgs {
+    uint ring_lo, ring_hi;
+    uint ring_row_stride;
+    uint ring_vec_off;
+    uint arena_stride;
+    uint arena_vec_off;
+    uint rows;
+    uint mode; // 0 = ring -> A, 1 = A -> ring, 2 = A[arena_vec_off] -> A[ring_vec_off + k*E]
+    uint count;
+};
+static_assert(sizeof(RingXferArgs) == 36);
+
+INK_KERNEL(k_ring_xfer) {
+    const auto a = arg<RingXferArgs>(packed_args);
+    const uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint k = blockIdx.y;
+    const uint r = blockIdx.z;
+    if (i >= E || k >= a.count || r >= a.rows) return;
+    if (a.mode == 2u) {
+        const size_t base = size_t(r) * a.arena_stride;
+        A[base + a.ring_vec_off + k * E + i] = A[base + a.arena_vec_off + i];
+        return;
+    }
+    auto *ring = reinterpret_cast<float *>((uint64_t(a.ring_hi) << 32) | a.ring_lo);
+    float *rptr = ring + size_t(r) * a.ring_row_stride + a.ring_vec_off + k * E + i;
+    float *aptr = A + size_t(r) * a.arena_stride + a.arena_vec_off + k * E + i;
+    if (a.mode == 1u) {
+        *rptr = *aptr;
+    } else {
+        *aptr = *rptr;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Exact GPU top-candidate extractor for fast non-greedy sampling (2 KB D2H vs 800 KB/row).
+// Output layout (516 u32 words):
+//   [0] count of tokens with softcapped(x) >= gmax - 12*temp (up to 256 stored)
+//   [1] gmax bits (softcapped max)
+//   [2] Z bits (full-vocab sum of exp((softcapped(x) - gmax) / temp))
+//   [3] bad flag (non-zero if any NaN logit encountered)
+//   [4 + 2*s], [4 + 2*s + 1] = raw logit bits, token id
+extern "C" __global__ __launch_bounds__(256) void k_sample_cands_stage1(
+    const float *logits, float *blk_max, uint *out, uint n_vocab, float softcap
+) {
+    const uint b = blockIdx.x;
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
+    if (b == 0 && tid == 0) {
+        out[0] = 0;
+        out[2] = 0;
+        out[3] = 0;
+    }
+    const uint chunk = (n_vocab + 127u) >> 7;
+    const uint v0 = b * chunk;
+    const uint v1 = min(n_vocab, v0 + chunk);
+    float mx = -INFINITY;
+    uint bad = 0;
+    for (uint v = v0 + tid; v < v1; v += 256u) {
+        const float raw = logits[v];
+        bad |= uint(isnan(raw));
+        const float x = softcap > 0.0f ? softcap * tanhf(raw / softcap) : raw;
+        mx = fmaxf(mx, x);
+    }
+    if (bad) atomicOr(&out[3], 1u);
+    mx = simd_max(mx);
+    __shared__ float s_w[8];
+    if (lane == 0) s_w[sg] = mx;
+    __syncthreads();
+    if (sg == 0) {
+        float v = lane < 8 ? s_w[lane] : -INFINITY;
+        v = simd_max(v);
+        if (lane == 0) blk_max[b] = v;
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256) void k_sample_cands_stage2(
+    const float *logits, const float *blk_max, uint *out, uint n_vocab, float softcap, float temp
+) {
+    const uint b = blockIdx.x;
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
+    __shared__ float s_max, s_w[8];
+    if (sg == 0) {
+        float mx = fmaxf(fmaxf(blk_max[lane], blk_max[lane + 32]),
+                         fmaxf(blk_max[lane + 64], blk_max[lane + 96]));
+        mx = simd_max(mx);
+        if (lane == 0) s_max = mx;
+    }
+    __syncthreads();
+    const float gmax = s_max;
+    const float t = fmaxf(temp, 1e-6f);
+    const float inv_t = 1.0f / t;
+    const float cut = gmax - 12.0f * t;
+    if (b == 0 && tid == 0) out[1] = as_type<uint>(gmax);
+
+    const uint chunk = (n_vocab + 127u) >> 7;
+    const uint v0 = b * chunk;
+    const uint v1 = min(n_vocab, v0 + chunk);
+    float z_acc = 0.0f;
+    for (uint v = v0 + tid; v < v1; v += 256u) {
+        const float raw = logits[v];
+        const float x = softcap > 0.0f ? softcap * tanhf(raw / softcap) : raw;
+        const float scaled = (x - gmax) * inv_t;
+        if (scaled > -40.0f) z_acc += expf(scaled);
+        if (x >= cut) {
+            const uint slot = atomicAdd(&out[0], 1u);
+            if (slot < 256u) {
+                out[4u + 2u * slot] = as_type<uint>(raw);
+                out[4u + 2u * slot + 1u] = v;
+            }
+        }
+    }
+    z_acc = simd_sum(z_acc);
+    if (lane == 0) s_w[sg] = z_acc;
+    __syncthreads();
+    if (sg == 0) {
+        float v = lane < 8 ? s_w[lane] : 0.0f;
+        v = simd_sum(v);
+        if (lane == 0 && v > 0.0f) atomicAdd(reinterpret_cast<float *>(&out[2]), v);
+    }
 }

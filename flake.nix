@@ -28,7 +28,12 @@
         default = pkgs.mkShell ({
             packages =
               [pkgs.python3 pkgs.uv pkgs.cargo pkgs.rustc colab]
-              ++ lib.optionals (system == "x86_64-linux") [pkgs.rocmPackages.hipcc pkgs.rocmPackages.clr];
+              ++ lib.optionals (system == "x86_64-linux") [
+                pkgs.rocmPackages.hipcc
+                pkgs.rocmPackages.clr
+                pkgs.rocmPackages.rocprofiler-sdk
+                pkgs.rocmPackages.rocm-smi
+              ];
           }
           // lib.optionalAttrs (system == "x86_64-linux") {
             ROCM_PATH = "${pkgs.rocmPackages.clr}";

@@ -442,8 +442,14 @@ extern "C" __global__ __launch_bounds__(256) void k_plora_merge_pb(
     const uint32_t k = blockIdx.x * 256u + tid;
     if (k >= in_dim) return;
 
-    uint16_t *dst = reinterpret_cast<uint16_t *>(pb_live + size_t(pb_off));
-    float v = plora_bf16f(dst[size_t(o) * size_t(in_dim) + size_t(k)]);
+    const uint32_t lane = tid & 31u;
+    const uint32_t nb_row = in_dim >> 5;
+    const uint32_t blk_idx = k >> 5;
+    uint8_t *blk = pb_live + size_t(pb_off) + (size_t(o) * size_t(nb_row) + size_t(blk_idx)) * 34u;
+    half d_old;
+    memcpy(&d_old, blk, sizeof(half));
+    const int8_t q_old = static_cast<int8_t>(blk[2u + lane]);
+    float v = __half2float(d_old) * float(q_old);
     if (use0) {
         const half *a0 = reinterpret_cast<const half *>(ad0 + size_t(a0_off));
         float d = 0.0f;
@@ -460,5 +466,17 @@ extern "C" __global__ __launch_bounds__(256) void k_plora_merge_pb(
         }
         v += d * scale1;
     }
-    dst[size_t(o) * size_t(in_dim) + size_t(k)] = plora_f32_to_bf16(v);
+    float amax = fabsf(v);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, ink_shfl_xor32(amax, off));
+    }
+    const float d_new_f = amax / 127.0f;
+    const half d_new = __float2half_rn(d_new_f);
+    const float inv_d = d_new_f != 0.0f ? (1.0f / __half2float(d_new)) : 0.0f;
+    const int qi = max(-127, min(127, __float2int_rn(v * inv_d)));
+    if (lane == 0u) {
+        memcpy(blk, &d_new, sizeof(half));
+    }
+    blk[2u + lane] = static_cast<uint8_t>(static_cast<int8_t>(qi));
 }

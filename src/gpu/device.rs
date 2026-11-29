@@ -45,6 +45,8 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
         &[
             KernelId::Embed,
             KernelId::EmbedIq4Xs,
+            KernelId::EmbedBatch,
+            KernelId::EmbedIq4XsBatch,
             KernelId::Mix,
             KernelId::CtrlApply,
             KernelId::Norm,
@@ -53,10 +55,13 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             KernelId::GatherRoutes,
             KernelId::Argmax1,
             KernelId::Argmax2,
+            KernelId::SampleCands1,
+            KernelId::SampleCands2,
             #[cfg(feature = "rocm-iq3")]
             KernelId::WholeArgmax2,
             #[cfg(feature = "rocm-iq3")]
             KernelId::DraftTap,
+            KernelId::RingXfer,
         ],
     ),
     (
@@ -68,6 +73,8 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             KernelId::MvQ8Proj,
             KernelId::MvQkProj,
             KernelId::MoePostChunk,
+            KernelId::MoePostPar,
+            KernelId::MoePostCs,
             KernelId::MoeGu,
             KernelId::MoeDown,
             KernelId::MoeGuBatch,
@@ -97,11 +104,11 @@ const FAST_MODULES: &[(&[u8], &[KernelId])] = &[
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/ctrl_row.module")),
-        &[KernelId::CtrlNormRow],
+        &[KernelId::CtrlNormRow, KernelId::CtrlPostNorm],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.module")),
-        &[KernelId::AttnPostChunk],
+        &[KernelId::AttnPostChunk, KernelId::AttnPostPar, KernelId::AttnPostCs],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine.module")),
@@ -109,11 +116,22 @@ const FAST_MODULES: &[(&[u8], &[KernelId])] = &[
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")),
-        &[KernelId::FullKvPrepare, KernelId::FullAttnChunk],
+        &[
+            KernelId::FullKvPrepare,
+            KernelId::FullKvPreparePar,
+            KernelId::FullKvCsUpdate,
+            KernelId::FullAttnChunk,
+        ],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")),
-        &[KernelId::SwaKvPrepare, KernelId::SwaAttnChunk, KernelId::SwaKvCommit],
+        &[
+            KernelId::SwaKvPrepare,
+            KernelId::SwaKvPreparePar,
+            KernelId::SwaKvCsUpdate,
+            KernelId::SwaAttnChunk,
+            KernelId::SwaKvCommit,
+        ],
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/tensor_attention.module")),
@@ -598,16 +616,21 @@ struct Selection {
     #[cfg(feature = "iq3")]
     failed: ReadBack<u32>,
     logits: ReadBack<f32>,
+    cands: ReadBack<u32>,
+    cands_dev: Buffer<u32>,
+    cands_blk: Buffer<f32>,
 }
 
 pub(super) enum SelectionInput {
     Token(usize),
     Logits { offset: u32, count: usize },
+    SampleCands { offset: u32, count: usize, softcap: f32, temp: f32 },
 }
 
 pub(super) enum Selected<'a> {
     Token(u32),
     Logits(&'a [f32]),
+    SampleCands(&'a [u32]),
 }
 
 impl Selection {
@@ -617,6 +640,9 @@ impl Selection {
             #[cfg(feature = "iq3")]
             failed: read_back(stream, 1)?,
             logits: read_back(stream, n_vocab)?,
+            cands: read_back(stream, 516)?,
+            cands_dev: stream.alloc_zeros(516)?,
+            cands_blk: stream.alloc_zeros(128)?,
         })
     }
 }
@@ -1491,6 +1517,40 @@ impl Device {
                     &mut HostPrefix(selection.logits.as_mut(), count),
                 )?;
             }
+            SelectionInput::SampleCands { offset, count, softcap, temp } => {
+                let start = offset as usize;
+                let act = self.wide.as_ref().map_or(&self.act, |wide| wide.act.buffer());
+                let logits = act.slice(start..start + count);
+                let n = u32::try_from(count)?;
+                let cfg = LaunchConfig {
+                    grid_dim: (128, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: 0,
+                };
+                unsafe {
+                    self.stream
+                        .launch_builder(self.functions.require(KernelId::SampleCands1))
+                        .arg(&logits)
+                        .arg(&mut selection.cands_blk)
+                        .arg(&mut selection.cands_dev)
+                        .arg(&n)
+                        .arg(&softcap)
+                        .launch(cfg)?;
+                    self.stream
+                        .launch_builder(self.functions.require(KernelId::SampleCands2))
+                        .arg(&logits)
+                        .arg(&selection.cands_blk)
+                        .arg(&mut selection.cands_dev)
+                        .arg(&n)
+                        .arg(&softcap)
+                        .arg(&temp)
+                        .launch(cfg)?;
+                }
+                self.stream.memcpy_dtoh(
+                    &selection.cands_dev,
+                    &mut HostPrefix(selection.cands.as_mut(), 516),
+                )?;
+            }
         }
         #[cfg(feature = "iq3")]
         let mut receipt = false;
@@ -1519,6 +1579,7 @@ impl Device {
             Ok(match input {
                 SelectionInput::Token(_) => Selected::Token(selection.token.completed_slice()[0] as u32),
                 SelectionInput::Logits { count, .. } => Selected::Logits(&selection.logits.completed_slice()[..count]),
+                SelectionInput::SampleCands { .. } => Selected::SampleCands(&selection.cands.completed_slice()[..516]),
             })
         }
     }
@@ -1553,7 +1614,7 @@ impl Device {
     }
 
     #[cfg(feature = "rocm-iq3")]
-    pub(super) fn start_prefill_graphs(&mut self, rows: usize, pager_bytes: usize) -> Result<()> {
+    pub(super) fn start_prefill_graphs(&mut self, rows: usize, pager_bytes: usize, encoding: Encoding) -> Result<()> {
         let width = self.wide.as_ref().unwrap().width;
         // Tiny requests and small fallback leases stay on the established eager path.
         if rows < 2048 || width < 1024 || self.remaining_device_budget(pager_bytes).is_some()
@@ -1562,7 +1623,7 @@ impl Device {
         {
             return Ok(());
         }
-        match super::prefill_graph::Cache::new(&self.stream, width) {
+        match super::prefill_graph::Cache::new(&self.stream, width, encoding) {
             Ok(cache) => self.wide.as_mut().unwrap().graph = Some(cache),
             Err(err) if err.downcast_ref::<crate::gpu::driver::Error>()
                 .is_some_and(|err| err.0 == crate::gpu::driver::OOM_STATUS) => {
@@ -2035,10 +2096,21 @@ impl Device {
 
     // Journal (prefix) and partial-commit kernels for the dense W4 verifier.
     #[cfg(feature = "rocm-iq3")]
-    pub(super) fn load_speculation(&mut self) -> Result<()> {
+    pub(super) fn load_speculation(&mut self, encoding: Encoding) -> Result<()> {
+        let (swa, full) = if encoding.is_kv8() {
+            (
+                include_bytes!(concat!(env!("OUT_DIR"), "/kv8_sliding_attention.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/kv8_full_attention.module")).as_slice(),
+            )
+        } else {
+            (
+                include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")).as_slice(),
+            )
+        };
         for (bytes, names) in [
-            (include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")).as_slice(), &[KernelId::SwaKvPreparePrefix][..]),
-            (include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")).as_slice(), &[KernelId::FullKvPreparePrefix][..]),
+            (swa, &[KernelId::SwaKvPreparePrefix][..]),
+            (full, &[KernelId::FullKvPreparePrefix][..]),
             (include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.module")).as_slice(), &[KernelId::AttnPostChunkPrefix, KernelId::CommitConvPrefix][..]),
             (include_bytes!(concat!(env!("OUT_DIR"), "/matvec.module")).as_slice(), &[KernelId::MoePostChunkPrefix, KernelId::VerifyQ5Head][..]),
         ] {
@@ -2051,16 +2123,27 @@ impl Device {
     }
 
     #[cfg(feature = "rocm-iq3")]
-    pub(super) fn load_verify_graph(&mut self, model: &RuntimeModel, width: usize) -> Result<()> {
+    pub(super) fn load_verify_graph(&mut self, model: &RuntimeModel, width: usize, encoding: Encoding) -> Result<()> {
         assert_eq!(model.tok_embd.ty, crate::gguf::T_Q4_K);
-        assert_eq!(width, 4);
+        assert_eq!(width, super::schedule::verify_graph::WIDTH);
         if self.whole_decode.verify.is_some() {
             return Ok(());
         }
+        let (full, swa) = if encoding.is_kv8() {
+            (
+                include_bytes!(concat!(env!("OUT_DIR"), "/kv8_full_attention.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/kv8_sliding_attention.module")).as_slice(),
+            )
+        } else {
+            (
+                include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")).as_slice(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")).as_slice(),
+            )
+        };
         for (bytes, names) in [
             (include_bytes!(concat!(env!("OUT_DIR"), "/state.module")).as_slice(), &[KernelId::VerifyEmbed, KernelId::VerifyPack, KernelId::VerifyCollect][..]),
-            (include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")).as_slice(), &[KernelId::VerifyFullKvPrepare, KernelId::VerifyFullAttn][..]),
-            (include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")).as_slice(), &[KernelId::VerifySwaKvPrepare, KernelId::VerifySwaAttn, KernelId::VerifySwaKvCommit][..]),
+            (full, &[KernelId::VerifyFullKvPrepare, KernelId::VerifyFullAttn][..]),
+            (swa, &[KernelId::VerifySwaKvPrepare, KernelId::VerifySwaAttn, KernelId::VerifySwaKvCommit][..]),
             (include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine.module")).as_slice(), &[KernelId::VerifyAttnCombine][..]),
         ] {
             let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
@@ -2072,7 +2155,7 @@ impl Device {
         let table = model.weights[crate::gpu::model::EMBED_SET].packed_span(&model.g, embed.off as usize,
             embed.rows as usize * embed.row_bytes as usize);
         self.whole_decode.verify = Some(whole_decode::VerifyBuffers {
-            graph: None, table: Arc::new(self.stream.clone_htod(table)?),
+            graphs: std::array::from_fn(|_| None), table: Arc::new(self.stream.clone_htod(table)?),
             proposals: self.stream.alloc_zeros(width)?, metadata: self.stream.alloc_zeros(8 * width)?,
             receipt: self.stream.alloc_zeros(super::schedule::verify_graph::RECEIPT_WORDS)?,
             builds: 0, replays: 0,
@@ -2129,12 +2212,14 @@ impl Device {
         slot: usize,
         [k, v, stride]: [usize; 3],
         page: usize,
+        kv8: bool,
     ) -> Result<()> {
         use super::model::NKV;
         let visit = slot as u32;
+        let kv8 = u32::from(kv8);
         let mut pack = self.stream.launch_builder(self.functions.require(KernelId::WhtImportPage));
         pack.arg(self.full.buffer()).arg(&mut *target).arg(&visit)
-            .arg(&k).arg(&v).arg(&stride);
+            .arg(&k).arg(&v).arg(&stride).arg(&kv8);
         let config = |grid_dim| LaunchConfig {
             grid_dim, block_dim: (128, 1, 1), shared_mem_bytes: 0,
         };
@@ -2172,10 +2257,8 @@ impl Device {
         #[cfg(feature = "rocm-iq3")]
         self.functions.bind(KernelId::PagedKvPreparePrefix,
             module.load_function(KernelId::PagedKvPreparePrefix.name())?);
-        if !encoding.is_kv8() {
-            let id = KernelId::PagedKvCommitRecent;
-            self.functions.bind(id, module.load_function(id.name())?);
-        }
+        let id = KernelId::PagedKvCommitRecent;
+        self.functions.bind(id, module.load_function(id.name())?);
         let bytes: &[u8] = if encoding.is_kv8() {
             include_bytes!(concat!(env!("OUT_DIR"), "/kv8_paged_tensor.module"))
         } else {
@@ -2335,7 +2418,7 @@ impl Device {
             .whole_decode
             .verify
             .as_ref()
-            .is_some_and(|v| v.graph.is_some())
+            .is_some_and(whole_decode::VerifyBuffers::has_graphs)
         {
             return true;
         }
@@ -2354,7 +2437,7 @@ impl Device {
         {
             self.whole_decode.graphs = std::array::from_fn(|_| None);
             if let Some(v) = &mut self.whole_decode.verify {
-                v.graph = None;
+                v.clear_graphs();
             }
         }
         if let Some(graphs) = &mut self.decode_graphs {

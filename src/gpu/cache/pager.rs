@@ -22,7 +22,7 @@ pub(super) const TILE_BYTES: usize = TILE_WORDS * size_of::<u16>();
 
 /// Rows one deferred trial may stage per Full visit. Mirrors the dense W4
 /// whole-step verify width; the pager itself stays independent of that path.
-const TRIAL_ROWS: usize = 4;
+const TRIAL_ROWS: usize = 8;
 
 #[derive(Default)]
 pub(in crate::gpu) struct Traffic {

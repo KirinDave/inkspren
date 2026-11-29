@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include <string.h>
 #include <math.h>
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
@@ -105,16 +106,28 @@ INK_LAYOUT uint32_t nvfp4_code(const uint8_t *b, uint32_t col) {
 
 INK_LAYOUT float nvfp4_scale(uint8_t bits) {
     if (bits == 0x7f) return 0.0f;
-    const int exp = (bits >> 3) & 15;
-    const int mantissa = bits & 7;
-    return exp ? ldexpf(float(8 + mantissa), exp - 11) : float(mantissa) / 1024.0f;
+    const uint32_t exp = (bits >> 3) & 15u;
+    const uint32_t mantissa = bits & 7u;
+    if (!exp) return float(mantissa) * (1.0f / 1024.0f);
+    // Exact IEEE-754 representation of ldexpf(float(8 + mantissa), int(exp) - 11):
+    // exponent = exp + 119 in [120..134] (always normal).
+    const uint32_t fbits = ((exp + 119u) << 23) | (mantissa << 20);
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CUDA_ARCH__)
+    return __uint_as_float(fbits);
+#else
+    float out;
+    memcpy(&out, &fbits, sizeof(out));
+    return out;
+#endif
 }
 
 INK_LAYOUT int nvfp4_level(uint32_t code) {
     // Twice the E2M1 magnitude; nvfp4_scale includes the reciprocal factor.
-    const int mag = code & 7;
-    const int value = mag < 4 ? mag : (2 + (mag & 1)) << (mag / 2 - 1);
-    return (code & 8) ? -value : value;
+    constexpr int8_t table[16] = {
+        0, 1, 2, 3, 4, 6, 8, 12,
+        0, -1, -2, -3, -4, -6, -8, -12,
+    };
+    return table[code & 15u];
 }
 
 INK_LAYOUT int q2_0_level(const uint8_t *b, uint32_t i) {

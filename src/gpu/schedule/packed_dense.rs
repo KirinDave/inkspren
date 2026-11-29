@@ -1,6 +1,6 @@
 use crate::gpu::KernelId;
 use super::{Range, Seg, Step};
-use crate::gguf::{T_IQ3_XXS, T_Q5_K, T_Q6_K};
+use crate::gguf::{T_IQ3_XXS, T_IQ4_XS, T_Q4_K, T_Q5_K, T_Q6_K};
 use crate::Result;
 
 #[derive(Clone, Copy)]
@@ -12,6 +12,8 @@ pub(super) enum Projection {
 fn eligible(s: &Seg) -> bool {
     let block_bytes = match s.wtype {
         T_IQ3_XXS => 98,
+        T_IQ4_XS => 136,
+        T_Q4_K => 144,
         T_Q5_K => 176,
         T_Q6_K => 210,
         _ => return false,
@@ -78,23 +80,18 @@ impl Step<'_> {
         stride: u32,
         kind: Projection,
     ) -> Result<()> {
-        match kind {
-            Projection::Input => {
-                let shared = if segs.iter().any(|s| s.wtype == T_Q5_K) {
-                    4096
-                } else {
-                    0
-                };
-                self.mv_projection_tile_in::<4>(
-                    KernelId::MvQkProj,
-                    segs,
-                    tokens,
-                    shared,
-                    arenas,
-                    stride,
-                )
-            }
-            Projection::Output => self.mv_in(segs, tokens, arenas, stride),
+        let _ = kind;
+        if tokens >= 2 {
+            self.mv_projection_tile_in::<8>(
+                KernelId::MvQkProj,
+                segs,
+                tokens,
+                0,
+                arenas,
+                stride,
+            )
+        } else {
+            self.mv_in(segs, tokens, arenas, stride)
         }
     }
 }

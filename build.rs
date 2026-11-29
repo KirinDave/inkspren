@@ -19,6 +19,11 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ("prefill_graph_swa", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_SWA_ATTN_ONLY"]),
     ("prefill_graph_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH"]),
     ("prefill_graph_swa_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH", "-DINK_SWA_TENSOR"]),
+    ("kv8_prefill_graph_attention", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8"]),
+    ("kv8_prefill_graph_full", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8", "-DINK_FULL_ATTN_ONLY"]),
+    ("kv8_prefill_graph_swa", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8", "-DINK_SWA_ATTN_ONLY"]),
+    ("kv8_prefill_graph_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8"]),
+    ("kv8_prefill_graph_swa_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH", "-DINK_KV8", "-DINK_SWA_TENSOR"]),
     ("multistream", "multistream", &[]),
     ("typed_policy", "typed_policy", &[]),
     ("matvec", "matvec", &[]),
@@ -219,7 +224,7 @@ fn main() {
 
     let mut jobs = Vec::new();
     for &(module, stem, defines) in KERNELS {
-        if module.starts_with("prefill_graph_")
+        if (module.starts_with("prefill_graph_") || module.starts_with("kv8_prefill_graph_"))
             && !(rocm && env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some())
         {
             continue;

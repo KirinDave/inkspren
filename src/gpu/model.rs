@@ -213,6 +213,34 @@ impl SetPlanner {
     }
 }
 
+fn f32_to_f16(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7fffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (mant | 0x800000) >> (14 - e);
+        let round = (mant | 0x800000) & ((1u32 << (14 - e)) - 1);
+        let half = 1u32 << (13 - e);
+        let inc = u32::from(round > half || (round == half && (m & 1) != 0));
+        return sign | (m + inc) as u16;
+    }
+    let m = mant >> 13;
+    let round = mant & 0x1fff;
+    let inc = u32::from(round > 0x1000 || (round == 0x1000 && (m & 1) != 0));
+    sign | (((e as u32) << 10) + m + inc) as u16
+}
+
 struct Pb {
     data: Vec<u8>,
     #[cfg(any(test, feature = "iq3"))]
@@ -236,6 +264,7 @@ impl Pb {
         Ok(off)
     }
     /// F32 -> BF16 (round to nearest even). Lossless for this model's bf16-origin matrices.
+    #[allow(dead_code)]
     fn bf16(&mut self, g: &Gguf, name: &str, ne: &[u64]) -> Result<u32, Er> {
         self.align();
         let off = self.data.len() as u32;
@@ -245,6 +274,35 @@ impl Pb {
             let u = u32::from_le_bytes(*c);
             let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
             self.data.extend_from_slice(&(r as u16).to_le_bytes());
+        }
+        #[cfg(any(test, feature = "iq3"))]
+        self.roles.push(t.name.clone());
+        Ok(off)
+    }
+    /// F32 -> Q8_0 (34 bytes per 32 floats: f16 scale + 32 i8).
+    /// Halves PB VRAM (~33 MiB saved) and enables INT8/FP16 WMMA & MALL residency.
+    fn q8_0(&mut self, g: &Gguf, name: &str, ne: &[u64]) -> Result<u32, Er> {
+        self.align();
+        let off = self.data.len() as u32;
+        let t = tensor(g, name)?;
+        check(t, name, &[T_F32], ne)?;
+        assert!(ne[0].is_multiple_of(32), "{name}: Q8_0 requires K % 32 == 0");
+        let raw = g.bytes(t);
+        for chunk in raw.chunks_exact(32 * 4) {
+            let mut vals = [0.0f32; 32];
+            let mut amax = 0.0f32;
+            for (i, c) in chunk.chunks_exact(4).enumerate() {
+                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                vals[i] = v;
+                amax = amax.max(v.abs());
+            }
+            let d = amax / 127.0f32;
+            let inv_d = if d != 0.0 { 1.0f32 / d } else { 0.0f32 };
+            self.data.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+            for v in vals {
+                let q = (v * inv_d).round().clamp(-127.0, 127.0) as i8;
+                self.data.push(q as u8);
+            }
         }
         #[cfg(any(test, feature = "iq3"))]
         self.roles.push(t.name.clone());
@@ -476,7 +534,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
             v_conv: pb.f32(&g, &n("attn_v_conv.weight"), &[4, (NKV * HD) as u64])?,
             attn_post_conv: pb.f32(&g, &n("attn_post_conv.weight"), &[4, E as u64])?,
             ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight"), &[4, E as u64])?,
-            router: pb.bf16(&g, &n("ffn_gate_inp.weight"), &[E as u64, NEXP as u64])?,
+            router: pb.q8_0(&g, &n("ffn_gate_inp.weight"), &[E as u64, NEXP as u64])?,
             exp_bias: pb.f32(&g, &n("exp_probs_b.bias"), &[NEXP as u64])?,
             experts,
         };
@@ -494,17 +552,17 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
             forget: [0; 4],
         };
         for (c, name) in names.iter().enumerate() {
-            lw.down[c] = pb.bf16(
+            lw.down[c] = pb.q8_0(
                 &g,
                 &n(&format!("loop_{name}_ctrl_down.weight")),
                 &[(2 * E) as u64, LOOP_RANK as u64],
             )?;
-            lw.gain[c] = pb.bf16(
+            lw.gain[c] = pb.q8_0(
                 &g,
                 &n(&format!("loop_{name}_ctrl_gain.weight")),
                 &[LOOP_RANK as u64, E as u64],
             )?;
-            lw.forget[c] = pb.bf16(
+            lw.forget[c] = pb.q8_0(
                 &g,
                 &n(&format!("loop_{name}_ctrl_forget.weight")),
                 &[LOOP_RANK as u64, E as u64],

@@ -222,7 +222,7 @@ extern "C" __global__ __launch_bounds__(64) void k_implant_sparse_excitation(
         arena + routes, act_buf + size_t(row) * 8u * 1152u, experts, channels, coeffs, tau,
         partial);
     if (threadIdx.x == 0u) {
-        excitations[sensor_index * 4u + row] = exc;
+        excitations[sensor_index * 8u + row] = exc;
     }
 }
 
@@ -259,7 +259,7 @@ extern "C" __global__ void k_implant_fold_trial(
         for (uint32_t o = 0u; o < nops; ++o) {
             const TrialOp op = ops[o];
             if (op.kind == 0u) {
-                const float exc = excitations[(op.index & 0xFFFFu) * 4u + r];
+                const float exc = excitations[(op.index & 0xFFFFu) * 8u + r];
                 const float prev = __uint_as_float(snapshots[base + op.slot]);
                 snapshots[base + op.slot] =
                     __float_as_uint(sensor_ema(prev, exc, __uint_as_float(op.value)));
