@@ -177,7 +177,7 @@ fn kv8_to_sparse_kv4_migration_with_dspark() -> Result<()> {
         ["run", "--model", &path, "--drafter", "dspark"]
             .into_iter()
             .map(String::from),
-    );
+    )?;
     opts.registered_iq3 = true;
     engine.configure_decode(&opts, "run", true)?;
     assert!(engine.draft.is_some(), "expected DSpark drafter to attach on KV8");
