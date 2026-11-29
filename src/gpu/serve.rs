@@ -16,6 +16,7 @@ struct Protocol {
     user: u32,
     model: u32,
     tool: u32,
+    tool_error: u32,
     text: u32,
     thinking: u32,
     xml: u32,
@@ -39,6 +40,7 @@ impl Protocol {
             user: special("<|message_user|>")?,
             model: special("<|message_model|>")?,
             tool: special("<|message_tool|>")?,
+            tool_error: special("<|content_tool_error|>")?,
             text: special("<|content_text|>")?,
             thinking: special("<|content_thinking|>")?,
             xml: special("<|content_xml|>")?,
@@ -190,13 +192,13 @@ impl Protocol {
                     }
                     tokens.push(self.eos);
                 }
-                Turn::Result { name, text } => {
+                Turn::Result { name, text, is_error } => {
                     message(
                         &mut tokens,
                         &mut bounds,
                         self.tool,
                         Some(name),
-                        self.text,
+                        if *is_error { self.tool_error } else { self.text },
                         text,
                         site,
                     )?;
@@ -530,6 +532,7 @@ mod tests {
     pub(super) const THINKING: u32 = 8;
     const XML: u32 = 9;
     pub(super) const INVOKE: u32 = 10;
+    const TOOL_ERROR: u32 = 11;
     pub(super) const PROTOCOL: Protocol = Protocol {
         system: SYSTEM,
         user: USER,
@@ -538,6 +541,7 @@ mod tests {
         end_message: END,
         eos: EOS,
         tool: TOOL,
+        tool_error: TOOL_ERROR,
         thinking: THINKING,
         xml: XML,
         invoke: INVOKE,
@@ -608,6 +612,7 @@ mod tests {
                 Turn::Result {
                     name: "lookup".into(),
                     text: "done 😺".into(),
+                    is_error: false,
                 },
                 Turn::Assistant {
                     text: String::new(),
@@ -670,6 +675,86 @@ mod tests {
     }
 
     #[test]
+    fn tool_error_marker_preserves_text_and_cache_boundaries() {
+        use crate::serve::cache_control::{Mark, Site, Ttl};
+
+        let name = "lookup";
+        let body = "  lookup failed: café\n";
+        let mut request = Request {
+            prefix_access: Default::default(),
+            cache_marks: vec![
+                Mark {
+                    site: Site::Text(0),
+                    end: 1,
+                    ttl: Ttl::OneHour,
+                },
+                Mark {
+                    site: Site::Text(1),
+                    end: body.len() - 1,
+                    ttl: Ttl::FiveMinutes,
+                },
+                Mark {
+                    site: Site::Text(1),
+                    end: body.len(),
+                    ttl: Ttl::FiveMinutes,
+                },
+            ],
+            system: None,
+            messages: vec![
+                Turn::User("q".into()),
+                Turn::Result {
+                    name: name.into(),
+                    text: body.into(),
+                    is_error: true,
+                },
+                Turn::User("next".into()),
+            ],
+            tools: vec![],
+            max_tokens: 1,
+        };
+        fn literal(text: &str) -> impl Iterator<Item = u32> + '_ {
+            text.bytes().map(|b| 256 + u32::from(b))
+        }
+        let encode = |request: &Request| {
+            let Ok(rendered) = PROTOCOL.prompt_with_marks(
+                request,
+                "0",
+                |s| Ok(literal(s).collect()),
+                |_, _, end| end,
+            ) else {
+                panic!("prompt assembly failed");
+            };
+            rendered
+        };
+        let (error, bounds) = encode(&request);
+        let start = bounds.turns[0];
+        let marker = start + 1 + name.len();
+        let end = bounds.turns[1];
+        assert!(error[start..end].iter().copied().eq([TOOL]
+            .into_iter()
+            .chain(literal(name))
+            .chain([TOOL_ERROR])
+            .chain(literal(body))
+            .chain([END]),));
+        assert_eq!(bounds.marks[0].tokens, start - 1);
+        assert_eq!(bounds.marks[1].tokens, end - 2);
+        assert_eq!(bounds.marks[2].tokens, end - 1);
+
+        let Turn::Result { is_error, .. } = &mut request.messages[1] else {
+            unreachable!()
+        };
+        *is_error = false;
+        let (success, success_bounds) = encode(&request);
+        assert_eq!(success[marker], TEXT);
+        assert_eq!(success[..marker], error[..marker]);
+        assert_eq!(success[marker + 1..], error[marker + 1..]);
+        assert_eq!(success_bounds.turns, bounds.turns);
+        for (a, b) in success_bounds.marks.iter().zip(&bounds.marks) {
+            assert_eq!((a.tokens, a.ttl), (b.tokens, b.ttl));
+        }
+    }
+
+    #[test]
     fn tool_prompt_json_delimiters_are_escaped_and_text_is_not_structurally_parsed() {
         use crate::serve::tools::{Call, Tool};
         use serde_json::json;
@@ -705,6 +790,7 @@ mod tests {
         request.messages.push(Turn::Result {
             name: "lookup".into(),
             text: marker.into(),
+            is_error: true,
         });
         assert!(matches!(
             PROTOCOL.prompt(&request, "0.2", |text| {
@@ -866,6 +952,7 @@ mod cache_marker_tests {
             user: 11,
             model: 12,
             tool: 13,
+            tool_error: 20,
             text: 14,
             thinking: 15,
             xml: 16,

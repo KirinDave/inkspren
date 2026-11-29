@@ -24,7 +24,11 @@ pub(crate) struct Call {
 pub(crate) enum Turn {
     User(String),
     Assistant { text: String, calls: Vec<Call> },
-    Result { name: String, text: String },
+    Result {
+        name: String,
+        text: String,
+        is_error: bool,
+    },
 }
 
 pub(super) fn decode_tools(
@@ -285,19 +289,12 @@ fn decode_results(
             ],
             &field,
         )?;
-        match block.get("is_error").map(Value::as_bool) {
-            Some(Some(false)) | None => {}
-            Some(Some(true)) => {
-                return Err(ApiError::invalid(format!(
-                    "{field}: tool result errors are not supported"
-                )));
-            }
-            Some(None) => {
-                return Err(ApiError::invalid(format!(
-                    "{field}.is_error must be a boolean"
-                )));
-            }
-        }
+        let is_error = match block.get("is_error") {
+            None => false,
+            Some(value) => value.as_bool().ok_or_else(|| {
+                ApiError::invalid(format!("{field}.is_error must be a boolean"))
+            })?,
+        };
         let id = tool_id(block, "tool_use_id", &field)?;
         let (call_index, name) = pending.remove(id).ok_or_else(|| {
             ApiError::invalid(format!(
@@ -305,7 +302,7 @@ fn decode_results(
             ))
         })?;
         reordered |= call_index != index;
-        results[call_index] = Some((block, field, name));
+        results[call_index] = Some((block, field, name, is_error));
     }
     if !pending.is_empty() {
         return Err(ApiError::invalid(format!(
@@ -313,7 +310,7 @@ fn decode_results(
         )));
     }
     let before = marks.explicit_count();
-    for (block, field, name) in results.into_iter().flatten() {
+    for (block, field, name, is_error) in results.into_iter().flatten() {
         let site = Site::Text(turns.len());
         let result = match block.get("content") {
             Some(value) => text(value, &format!("{field}.content"), site, marks)?,
@@ -327,6 +324,7 @@ fn decode_results(
         turns.push(Turn::Result {
             name: name.to_owned(),
             text: result,
+            is_error,
         });
     }
     if reordered && marks.explicit_count() != before {
@@ -449,7 +447,7 @@ mod tests {
                     {"type":"tool_use", "id":"toolu_second", "name":"lookup", "input":{}},
                 ])),
                 user(json!([
-                    {"type":"tool_result", "tool_use_id":"toolu_second", "content":"second"},
+                    {"type":"tool_result", "tool_use_id":"toolu_second", "content":" second failed 雪\n", "is_error":true},
                     {"type":"tool_result", "tool_use_id":"toolu-first", "content":[
                         {"type":"text", "text":"fir"}, {"type":"text", "text":"st"}
                     ], "is_error":false},
@@ -485,11 +483,13 @@ mod tests {
                 },
                 Turn::Result {
                     name: "lookup".into(),
-                    text: "first".into()
+                    text: "first".into(),
+                    is_error: false,
                 },
                 Turn::Result {
                     name: "lookup".into(),
-                    text: "second".into()
+                    text: " second failed 雪\n".into(),
+                    is_error: true,
                 },
                 Turn::Assistant {
                     text: String::new(),
@@ -500,7 +500,8 @@ mod tests {
                 },
                 Turn::Result {
                     name: "lookup".into(),
-                    text: String::new()
+                    text: String::new(),
+                    is_error: false,
                 },
             ]
         );
@@ -630,8 +631,9 @@ mod tests {
         }
         for block in [
             json!({"type":"tool_result"}),
-            json!({"type":"tool_result", "tool_use_id":a, "is_error":true}),
             json!({"type":"tool_result", "tool_use_id":a, "is_error":"false"}),
+            json!({"type":"tool_result", "tool_use_id":a, "is_error":null}),
+            json!({"type":"tool_result", "tool_use_id":a, "is_error":1}),
             json!({"type":"tool_result", "tool_use_id":a, "content":null}),
             json!({"type":"tool_result", "tool_use_id":a, "content":[{"type":"image"}]}),
             json!({"type":"tool_result", "tool_use_id":a, "cache_control":{}}),

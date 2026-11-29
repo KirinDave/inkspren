@@ -158,7 +158,10 @@ curl http://127.0.0.1:8899/v1/messages -H 'content-type: application/json' \
 ```
 
 Set `"stream": true` for server-sent events. For tool use, the client runs
-the requested tool and returns a `tool_result` with its `tool_use_id`.
+the requested tool and returns a `tool_result` with its `tool_use_id`. For a
+failure, set `"is_error": true` and send the failure text as `content`. The
+server keeps it in the tool role and uses Inkling's native tool-error marker;
+`false` or omitted means a regular tool result.
 
 Send the full conversation history with each request. The loopback worker reuses
 its longest compatible checkpoint only if every saved token matches the start

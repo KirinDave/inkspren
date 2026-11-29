@@ -1197,6 +1197,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_tool_result_and_next_turn_round_trip() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        // Work208's retained request, reconstructed from the sealed client transcript.
+        let mut history: Value =
+            serde_json::from_str(include_str!("serve/fixtures/work208-harbour-denial.json"))
+                .unwrap();
+        let last = history["messages"].as_array().unwrap().len() - 1;
+        let denied = &history["messages"][last]["content"][0];
+        assert_eq!(denied["is_error"], true);
+        assert_eq!(
+            denied["tool_use_id"],
+            history["messages"][last - 1]["content"][0]["id"]
+        );
+        const ERROR: &str = "error: only 'cuecut.py' is editable, got 'tests/test_cuecut.py'";
+
+        let mut malformed = history.clone();
+        malformed["messages"][last]["content"][0]["is_error"] = json!("true");
+        let invalid = within(app.clone().oneshot(post_request(malformed)))
+            .await
+            .unwrap();
+        let parsed = assert_error(invalid, StatusCode::BAD_REQUEST, "invalid_request_error").await;
+        assert!(parsed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(".is_error must be a boolean"));
+        assert!(matches!(
+            worker.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let response = tokio::spawn(app.clone().oneshot(post_request(history.clone())));
+        let job = within(worker.recv()).await.unwrap();
+        assert_eq!(
+            job.request.messages.last(),
+            Some(&Turn::Result {
+                name: "replace_text".into(),
+                text: ERROR.into(),
+                is_error: true,
+            })
+        );
+        job.execute(&mut |_, _, _| Ok(reply("The edit was denied.")));
+        let response = within(response).await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let assistant = json_body(response).await;
+        assert_eq!(assistant["role"], "assistant");
+        assert_eq!(
+            assistant["content"],
+            json!([{"type":"text", "text":"The edit was denied."}])
+        );
+
+        history["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant", "content":assistant["content"]}),
+            json!({"role":"user", "content":"Continue without it."}),
+        ]);
+        let follow = tokio::spawn(app.oneshot(post_request(history)));
+        let job = within(worker.recv()).await.unwrap();
+        let [Turn::Result {
+            text,
+            is_error: true,
+            ..
+        }, Turn::Assistant { .. }, Turn::User(user)] =
+            &job.request.messages[job.request.messages.len() - 3..]
+        else {
+            panic!("expected the denial followed by an assistant and user turn");
+        };
+        assert_eq!(text, ERROR);
+        assert_eq!(user, "Continue without it.");
+        job.execute(&mut |_, _, _| Ok(reply("Continuing.")));
+        let follow = within(follow).await.unwrap().unwrap();
+        assert_eq!(follow.status(), StatusCode::OK);
+        assert_eq!(
+            json_body(follow).await["content"],
+            json!([{"type":"text", "text":"Continuing."}])
+        );
+    }
+
+    #[tokio::test]
     async fn rejects_bad_and_unsupported_requests() {
         let (sender, mut worker) = mpsc::channel(1);
         let app = router(sender);
