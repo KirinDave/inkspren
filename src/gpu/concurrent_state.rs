@@ -57,18 +57,17 @@ impl Live {
 }
 
 impl Engine {
-    pub(super) fn draft_charge(&self, extent: usize) -> usize {
+    pub(super) fn draft_charge(&self) -> usize {
         #[cfg(feature = "rocm-iq3")]
         if let Some(source) = &self.draft_source {
-            return source.charge(extent);
+            return source.charge();
         }
-        let _ = extent;
         0
     }
 
     fn live_geometry(&self, extent: usize) -> Geometry {
         #[cfg(feature = "rocm-iq3")]
-        if self.draft_charge(extent) != 0 {
+        if self.draft_charge() != 0 {
             return self.cache.private_tail_geometry(extent);
         }
         self.cache.initial_sequence(extent)
@@ -90,11 +89,11 @@ impl Engine {
             * size_of::<u16>()
             + self.device.sequence_fixed_bytes(extent + 1)
             + Self::pager_workspace(self.prefill_width, self.cache.encoding())
-            + self.draft_charge(extent)
+            + self.draft_charge()
     }
 
     pub(super) fn new_live(&self, extent: usize) -> Result<Live> {
-        let draft_charge = self.draft_charge(extent);
+        let draft_charge = self.draft_charge();
         let cache = self.live_geometry(extent);
         let mut buffers = self.device.new_sequence(cache.allocation(), extent + 1)?;
         #[cfg(feature = "rocm-iq3")]

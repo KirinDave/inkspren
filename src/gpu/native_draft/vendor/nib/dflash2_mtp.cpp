@@ -226,6 +226,53 @@ inline float df2_h_bf2f(uint16_t h) {
     return f;
 }
 
+// A draft anchored at frontier `pos` attends to committed positions
+// [pos - (WINDOW - 1), pos). Anything older has slid out of every query row's
+// window, so it can never be selected and is not part of the live state.
+static int df2_live_rows(int pos) {
+    return pos <= 0 ? 0 : std::min(pos, DFlash2Drafter::WINDOW - 1);
+}
+
+static int df2_live_first(int pos) { return pos - df2_live_rows(pos); }
+
+// Checkpoint image layout, per layer and in chronological order: `rows` absolute
+// position tags, then the K rows they name, then the V rows. The window is at
+// most WINDOW-1 long against a WINDOW-slot ring, so the live positions always
+// form at most two physically contiguous runs of slots.
+struct Df2ImageOffsets {
+    size_t tags;
+    size_t k;
+    size_t v;
+};
+
+static size_t df2_image_row_bytes() {
+    return (size_t)DFlash2Drafter::KV_DIM_D * sizeof(uint16_t);
+}
+
+static size_t df2_image_layer_bytes(int rows) {
+    return (size_t)rows * (sizeof(int32_t) + 2 * df2_image_row_bytes());
+}
+
+static size_t df2_image_bytes(int rows) {
+    return (size_t)DFlash2Drafter::N_LAYERS * df2_image_layer_bytes(rows);
+}
+
+static Df2ImageOffsets df2_image_offsets(int layer, int rows) {
+    const size_t base = (size_t)layer * df2_image_layer_bytes(rows);
+    const size_t k = base + (size_t)rows * sizeof(int32_t);
+    return {base, k, k + (size_t)rows * df2_image_row_bytes()};
+}
+
+static bool df2_image_tags_match(const uint8_t * blob, int layer, int rows, int first) {
+    const Df2ImageOffsets off = df2_image_offsets(layer, rows);
+    for (int i = 0; i < rows; ++i) {
+        int32_t tag = -1;
+        std::memcpy(&tag, blob + off.tags + (size_t)i * sizeof(int32_t), sizeof(tag));
+        if (tag != first + i) return false;
+    }
+    return true;
+}
+
 static void * df2_alloc(std::vector<void *> & allocs, size_t bytes, size_t & total, hipStream_t stream) {
     void * p = nullptr;
     const size_t b = (bytes + 255) & ~size_t(255);
@@ -541,47 +588,83 @@ void DFlash2Drafter::reset() {
     }
 }
 
-bool DFlash2Drafter::save_checkpoint(Checkpoint & out) const {
-    if (length_ <= 0 || layers_[0].k_ctx == nullptr) return false;
-    const size_t kv_bytes  = (size_t)(WINDOW + BLOCK) * KV_DIM_D * 2;
-    const size_t pos_bytes = (size_t)WINDOW * 4;
-    const size_t total_bytes = (size_t)N_LAYERS * (2 * kv_bytes + pos_bytes);
-    out.layers_blob.resize(total_bytes);
+size_t DFlash2Drafter::checkpoint_bytes(int pos) const {
+    if (pos <= 0 || length_ != pos) return 0;
+    return sizeof(Checkpoint) + df2_image_bytes(df2_live_rows(pos));
+}
 
-    size_t off = 0;
+bool DFlash2Drafter::save_checkpoint(Checkpoint & out) const {
+    const int pos = length_;
+    const int rows = df2_live_rows(pos);
+    if (checkpoint_bytes(pos) == 0 || layers_[0].k_ctx == nullptr) return false;
+    const int first = df2_live_first(pos);
+    const size_t row_bytes = df2_image_row_bytes();
+    out.layers_blob.resize(df2_image_bytes(rows));
+
+    uint8_t * blob = out.layers_blob.data();
     for (int l = 0; l < N_LAYERS; ++l) {
         const Layer & L = layers_[l];
-        if (hipMemcpyAsync(out.layers_blob.data() + off, L.k_ctx, kv_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
-        off += kv_bytes;
-        if (hipMemcpyAsync(out.layers_blob.data() + off, L.v_ctx, kv_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
-        off += kv_bytes;
-        if (hipMemcpyAsync(out.layers_blob.data() + off, L.ctx_pos, pos_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
-        off += pos_bytes;
+        const Df2ImageOffsets off = df2_image_offsets(l, rows);
+        for (int b = 0; b < rows; ) {
+            const int slot = (first + b) & (WINDOW - 1);
+            const int run = std::min(rows - b, WINDOW - slot);
+            const size_t at = (size_t)slot * KV_DIM_D;
+            if (hipMemcpyAsync(blob + off.tags + (size_t)b * sizeof(int32_t), L.ctx_pos + slot,
+                               (size_t)run * sizeof(int32_t), hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
+            if (hipMemcpyAsync(blob + off.k + (size_t)b * row_bytes, L.k_ctx + at,
+                               (size_t)run * row_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
+            if (hipMemcpyAsync(blob + off.v + (size_t)b * row_bytes, L.v_ctx + at,
+                               (size_t)run * row_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
+            b += run;
+        }
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) return false;
-    out.length = length_;
+
+    // A live slot holds the newest commit that hashed to it, so at this frontier
+    // slot `t & (WINDOW-1)` must carry exactly tag `t`.
+    for (int l = 0; l < N_LAYERS; ++l) {
+        if (!df2_image_tags_match(out.layers_blob.data(), l, rows, first)) return false;
+    }
+    out.length = pos;
     return true;
 }
 
 bool DFlash2Drafter::restore_checkpoint(const Checkpoint & ckpt) {
-    if (ckpt.length <= 0 || layers_[0].k_ctx == nullptr) return false;
-    const size_t kv_bytes  = (size_t)(WINDOW + BLOCK) * KV_DIM_D * 2;
-    const size_t pos_bytes = (size_t)WINDOW * 4;
-    const size_t total_bytes = (size_t)N_LAYERS * (2 * kv_bytes + pos_bytes);
-    if (ckpt.layers_blob.size() != total_bytes) return false;
+    const int pos = ckpt.length;
+    if (pos <= 0 || layers_[0].k_ctx == nullptr) return false;
+    const int rows = df2_live_rows(pos);
+    if (ckpt.layers_blob.size() != df2_image_bytes(rows)) return false;
+    const int first = df2_live_first(pos);
+    const size_t row_bytes = df2_image_row_bytes();
+    for (int l = 0; l < N_LAYERS; ++l) {
+        if (!df2_image_tags_match(ckpt.layers_blob.data(), l, rows, first)) return false;
+    }
 
-    size_t off = 0;
+    // Clear every tag first: a checkpoint restored behind the live frontier must
+    // not let later commits leak into attention. The proposal rows at slots
+    // WINDOW..WINDOW+BLOCK-1 are per-draft scratch, rewritten before every use.
+    for (const Layer & L : layers_) {
+        if (hipMemsetAsync(L.ctx_pos, 0xff, (size_t)WINDOW * sizeof(int32_t), stream_) != hipSuccess) return false;
+    }
     for (int l = 0; l < N_LAYERS; ++l) {
         const Layer & L = layers_[l];
-        if (hipMemcpyAsync(L.k_ctx, ckpt.layers_blob.data() + off, kv_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
-        off += kv_bytes;
-        if (hipMemcpyAsync(L.v_ctx, ckpt.layers_blob.data() + off, kv_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
-        off += kv_bytes;
-        if (hipMemcpyAsync(L.ctx_pos, ckpt.layers_blob.data() + off, pos_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
-        off += pos_bytes;
+        const Df2ImageOffsets off = df2_image_offsets(l, rows);
+        const uint8_t * blob = ckpt.layers_blob.data();
+        for (int b = 0; b < rows; ) {
+            const int slot = (first + b) & (WINDOW - 1);
+            const int run = std::min(rows - b, WINDOW - slot);
+            const size_t at = (size_t)slot * KV_DIM_D;
+            if (hipMemcpyAsync(L.ctx_pos + slot, blob + off.tags + (size_t)b * sizeof(int32_t),
+                               (size_t)run * sizeof(int32_t), hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
+            if (hipMemcpyAsync(L.k_ctx + at, blob + off.k + (size_t)b * row_bytes,
+                               (size_t)run * row_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
+            if (hipMemcpyAsync(L.v_ctx + at, blob + off.v + (size_t)b * row_bytes,
+                               (size_t)run * row_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
+            b += run;
+        }
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) return false;
-    length_ = ckpt.length;
+    length_ = pos;
     return true;
 }
 

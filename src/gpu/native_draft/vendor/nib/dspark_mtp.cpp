@@ -3,6 +3,7 @@
 // greedy draft block.
 
 #include "dspark_mtp.h"
+#include "draft_ring.h"
 #include "dspark_mtp_kernels.h"
 
 #include <algorithm>
@@ -562,7 +563,7 @@ size_t DSparkDrafter::checkpoint_blob_bytes(int pos) const {
             const size_t slots = std::min(pos, WINDOW);
             total_bytes += 2 * slots * N_KV * 2 + slots * sizeof(int32_t);
         } else {
-            const size_t slots = std::min(pos, ctx_);
+            const size_t slots = std::min(pos, ctx_ - BLOCK);
             total_bytes += 2 * slots * N_KV + 2 * slots * N_HEAD_KV * 4 * 2;
         }
     }
@@ -596,17 +597,21 @@ bool DSparkDrafter::save_checkpoint(Checkpoint & out) const {
             if (hipMemcpyAsync(out.layers_blob.data() + off, L.ctx_pos, pos_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
             off += pos_bytes;
         } else {
-            const size_t slots = std::min(pos, ctx_);
-            const size_t kv_bytes = slots * N_KV;
-            const size_t d_bytes = slots * N_HEAD_KV * 4 * sizeof(__half);
-            if (hipMemcpyAsync(out.layers_blob.data() + off, L.k_ctx, kv_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
-            off += kv_bytes;
-            if (hipMemcpyAsync(out.layers_blob.data() + off, L.d_ctx, d_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
-            off += d_bytes;
-            if (hipMemcpyAsync(out.layers_blob.data() + off, L.v_ctx, kv_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
-            off += kv_bytes;
-            if (hipMemcpyAsync(out.layers_blob.data() + off, L.vd_ctx, d_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
-            off += d_bytes;
+            for (const auto span : detail::committed_spans(pos, ctx_, BLOCK)) {
+                if (span.rows == 0) continue;
+                auto copy = [&](auto * plane, size_t stride) {
+                    auto * ptr = reinterpret_cast<const uint8_t *>(plane);
+                    const size_t offset = static_cast<size_t>(span.slot) * stride;
+                    const size_t bytes = static_cast<size_t>(span.rows) * stride;
+                    const auto status = hipMemcpyAsync(out.layers_blob.data() + off, ptr + offset, bytes,
+                                                       hipMemcpyDeviceToHost, stream_);
+                    off += bytes;
+                    return status == hipSuccess;
+                };
+                constexpr size_t scale_stride = N_HEAD_KV * 4 * sizeof(__half);
+                if (!copy(L.k_ctx, N_KV) || !copy(L.d_ctx, scale_stride) ||
+                    !copy(L.v_ctx, N_KV) || !copy(L.vd_ctx, scale_stride)) return false;
+            }
         }
     }
     if (hipMemcpyAsync(out.f_rnn.data(), f_rnn_, (size_t)N_EMBD * 2, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
@@ -648,17 +653,21 @@ bool DSparkDrafter::restore_checkpoint(const Checkpoint & ckpt) {
             if (hipMemcpyAsync(L.ctx_pos, ckpt.layers_blob.data() + off, pos_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
             off += pos_bytes;
         } else {
-            const size_t slots = std::min(pos, ctx_);
-            const size_t kv_bytes = slots * N_KV;
-            const size_t d_bytes = slots * N_HEAD_KV * 4 * sizeof(__half);
-            if (hipMemcpyAsync(L.k_ctx, ckpt.layers_blob.data() + off, kv_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
-            off += kv_bytes;
-            if (hipMemcpyAsync(L.d_ctx, ckpt.layers_blob.data() + off, d_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
-            off += d_bytes;
-            if (hipMemcpyAsync(L.v_ctx, ckpt.layers_blob.data() + off, kv_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
-            off += kv_bytes;
-            if (hipMemcpyAsync(L.vd_ctx, ckpt.layers_blob.data() + off, d_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
-            off += d_bytes;
+            for (const auto span : detail::committed_spans(pos, ctx_, BLOCK)) {
+                if (span.rows == 0) continue;
+                auto copy = [&](auto * plane, size_t stride) {
+                    auto * ptr = reinterpret_cast<uint8_t *>(plane);
+                    const size_t offset = static_cast<size_t>(span.slot) * stride;
+                    const size_t bytes = static_cast<size_t>(span.rows) * stride;
+                    const auto status = hipMemcpyAsync(ptr + offset, ckpt.layers_blob.data() + off, bytes,
+                                                       hipMemcpyHostToDevice, stream_);
+                    off += bytes;
+                    return status == hipSuccess;
+                };
+                constexpr size_t scale_stride = N_HEAD_KV * 4 * sizeof(__half);
+                if (!copy(L.k_ctx, N_KV) || !copy(L.d_ctx, scale_stride) ||
+                    !copy(L.v_ctx, N_KV) || !copy(L.vd_ctx, scale_stride)) return false;
+            }
         }
     }
     if (hipMemcpyAsync(f_rnn_, ckpt.f_rnn.data(), (size_t)N_EMBD * 2, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;

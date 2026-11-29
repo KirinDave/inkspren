@@ -879,10 +879,7 @@ impl Engine {
             .checked_add(tokens.len())
             .ok_or("token position overflow")?;
         #[cfg(feature = "rocm-iq3")]
-        {
-            self.limit_draft_extent(end)?;
-            self.device.check_draft_frontier(pos)?;
-        }
+        self.device.check_draft_frontier(pos)?;
         self.set_tokens(pos, tokens)?;
         let (arena, width) = self.device.prefill_geometry(self.arena, self.prefill_width);
         #[cfg(feature = "rocm-iq3")]
@@ -1086,8 +1083,6 @@ impl Session<'_> {
         if !greedy {
             self.engine.set_tokens(self.pos, &[token])?;
         }
-        #[cfg(feature = "rocm-iq3")]
-        self.engine.limit_draft_extent(self.pos + 1)?;
         #[cfg(feature = "rocm-iq3")]
         let tapped = self.engine.device.draft_capacity().is_some();
         #[cfg(feature = "rocm-iq3")]

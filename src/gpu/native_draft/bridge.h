@@ -14,7 +14,7 @@ enum { INK_DRAFT_DSPARK = 1, INK_DRAFT_DFLASH2 = 2, INK_DRAFT_PROPOSAL = 7 };
 
 typedef struct {
     uint32_t kind;
-    int32_t context;
+    int32_t target_extent; /* Only shrinks DSpark history for a shorter target. */
     const char *weights_path;
     const char *shortlist_path; /* DSpark only. */
     void *stream;
@@ -37,7 +37,7 @@ int ink_draft_commit(InkDraft *, const uint16_t *features, const int32_t *ids,
 int ink_draft_propose(InkDraft *, int32_t root, int32_t pos, const int32_t **tokens,
                       char *error, size_t error_len);
 void ink_draft_bytes(const InkDraft *, size_t bytes[2]);
-/* RAM-only DSpark image, compatible only with its creating producer. */
+/* RAM-only drafter image, compatible only with its creating producer. */
 size_t ink_draft_checkpoint_bytes(const InkDraft *, int32_t pos);
 InkDraftCheckpoint *ink_draft_checkpoint_save(InkDraft *, int32_t pos, char *error, size_t len);
 int ink_draft_checkpoint_restore(InkDraft *, const InkDraftCheckpoint *, char *error, size_t len);

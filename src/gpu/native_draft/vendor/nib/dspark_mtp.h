@@ -16,8 +16,8 @@
 //    unembedding) computed in FP64 on the GPU;
 //  * draft context caches: layers 0 and 2 keep a BF16 sliding window
 //    (WINDOW = 1024) + the 8 block rows, layer 1 a Q8_0 ring of
-//    ctx = min(max_ctx, 65536) slots (exact same per-32-element format as the
-//    engine's KV cache);
+//    ctx = min(max_ctx, draft_ctx_cap) slots, including the 8 trial rows. Long
+//    inputs slide over the latest committed rows in the same per-32-element format;
 //  * exact DSpark math: NeoX RoPE (theta 1e6), RMSNorm eps 1e-6, the BF16
 //    rounding points, bidirectional 8-row block attention, the GRU-like Markov
 //    cell and the softcapped (30 * tanh(x/30)) candidate logits.
@@ -47,7 +47,7 @@ public:
     static constexpr int GAMMA     = BLOCK - 1;
     static constexpr int WINDOW    = 1024;   // local layers' context ring
     static constexpr int DRAFT_CTX = 65536;  // global layer's maximum ring slots
-    static constexpr int DEFAULT_DRAFT_CTX = 8192; // Step 8D: fast 256k drafting (1.2 ms vs 3.6 ms)
+    static constexpr int DEFAULT_DRAFT_CTX = 8192; // bounded global proposal window
     static constexpr int RANK      = 256;    // Markov head state width
     static constexpr int MAX_CTX_ROWS = 16384;
 

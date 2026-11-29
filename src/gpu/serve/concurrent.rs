@@ -62,7 +62,7 @@ impl Waiting {
                 return None;
             }
         };
-        let charge = engine.sequence_charge(tokens.len(), engine.draft_charge(tokens.len()))
+        let charge = engine.sequence_charge(tokens.len(), engine.draft_charge())
             + images.iter().map(crate::gpu::ImageRows::bytes).sum::<usize>();
         // Idle tool packing rebuilds from token IDs alone. Image rows use the
         // regular checkpoint path, which binds their actual payload identity.
@@ -433,7 +433,7 @@ impl Scheduler<'_> {
             .iter()
             .map(|request| request.live.bytes().0)
             .sum();
-        let capacity = if self.engine.draft_charge(waiting.tokens.len()) != 0
+        let capacity = if self.engine.draft_charge() != 0
             && !self.budget.fits_empty(waiting.charge)
         {
             Capacity::TooLarge
@@ -676,7 +676,7 @@ impl Scheduler<'_> {
         if self.packing.is_none() {
             let Some(plan) = self.packs.pop_front() else { return Ok(false) };
             let extent = plan.tokens.len();
-            let charge = self.engine.sequence_charge(extent, self.engine.draft_charge(extent));
+            let charge = self.engine.sequence_charge(extent, self.engine.draft_charge());
             if !self.budget.fits_empty(charge)
                 || self.device_cap.is_some_and(|cap| self.engine.live_device_minimum(extent) > cap)
             {
@@ -694,7 +694,7 @@ impl Scheduler<'_> {
             }
         }
         let mut pack = self.packing.take().unwrap();
-        self.engine.device.set_live_device_capacity(self.device_cap, self.engine.draft_charge(pack.extent()));
+        self.engine.device.set_live_device_capacity(self.device_cap, self.engine.draft_charge());
         let advanced = pack.advance(self.engine, &mut self.cache, self.tk.eos, self.origin.elapsed());
         self.engine.device.set_live_device_capacity(None, 0);
         match advanced {

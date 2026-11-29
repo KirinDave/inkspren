@@ -76,14 +76,14 @@ struct InkDraft {
             weights.lm_head.packed = config.head;
             auto &d = producer.emplace<DSparkDrafter>();
             if (!d.init(config.weights_path, config.shortlist_path, weights,
-                        config.context, VOCAB_UNPADDED, stream)) {
+                        config.target_extent, VOCAB_UNPADDED, stream)) {
                 throw std::runtime_error("could not initialise DSpark weights, shortlist, or HIP state");
             }
         } else {
             repack(weights.tok_embd, config.embedding, q4_k, embedding_bytes, true);
             repack(weights.lm_head, config.head, q5_k, head_bytes, false);
             auto &d = producer.emplace<DFlash2Drafter>();
-            if (!d.init(config.weights_path, weights, config.context, VOCAB_UNPADDED, stream)) {
+            if (!d.init(config.weights_path, weights, config.target_extent, VOCAB_UNPADDED, stream)) {
                 throw std::runtime_error("could not initialise DFlash2 weights or HIP state");
             }
         }
@@ -231,22 +231,42 @@ extern "C" void ink_draft_bytes(const InkDraft *draft, size_t bytes[2]) {
 }
 
 struct InkDraftCheckpoint {
-    DSparkDrafter::Checkpoint state;
+    std::variant<DSparkDrafter::Checkpoint, DFlash2Drafter::Checkpoint> state;
 };
 
+// Both producers expose the same frontier contract: a host-RAM image of exactly
+// one committed frontier, and 0 bytes when `pos` is not that frontier yet.
 extern "C" size_t ink_draft_checkpoint_bytes(const InkDraft *draft, int32_t pos) {
-    const auto *d = std::get_if<DSparkDrafter>(&draft->producer);
-    return d ? d->checkpoint_bytes(pos) : 0;
+    if (const auto *d = std::get_if<DSparkDrafter>(&draft->producer)) {
+        const size_t bytes = d->checkpoint_bytes(pos);
+        return bytes == 0 ? 0 : bytes - sizeof(DSparkDrafter::Checkpoint) + sizeof(InkDraftCheckpoint);
+    }
+    if (const auto *d = std::get_if<DFlash2Drafter>(&draft->producer)) {
+        const size_t bytes = d->checkpoint_bytes(pos);
+        return bytes == 0 ? 0 : bytes - sizeof(DFlash2Drafter::Checkpoint) + sizeof(InkDraftCheckpoint);
+    }
+    return 0;
 }
 
 extern "C" InkDraftCheckpoint *ink_draft_checkpoint_save(InkDraft *draft, int32_t pos,
                                                         char *error, size_t len) {
     std::unique_ptr<InkDraftCheckpoint> ckpt;
     const int rc = guard(error, len, [&] {
-        auto &d = std::get<DSparkDrafter>(draft->producer);
-        if (d.checkpoint_bytes(pos) == 0) throw std::runtime_error("DSpark checkpoint frontier mismatch");
         ckpt = std::make_unique<InkDraftCheckpoint>();
-        if (!d.save_checkpoint(ckpt->state)) throw std::runtime_error("DSpark checkpoint download failed");
+        auto &state = ckpt->state;
+        if (auto *d = std::get_if<DSparkDrafter>(&draft->producer)) {
+            if (d->checkpoint_bytes(pos) == 0) throw std::runtime_error("DSpark checkpoint frontier mismatch");
+            if (!d->save_checkpoint(state.emplace<DSparkDrafter::Checkpoint>())) {
+                throw std::runtime_error("DSpark checkpoint download failed");
+            }
+        } else if (auto *d = std::get_if<DFlash2Drafter>(&draft->producer)) {
+            if (d->checkpoint_bytes(pos) == 0) throw std::runtime_error("DFlash2 checkpoint frontier mismatch");
+            if (!d->save_checkpoint(state.emplace<DFlash2Drafter::Checkpoint>())) {
+                throw std::runtime_error("DFlash2 checkpoint download failed");
+            }
+        } else {
+            throw std::runtime_error("native draft producer is closed");
+        }
     });
     if (rc == 0) return ckpt.release();
     // An earlier copy may still be using the image's buffers.
@@ -257,8 +277,17 @@ extern "C" InkDraftCheckpoint *ink_draft_checkpoint_save(InkDraft *draft, int32_
 extern "C" int ink_draft_checkpoint_restore(InkDraft *draft, const InkDraftCheckpoint *ckpt,
                                            char *error, size_t len) {
     const int rc = guard(error, len, [&] {
-        auto &d = std::get<DSparkDrafter>(draft->producer);
-        if (!d.restore_checkpoint(ckpt->state)) throw std::runtime_error("DSpark checkpoint upload failed");
+        if (auto *d = std::get_if<DSparkDrafter>(&draft->producer)) {
+            const auto *state = std::get_if<DSparkDrafter::Checkpoint>(&ckpt->state);
+            if (state == nullptr) throw std::runtime_error("DSpark draft cannot restore a DFlash2 checkpoint");
+            if (!d->restore_checkpoint(*state)) throw std::runtime_error("DSpark checkpoint upload failed");
+        } else if (auto *d = std::get_if<DFlash2Drafter>(&draft->producer)) {
+            const auto *state = std::get_if<DFlash2Drafter::Checkpoint>(&ckpt->state);
+            if (state == nullptr) throw std::runtime_error("DFlash2 draft cannot restore a DSpark checkpoint");
+            if (!d->restore_checkpoint(*state)) throw std::runtime_error("DFlash2 checkpoint upload failed");
+        } else {
+            throw std::runtime_error("native draft producer is closed");
+        }
         check(hipGetLastError());
     });
     if (rc != 0) (void)hipStreamSynchronize(draft->stream);

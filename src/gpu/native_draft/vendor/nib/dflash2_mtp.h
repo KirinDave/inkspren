@@ -76,10 +76,17 @@ public:
     size_t vram_bytes() const { return vram_bytes_; }
     int short_rows() const { return vocab_; }
 
+    // Host-RAM image of the mutable frontier state (0 extra VRAM): the committed
+    // length plus the sliding-window K/V rows a draft at that frontier can still
+    // attend to, each tagged with its absolute position. The per-draft [BLOCK]
+    // proposal rows at slots WINDOW..WINDOW+BLOCK-1 are scratch and never saved.
     struct Checkpoint {
         int length = 0;
         std::vector<uint8_t> layers_blob;
     };
+    // Exact byte size of the image `save_checkpoint` produces at `pos`, or 0 when
+    // `pos` is not the live frontier.
+    size_t checkpoint_bytes(int pos) const;
     bool save_checkpoint(Checkpoint & out) const;
     bool restore_checkpoint(const Checkpoint & ckpt);
 

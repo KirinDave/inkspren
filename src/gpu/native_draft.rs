@@ -17,7 +17,7 @@ use std::sync::Weak;
 #[repr(C)]
 struct Config {
     kind: u32,
-    context: i32,
+    target_extent: i32,
     weights_path: *const c_char,
     shortlist_path: *const c_char,
     stream: *mut c_void,
@@ -116,7 +116,6 @@ impl Drafter {
     /// producer is dropped. Do not evict or replace those allocations while the producer is live.
     pub(in crate::gpu) unsafe fn open(
         e: &Engine,
-        context: usize,
         paths: &DraftAssets,
     ) -> Result<Self> {
         let g = &e.model.g;
@@ -146,7 +145,7 @@ impl Drafter {
                 DraftKind::DSpark => 1,
                 DraftKind::DFlash2 => 2,
             },
-            context: context.try_into()?,
+            target_extent: e.position_limit().try_into()?,
             weights_path: weights_path.as_ptr(),
             shortlist_path: shortlist_path
                 .as_ref()

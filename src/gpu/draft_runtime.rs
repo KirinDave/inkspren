@@ -8,9 +8,6 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
-// A bound on optional draft state, not the target context limit.
-const DRAFT_CONTEXT: usize = 24_576;
-
 #[derive(Clone, Copy)]
 enum Detector {
     Ready,
@@ -23,7 +20,7 @@ pub(super) struct DraftRuntime {
     // that graph before dropping the verifier or releasing the producer.
     verify: Verify,
     producer: Arc<Mutex<Drafter>>,
-    context: usize,
+    tap_rows: usize,
     windows: u64,
     accepted: u64,
     detector: Detector,
@@ -35,8 +32,8 @@ impl DraftRuntime {
         (self.mode, self.windows, self.accepted)
     }
 
-    fn tap_rows(context: usize) -> usize {
-        context.min(super::prefill::MAX_IQ3_WIDE).max(WIDTH)
+    fn tap_rows(e: &Engine) -> usize {
+        e.position_limit().min(super::prefill::MAX_IQ3_WIDE).max(WIDTH)
     }
 
     fn consumer(&self) -> Box<super::device::draft_taps::Consume> {
@@ -47,7 +44,7 @@ impl DraftRuntime {
     }
 
     fn bind(&self, e: &mut Engine, start: usize) -> Result<()> {
-        e.device.attach_draft_taps(Self::tap_rows(self.context), start, self.consumer())
+        e.device.attach_draft_taps(self.tap_rows, start, self.consumer())
     }
 
     fn open(e: &mut Engine, kind: DraftKind, model: &Path, registered: bool) -> Result<Self> {
@@ -55,10 +52,10 @@ impl DraftRuntime {
             return Err("the packaged draft models require the registered Inkling-2-Mini UD-IQ3_XXS target; use --model iq3".into());
         }
         let paths = assets::resolve_draft(kind)?;
-        let context = e.position_limit().min(DRAFT_CONTEXT);
+        let tap_rows = Self::tap_rows(e);
         // Engine owns the mapped GGUF and resident output head; the Runtime retires
         // its producer before those owners are released or rebound.
-        let producer = Arc::new(Mutex::new(unsafe { Drafter::open(e, context, &paths)? }));
+        let producer = Arc::new(Mutex::new(unsafe { Drafter::open(e, &paths)? }));
         let verify = Verify::new(e)?;
         let mode = match kind {
             DraftKind::DSpark => "dspark",
@@ -67,7 +64,7 @@ impl DraftRuntime {
         let result = Self {
             verify,
             producer,
-            context,
+            tap_rows,
             windows: 0,
             accepted: 0,
             detector: Detector::Ready,
@@ -79,7 +76,7 @@ impl DraftRuntime {
         }
         let [workspace, extra] = result.producer.lock().unwrap().bytes();
         eprintln!(
-            "[inkling] drafter={mode} verifier=W{WIDTH} feature_context={context} producer_bytes={workspace} operand_bytes={extra}"
+            "[inkling] drafter={mode} verifier=W{WIDTH} tap_rows={tap_rows} producer_bytes={workspace} operand_bytes={extra}"
         );
         Ok(result)
     }
@@ -88,7 +85,7 @@ impl DraftRuntime {
 #[cfg(feature = "serve")]
 pub(super) struct DraftSource {
     producer: Arc<Mutex<Drafter>>,
-    context: usize,
+    tap_rows: usize,
     mode: &'static str,
     charge: usize,
 }
@@ -100,21 +97,21 @@ impl DraftSource {
             return Err("the packaged draft models require the registered Inkling-2-Mini UD-IQ3_XXS target; use --model iq3".into());
         }
         let paths = assets::resolve_draft(kind)?;
-        let context = e.position_limit().min(DRAFT_CONTEXT);
-        let producer = unsafe { Drafter::open(e, context, &paths)? };
+        let tap_rows = DraftRuntime::tap_rows(e);
+        let producer = unsafe { Drafter::open(e, &paths)? };
         e.device.load_speculation()?;
         e.device.load_verify_graph(&e.model, WIDTH)?;
         let mode = match kind { DraftKind::DSpark => "dspark", DraftKind::DFlash2 => "dflash2" };
         let charge = producer.context_bytes() + Verify::sequence_bytes(e)
             + super::device::whole_decode::VerifyBuffers::DEVICE_BYTES
-            + DraftRuntime::tap_rows(context) * super::device::draft_taps::TAP_ROW_WORDS * size_of::<u16>();
+            + tap_rows * super::device::draft_taps::TAP_ROW_WORDS * size_of::<u16>();
         let [native, operands] = producer.bytes();
         eprintln!("[concurrency] event=drafter-owner drafter={mode} owners=1 native_bytes={native} operands_bytes={operands} sequence_draft_device_bytes={charge}");
-        Ok(Self { producer: Arc::new(Mutex::new(producer)), context, mode, charge })
+        Ok(Self { producer: Arc::new(Mutex::new(producer)), tap_rows, mode, charge })
     }
 
-    pub(super) fn charge(&self, extent: usize) -> usize {
-        if extent <= self.context { self.charge } else { 0 }
+    pub(super) fn charge(&self) -> usize {
+        self.charge
     }
 
     pub(super) fn attach(&self, e: &Engine, cache: &super::Geometry, buffers: &mut super::device::SequenceBuffers) -> Result<DraftRuntime> {
@@ -122,7 +119,7 @@ impl DraftSource {
         let runtime = DraftRuntime {
             verify: Verify::for_sequence(e, cache)?,
             producer: Arc::new(Mutex::new(producer)),
-            context: self.context,
+            tap_rows: self.tap_rows,
             windows: 0,
             accepted: 0,
             detector: Detector::Ready,
@@ -131,7 +128,7 @@ impl DraftSource {
         let stream = &e.device.stream;
         buffers.whole.verify = Some(e.device.whole_decode.verify.as_ref().expect("shared verifier table").for_sequence(stream)?);
         buffers.whole.enabled = true;
-        buffers.taps = Some(super::device::draft_taps::DraftTaps::new(stream, DraftRuntime::tap_rows(self.context), 0, runtime.consumer())?);
+        buffers.taps = Some(super::device::draft_taps::DraftTaps::new(stream, self.tap_rows, 0, runtime.consumer())?);
         Ok(runtime)
     }
 }
@@ -319,16 +316,6 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) fn limit_draft_extent(&mut self, end: usize) -> Result<()> {
-        if self.draft.as_ref().is_some_and(|d| end > d.context) {
-            self.bypass_drafting(
-                "target outgrew draft context; preserving target history",
-                true,
-            )?;
-        }
-        Ok(())
-    }
-
     pub(super) fn draft_counts(&self) -> Option<(&'static str, u64, u64)> {
         self.draft.as_ref().map(DraftRuntime::counts)
     }
@@ -376,7 +363,6 @@ impl Session<'_> {
             || !e.dense_covers(end)
             || end >= e.device.toks.len()
             || pos % EXT + WIDTH > e.cache.capacities_now()[0]
-            || e.draft.as_ref().is_none_or(|d| end > d.context)
         {
             return Ok(Group::Scalar);
         }

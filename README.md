@@ -77,8 +77,9 @@ FP16 KV and no active patches. Sampled decode uses the ordinary target sampler;
 draft tokens are only offers. The explicit options report unavailable
 configurations; `--drafter off` prevents draft asset resolution, but still
 resolves the target and permits compatible whole-step scalar decode. Ordinary
-sampling and steering settings are never changed. A target-only restored
-prefix continues without a drafter because it lacks committed draft features.
+sampling and steering settings are never changed. Draft history uses bounded
+windows, including DSpark's global proposal layer; it does not limit the
+verified target's context. A target-only restored prefix continues without a drafter because it lacks committed draft features.
 
 For lossy 8-bit storage of both keys and values from the first token, use
 `--kv8` with ROCm `run`, `chat`, or `serve`. It applies to both sliding-window
