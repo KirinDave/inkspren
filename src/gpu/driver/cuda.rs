@@ -11,7 +11,26 @@ pub(in crate::gpu) use cudarc::driver::{
     PinnedHostSlice as HostBuffer, PushKernelArg,
 };
 pub(in crate::gpu) use cudarc::driver::{HostSlice, SyncOnDrop};
-pub(in crate::gpu) type ReadBack<T> = HostBuffer<T>;
+pub(in crate::gpu) struct ReadBack<T> {
+    owner: HostBuffer<T>,
+    ptr: *mut T,
+}
+
+unsafe impl<T: Send> Send for ReadBack<T> {}
+
+impl<T: cudarc::driver::ValidAsZeroBits> ReadBack<T> {
+    /// # Safety
+    /// All DMA into this buffer must have completed before borrowing it.
+    pub unsafe fn completed_slice(&self) -> &[T] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.owner.len()) }
+    }
+}
+
+impl<T> AsMut<HostBuffer<T>> for ReadBack<T> {
+    fn as_mut(&mut self) -> &mut HostBuffer<T> {
+        &mut self.owner
+    }
+}
 
 pub(in crate::gpu) const BACKEND_NAME: &str = "CUDA";
 type RawStatus = sys::CUresult;
@@ -102,9 +121,10 @@ pub(in crate::gpu) fn read_back<T: cudarc::driver::DeviceRepr + cudarc::driver::
     stream: &Stream,
     len: usize,
 ) -> std::result::Result<ReadBack<T>, Error> {
-    let mut buffer: ReadBack<T> = unsafe { stream.context().alloc_pinned_with_flags(len, 0)? };
-    unsafe { buffer.as_mut_ptr()?.write_bytes(0, len) };
-    Ok(buffer)
+    let mut owner: HostBuffer<T> = unsafe { stream.context().alloc_pinned_with_flags(len, 0)? };
+    let ptr = owner.as_mut_ptr()?;
+    unsafe { ptr.write_bytes(0, len) };
+    Ok(ReadBack { owner, ptr })
 }
 
 pub(in crate::gpu) fn device_ordinal() -> crate::Result<usize> {

@@ -124,10 +124,16 @@ impl<T> Drop for ReadBack<T> {
 }
 
 impl<T: rocmrc::ValidAsZeroBits> ReadBack<T> {
-    /// Waits for the recorded copy, then lends the rows.
-    pub fn as_slice(&self) -> std::result::Result<&[T], Error> {
-        self.event.synchronize()?;
-        Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
+    /// # Safety
+    /// All DMA into this buffer must have completed before borrowing it.
+    pub unsafe fn completed_slice(&self) -> &[T] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl<T> AsMut<Self> for ReadBack<T> {
+    fn as_mut(&mut self) -> &mut Self {
+        self
     }
 }
 

@@ -517,14 +517,20 @@ impl Engine {
 
     /// Greedy choice after the forward at `pos`: one wait for the id and the expert receipt.
     fn next_token(&mut self, pos: usize) -> Result<u32> {
-        Ok(self.device.select(pos, self.arena, None)?.token)
+        let device::Selected::Token(token) = self.device.select(device::SelectionInput::Token(pos))? else {
+            unreachable!()
+        };
+        Ok(token)
     }
 
     /// Sampled choice: the valid logits row lands in the device's pinned area and is
     /// scanned there, so no owned copy is made per token.
-    fn sample(&mut self, pos: usize, sampler: &mut Sampler) -> Result<u32> {
-        let selected = self.device.select(pos, self.arena, Some(self.model.n_vocab))?;
-        Ok(sampler.sample(selected.logits))
+    fn sample(&mut self, sampler: &mut Sampler) -> Result<u32> {
+        let input = device::SelectionInput::Logits { arena: self.arena, count: self.model.n_vocab };
+        let device::Selected::Logits(logits) = self.device.select(input)? else {
+            unreachable!()
+        };
+        Ok(sampler.sample(logits))
     }
 
     /// Owned logits for tests and witnesses; the sampled hot path reads the pinned row.
@@ -759,7 +765,7 @@ impl Session<'_> {
         if sampler.greedy() {
             self.engine.next_token(self.pos)
         } else {
-            self.engine.sample(self.pos, sampler)
+            self.engine.sample(sampler)
         }
     }
 

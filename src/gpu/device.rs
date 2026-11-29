@@ -569,10 +569,14 @@ struct Selection {
     logits: ReadBack<f32>,
 }
 
-/// The rows of one finished [`Device::select`], borrowed from its pinned area.
-pub(super) struct Selected<'a> {
-    pub(super) token: u32,
-    pub(super) logits: &'a [f32],
+pub(super) enum SelectionInput {
+    Token(usize),
+    Logits { arena: Arena, count: usize },
+}
+
+pub(super) enum Selected<'a> {
+    Token(u32),
+    Logits(&'a [f32]),
 }
 
 impl Selection {
@@ -1338,12 +1342,23 @@ impl Device {
         }
     }
 
-    /// Readback for the choice after the forward at `pos`: the argmax id, the native
-    /// expert failure receipt and, when sampling, the valid logits row. Every copy is a
-    /// stream-ordered DMA into the same page-locked area and one wait retires all of them.
-    pub(super) fn select(&mut self, pos: usize, arena: Arena, logits: Option<usize>) -> Result<Selected<'_>> {
+    /// Copy the requested prediction and any native-expert receipt, then wait once.
+    pub(super) fn select(&mut self, input: SelectionInput) -> Result<Selected<'_>> {
         let selection = &mut self.selection;
-        self.stream.memcpy_dtoh(&self.toks.slice(pos..pos + 1), &mut HostPrefix(&mut selection.token, 1))?;
+        match input {
+            SelectionInput::Token(pos) => self.stream.memcpy_dtoh(
+                &self.toks.slice(pos..pos + 1),
+                &mut HostPrefix(selection.token.as_mut(), 1),
+            )?,
+            SelectionInput::Logits { arena, count } => {
+                let start = arena.logits as usize;
+                let act = self.wide.as_ref().map_or(&self.act, |wide| wide.act.buffer());
+                self.stream.memcpy_dtoh(
+                    &act.slice(start..start + count),
+                    &mut HostPrefix(selection.logits.as_mut(), count),
+                )?;
+            }
+        }
         #[cfg(feature = "iq3")]
         let mut receipt = false;
         #[cfg(feature = "iq3")]
@@ -1356,25 +1371,23 @@ impl Device {
                 Iq3Backend::Reference(_) => None,
             };
             if let Some(native) = native {
-                self.stream.memcpy_dtoh(native.failed(), &mut HostPrefix(&mut selection.failed, 1))?;
+                self.stream.memcpy_dtoh(native.failed(), &mut HostPrefix(selection.failed.as_mut(), 1))?;
                 receipt = true;
             }
         }
-        let row = logits.unwrap_or(0);
-        if row != 0 {
-            let start = arena.logits as usize;
-            let act = self.wide.as_ref().map_or(&self.act, |wide| wide.act.buffer());
-            self.stream.memcpy_dtoh(&act.slice(start..start + row), &mut HostPrefix(&mut selection.logits, row))?;
-        }
         self.stream.synchronize()?;
-        #[cfg(feature = "iq3")]
-        if receipt && selection.failed.as_slice()?[0] != 0 {
-            return Err(super::native_experts::EXPERT_FAILURE.into());
+        // SAFETY: all writes above used this stream, now drained; the held borrow
+        // excludes any further submission into the returned region.
+        unsafe {
+            #[cfg(feature = "iq3")]
+            if receipt && selection.failed.completed_slice()[0] != 0 {
+                return Err(super::native_experts::EXPERT_FAILURE.into());
+            }
+            Ok(match input {
+                SelectionInput::Token(_) => Selected::Token(selection.token.completed_slice()[0] as u32),
+                SelectionInput::Logits { count, .. } => Selected::Logits(&selection.logits.completed_slice()[..count]),
+            })
         }
-        Ok(Selected {
-            token: selection.token.as_slice()?[0] as u32,
-            logits: &selection.logits.as_slice()?[..row],
-        })
     }
 
     pub(super) fn check_experts(&self) -> Result<()> {
