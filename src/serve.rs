@@ -1,6 +1,6 @@
 //! Loopback-only Messages API for `inkling-2-mini`, with JSON or SSE responses.
 //! Supports text and automatic client tools. No tool execution, images, or beta options.
-//! Limits: 256 KiB JSON body, bounded admission and output queues.
+//! Limits: 8 MiB JSON body, bounded admission and output queues.
 //! Native clients on this machine are trusted; browser requests are not supported.
 //! Local requests can reuse exact canonical prompt prefixes.
 
@@ -45,7 +45,7 @@ use prefix::PrefixScope;
 use tools::{Call, Tool, Turn};
 
 const MODEL: &str = "inkling-2-mini";
-const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -1270,8 +1270,11 @@ mod tests {
         let mut last_request_id = None;
         let mut last_message_id = Value::Null;
         for (capped, reason) in [(false, "end_turn"), (true, "max_tokens")] {
-            let answer = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
-            let job = worker.recv().await.unwrap();
+            let mut body = valid_body();
+            let history = "x".repeat(512 * 1024);
+            body["messages"][2]["content"] = json!(&history);
+            let answer = tokio::spawn(app.clone().oneshot(post_request(body)));
+            let job = within(worker.recv()).await.unwrap();
             assert_eq!(job.request.system.as_deref(), Some("a b"));
             assert_eq!(
                 job.request.messages,
@@ -1281,7 +1284,7 @@ mod tests {
                         text: "second".into(),
                         calls: Vec::new()
                     },
-                    Turn::User("third".into()),
+                    Turn::User(history),
                 ]
             );
             assert_eq!(job.request.max_tokens, 12);

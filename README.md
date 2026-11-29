@@ -172,6 +172,8 @@ both responses, selected IDs and EOS flags. No state survives the process.
 
 ### Messages API
 
+The text request body can be up to 8 MiB, including JSON framing, tools, and conversation history.
+
 ```sh
 nix develop --command cargo build --release --locked --features serve
 ./target/release/inkling serve -m /path/to/model.gguf
