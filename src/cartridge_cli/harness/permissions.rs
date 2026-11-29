@@ -18,7 +18,7 @@
 //!   - Any edit/write/delete inside `.git/` or `.shadow-ikv/` (or configured shadow dir)
 //!   - Any `delete_file` when sandbox is OFF or `--strict-edits-only` is ON
 
-use crate::harness::sandbox::{sandbox_exec_available, SandboxConfig};
+use crate::cartridge_cli::harness::sandbox::{sandbox_exec_available, SandboxConfig};
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 

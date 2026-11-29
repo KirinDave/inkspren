@@ -13,17 +13,17 @@
 pub mod permissions;
 pub mod sandbox;
 pub mod shadow;
-pub mod slice;
+pub use inkspren::ikv::slice;
 pub mod telemetry;
 pub mod tools;
 pub mod tui;
 pub mod worker;
 
-use crate::harness::permissions::PermissionPolicy;
-use crate::harness::shadow::ShadowStore;
-use crate::harness::tools::{build_system_prompt, build_system_prompt_read_only};
-use crate::harness::tui::{is_interactive_tty, run_plain_loop, run_tui_loop};
-use crate::harness::worker::{WorkerConfig, WorkerEvent, WorkerHandle};
+use crate::cartridge_cli::harness::permissions::PermissionPolicy;
+use crate::cartridge_cli::harness::shadow::ShadowStore;
+use crate::cartridge_cli::harness::tools::{build_system_prompt, build_system_prompt_read_only};
+use crate::cartridge_cli::harness::tui::{is_interactive_tty, run_plain_loop, run_tui_loop};
+use crate::cartridge_cli::harness::worker::{WorkerConfig, WorkerEvent, WorkerHandle};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 

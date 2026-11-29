@@ -1,0 +1,360 @@
+//! Typed commands for building, inspecting, and using IKV cartridges.
+use facet::Facet;
+use figue as args;
+use inkspren::guidance::Guidance;
+use std::path::PathBuf;
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod harness;
+use inkspren::ikv;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod metal;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+mod native;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+mod task_bench;
+
+#[derive(Debug, Facet)]
+pub(crate) struct CartridgeArgs {
+    #[facet(args::subcommand)]
+    command: Action,
+}
+
+#[derive(Debug, Facet)]
+#[repr(u8)]
+#[facet(rename_all = "kebab-case")]
+enum Action {
+    /// Inspect one or more cartridges without a model (all builds).
+    Inspect {
+        #[facet(args::positional)]
+        paths: Vec<String>,
+    },
+    /// Compile source files behind the canonical sink (ROCm cartridge or Metal).
+    Pack(PackArgs),
+    /// Answer a question from mounted cartridges or raw sources (ROCm cartridge or Metal).
+    Read(ReadArgs),
+    /// Verify native dense FP16 cartridge round-trip and continuation (ROCm cartridge).
+    Verify(VerifyArgs),
+    /// Check Metal round-trip and multi-cartridge stitching parity (Metal).
+    Check,
+    /// Run the long-context cartridge task benchmark (Metal).
+    TaskBench(BenchArgs),
+    /// Launch the interactive cartridge harness (Metal).
+    Harness(HarnessArgs),
+    /// Launch the interactive cartridge harness (Metal).
+    Tui(HarnessArgs),
+}
+
+#[derive(Debug, Facet)]
+struct PackArgs {
+    /// File or directory to compile.
+    #[facet(args::named)]
+    input: String,
+    /// Output cartridge path.
+    #[facet(args::named)]
+    output: String,
+    /// On-disk codec: 3, 4, or 16 (ROCm defaults to 16; Metal defaults to 3).
+    #[facet(args::named, default)]
+    kv_bits: Option<u32>,
+}
+
+#[derive(Debug, Facet)]
+struct ReadArgs {
+    /// Cartridge path; repeat to stitch multiple cartridges in order.
+    #[facet(args::named, default)]
+    ikv: Vec<String>,
+    /// Original file (ROCm); repeat in cartridge order.
+    #[facet(args::named, default)]
+    source: Vec<String>,
+    /// Read a source line range FIRST:LAST, inclusive and 1-based (ROCm).
+    #[facet(args::named, default)]
+    lines: Option<String>,
+    /// Read original sources directly without mounting a cartridge (ROCm).
+    #[facet(args::named, default)]
+    raw_source: bool,
+    /// Confirm that the cartridge was made with these weights, guidance and layout (ROCm).
+    #[facet(args::named, default)]
+    import_known_cartridge: bool,
+    /// Ask an additional question with retained state (ROCm, repeatable).
+    #[facet(args::named, default)]
+    follow_up: Vec<String>,
+    /// Number of tokens to recompute at each seam (Metal).
+    #[facet(args::named, default)]
+    seam: Option<usize>,
+}
+
+#[derive(Debug, Facet)]
+struct VerifyArgs {
+    /// Small source file to verify.
+    #[facet(args::named)]
+    input: String,
+    /// New cartridge path; never overwrites an existing file.
+    #[facet(args::named)]
+    output: String,
+}
+
+#[derive(Debug, Facet)]
+struct BenchArgs {
+    /// Sparse attention page budget; zero selects it automatically.
+    #[facet(args::named, default)]
+    top_k_pages: usize,
+    /// JSON report output path.
+    #[facet(args::named, default = "/tmp/inkling_task_bench_results.json")]
+    output: String,
+    /// Also evaluate KV4 cartridges.
+    #[facet(args::named, default)]
+    with_kv4: bool,
+}
+
+#[derive(Debug, Facet)]
+struct HarnessArgs {
+    /// Workspace root directory.
+    #[facet(args::named, default = ".")]
+    dir: String,
+    /// Shadow cartridge directory; defaults to <dir>/.shadow-ikv.
+    #[facet(args::named, default)]
+    shadow: Option<String>,
+    /// Use dense FP16 rather than sparse live K/V.
+    #[facet(args::named, default)]
+    dense: bool,
+    /// On-disk codec: 3, 4, or 16.
+    #[facet(args::named, default = 3)]
+    kv_bits: u32,
+    /// Sparse in-RAM pool codec: 3 or 4.
+    #[facet(args::named, default = 4)]
+    pool_bits: u32,
+    /// Sparse attention page budget; zero selects it automatically.
+    #[facet(args::named, default)]
+    top_k_pages: usize,
+    /// Allow only file listing and reading.
+    #[facet(args::named, default)]
+    no_tools: bool,
+    /// Disable cartridge caching, background packing, and mounting.
+    #[facet(args::named, default)]
+    no_ikv: bool,
+    /// Disable range slicing but keep whole-file cartridges.
+    #[facet(args::named, default)]
+    no_slice_ikv: bool,
+    /// Require the Seatbelt sandbox for shell tools.
+    #[facet(args::named, default)]
+    sandbox: bool,
+    /// Disable shell tool execution. When enabled, shell tools require the Seatbelt sandbox.
+    #[facet(args::named, default)]
+    no_sandbox: bool,
+    /// Also ask approval for read, list, search and delete operations.
+    #[facet(args::named, default)]
+    strict_edits_only: bool,
+    /// Disable idle shadow compilation.
+    #[facet(args::named, default)]
+    no_shadow: bool,
+    /// Use the plain REPL instead of the full-screen terminal UI.
+    #[facet(args::named, default)]
+    plain: bool,
+}
+
+/// Shared layered fields, with None denoting an unset field (not its runtime default).
+#[derive(Debug, Default)]
+pub(crate) struct CartridgeSettings {
+    pub(crate) model: Option<String>,
+    pub(crate) ctx: Option<usize>,
+    pub(crate) max_tokens: Option<usize>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) system: Option<String>,
+    pub(crate) temp: Option<f32>,
+    pub(crate) top_p: Option<f32>,
+    pub(crate) effort: Option<String>,
+    pub(crate) loopcd: Option<Guidance>,
+}
+
+impl CartridgeSettings {
+    #[cfg(any(
+        all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"),
+        all(target_os = "macos", feature = "metal")
+    ))]
+    fn question(&self) -> crate::Result<String> {
+        if let Some(path) = &self.file {
+            return std::fs::read_to_string(path)
+                .map_err(|error| format!("read prompt file {}: {error}", path.display()).into());
+        }
+        Ok(self.prompt.clone().unwrap_or_default())
+    }
+}
+
+impl CartridgeArgs {
+    pub(crate) fn name(&self) -> &'static str {
+        match &self.command {
+            Action::Inspect { .. } => "inspect",
+            Action::Pack(_) => "pack",
+            Action::Read(_) => "read",
+            Action::Verify(_) => "verify",
+            Action::Check => "check",
+            Action::TaskBench(_) => "task-bench",
+            Action::Harness(_) => "harness",
+            Action::Tui(_) => "tui",
+        }
+    }
+
+    pub(crate) fn validate(&self, settings: &CartridgeSettings) -> Result<(), String> {
+        let native = cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "cartridge"
+        ));
+        let metal = cfg!(all(target_os = "macos", feature = "metal"));
+        let needs_native = native
+            && matches!(
+                &self.command,
+                Action::Pack(_) | Action::Read(_) | Action::Verify(_)
+            );
+        if needs_native {
+            if settings.model.as_deref().is_none_or(str::is_empty) {
+                return Err("ROCm cartridge commands require --model PATH".into());
+            }
+            if settings.loopcd == Some(Guidance::Off) {
+                return Err("ROCm cartridge commands require --loopcd hidden".into());
+            }
+        }
+        if metal
+            && !matches!(&self.command, Action::Inspect { .. })
+            && settings.loopcd == Some(Guidance::Hidden)
+        {
+            return Err("--loopcd hidden is unavailable for Metal cartridge commands".into());
+        }
+        match &self.command {
+            Action::Inspect { paths } if paths.is_empty() => {
+                Err("inspect requires at least one cartridge path".into())
+            }
+            Action::Pack(args) if args.kv_bits.is_some_and(|bits| !matches!(bits, 3 | 4 | 16)) => {
+                Err("--kv-bits expects 3, 4, or 16".into())
+            }
+            Action::Read(args) if native || metal => {
+                if (settings.prompt.as_deref().is_none_or(str::is_empty) && settings.file.is_none())
+                    || (metal && args.ikv.is_empty())
+                {
+                    return Err(
+                        "read requires --prompt TEXT or --file PATH, and Metal requires --ikv PATH"
+                            .into(),
+                    );
+                }
+                if native {
+                    if args.seam.is_some() {
+                        return Err("--seam requires Metal cartridge read".into());
+                    }
+                    if settings.temp.is_some_and(|temp| temp != 0.0) {
+                        return Err("ROCm cartridge read is greedy; --temp must be zero".into());
+                    }
+                    if args.follow_up.iter().any(String::is_empty) {
+                        return Err("--follow-up must not be empty".into());
+                    }
+                    if let Some(lines) = &args.lines {
+                        #[cfg(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            feature = "cartridge"
+                        ))]
+                        native::parse_lines(lines).map_err(|error| error.to_string())?;
+                        #[cfg(not(all(
+                            target_os = "linux",
+                            target_arch = "x86_64",
+                            feature = "cartridge"
+                        )))]
+                        let _ = lines;
+                    }
+                    if args.raw_source
+                        && (args.source.is_empty()
+                            || !args.ikv.is_empty()
+                            || args.import_known_cartridge)
+                    {
+                        return Err(
+                            "--raw-source requires --source and cannot import or mount cartridges"
+                                .into(),
+                        );
+                    }
+                    if !args.raw_source && (args.ikv.is_empty() || !args.import_known_cartridge) {
+                        return Err("explicit --ikv import needs --import-known-cartridge and same weights/guidance/layout provenance".into());
+                    }
+                    if !args.raw_source
+                        && !args.source.is_empty()
+                        && args.source.len() != args.ikv.len()
+                    {
+                        return Err(
+                            "use one --source per --ikv, in matching attachment order".into()
+                        );
+                    }
+                    if args.lines.is_some() && (args.source.len() != 1 || args.ikv.len() > 1) {
+                        return Err("--lines needs one --source and at most one --ikv".into());
+                    }
+                } else if args.raw_source
+                    || args.import_known_cartridge
+                    || args.lines.is_some()
+                    || !args.source.is_empty()
+                    || !args.follow_up.is_empty()
+                {
+                    return Err("--raw-source, --import-known-cartridge, --lines, --source and --follow-up require ROCm cartridge read".into());
+                }
+                Ok(())
+            }
+            Action::Verify(_)
+                if native
+                    && settings.prompt.as_deref().is_none_or(str::is_empty)
+                    && settings.file.is_none() =>
+            {
+                Err("verify requires --prompt TEXT or --file PATH".into())
+            }
+            Action::Harness(args) | Action::Tui(args)
+                if !matches!(args.kv_bits, 3 | 4 | 16) || !matches!(args.pool_bits, 3 | 4) =>
+            {
+                Err("--kv-bits expects 3, 4, or 16; --pool-bits expects 3 or 4".into())
+            }
+            Action::Harness(args) | Action::Tui(args) if args.sandbox && args.no_sandbox => {
+                Err("--sandbox and --no-sandbox cannot be combined".into())
+            }
+            Action::Harness(args) | Action::Tui(args) if args.dense && args.top_k_pages != 0 => {
+                Err("--top-k-pages requires the sparse Metal harness".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn inspect(paths: Vec<String>) -> crate::Result<()> {
+    let mut failed = false;
+    for (index, path) in paths.iter().enumerate() {
+        if index != 0 {
+            println!();
+        }
+        if let Err(error) = ikv::inspect_ikv(path) {
+            eprintln!("[ikv] inspect {path}: {error}");
+            failed = true;
+        }
+    }
+    if failed {
+        return Err("one or more cartridges could not be inspected".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn run(args: CartridgeArgs, settings: CartridgeSettings) -> crate::Result<()> {
+    let action = args.name();
+    match args.command {
+        Action::Inspect { paths } => inspect(paths),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+        Action::Pack(args) => native::pack_command(args, settings),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+        Action::Read(args) => native::read_command(args, settings),
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+        Action::Verify(args) => native::verify_command(args, settings),
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        Action::Pack(args) => metal::pack(args, settings),
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        Action::Read(args) => metal::read(args, settings),
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        Action::Check => metal::check(settings),
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        Action::TaskBench(args) => metal::task_bench(args, settings),
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        Action::Harness(args) | Action::Tui(args) => metal::harness(args, settings),
+        _ => Err(format!("cartridge {action} is unavailable on this backend; see cartridge --help for backend requirements").into()),
+    }
+}

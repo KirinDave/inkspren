@@ -263,7 +263,7 @@ pub fn wrap_shell_command(command: &str, cfg: &SandboxConfig) -> Command {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harness::tools::exec_run_command_with_sandbox;
+    use crate::cartridge_cli::harness::tools::exec_run_command_with_sandbox;
     use std::process::Stdio;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -583,7 +583,7 @@ mod tests {
 
         // 8. Verify ShadowStore rescan immediately detects files mutated by a sandboxed shell cmd
         let mut store =
-            crate::harness::shadow::ShadowStore::open(workdir.clone(), shadow_dir.clone()).unwrap();
+            crate::cartridge_cli::harness::shadow::ShadowStore::open(workdir.clone(), shadow_dir.clone()).unwrap();
         let _ = store.scan_workspace().unwrap();
         let entry = store.entry("hello.txt").unwrap().clone();
         let ikv_name = format!("{:016x}.ikv", entry.fnv1a_hash);
@@ -611,7 +611,7 @@ mod tests {
         assert_eq!(st.stale, 1, "modified hello.txt must be marked stale on rescan");
         assert_eq!(
             store.entry("hello.txt").unwrap().status,
-            crate::harness::shadow::ShadowState::Stale
+            crate::cartridge_cli::harness::shadow::ShadowState::Stale
         );
 
         eprintln!("[sandbox-test] ALL live kernel Seatbelt enforcement assertions PASSED!");

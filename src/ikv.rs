@@ -20,30 +20,30 @@
 //!   the live 1024-token tail window (when `recompute_seam == 0`), and optionally refreshes boundary seams
 //!   (`recompute_seam`, default 0 tokens/file). Independent file packs strip the canonical sink prefix.
 
-#[cfg(target_os = "macos")]
-use inkspren::engine::Engine;
-use inkspren::tokenizer::Tokenizer;
-#[cfg(target_os = "macos")]
-use inkspren::kv256k::{Kv256kPool, Kv256kSession};
-#[cfg(target_os = "macos")]
-use inkspren::sampler::Sampler;
-#[cfg(target_os = "macos")]
-use inkspren::session::{Renderer, Session};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
+use crate::engine::Engine;
+use crate::tokenizer::Tokenizer;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+use crate::kv256k::{Kv256kPool, Kv256kSession};
+#[cfg(all(target_os = "macos", feature = "metal"))]
+use crate::sampler::Sampler;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+use crate::session::{Renderer, Session};
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::fs::File;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use std::fs::OpenOptions;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use std::io::BufWriter;
 #[cfg(any(test, target_os = "macos"))]
 use std::io::Write;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -58,7 +58,7 @@ pub use compile::{write_cartridge_checked, ReadState, StateResult};
 const EXT: usize = 1024;
 const HD: usize = 128;
 const NKV: usize = 8;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 const N_SLOT: usize = IKV_N_FULL + IKV_N_SWA;
 const NCH: usize = 2 * NKV * HD + 2 * 2304;
 // =============================================================================
@@ -554,13 +554,13 @@ fn dot_rot_lm2(q_rot: &[f32; HD], code34: &[u8], lut: &[f32]) -> f32 {
 }
 
 #[inline]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn softcap(x: f32, c: f32) -> f32 {
     if c > 0.0 { c * (x / c).tanh() } else { x }
 }
 
 #[inline]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn argmax(v: &[f32]) -> usize {
     v.iter()
         .enumerate()
@@ -570,7 +570,7 @@ fn argmax(v: &[f32]) -> usize {
         .0
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn kl_div(gt: &[f32], cand: &[f32]) -> f64 {
     let lse = |v: &[f32]| -> f64 {
         let m = v.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
@@ -924,7 +924,7 @@ impl MountedIkv {
     pub fn open(path: &str) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
         let file_bytes = file.metadata().map_err(|e| format!("stat {path}: {e}"))?.len();
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "metal"))]
         unsafe {
             libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
         }
@@ -988,7 +988,7 @@ impl MountedIkv {
         })
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     pub fn validate_for_engine(&self, eng: &Engine) -> Result<(), String> {
         if self.header.model_vocab as usize != eng.n_vocab {
             return Err(format!(
@@ -1311,7 +1311,7 @@ impl MountedIkv {
     /// Stream-decode Full-attention pages for local tokens `[t_start .. t_end)` directly into
     /// `eng.kv_full[dst_pos0 .. dst_pos0 + (t_end - t_start)]`, reading ONLY overlapping pages
     /// via `F_NOCACHE pread`. Returns `(pages_read, disk_bytes_read)`.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     pub fn mount_full_slice_into_engine(
         &self,
         eng: &Engine,
@@ -1346,7 +1346,7 @@ impl MountedIkv {
 
     /// Stream-decode Full-attention pages for local tokens `[skip_first .. n_tokens)` directly into
     /// `eng.kv_full[dst_pos0 + skip_first .. dst_pos0 + n_tokens]` using bounded RAM (`<= 32 MiB`) and 8 threads.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     pub fn mount_full_into_engine(
         &self,
         eng: &Engine,
@@ -1363,7 +1363,7 @@ impl MountedIkv {
 
     /// Mount SWA tail tokens for local range `[loc_start .. loc_end)` of a slice starting at
     /// `slice_t_start` into `eng.kv_swa` at ring indices `(dst_pos0 + (loc - slice_t_start)) % swa_cap`.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     pub fn mount_swa_slice_into_engine(
         &self,
         eng: &Engine,
@@ -1537,7 +1537,7 @@ impl MountedIkv {
 
     /// Mount SWA tail tokens for local range `[loc_start .. loc_end)` of this file into `eng.kv_swa`
     /// at ring indices `(file_g_start + loc) % swa_cap`.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     pub fn mount_swa_range_into_engine(
         &self,
         eng: &Engine,
@@ -1549,7 +1549,7 @@ impl MountedIkv {
     }
 
     /// Mount the 48-slot short-conv tail state (`1.83 MiB` FP16 or `3.66 MiB` FP32) into `eng.cs`.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     pub fn mount_cs_into_engine(&self, eng: &Engine) -> Result<u64, String> {
         let cs_elems = N_SLOT * NCH * 3;
         let is_fp32 = (self.header.flags & IKV_FLAG_CS_FP32) != 0;
@@ -1712,7 +1712,7 @@ pub fn collect_input_document(input_path: &str) -> Result<(String, String, usize
 // Prefill & Streaming `.ikv` Cartridge Compiler
 // =============================================================================
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: bool) {
     if toks.is_empty() {
         return;
@@ -1730,7 +1730,7 @@ pub(crate) fn prefill_chunks(eng: &Engine, toks: &[u32], p0: usize, logits_end: 
         off += t;
     }
 }
- #[cfg(target_os = "macos")]
+ #[cfg(all(target_os = "macos", feature = "metal"))]
 
 pub(crate) struct PackMetrics {
     pub(crate) n_tokens: usize,
@@ -1747,7 +1747,7 @@ pub(crate) struct PackMetrics {
     pub(crate) content_hash: u64,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(any(test, target_os = "macos"))]
@@ -1763,7 +1763,7 @@ fn write_pad_to_4k<W: Write>(w: &mut W, cur: &mut u64) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) enum PackOutcome {
     Done(PackMetrics),
     Preempted,
@@ -1771,7 +1771,7 @@ pub(crate) enum PackOutcome {
 
 /// Compile an independent file behind the canonical sink; only the file rows are archived.
 #[allow(clippy::too_many_arguments)]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) fn pack_tokens_to_ikv(
     eng: &Engine,
     tk: &Tokenizer,
@@ -1793,7 +1793,7 @@ pub(crate) fn pack_tokens_to_ikv(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn pack_tokens_with_prefix(
     eng: &Engine,
     prefix_toks: &[u32],
@@ -1826,7 +1826,7 @@ fn pack_tokens_with_prefix(
 /// chunk and every disk streaming batch. If preempted mid-file, cleanly deletes any partial temp
 /// file, releases batch scratch, restores `eng.tail`, and returns `Ok(PackOutcome::Preempted)`.
 #[allow(clippy::too_many_arguments)]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) fn pack_tokens_to_ikv_preemptible(
     eng: &Engine,
     tk: &Tokenizer,
@@ -1854,7 +1854,7 @@ pub(crate) fn pack_tokens_to_ikv_preemptible(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn pack_tokens_with_prefix_preemptible(
     eng: &Engine,
     prefix_toks: &[u32],
@@ -2128,7 +2128,7 @@ fn pack_tokens_with_prefix_preemptible(
         .truncate(true)
         .open(&tmp_path)
         .map_err(|e| format!("create temp {tmp_path}: {e}"))?;
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     unsafe {
         libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
     }
@@ -2585,7 +2585,7 @@ fn pack_tokens_with_prefix_preemptible(
 // =============================================================================
 // Multi-File `.ikv` Stitching Engine
 // =============================================================================
- #[cfg(target_os = "macos")]
+ #[cfg(all(target_os = "macos", feature = "metal"))]
 
 pub(crate) struct StitchTiming {
     pub(crate) mounted_tokens: usize,
@@ -2598,7 +2598,7 @@ pub(crate) struct StitchTiming {
 
 /// Mount & stitch `cartridges` sequentially starting at global position `start_pos` in `eng`.
 /// Assumes `eng.reserve(final_total_ctx, false)` has ALREADY been called so `swa_cap` never resizes mid-stitch!
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) fn stitch_mounted_ikvs(
     eng: &Engine,
     cartridges: &[MountedIkv],
@@ -2704,7 +2704,7 @@ pub(crate) fn stitch_mounted_ikvs(
 /// Mount a single `.ikv` cartridge directly into a live `Kv256kPool` session at `sess.pos`
 /// (supports arbitrary non-page-aligned `sess.pos` from `0` up to `256K+`!).
 /// Uses `eng` ONLY as transient single-file scratch and shrinks `eng`'s dense KV right after!
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub(crate) fn stitch_ikv_into_kv256k(
     eng: &Engine,
     pool: &mut Kv256kPool,
@@ -2939,7 +2939,7 @@ pub struct SliceStitchStats {
 ///   either `t_end - t_start >= EXT` or `t_start == 0`), also mounts `swa_tail` and `cs_tail`.
 /// - When `load_eof_swa_and_cs` is `false`, writes Full KV only and zeroes `eng.cs` so a
 ///   subsequent `>= EXT` prefill tail refreshes SWA + `cs` cleanly.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub fn stitch_ikv_slice_dense(
     eng: &Engine,
     cart: &MountedIkv,
@@ -3004,7 +3004,7 @@ pub fn stitch_ikv_slice_dense(
 /// at `[sess.pos .. sess.pos + (t_end - t_start))` (supports arbitrary non-page-aligned `t_start`
 /// AND arbitrary non-page-aligned `sess.pos`, updating all touched page summaries/sketches!).
 /// Uses `eng` ONLY as transient slice-sized scratch and immediately calls `eng.shrink_kv()`.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub fn stitch_ikv_slice_kv256k(
     eng: &Engine,
     pool: &mut Kv256kPool,
@@ -3092,7 +3092,7 @@ pub fn inspect_ikv(path: &str) -> Result<(), String> {
     let t0 = Instant::now();
     let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
     let file_bytes = file.metadata().map_err(|e| format!("stat {path}: {e}"))?.len();
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     unsafe {
         libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
     }
@@ -3212,26 +3212,10 @@ pub fn inspect_ikv(path: &str) -> Result<(), String> {
 /// - `16`: exact archival `FP16` (`512 B` / K+V pair)
 /// - `4` : `WHT_KV4` 4-bit Lloyd-Max + per-head DC key mean (`132 B` / pair, `3.88x`)
 /// - `3` (default): `WHT_K3V2` 3-bit DC-centered K + 2-bit V Lloyd-Max (`84 B` / pair, `6.10x`)
-#[cfg(target_os = "macos")]
-pub fn run_kv_pack(eng: &Engine, tk: &Tokenizer, input_path: &str, out_path: &str, kv_bits: u32) {
-    let kv_format = match kv_bits {
-        16 => KV_FMT_FP16,
-        4 => KV_FMT_WHT_KV4,
-        3 | 2 | 0 => KV_FMT_WHT_K3V2,
-        other => {
-            eprintln!("[ikv] unsupported --kv-bits {other} (expected 3, 4, or 16); defaulting to WHT_K3V2 (3)");
-            KV_FMT_WHT_K3V2
-        }
-    };
-
-    let (doc_text, source_name, n_files, raw_text_bytes) = match collect_input_document(input_path)
-    {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("[ikv] error: {e}");
-            return;
-        }
-    };
+#[cfg(all(target_os = "macos", feature = "metal"))]
+pub fn run_kv_pack(eng: &Engine, tk: &Tokenizer, input_path: &str, out_path: &str, kv_bits: u32) -> StateResult<()> {
+    let kv_format = kv_bits_to_format(kv_bits);
+    let (doc_text, source_name, n_files, raw_text_bytes) = collect_input_document(input_path)?;
 
     let content_hash = fnv1a_bytes(doc_text.as_bytes());
     // Tokenize source files with `parse_special = false` so literal `<|...|>` in code never hijacks chat framing!
@@ -3280,10 +3264,9 @@ pub fn run_kv_pack(eng: &Engine, tk: &Tokenizer, input_path: &str, out_path: &st
                 m.cs_bytes as f64 / 1048576.0
             );
         }
-        Err(e) => {
-            eprintln!("[ikv] pack failed: {e}");
-        }
+        Err(error) => return Err(format!("pack failed: {error}").into()),
     }
+    Ok(())
 }
 
 // =============================================================================
@@ -3294,7 +3277,7 @@ pub fn run_kv_pack(eng: &Engine, tk: &Tokenizer, input_path: &str, out_path: &st
 /// `ikv_paths` directly into `Engine`'s KV cache, optionally refreshes boundary seams, prefills
 /// ONLY `question`, and streams the generated answer live to stdout.
 #[allow(clippy::too_many_arguments)]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub fn run_kv_read(
     eng: &Engine,
     tk: &Tokenizer,
@@ -3304,32 +3287,16 @@ pub fn run_kv_read(
     max_new: usize,
     recompute_seam: usize,
     temp: f32,
-) {
+) -> StateResult<()> {
     if eng.kv8 || eng.tier_on() {
-        eprintln!("[ikv] error: kv-read requires exact FP16 in-memory KV cache (disable --kv8 and --kv-disk)");
-        return;
+        return Err("cartridge read requires exact FP16 in-memory KV cache".into());
     }
-    if ikv_paths.is_empty() {
-        eprintln!("[ikv] error: no .ikv cartridge paths provided");
-        return;
-    }
-
     let t_open = Instant::now();
     let mut cartridges = Vec::with_capacity(ikv_paths.len());
-    for p in ikv_paths {
-        match MountedIkv::open(p) {
-            Ok(m) => {
-                if let Err(e) = m.validate_for_engine(eng) {
-                    eprintln!("[ikv] error: {e}");
-                    return;
-                }
-                cartridges.push(m);
-            }
-            Err(e) => {
-                eprintln!("[ikv] error: {e}");
-                return;
-            }
-        }
+    for path in ikv_paths {
+        let cartridge = MountedIkv::open(path)?;
+        cartridge.validate_for_engine(eng)?;
+        cartridges.push(cartridge);
     }
     let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
 
@@ -3362,12 +3329,11 @@ pub fn run_kv_read(
     let mounted_toks: usize = cartridges.iter().map(|c| c.n_tokens()).sum();
     let total_prompt = sys_toks.len() + mounted_toks + q_toks.len();
     if total_prompt + 4 >= eng.max_ctx {
-        eprintln!(
-            "[ikv] error: stitched context ({total_prompt} tok) + generation exceeds max_ctx={}; pass -c {}",
+        return Err(format!(
+            "stitched context ({total_prompt} tok) + generation exceeds max_ctx={}; use --ctx {}",
             eng.max_ctx,
             (total_prompt + max_new + 64).div_ceil(64) * 64
-        );
-        return;
+        ).into());
     }
 
     let reserve_len = (total_prompt + max_new + 16).min(eng.max_ctx);
@@ -3380,13 +3346,8 @@ pub fn run_kv_read(
     let sys_ms = t_sys.elapsed().as_secs_f64() * 1e3;
 
     // 2. Mount & stitch all `.ikv` cartridges directly into Engine KV cache
-    let st = match stitch_mounted_ikvs(eng, &cartridges, sys_toks.len(), recompute_seam) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[ikv] stitch failed: {e}");
-            return;
-        }
-    };
+    let st = stitch_mounted_ikvs(eng, &cartridges, sys_toks.len(), recompute_seam)
+        .map_err(|error| format!("stitch failed: {error}"))?;
 
     // 3. Prefill ONLY the short question suffix via Session::resume
     let mut sess = Session::resume(eng, tk, st.end_pos);
@@ -3448,6 +3409,7 @@ pub fn run_kv_read(
         "[ikv-read] TOTAL TTFT: {:.1} ms vs ~{:.0} ms est. full prefill ({:.1}x instant-read speedup) | decode {} tok @ {:.1} tok/s",
         total_ttft_ms, est_full_pf_ms, est_speedup, gen_toks, gen_tps
     );
+    Ok(())
 }
 
 // =============================================================================
@@ -3479,7 +3441,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn load_source_snippet(rel: &str, fallback_tag: &str) -> String {
     let candidates = [
         format!("src/{rel}"),
@@ -3507,7 +3469,7 @@ fn load_source_snippet(rel: &str, fallback_tag: &str) -> String {
 }
 
 /// Trim or pad `code` to hit roughly `target_toks`, planting `needle_block` right in the middle.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn build_realistic_test_file(
     tk: &Tokenizer,
     filename: &str,
@@ -3545,7 +3507,7 @@ fn build_realistic_test_file(
     (doc, toks)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn decode_tokens_string(tk: &Tokenizer, toks: &[u32]) -> String {
     let bytes: Vec<u8> = toks
         .iter()
@@ -3557,7 +3519,7 @@ fn decode_tokens_string(tk: &Tokenizer, toks: &[u32]) -> String {
 /// Evaluate teacher-forced KL & argmax on `d` steps + capture `gen_len` free-running greedy tokens.
 /// Expects `eng` KV+CS to be positioned right at `q_start` (immediately before `q_toks`).
 #[allow(clippy::too_many_arguments)]
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn eval_stitched_against_gt(
     eng: &Engine,
     tk: &Tokenizer,
@@ -3633,7 +3595,7 @@ fn eval_stitched_against_gt(
 /// 2. 3-file standalone multi-file `.ikv` stitching + cross-file needle recall across FP16 / WHT_K3V2,
 ///    `seam = 0` vs `seam = 16`, and standalone vs prefix-conditioned (sink-stripped) cartridges.
 /// 3. 256K archive size & RAM mount projection table.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 pub fn run_kv_pack_check(eng: &Engine, tk: &Tokenizer, decode_steps: usize) {
     if eng.kv8 || eng.tier_on() {
         eprintln!("[ikv-check] error: requires exact FP16 in-memory KV cache (disable --kv8 and --kv-disk)");
@@ -4097,7 +4059,7 @@ mod tests {
     #[test]
     fn file_span_maps_with_real_tokenizer_and_rejects_changed_bytes() {
         // Metadata-only GGUF: GPT-2 byte alphabet and merges for abc, def and ghi.
-        let g = inkspren::gguf::Gguf::open(concat!(
+        let g = crate::gguf::Gguf::open(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/ikv/fixtures/span-tokenizer.gguf"
         ))
@@ -4397,3 +4359,5 @@ mod tests {
         }
     }
 }
+
+pub mod slice;

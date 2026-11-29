@@ -1,16 +1,10 @@
-use crate::ikv::{self, MountedIkv, ReadState, StateResult, IKV_FLAG_PREFIX_CONDITIONED};
-use crate::slice::{resolve_line_range, SliceSpec};
-use inkspren::{
-    gpu::cartridge::{Family, Native, Planes, SLIDING_ROWS},
-    guidance::Guidance,
-    renderer::Renderer,
-    tokenizer::Tokenizer,
-};
+use crate::gpu::cartridge::{Family, Native, Planes, SLIDING_ROWS};
+use inkspren::ikv::slice::{resolve_line_range, SliceSpec};
+use inkspren::ikv::{self, MountedIkv, ReadState, StateResult, IKV_FLAG_PREFIX_CONDITIONED};
+use inkspren::{guidance::Guidance, renderer::Renderer, tokenizer::Tokenizer};
 use serde_json::json;
 use std::{io::Write, ops::Range, path::Path, time::Instant};
 
-#[cfg(test)]
-mod parser_test;
 mod verify;
 
 const PREFIX: &str = "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>";
@@ -39,76 +33,31 @@ impl Export<'_> {
     }
 }
 
-#[derive(Default)]
-struct Args {
-    model: String,
-    input: Option<String>,
-    output: Option<String>,
-    sources: Vec<String>,
-    follow_ups: Vec<String>,
-    carts: Vec<String>,
-    question: String,
-    system: String,
-    ctx: Option<usize>,
-    max: Option<usize>,
-    bits: Option<u32>,
-    prompt_lines: Option<SliceSpec>,
-    explicit_import: bool,
-    raw: bool,
-    hidden: bool,
+use super::{CartridgeSettings, PackArgs, ReadArgs, VerifyArgs};
+
+pub(super) fn parse_lines(value: &str) -> StateResult<SliceSpec> {
+    let (start, end) = value.split_once(':').ok_or("--lines expects FIRST:LAST")?;
+    let start = start.parse()?;
+    let end = end.parse()?;
+    if start == 0 || start > end {
+        return Err("--lines needs 1 <= FIRST <= LAST".into());
+    }
+    Ok(SliceSpec::LineRange {
+        start,
+        end: Some(end),
+    })
 }
 
-fn parse(mut args: impl Iterator<Item = String>) -> StateResult<Args> {
-    let mut o = Args::default();
-    while let Some(arg) = args.next() {
-        let mut value = || {
-            args.next()
-                .ok_or_else(|| format!("missing value for {arg}"))
-        };
-        match arg.as_str() {
-            "-m" | "--model" => o.model = value()?,
-            "-i" | "--input" => o.input = Some(value()?),
-            "--source" => o.sources.push(value()?),
-            "--follow-up" => o.follow_ups.push(value()?),
-            "-o" | "--output" => o.output = Some(value()?),
-            "--ikv" => o.carts.push(value()?),
-            "-q" | "--question" | "-p" => o.question = value()?,
-            "--system" => o.system = value()?,
-            "-c" | "--ctx" => o.ctx = Some(value()?.parse()?),
-            "-n" => o.max = Some(value()?.parse()?),
-            "--kv-bits" => o.bits = Some(value()?.parse()?),
-            "--lines" => {
-                let s = value()?;
-                let (a, b) = s.split_once(':').ok_or("--lines expects FIRST:LAST")?;
-                o.prompt_lines = Some(SliceSpec::LineRange {
-                    start: a.parse()?,
-                    end: Some(b.parse()?),
-                });
-            }
-            "--import-known-cartridge" => o.explicit_import = true,
-            "--raw-source" => o.raw = true,
-            "--loopcd" => {
-                o.hidden = value()? == "hidden";
-                if !o.hidden {
-                    return Err("native cartridge path requires --loopcd hidden".into());
-                }
-            }
-            _ => return Err(format!("unsupported option {arg}").into()),
-        }
-    }
-    if o.follow_ups.iter().any(|q| q.is_empty()) {
-        return Err("empty follow-up".into());
-    }
-    if o.model.is_empty() || !o.hidden {
-        return Err("both -m MODEL and --loopcd hidden are required".into());
-    }
-    Ok(o)
-}
-
-pub(crate) fn run(command: &str, args: impl Iterator<Item = String>) -> StateResult<()> {
-    let o = parse(args)?;
+fn with_engine(
+    settings: &CartridgeSettings,
+    action: impl FnOnce(&mut Native, &Tokenizer) -> StateResult<()>,
+) -> StateResult<()> {
     let load = Instant::now();
-    let mut engine = Native::open(&o.model, o.ctx, Guidance::Hidden)?;
+    let model = settings
+        .model
+        .as_deref()
+        .ok_or("ROCm cartridge commands require --model PATH")?;
+    let mut engine = Native::open(model, settings.ctx, Guidance::Hidden)?;
     if engine.guidance() != Guidance::Hidden {
         return Err("native effective guidance is not Hidden".into());
     }
@@ -121,21 +70,43 @@ pub(crate) fn run(command: &str, args: impl Iterator<Item = String>) -> StateRes
         "[ikv] effective backend=rocm profile=fast guidance=hidden kv=fp16 load_ms={:.3}",
         ms(load)
     );
-    match command {
-        "pack" => pack(&mut engine, &tk, &o),
-        "read" => read(&mut engine, &tk, &o),
-        "verify" => verify::run(&mut engine, &tk, &o),
-        _ => unreachable!(),
-    }
+    action(&mut engine, &tk)
 }
 
-fn pack(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
-    let file = o.input.as_deref().ok_or("pack requires -i INPUT")?;
-    let output = Path::new(o.output.as_deref().ok_or("pack requires -o FILE")?);
-    let bits = o.bits.unwrap_or(16);
-    if !matches!(bits, 3 | 4 | 16) {
-        return Err("--kv-bits expects 3, 4 or 16".into());
+pub(super) fn pack_command(args: PackArgs, settings: CartridgeSettings) -> StateResult<()> {
+    with_engine(&settings, |engine, tk| pack(engine, tk, &args))
+}
+
+pub(super) fn read_command(args: ReadArgs, settings: CartridgeSettings) -> StateResult<()> {
+    let question = settings.question()?;
+    if question.is_empty() {
+        return Err("read requires a nonempty prompt".into());
     }
+    let lines = args.lines.as_deref().map(parse_lines).transpose()?;
+    with_engine(&settings, |engine, tk| {
+        read(
+            engine,
+            tk,
+            &args,
+            &question,
+            settings.system.as_deref().unwrap_or_default(),
+            lines,
+            settings.max_tokens,
+        )
+    })
+}
+
+pub(super) fn verify_command(args: VerifyArgs, settings: CartridgeSettings) -> StateResult<()> {
+    let question = settings.question()?;
+    with_engine(&settings, |engine, tk| {
+        verify::run(engine, tk, &args, &question)
+    })
+}
+
+fn pack(engine: &mut Native, tk: &Tokenizer, o: &PackArgs) -> StateResult<()> {
+    let file = &o.input;
+    let output = Path::new(&o.output);
+    let bits = o.kv_bits.unwrap_or(16);
     let started = Instant::now();
     let (doc, name, files, _) = ikv::collect_input_document(file)?;
     let ids = tk.encode(&doc, false);
@@ -195,33 +166,21 @@ impl Source {
     }
 }
 
-fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
-    if o.question.is_empty() {
-        return Err("read requires --question TEXT".into());
-    }
+fn read(
+    engine: &mut Native,
+    tk: &Tokenizer,
+    o: &ReadArgs,
+    question: &str,
+    system: &str,
+    lines: Option<SliceSpec>,
+    max_tokens: Option<usize>,
+) -> StateResult<()> {
     let sources = o
-        .input
+        .source
         .iter()
-        .chain(&o.sources)
-        .map(|p| Source::load(p, tk))
+        .map(|path| Source::load(path, tk))
         .collect::<StateResult<Vec<_>>>()?;
-    if o.raw && sources.is_empty() {
-        return Err("--raw-source needs --source FILE".into());
-    }
-    if o.raw && !o.carts.is_empty() {
-        return Err("--raw-source does not mount cartridges".into());
-    }
-    if o.prompt_lines.is_some() && (sources.len() != 1 || o.carts.len() > 1) {
-        return Err("--lines needs one --source and at most one --ikv".into());
-    }
-    if !o.raw && (o.carts.is_empty() || !o.explicit_import) {
-        return Err("explicit --ikv import needs --import-known-cartridge and same weights/guidance/layout provenance".into());
-    }
-    if !o.raw && !sources.is_empty() && o.carts.len() != sources.len() {
-        return Err("use one --source per --ikv, in matching attachment order".into());
-    }
-    let bounds = o
-        .prompt_lines
+    let bounds = lines
         .as_ref()
         .map(|spec| {
             resolve_line_range(&sources[0].text, spec)
@@ -230,30 +189,30 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
         })
         .transpose()?;
     let t = Instant::now();
-    let sys = if o.system.contains("<|message_system|>") && o.system.contains("<|message_user|>") {
-        o.system.clone()
-    } else if o.system.contains("<|message_system|>") {
-        format!("{}<|message_user|><|content_text|>", o.system)
-    } else if o.system.is_empty() {
+    let sys = if system.contains("<|message_system|>") && system.contains("<|message_user|>") {
+        system.to_owned()
+    } else if system.contains("<|message_system|>") {
+        format!("{}<|message_user|><|content_text|>", system)
+    } else if system.is_empty() {
         PREFIX.to_owned()
     } else {
         format!(
             "<|message_system|><|content_text|>{}<|end_message|>{PREFIX}",
-            o.system
+            system
         )
     };
     let system_ids = tk.encode(&sys, true);
     let sys_count = system_ids.len();
-    let question = if o.question.contains("<|end_message|>") {
-        o.question.clone()
+    let question = if question.contains("<|end_message|>") {
+        question.to_owned()
     } else {
-        format!("\n{}<|end_message|>", o.question)
+        format!("\n{}<|end_message|>", question)
     };
     let initial_question_ids = tk.encode(&question, true);
-    let cartridges = if o.raw {
+    let cartridges = if o.raw_source {
         Vec::new()
     } else {
-        o.carts
+        o.ikv
             .iter()
             .map(|path| {
                 let opened = Instant::now();
@@ -263,7 +222,7 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
             .collect::<StateResult<Vec<_>>>()?
     };
     if bounds.is_none() {
-        let lengths = if o.raw {
+        let lengths = if o.raw_source {
             sources.iter().map(|s| s.ids.len()).collect::<Vec<_>>()
         } else {
             cartridges
@@ -282,7 +241,7 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
     let mut raw_source_count = 0;
     engine.prefill(&system_ids)?;
     let mut mounts = Vec::new();
-    if o.raw {
+    if o.raw_source {
         for source in &sources {
             let selection = bounds.as_ref().map_or_else(
                 || source.ids.clone(),
@@ -372,7 +331,7 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
         }
     }
     let sources_json = sources.iter().map(|s|json!({"name":s.name,"content_hash":format!("{:016x}",s.hash),"framed_tokens":s.ids.len()})).collect::<Vec<_>>();
-    let max = o.max.unwrap_or(256);
+    let max = max_tokens.unwrap_or(256);
     let mut ended = generate(
         engine,
         tk,
@@ -380,11 +339,11 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
         t,
         max,
         json!({
-            "operation":"read","mode":if o.raw {"raw-source"}else{"explicit-import"},"approximate":!o.raw,"mounts":mounts,
+            "operation":"read","mode":if o.raw_source {"raw-source"}else{"explicit-import"},"approximate":!o.raw_source,"mounts":mounts,
             "sources":sources_json,"raw_system_tokens":sys_count,"raw_source_tokens":raw_source_count,"turn":1
         }),
     )?;
-    for (i, question) in o.follow_ups.iter().enumerate() {
+    for (i, question) in o.follow_up.iter().enumerate() {
         if !ended {
             return Err(
                 "previous answer did not end naturally; no retained follow-up was run".into(),
@@ -406,11 +365,9 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
             }),
         )?;
     }
-    if !o.follow_ups.is_empty() {
-        receipt(
-            json!({"operation":"task-total","turns":o.follow_ups.len()+1,
-        "elapsed_ms":ms(t),"final_position":engine.position(),"final_eos":ended,"profile":"fast","guidance":"hidden"}),
-        );
+    if !o.follow_up.is_empty() {
+        receipt(json!({"operation":"task-total","turns":o.follow_up.len()+1,
+        "elapsed_ms":ms(t),"final_position":engine.position(),"final_eos":ended,"profile":"fast","guidance":"hidden"}));
     }
     Ok(())
 }

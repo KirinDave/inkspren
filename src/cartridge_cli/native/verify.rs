@@ -1,18 +1,19 @@
 use super::*;
 use std::fs::OpenOptions;
 
-pub(super) fn run(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
-    let source = o
-        .sources
-        .first()
-        .or(o.input.as_ref())
-        .ok_or("verify requires --source FILE")?;
-    let output = Path::new(o.output.as_deref().ok_or("verify requires -o FILE")?);
+pub(super) fn run(
+    engine: &mut Native,
+    tk: &Tokenizer,
+    args: &VerifyArgs,
+    question: &str,
+) -> StateResult<()> {
+    let source = &args.input;
+    let output = Path::new(&args.output);
     let (doc, name, files, _) = ikv::collect_input_document(source)?;
     let ids = tk.encode(&doc, false);
-    if files != 1 || !(2..=128).contains(&ids.len()) || o.question.is_empty() {
+    if files != 1 || !(2..=128).contains(&ids.len()) || question.is_empty() {
         return Err(
-            "verify requires a single 2–128-token framed source plus a fixed --question".into(),
+            "verify requires a single 2–128-token framed source plus a fixed --prompt".into(),
         );
     }
     // Reserve this nominated output, never overwrite a prior fixture.
@@ -20,7 +21,7 @@ pub(super) fn run(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<
         .write(true)
         .create_new(true)
         .open(output)?;
-    let result = compare(engine, tk, o, output, &doc, &name, &ids);
+    let result = compare(engine, tk, question, output, &doc, &name, &ids);
     if result.is_err() {
         let _ = std::fs::remove_file(output);
     }
@@ -30,7 +31,7 @@ pub(super) fn run(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<
 fn compare(
     engine: &mut Native,
     tk: &Tokenizer,
-    o: &Args,
+    question: &str,
     output: &Path,
     doc: &str,
     name: &str,
@@ -56,7 +57,7 @@ fn compare(
         || Ok(()),
     )?;
     let write_ms = ms(write_started);
-    let query = tk.encode(&o.question, false);
+    let query = tk.encode(&question, false);
     let first = engine.prefill(&query)?;
     let head = engine.logits()?;
     engine.reset()?;

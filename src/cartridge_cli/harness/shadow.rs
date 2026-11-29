@@ -1,7 +1,7 @@
 //! Live `.shadow-ikv/` directory manager, TSV manifest persistence, content-hash staleness
 //! tracking, and priority compile queue.
 
-use crate::ikv::{fnv1a_bytes, format_file_document};
+use inkspren::ikv::{fnv1a_bytes, format_file_document};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
