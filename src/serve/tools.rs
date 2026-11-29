@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
 
+use super::media::{self, Part};
 use super::{
     cache_control::{self, Builder, Site},
     check_fields, object, text, ApiError,
@@ -23,10 +24,18 @@ pub(crate) struct Call {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Turn {
     User(String),
+    /// A plain user turn with at least one image block, as ordered content parts.
+    UserMedia(Vec<Part>),
     Assistant { text: String, calls: Vec<Call> },
     Result {
         name: String,
         text: String,
+        is_error: bool,
+    },
+    /// A tool result with at least one image block, as ordered content parts.
+    ResultMedia {
+        name: String,
+        parts: Vec<Part>,
         is_error: bool,
     },
 }
@@ -147,7 +156,7 @@ fn decode_turns(
         let turn = turns.len();
         match role {
             Some("user") if pending.is_empty() => {
-                turns.push(Turn::User(text(content, &field, Site::Text(turn), marks)?))
+                turns.push(decode_user(content, &field, turn, marks)?)
             }
             Some("user") => decode_results(content, &field, &mut pending, &mut turns, marks)?,
             Some("assistant") if pending.is_empty() => turns.push(decode_assistant(
@@ -177,6 +186,80 @@ fn decode_turns(
         ));
     }
     Ok(turns)
+}
+
+/// Text turns stay as a single joined string; any image block turns the whole
+/// content into ordered parts.
+fn decode_user(
+    content: &Value,
+    field: &str,
+    turn: usize,
+    marks: &mut Builder,
+) -> Result<Turn, ApiError> {
+    if is_media_content(content) {
+        return Ok(Turn::UserMedia(decode_parts(
+            content.as_array().unwrap(),
+            field,
+            turn,
+            marks,
+        )?));
+    }
+    Ok(Turn::User(text(content, field, Site::Text(turn), marks)?))
+}
+
+/// A media turn renders every block, text or image, as one ordered part.
+fn decode_parts(
+    blocks: &[Value],
+    field: &str,
+    turn: usize,
+    marks: &mut Builder,
+) -> Result<Vec<Part>, ApiError> {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let field = format!("{field}[{index}]");
+            let block = object(value, &field)?;
+            marks.block(Site::MediaPart(turn, index), 0, cache_control::ttl(block, &field)?)?;
+            match string(block, "type", &field)? {
+                "text" => {
+                    check_fields(block, &["type", "text", "cache_control"], &field)?;
+                    Ok(Part::Text(string(block, "text", &field)?.to_owned()))
+                }
+                "image" => {
+                    check_fields(block, &["type", "source", "cache_control"], &field)?;
+                    Ok(Part::Image(media::decode_image(block, &field)?))
+                }
+                kind => Err(ApiError::invalid(format!(
+                    "{field}: content type {kind:?} is not supported"
+                ))),
+            }
+        })
+        .collect()
+}
+
+fn is_media_content(content: &Value) -> bool {
+    content
+        .as_array()
+        .is_some_and(|blocks| blocks.iter().any(is_image_block))
+}
+
+fn is_image_block(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("image")
+}
+
+/// Returns compressed image bytes and their canonical Base64 length on the wire.
+pub(super) fn media_bytes(turns: &[Turn]) -> (usize, usize) {
+    turns.iter().flat_map(|turn| match turn {
+        Turn::UserMedia(parts) | Turn::ResultMedia { parts, .. } => parts.as_slice(),
+        _ => &[],
+    }).fold((0, 0), |(compressed, wire), part| match part {
+        Part::Image(image) => {
+            let bytes = image.encoded.len();
+            (compressed + bytes, wire + 4 * bytes.div_ceil(3))
+        }
+        Part::Text(_) => (compressed, wire),
+    })
 }
 
 fn decode_assistant<'a>(
@@ -312,6 +395,19 @@ fn decode_results(
     let before = marks.explicit_count();
     for (block, field, name, is_error) in results.into_iter().flatten() {
         let site = Site::Text(turns.len());
+        let media = block
+            .get("content")
+            .and_then(Value::as_array)
+            .filter(|blocks| blocks.iter().any(is_image_block));
+        if let Some(blocks) = media {
+            let turn = turns.len();
+            let parts = decode_parts(blocks, &format!("{field}.content"), turn, marks)?;
+            if let Some(ttl) = cache_control::ttl(block, &field)? {
+                marks.block(Site::MediaPart(turn, parts.len() - 1), 0, Some(ttl))?;
+            }
+            turns.push(Turn::ResultMedia { name: name.to_owned(), parts, is_error });
+            continue;
+        }
         let result = match block.get("content") {
             Some(value) => text(value, &format!("{field}.content"), site, marks)?,
             None => String::new(),
@@ -335,7 +431,11 @@ fn decode_results(
     Ok(())
 }
 
-fn string<'a>(obj: &'a Map<String, Value>, key: &str, field: &str) -> Result<&'a str, ApiError> {
+pub(super) fn string<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+    field: &str,
+) -> Result<&'a str, ApiError> {
     obj.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::invalid(format!("{field}.{key} must be a string")))

@@ -335,7 +335,7 @@ impl Step<'_> {
         if rebuild {
             let started = Instant::now();
             let captured = GraphBuilder::capture(&stream, || {
-                self.prefill_body(0, WIDTH, false, None, None)
+                self.prefill_body(0, WIDTH, false, None, None, &[])
             })
             .and_then(|builder| {
                 let nodes = builder.node_count();

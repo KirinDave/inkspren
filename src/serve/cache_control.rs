@@ -23,6 +23,7 @@ pub(crate) enum Site {
     Tool(usize),
     System,
     Text(usize),
+    MediaPart(usize, usize),
     Call(usize, usize),
 }
 

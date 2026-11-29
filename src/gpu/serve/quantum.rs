@@ -19,6 +19,7 @@ pub(super) fn next_prompt_rows(
 pub(super) fn prefill(
     session: &mut Session<'_>,
     full: &[u32],
+    images: &[crate::gpu::ImageRows],
     capture_at: Option<usize>,
     plan_wide: bool,
     sampler: &mut Sampler,
@@ -38,7 +39,11 @@ pub(super) fn prefill(
     let rows = next_prompt_rows(session.pos, full.len(), capture_at, width);
     let end = rows.end;
     let emit = end == full.len();
-    let result = engine.prefill_range(rows.start, &full[rows], emit, Some(&cancelled), None);
+    let result = if images.is_empty() {
+        engine.prefill_range(rows.start, &full[rows], emit, Some(&cancelled), None)
+    } else {
+        engine.prefill_range_media(rows.start, &full[rows], emit, Some(&cancelled), None, images)
+    };
     if width > engine.prefill_width
         && (end == boundary || !matches!(result, Ok(true)) || cancelled())
     {

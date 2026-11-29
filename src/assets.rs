@@ -95,6 +95,20 @@ const Q4: Asset = Asset {
     hub: Some(&LM_STUDIO),
     url: "",
 };
+#[cfg(feature = "vision")]
+const MMPROJ: Asset = Asset {
+    name: "mmproj-F16.gguf",
+    bytes: 639_348_160,
+    sha256: "3bff75ffeb2d6e0371ba7bd42e30d26a7d98aea681fa44b03b5a20891cfa2c5f",
+    hub: Some(&UNSLOTH),
+    url: "",
+};
+
+#[cfg(feature = "vision")]
+pub(crate) fn resolve_mmproj() -> io::Result<PathBuf> {
+    Cache::from_env().resolve(MMPROJ, None, None, download)
+}
+
 const DSPARK: Asset = Asset {
     name: "mtp.safetensors",
     bytes: 635_801_416,

@@ -32,7 +32,7 @@ use super::device::{DecodeBindings, Device};
 use super::iq3_dispatch::{ExpertRows, PostOffsets};
 use super::model::*;
 use super::prefill::PrefillPolicy;
-use super::LogitReadout;
+use super::{ImageRows, LogitReadout};
 use super::Result;
 use crate::gguf::{T_BF16, T_Q5_K, T_Q6_K, T_Q8_0};
 use crate::gpu::driver::LaunchConfig;
@@ -58,6 +58,11 @@ const TENSOR_QUERY_TILE: usize = 16;
 fn split_work(nkeys: usize) -> (usize, usize) {
     let kps = 32 * nkeys.div_ceil(32 * SPLIT_TARGET);
     (kps, nkeys.div_ceil(kps))
+}
+
+/// The projected floats the caller supplied for prompt row `pos`, if any.
+fn image_row(images: &[ImageRows], pos: usize) -> Option<&[f32]> {
+    images.iter().find_map(|rows| rows.at(pos))
 }
 
 pub(super) struct Step<'a> {
@@ -548,6 +553,11 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
+    // The Inkling2 embedding graph applies token RMSNorm only to looked-up tokens.
+    fn media_residual(&mut self, values: &[f32]) -> Result<()> {
+        self.device.stage_media_row(self.ar, self.arena_index, values)
+    }
+
     fn embed(&mut self, pos: usize, tile_row: usize) -> Result<()> {
         let model = self.model;
         self.weight = EMBED_SET;
@@ -622,9 +632,10 @@ impl<'a> Step<'a> {
         emit: bool,
         readout: Option<&mut LogitReadout<'_>>,
         cancel: Option<&dyn Fn() -> bool>,
+        images: &[ImageRows],
     ) -> Result<()> {
         self.device.stage_embedding(self.model, ids)?;
-        self.prefill_body(start, ids.len(), emit, readout, cancel)
+        self.prefill_body(start, ids.len(), emit, readout, cancel, images)
     }
 
     fn prefill_body(
@@ -634,6 +645,7 @@ impl<'a> Step<'a> {
         emit: bool,
         readout: Option<&mut LogitReadout<'_>>,
         cancel: Option<&dyn Fn() -> bool>,
+        images: &[ImageRows],
     ) -> Result<()> {
         let positions = start..start + count;
         let first_readout = readout.as_ref().map(|readout| readout.first);
@@ -642,14 +654,20 @@ impl<'a> Step<'a> {
         self.reuse_experts = true;
         for (tile, pos) in positions.clone().enumerate() {
             self.arena_index = last - pos;
-            #[cfg(feature = "rocm-iq3")]
-            if let Some(live) = self.verify_live {
-                self.verify_embed(tile, live)?;
+            if let Some(values) = image_row(images, pos) {
+                // The projector row stands in for the lookup, so a placeholder id never
+                // reaches the embedding table.
+                self.media_residual(values)?;
             } else {
+                #[cfg(feature = "rocm-iq3")]
+                if let Some(live) = self.verify_live {
+                    self.verify_embed(tile, live)?;
+                } else {
+                    self.embed(pos, tile)?;
+                }
+                #[cfg(not(feature = "rocm-iq3"))]
                 self.embed(pos, tile)?;
             }
-            #[cfg(not(feature = "rocm-iq3"))]
-            self.embed(pos, tile)?;
             if (tile + 1).is_multiple_of(super::prefill::FAST_PREFILL_WIDTH) || pos == last {
                 super::prefill::checkpoint(&self.device.stream, cancel)?;
             }

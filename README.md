@@ -172,7 +172,27 @@ both responses, selected IDs and EOS flags. No state survives the process.
 
 ### Messages API
 
-The text request body can be up to 8 MiB, including JSON framing, tools, and conversation history.
+For image input, build the native ROCm server with the pinned CPU projector backend:
+
+```sh
+nix develop .#iq3-vision --command cargo build --release --locked --features rocm-iq3,vision --bin inkling
+```
+
+User content and tool-result content can interleave text with Base64 PNG or JPEG
+image blocks (`source.type: "base64"`, `source.media_type`, `source.data`).
+The matching `mmproj-F16.gguf` is verified and resolved through the existing asset
+cache on the first image; a text-only request never opens it. Image turns retain
+the selected native sampler and use ordinary target decode rather than drafting.
+
+- Text and JSON framing, excluding canonical Base64 image data: 8 MiB.
+- For image requests, the entire JSON body plus the compressed image bytes after
+  Base64 decoding must fit within 32 MiB.
+- Before decoding, each image header is limited to 64 Mi pixels and 16,384 pixels
+  per edge. The model uses a separate 40×40 pixel grid per image token. The pinned
+  projector pads to that grid and downsamples only when needed to fit its budget,
+  preserving aspect ratio without cropping. A request can use at most 4,096
+  image tokens, which count toward the ordinary context limit.
+
 
 ```sh
 nix develop --command cargo build --release --locked --features serve

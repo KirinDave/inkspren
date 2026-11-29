@@ -1,6 +1,8 @@
 //! Loopback-only Messages API for `inkling-2-mini`, with JSON or SSE responses.
-//! Supports text and automatic client tools. No tool execution, images, or beta options.
-//! Limits: 8 MiB JSON body, bounded admission and output queues.
+//! Supports text, base64 PNG/JPEG images, and automatic client tools.
+//! No tool execution or beta options.
+//! Limits: 8 MiB text and JSON framing, a separate combined body-and-image budget
+//! for media requests, bounded admission and output queues.
 //! Native clients on this machine are trusted; browser requests are not supported.
 //! Local requests can reuse exact canonical prompt prefixes.
 
@@ -25,7 +27,7 @@ use std::future::IntoFuture;
 use std::io;
 use std::net::Ipv4Addr;
 use std::pin::{pin, Pin};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
 use std::thread;
@@ -33,6 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 pub(crate) mod cache_control;
+pub(crate) mod media;
 pub(crate) mod parking;
 pub(crate) mod prefix;
 mod stream;
@@ -45,7 +48,12 @@ use prefix::PrefixScope;
 use tools::{Call, Tool, Turn};
 
 const MODEL: &str = "inkling-2-mini";
+/// Text and JSON framing, excluding canonical base64 image payloads.
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// The strict combined budget for a media request: the body (including base64
+/// image text) plus the decoded compressed image bytes. The body alone already
+/// carries 4/3 of each image, so this double-counts on purpose.
+const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -543,7 +551,7 @@ fn router_with_limits(
         .fallback(|| async {
             ApiError::new(StatusCode::NOT_FOUND, "not_found_error", "unknown route")
         })
-        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(DefaultBodyLimit::max(MAX_MEDIA_BYTES))
         .layer(middleware::from_fn(native_loopback_only))
         .with_state(App {
             jobs,
@@ -572,6 +580,27 @@ struct ClientLease {
 impl Drop for ClientLease {
     fn drop(&mut self) {
         self.wake.notify();
+    }
+}
+
+/// Measures the body while an extractor consumes it, so the media limit sees
+/// the exact request size whatever the extractor is.
+struct MeasuredBody {
+    inner: BodyDataStream,
+    measured: Arc<AtomicUsize>,
+}
+
+impl Stream for MeasuredBody {
+    type Item = Result<Bytes, axum::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match Pin::new(&mut self.inner).poll_next(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                self.measured.fetch_add(bytes.len(), Ordering::Relaxed);
+                Poll::Ready(Some(Ok(bytes)))
+            }
+            other => other,
+        }
     }
 }
 
@@ -647,24 +676,35 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
         _permit: permit.clone(),
         wake: app.wake.clone(),
     };
-    let Json(body) = tokio::time::timeout(BODY_TIMEOUT, Json::<Value>::from_request(req, &()))
-        .await
-        .map_err(|_| {
-            ApiError::new(
-                StatusCode::REQUEST_TIMEOUT,
-                "invalid_request_error",
-                "request body timed out",
-            )
-        })?
-        .map_err(|err| {
-            let kind = if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                "request_too_large"
-            } else {
-                "invalid_request_error"
-            };
-            ApiError::new(err.status(), kind, err.body_text())
-        })?;
-    let (request, streaming) = decode_request(&body, prefix_access, app.sampling)?;
+    // The extractor keeps every transport behaviour (content type, JSON, body
+    // limit); the wrapping stream measures the exact body size alongside it.
+    let measured = Arc::new(AtomicUsize::new(0));
+    let (parts, body) = req.into_parts();
+    let body = Body::from_stream(MeasuredBody {
+        inner: body.into_data_stream(),
+        measured: measured.clone(),
+    });
+    let Json(body) = tokio::time::timeout(
+        BODY_TIMEOUT,
+        Json::<Value>::from_request(HttpRequest::from_parts(parts, body), &()),
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "invalid_request_error",
+            "request body timed out",
+        )
+    })?
+    .map_err(|err| {
+        let kind = if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            "request_too_large"
+        } else {
+            "invalid_request_error"
+        };
+        ApiError::new(err.status(), kind, err.body_text())
+    })?;
+    let (request, streaming) = decode_request(&body, measured.load(Ordering::Relaxed), prefix_access, app.sampling)?;
     let tools_enabled = !request.tools.is_empty();
     let suffix = id_suffix();
     let request_id = format!("req_{suffix}");
@@ -705,6 +745,7 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
 
 fn decode_request(
     body: &Value,
+    body_len: usize,
     prefix_access: PrefixAccess,
     defaults: Sampling,
 ) -> Result<(Request, bool), ApiError> {
@@ -754,6 +795,25 @@ fn decode_request(
         .map(|v| text(v, "system", cache_control::Site::System, &mut marks))
         .transpose()?;
     let messages = tools::decode_messages(obj, &tools, &mut marks)?;
+    let (media_bytes, media_wire_bytes) = tools::media_bytes(&messages);
+    if media_bytes > 0 {
+        if body_len + media_bytes > MAX_MEDIA_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_too_large",
+                format!(
+                    "combined request body and image bytes exceed {MAX_MEDIA_BYTES} bytes"
+                ),
+            ));
+        }
+    }
+    if body_len.saturating_sub(media_wire_bytes) > MAX_BODY_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "request_too_large",
+            format!("request text and framing exceed {MAX_BODY_BYTES} bytes"),
+        ));
+    }
     let cache_marks = marks.finish(cache_control::ttl(obj, "request")?)?;
     Ok((
         Request {
@@ -1504,7 +1564,7 @@ mod tests {
             (
                 "messages",
                 json!([{"role":"user","content":[{"type":"image"}]}]),
-                "non-text",
+                ".source is required",
             ),
             (
                 "messages",
@@ -1540,7 +1600,9 @@ mod tests {
             );
         }
         let mut request = post_request(valid_body());
-        *request.body_mut() = Body::from(vec![b' '; MAX_BODY_BYTES + 1]);
+        let mut oversized = valid_body();
+        oversized["messages"][0]["content"] = json!("x".repeat(MAX_BODY_BYTES));
+        *request.body_mut() = Body::from(oversized.to_string());
         let response = app.clone().oneshot(request).await.unwrap();
         assert_error(response, StatusCode::PAYLOAD_TOO_LARGE, "request_too_large").await;
 
@@ -1561,6 +1623,18 @@ mod tests {
         )
         .await;
         assert!(worker.try_recv().is_err());
+    }
+
+    #[test]
+    fn media_does_not_raise_the_text_budget() {
+        let mut body = valid_body();
+        body["messages"][0]["content"] = json!([
+            {"type":"text", "text":"question"},
+            {"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"iVBORw0KGgo="}},
+        ]);
+        assert!(decode_request(&body, MAX_BODY_BYTES + 12, PrefixAccess::Cold, Sampling::default()).is_ok());
+        let error = decode_request(&body, MAX_BODY_BYTES + 13, PrefixAccess::Cold, Sampling::default()).unwrap_err();
+        assert_eq!(error.status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
@@ -2490,7 +2564,7 @@ mod cache_control_tests {
             "system":[{"type":"text","text":"é","cache_control":{"type":"ephemeral"}},{"type":"text","text":"rest"}],
             "messages":[{"role":"user","content":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral"}},{"type":"text","text":" suffix","cache_control":{"type":"ephemeral"}}]}]
         });
-        let (marked, _) = decode_request(&request, PrefixAccess::Headerless, Sampling::default()).unwrap();
+        let (marked, _) = decode_request(&request, 0, PrefixAccess::Headerless, Sampling::default()).unwrap();
         let sites: Vec<_> = marked
             .cache_marks
             .iter()
@@ -2520,7 +2594,7 @@ mod cache_control_tests {
                 .unwrap()
                 .remove("cache_control");
         }
-        let (plain, _) = decode_request(&plain, PrefixAccess::Headerless, Sampling::default()).unwrap();
+        let (plain, _) = decode_request(&plain, 0, PrefixAccess::Headerless, Sampling::default()).unwrap();
         assert_eq!(marked.tools, plain.tools);
         assert_eq!(marked.system, plain.system);
         assert_eq!(marked.messages, plain.messages);
@@ -2536,14 +2610,14 @@ mod cache_control_tests {
             let mut bad = request.clone();
             let (obj, key) = path.rsplit_once('/').unwrap();
             bad.pointer_mut(obj).unwrap()[key] = value;
-            assert!(decode_request(&bad, PrefixAccess::Headerless, Sampling::default()).is_err());
+            assert!(decode_request(&bad, 0, PrefixAccess::Headerless, Sampling::default()).is_err());
         }
         let mut fifth = request;
         fifth["messages"][0]["content"]
             .as_array_mut()
             .unwrap()
             .push(json!({"type":"text","text":" tail"}));
-        assert!(decode_request(&fifth, PrefixAccess::Headerless, Sampling::default()).is_err());
+        assert!(decode_request(&fifth, 0, PrefixAccess::Headerless, Sampling::default()).is_err());
     }
 
     #[test]
@@ -2559,15 +2633,34 @@ mod cache_control_tests {
                     {"type":"tool_result","tool_use_id":"b","content":"second"},
                     {"type":"tool_result","tool_use_id":"a","content":"first"}]}]
         });
-        let (plain, _) = decode_request(&request, PrefixAccess::Headerless, Sampling::default()).unwrap();
+        let (plain, _) = decode_request(&request, 0, PrefixAccess::Headerless, Sampling::default()).unwrap();
         assert!(matches!(&plain.messages[2], Turn::Result {text,..} if text == "first"));
         request["messages"][2]["content"][0]["cache_control"] = json!({"type":"ephemeral"});
-        assert!(decode_request(&request, PrefixAccess::Headerless, Sampling::default()).is_err());
+        assert!(decode_request(&request, 0, PrefixAccess::Headerless, Sampling::default()).is_err());
         request["messages"][2]["content"]
             .as_array_mut()
             .unwrap()
             .swap(0, 1);
-        assert!(decode_request(&request, PrefixAccess::Headerless, Sampling::default()).is_ok());
+        assert!(decode_request(&request, 0, PrefixAccess::Headerless, Sampling::default()).is_ok());
+    }
+
+    #[test]
+    fn image_tool_result_accepts_its_outer_cache_breakpoint() {
+        let body = json!({
+            "model": MODEL, "max_tokens": 1,
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "messages":[{"role":"user","content":"q"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"lookup1","name":"lookup","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"lookup1",
+                    "cache_control":{"type":"ephemeral"},"content":[
+                        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}
+                    ]}]}]
+        });
+        let (decoded, _) = decode_request(&body, body.to_string().len(), PrefixAccess::Headerless, Sampling::default()).unwrap();
+        assert!(matches!(&decoded.messages[2], Turn::ResultMedia { parts, .. } if parts.len() == 1));
+        assert_eq!(decoded.cache_marks.len(), 1);
+        assert_eq!(decoded.cache_marks[0].site, Site::MediaPart(2, 0));
+        assert_eq!(decoded.cache_marks[0].ttl, Ttl::FiveMinutes);
     }
 
     #[test]
@@ -2581,7 +2674,7 @@ mod cache_control_tests {
                     {"type":"text","text":"one","cache_control":{"type":"ephemeral"}},
                     {"type":"text","text":"two"}]}]}]
         });
-        let (decoded, _) = decode_request(&request, PrefixAccess::Headerless, Sampling::default()).unwrap();
+        let (decoded, _) = decode_request(&request, 0, PrefixAccess::Headerless, Sampling::default()).unwrap();
         assert_eq!(
             decoded
                 .cache_marks

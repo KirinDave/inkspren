@@ -1,6 +1,6 @@
 use super::{
-    check_budget, encode_request, prefix, quantum, tool_codec, Failure, Opts, Protocol, Result,
-    tool_prefix, Sampler, Tokenizer,
+    check_budget, prefix, quantum, tool_codec, tool_prefix, vision, Failure, Opts, Protocol,
+    Result, Sampler, Tokenizer,
 };
 use crate::gpu::concurrent_state::{ActiveBudget, Capacity, Live};
 use crate::gpu::Engine;
@@ -19,6 +19,7 @@ struct Waiting {
     access: PrefixAccess,
     decoder: tool_codec::Decoder<'static>,
     tokens: Vec<u32>,
+    images: Vec<crate::gpu::ImageRows>,
     bounds: prefix::Boundaries,
     max_tokens: usize,
     sampling: crate::serve::Sampling,
@@ -36,6 +37,7 @@ impl Waiting {
         protocol: &Protocol,
         effort: &str,
         files: &tool_prefix::ApprovedFiles,
+        vision: &mut vision::Vision,
     ) -> Option<Self> {
         let queued_at = Instant::now();
         let (request, output, completion) = job.start_parts();
@@ -43,17 +45,17 @@ impl Waiting {
             completion.finish(output, Err(Failure::Cancelled));
             return None;
         }
-        let prepare = || {
-            let (tokens, bounds) = encode_request(protocol, tk, &request, effort)?;
+        let mut prepare = || {
+            let prompt = vision.prompt(&opts.model, protocol, tk, &request, effort)?;
             check_budget(
-                tokens.len(),
+                prompt.tokens.len(),
                 request.max_tokens,
                 opts.n_set.then_some(opts.n),
                 engine.position_limit(),
             )?;
-            Ok((tokens, bounds))
+            Ok(prompt)
         };
-        let (tokens, bounds) = match prepare() {
+        let vision::Prompt { tokens, bounds, images } = match prepare() {
             Ok(tokens) => tokens,
             Err(error) => {
                 completion.finish(output, Err(error));
@@ -61,9 +63,13 @@ impl Waiting {
             }
         };
         let charge = engine.sequence_charge(tokens.len(), engine.draft_charge(tokens.len()));
-        let tool_lookup = !files.is_empty() && request.prefix_access != PrefixAccess::Cold;
+        // Idle tool packing rebuilds from token IDs alone. Image rows use the
+        // regular checkpoint path, which binds their actual payload identity.
+        let tool_lookup = images.is_empty() && !files.is_empty() && request.prefix_access != PrefixAccess::Cold;
         let cache_boundary = bounds.marks.last().map_or(tokens.len(), |mark| mark.tokens);
-        let pack = files.schedule(&request, &bounds.tool_bodies, &tokens, cache_boundary, engine.prefill_width);
+        let pack = tool_lookup.then(|| files.schedule(
+            &request, &bounds.tool_bodies, &tokens, cache_boundary, engine.prefill_width,
+        )).flatten();
         Some(Self {
             output,
             completion,
@@ -71,6 +77,7 @@ impl Waiting {
             access: request.prefix_access,
             decoder: tool_codec::Decoder::owned(request.tools),
             tokens,
+            images,
             bounds,
             max_tokens: request.max_tokens,
             sampling: request.sampling,
@@ -170,6 +177,7 @@ impl Active {
         let tool_request = self.waiting.pack.is_some();
         let Waiting {
             tokens,
+            images,
             bounds,
             output,
             max_tokens,
@@ -182,7 +190,7 @@ impl Active {
             Phase::Setup => {
                 let plan = engine
                     .with_live(&mut self.live, tk.eos, |session| {
-                        prefix::prepare_claim(
+                        let plan = prefix::prepare_claim(
                             session,
                             cache,
                             self.claim.as_mut(),
@@ -191,7 +199,12 @@ impl Active {
                             completion.request_id(),
                             tool_request,
                             &cancel,
-                        )
+                        )?;
+                        #[cfg(feature = "rocm-iq3")]
+                        if !images.is_empty() {
+                            session.engine.bypass_drafting("image input", false)?;
+                        }
+                        Ok(plan)
                     })
                     .map_err(quantum::internal)?
                     .ok_or(Failure::Cancelled)?;
@@ -213,6 +226,7 @@ impl Active {
                     quantum::prefill(
                         session,
                         tokens,
+                        images,
                         capture_at,
                         plan_wide,
                         &mut self.sampler,
@@ -223,6 +237,7 @@ impl Active {
                     self.phase = Phase::Capture(plan);
                     self.solo_prefill_planned = false;
                 } else if self.live.pos == tokens.len() {
+                    images.clear();
                     self.phase = Phase::Decode;
                 }
             }
@@ -234,6 +249,7 @@ impl Active {
                             cache,
                             self.claim.as_mut().unwrap(),
                             tokens,
+                            &bounds.images,
                             capture,
                             completion.request_id(),
                             &cancel,
@@ -372,6 +388,7 @@ struct Scheduler<'a> {
     /// Per-quantum telemetry is opt-in (`INK_CONCURRENCY_TRACE`): it costs a formatted
     /// line on the critical path of every decode step.
     trace: bool,
+    vision: vision::Vision,
 }
 
 impl Scheduler<'_> {
@@ -387,6 +404,7 @@ impl Scheduler<'_> {
                         self.protocol,
                         self.effort,
                         &self.approved,
+                        &mut self.vision,
                     )
                 }
                 Err(TryRecvError::Empty) => return Ok((false, false)),
@@ -743,6 +761,7 @@ pub(super) fn run(
         packs: VecDeque::new(),
         packing: None,
         trace: std::env::var_os("INK_CONCURRENCY_TRACE").is_some(),
+        vision: vision::Vision::default(),
     };
     crate::serve::run_worker(opts.port, limits, crate::serve::Sampling::of(opts), |worker| scheduler.drive(worker))
 }

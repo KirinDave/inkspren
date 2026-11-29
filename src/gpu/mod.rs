@@ -66,7 +66,7 @@ mod wsp_eval;
 use self::arena::Arena;
 use self::cache::{Geometry, Layout};
 use self::device::Device;
-use self::model::{RuntimeModel, NCH, N_SLOT};
+use self::model::{RuntimeModel, E, NCH, N_SLOT};
 use self::prefill::PrefillPolicy;
 pub(crate) use self::prefill::Profile;
 use self::schedule::Step;
@@ -160,6 +160,60 @@ struct PagerPolicy {
     migration_ram_cap: Option<u64>,
     #[cfg(all(test, feature = "rocm"))]
     migration_file_cap: Option<u64>,
+}
+
+/// Prompt rows whose first-layer residual comes from a vision projector instead of the
+/// token-embedding table. `values` holds `E` f32 per row, row-major, and `start` is the
+/// absolute prompt index of the first row.
+pub(super) struct ImageRows {
+    pub start: usize,
+    pub values: Vec<f32>,
+}
+
+impl ImageRows {
+    fn rows(&self) -> usize {
+        self.values.len() / E
+    }
+
+    /// Whether any row of this entry falls in `start..stop`.
+    fn covers(&self, start: usize, stop: usize) -> bool {
+        self.start < stop && start < self.start + self.rows()
+    }
+
+    /// The projected floats of prompt row `pos`, if this entry holds that row.
+    fn at(&self, pos: usize) -> Option<&[f32]> {
+        let at = pos.checked_sub(self.start)?.checked_mul(E)?;
+        self.values.get(at..at.checked_add(E)?)
+    }
+}
+
+#[cfg(test)]
+mod media_rows {
+    use super::{ImageRows, E};
+
+    fn rows(start: usize, count: usize) -> ImageRows {
+        let values = (0..count * E).map(|value| value as f32).collect();
+        ImageRows { start, values }
+    }
+
+    #[test]
+    fn addresses_rows_by_absolute_prompt_index() {
+        let image = rows(5, 3);
+        assert_eq!(image.at(5).map(|row| row[0]), Some(0.0));
+        assert_eq!(image.at(6).map(|row| row[E - 1]), Some((2 * E - 1) as f32));
+        assert_eq!(image.at(7).map(|row| row[1]), Some((2 * E + 1) as f32));
+        assert!(image.at(4).is_none());
+        assert!(image.at(8).is_none());
+    }
+
+    #[test]
+    fn spans_only_the_prompt_rows_it_holds() {
+        let image = rows(5, 3);
+        assert!(image.covers(0, 8));
+        assert!(image.covers(7, 9));
+        assert!(!image.covers(0, 5));
+        assert!(!image.covers(8, 12));
+    }
 }
 
 impl Engine {
@@ -765,7 +819,46 @@ impl Engine {
         tokens: &[u32],
         emit_last: bool,
         cancelled: Option<&impl Fn() -> bool>,
+        readout: Option<LogitReadout<'_>>,
+    ) -> Result<bool> {
+        self.prefill_range_media(pos, tokens, emit_last, cancelled, readout, &[])
+    }
+
+    /// Prefill with the first-layer residual of the image rows a vision projector supplied;
+    /// `prefill_range` is this call without any. Text rows embed exactly as before. A chunk
+    /// holding an image row skips the single-token shortcut, so its residual lands after the
+    /// embedding stage and before layer 0, in place of the placeholder id's lookup. Rows are
+    /// absolute prompt indices, so a chunked caller can pass the whole prompt's set: whatever
+    /// falls outside this call's span waits for the call that covers it. Wide-scratch
+    /// admission stays with the caller, exactly as it does around `prefill_range`.
+    fn prefill_range_media(
+        &mut self,
+        pos: usize,
+        tokens: &[u32],
+        emit_last: bool,
+        cancelled: Option<&impl Fn() -> bool>,
+        readout: Option<LogitReadout<'_>>,
+        images: &[ImageRows],
+    ) -> Result<bool> {
+        if let Some(rows) = images.iter().find(|rows| !rows.values.len().is_multiple_of(E)) {
+            return Err(format!(
+                "image rows from {} hold {} f32 values, not whole {E}-element rows",
+                rows.start,
+                rows.values.len()
+            )
+            .into());
+        }
+        self.prefill_span(pos, tokens, emit_last, cancelled, readout, images)
+    }
+
+    fn prefill_span(
+        &mut self,
+        pos: usize,
+        tokens: &[u32],
+        emit_last: bool,
+        cancelled: Option<&impl Fn() -> bool>,
         mut readout: Option<LogitReadout<'_>>,
+        images: &[ImageRows],
     ) -> Result<bool> {
         let end = pos
             .checked_add(tokens.len())
@@ -795,12 +888,19 @@ impl Engine {
             let ids = &tokens[start - pos..stop - pos];
             #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
             mixed_iq_witness::chunk(start, stop, width);
-            if let [id] = ids {
+            // A media row's residual replaces the embedding stage's write, so its chunk
+            // runs the ordinary multi-row path where that write can be placed.
+            let media = images.iter().any(|rows| rows.covers(start, stop));
+            let single = match ids {
+                [id] if !media => Some(*id),
+                _ => None,
+            };
+            if let Some(id) = single {
                 let readout = readout.as_mut().filter(|r| start >= r.first);
                 #[cfg(feature = "rocm-iq3")]
-                self.step_with_taps(start, *id, emit || readout.is_some(), emit, false, tap_capacity.is_some())?;
+                self.step_with_taps(start, id, emit || readout.is_some(), emit, false, tap_capacity.is_some())?;
                 #[cfg(not(feature = "rocm-iq3"))]
-                self.step(start, *id, emit || readout.is_some(), emit)?;
+                self.step(start, id, emit || readout.is_some(), emit)?;
                 if let Some(readout) = readout {
                     readout.read(&self.device, arena, start)?;
                 }
@@ -820,7 +920,7 @@ impl Engine {
                 if tapped {
                     step.enable_draft_taps(ids.len());
                 }
-                match step.prefill_chunk(start, ids, emit, readout.as_mut(), checkpoint) {
+                match step.prefill_chunk(start, ids, emit, readout.as_mut(), checkpoint, images) {
                     Err(error) if error.is::<prefill::Cancelled>() => return Ok(false),
                     result => result?,
                 }

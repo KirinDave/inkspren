@@ -1,6 +1,7 @@
 use super::Session;
 use crate::cli_runtime::{InferenceSession, Stats};
 use crate::sampler::Sampler;
+use crate::serve::media::Part;
 use crate::serve::tools::Turn;
 use crate::serve::{Failure, Outcome, Output, Reply, Request, Serialized};
 use crate::{effort_str, Opts, Result, Tokenizer};
@@ -11,6 +12,7 @@ mod prefix;
 mod quantum;
 mod tool_codec;
 mod tool_prefix;
+mod vision;
 
 #[cfg(all(test, feature = "serve"))]
 mod messages_fixture;
@@ -55,12 +57,26 @@ impl Protocol {
     }
 
     // The model supplies its own role and content headers at generation time.
+    #[cfg(test)]
     fn prompt_with_marks(
+        &self,
+        request: &Request,
+        effort: &str,
+        encode_text: impl FnMut(&str) -> std::result::Result<Vec<u32>, Failure>,
+        measure: impl FnMut(&str, &[u32], usize) -> usize,
+    ) -> std::result::Result<(Vec<u32>, prefix::Boundaries), Failure> {
+        self.render_prompt(request, effort, encode_text, measure, |_, _| {
+            Err(Failure::Invalid("image input requires a vision backend".into()))
+        })
+    }
+
+    fn render_prompt(
         &self,
         request: &Request,
         effort: &str,
         mut encode_text: impl FnMut(&str) -> std::result::Result<Vec<u32>, Failure>,
         mut measure: impl FnMut(&str, &[u32], usize) -> usize,
+        mut stage_image: impl FnMut(&mut Vec<u32>, &crate::serve::media::Image) -> std::result::Result<(), Failure>,
     ) -> std::result::Result<(Vec<u32>, prefix::Boundaries), Failure> {
         use crate::serve::cache_control::Site;
         let mut tokens = Vec::new();
@@ -88,11 +104,17 @@ impl Protocol {
                            name: Option<&str>,
                            kind,
                            content: &str,
-                           site: Option<Site>|
+                           site: Option<Site>,
+                           image: Option<&crate::serve::media::Image>|
          -> std::result::Result<(), Failure> {
             tokens.push(role);
             if let Some(name) = name {
                 tokens.extend(encode_text(name)?);
+            }
+            if let Some(image) = image {
+                stage_image(tokens, image)?;
+                tokens.push(self.end_message);
+                return Ok(());
             }
             tokens.push(kind);
             let encoded = encode_text(content)?;
@@ -134,6 +156,7 @@ impl Protocol {
                 self.xml,
                 text,
                 None,
+                None,
             )?;
         }
         if let Some(system) = &request.system {
@@ -145,6 +168,7 @@ impl Protocol {
                 self.text,
                 system,
                 Some(Site::System),
+                None,
             )?;
         }
         let effort_message = format!("Thinking effort level: {effort}");
@@ -155,6 +179,7 @@ impl Protocol {
             None,
             self.text,
             &effort_message,
+            None,
             None,
         )?;
         let mut turns = Vec::new();
@@ -169,7 +194,30 @@ impl Protocol {
                     self.text,
                     text,
                     site,
+                    None,
                 )?,
+                Turn::UserMedia(parts) | Turn::ResultMedia { parts, .. } => {
+                    let (role, name, kind) = match turn {
+                        Turn::ResultMedia { name, is_error, .. } => (
+                            self.tool, Some(name.as_str()),
+                            if *is_error { self.tool_error } else { self.text },
+                        ),
+                        _ => (self.user, None, self.text),
+                    };
+                    for (j, part) in parts.iter().enumerate() {
+                        let (text, image) = match part {
+                            Part::Text(text) => (text.as_str(), None),
+                            Part::Image(image) => ("", Some(image)),
+                        };
+                        message(&mut tokens, &mut bounds, role, name, kind, text, None, image)?;
+                        bounds.extend(request.cache_marks.iter().filter_map(|mark| {
+                            (mark.site == Site::MediaPart(i, j)).then_some(prefix::Bound {
+                                tokens: tokens.len(),
+                                ttl: mark.ttl,
+                            })
+                        }));
+                    }
+                }
                 Turn::Assistant { text, calls } => {
                     if !text.is_empty() || calls.is_empty() {
                         message(
@@ -180,6 +228,7 @@ impl Protocol {
                             self.text,
                             text,
                             site,
+                            None,
                         )?;
                     } else {
                         for mark in request
@@ -202,6 +251,7 @@ impl Protocol {
                             self.invoke,
                             &tool_codec::invocation(call),
                             Some(Site::Call(i, j)),
+                            None,
                         )?;
                     }
                     tokens.push(self.eos);
@@ -215,6 +265,7 @@ impl Protocol {
                         if *is_error { self.tool_error } else { self.text },
                         text,
                         site,
+                        None,
                     )?;
                 }
             }
@@ -226,6 +277,7 @@ impl Protocol {
                 marks: bounds,
                 turns,
                 tool_bodies,
+                images: Vec::new(),
             },
         ))
     }
@@ -338,6 +390,7 @@ impl VisibleText {
     }
 }
 
+#[cfg(test)]
 fn encode_request(
     protocol: &Protocol,
     tk: &Tokenizer,
@@ -347,18 +400,17 @@ fn encode_request(
     protocol.prompt_with_marks(
         request,
         effort,
-        |text| {
-            // Parse each text field in isolation so actual reserved tokens can be rejected, never spliced in.
-            let tokens = tk.encode(text, true);
-            if tokens.iter().any(|&id| tk.is_special(id)) {
-                return Err(Failure::Invalid(
-                    "text contains a reserved model token".into(),
-                ));
-            }
-            Ok(tokens)
-        },
+        |text| encode_text(tk, text),
         |text, ids, end| token_prefix(text, ids, end, |id| tk.decode_bytes(id)),
     )
+}
+
+fn encode_text(tk: &Tokenizer, text: &str) -> std::result::Result<Vec<u32>, Failure> {
+    let tokens = tk.encode(text, true);
+    if tokens.iter().any(|&id| tk.is_special(id)) {
+        return Err(Failure::Invalid("text contains a reserved model token".into()));
+    }
+    Ok(tokens)
 }
 
 fn check_budget(
@@ -414,6 +466,7 @@ struct Serial<'a> {
     protocol: &'a Protocol,
     effort: &'a str,
     origin: std::time::Instant,
+    vision: std::cell::RefCell<vision::Vision>,
 }
 
 impl<'a> Serial<'a> {
@@ -424,6 +477,7 @@ impl<'a> Serial<'a> {
             protocol,
             effort,
             origin: std::time::Instant::now(),
+            vision: Default::default(),
         }
     }
 
@@ -436,7 +490,10 @@ impl<'a> Serial<'a> {
     ) -> Outcome {
         let internal = |err: Box<dyn std::error::Error>| Failure::Internal(err.to_string());
         let (session, cache, device_idle) = state;
-        let (tokens, bounds) = encode_request(self.protocol, self.tk, &request, self.effort)?;
+        let vision::Prompt { tokens, bounds, images } = self.vision.borrow_mut().prompt(
+            &self.options.model, self.protocol, self.tk, &request, self.effort,
+        )?;
+        let access = request.prefix_access;
         check_budget(
             tokens.len(),
             request.max_tokens,
@@ -451,7 +508,7 @@ impl<'a> Serial<'a> {
             session.reset_messages().map_err(internal)?;
             let mut parked = prefix::turn(
                 cache,
-                request.prefix_access,
+                access,
                 &tokens,
                 &bounds,
                 session.engine,
@@ -469,6 +526,7 @@ impl<'a> Serial<'a> {
                 parked.as_mut(),
                 cache,
                 &tokens,
+                &images,
                 &bounds,
                 request_id,
                 &mut sampler,

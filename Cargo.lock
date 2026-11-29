@@ -321,6 +321,7 @@ version = "0.1.0"
 dependencies = [
  "arrayvec",
  "axum",
+ "base64",
  "block2",
  "bytes",
  "cudarc",

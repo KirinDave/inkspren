@@ -55,6 +55,8 @@ pub(crate) use cli::{cli_runtime, context, first_turn, softcap, Opts, Result, To
     feature = "serve"
 ))]
 mod serve;
+#[cfg(all(feature = "vision", target_os = "linux", target_arch = "x86_64"))]
+pub mod vision;
 #[cfg(all(
     all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"),
     feature = "serve"

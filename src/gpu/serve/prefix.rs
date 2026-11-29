@@ -18,10 +18,21 @@ pub(super) struct Bound {
     pub ttl: Ttl,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ImageIdentity {
+    pub start: usize,
+    pub digest: [u8; 32],
+}
+
+fn image_prefix(images: &[ImageIdentity], end: usize) -> &[ImageIdentity] {
+    &images[..images.partition_point(|image| image.start < end)]
+}
+
 pub(super) struct Boundaries {
     pub marks: Vec<Bound>,
     pub turns: Vec<usize>,
     pub tool_bodies: Vec<super::tool_prefix::Body>,
+    pub images: Vec<ImageIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,6 +60,7 @@ impl Outcome {
 
 pub(super) struct Metadata {
     tokens: Box<[u32]>,
+    images: Box<[ImageIdentity]>,
     mode: Guidance,
     shape: CheckpointShape,
     ttl: Option<Ttl>,
@@ -148,7 +160,10 @@ fn plan_capture(
 }
 
 fn matches_anchor(saved: &Metadata, tip: &Metadata) -> bool {
-    saved.anchor && saved.mode == tip.mode && strict_match(&saved.tokens, &tip.tokens)
+    saved.anchor
+        && saved.mode == tip.mode
+        && *saved.images == *image_prefix(&tip.images, saved.tokens.len())
+        && strict_match(&saved.tokens, &tip.tokens)
 }
 
 pub(super) fn complete_claim(claim: RequestClaim, cache: &mut Cache, at: Duration) -> bool {
@@ -176,6 +191,7 @@ pub(super) fn turn(
         let compatible = mode == meta.mode
             && meta.tokens.len() <= cap
             && meta.tool_start.is_none()
+            && *meta.images == *image_prefix(&bounds.images, meta.tokens.len())
             && engine.checkpoint_compatible(&meta.shape);
         match_score(
             &meta.tokens,
@@ -206,6 +222,7 @@ pub(super) fn prefill(
     mut claim: Option<&mut RequestClaim>,
     cache: &mut Cache,
     tokens: &[u32],
+    images: &[super::super::ImageRows],
     bounds: &Boundaries,
     request_id: &str,
     sampler: &mut Sampler,
@@ -247,6 +264,17 @@ pub(super) fn prefill(
     let reserve_started = Instant::now();
     session.engine.reserve(tokens.len())?;
     let reserve_ms = reserve_started.elapsed().as_secs_f64() * 1000.;
+    #[cfg(feature = "rocm-iq3")]
+    if !images.is_empty() {
+        session.engine.bypass_drafting("image input", false)?;
+    }
+    let advance = |session: &mut Session<'_>, start, end, emit| {
+        if images.is_empty() {
+            session.prefill_range(start, &tokens[start..end], emit, Some(&cancelled))
+        } else {
+            session.engine.prefill_range_media(start, &tokens[start..end], emit, Some(&cancelled), None, images)
+        }
+    };
     let mut snapshot_page_rows = 0;
     let mut capture = Duration::ZERO;
     let mut captured = 0;
@@ -267,17 +295,13 @@ pub(super) fn prefill(
         );
         let end = plan.at;
         if end > pos {
-            if !session.prefill_range(
-                pos,
-                &tokens[pos..end],
-                end == tokens.len(),
-                Some(&cancelled),
-            )? || cancelled()
+            if !advance(session, pos, end, end == tokens.len())? || cancelled()
             {
                 return Ok(());
             }
             let time = Instant::now();
-            let token_bytes = size_of_val(&tokens[..end]) as u64;
+            let saved_images = image_prefix(&bounds.images, end);
+            let token_bytes = (size_of_val(&tokens[..end]) + size_of_val(saved_images)) as u64;
             let payload = session.engine.checkpoint_size(end) as u64;
             if claim.capture(cache, token_bytes, payload, || -> Result<_> {
                 let Some((shape, state)) = session.engine.capture_checkpoint(end, &cancelled)?
@@ -287,6 +311,7 @@ pub(super) fn prefill(
                 snapshot_page_rows = shape.dense.pos - shape.dense.dense_rows;
                 let metadata = Metadata {
                     tokens: tokens[..end].into(),
+                    images: saved_images.into(),
                     mode,
                     shape,
                     ttl: plan.ttl,
@@ -317,7 +342,7 @@ pub(super) fn prefill(
             pos = end;
         }
     }
-    if pos < tokens.len() && !session.prefill_range(pos, &tokens[pos..], true, Some(&cancelled))? {
+    if pos < tokens.len() && !advance(session, pos, tokens.len(), true)? {
         return Ok(());
     }
     if cancelled() {
@@ -558,12 +583,14 @@ pub(super) fn capture_claim(
     parking: &mut Cache,
     claim: &mut RequestClaim,
     tokens: &[u32],
+    images: &[ImageIdentity],
     capture: Capture,
     request_id: &str,
     cancelled: &impl Fn() -> bool,
 ) -> Result<bool> {
     let end = capture.at;
-    let token_bytes = size_of_val(&tokens[..end]) as u64;
+    let saved_images = image_prefix(images, end);
+    let token_bytes = (size_of_val(&tokens[..end]) + size_of_val(saved_images)) as u64;
     let payload = session.engine.checkpoint_size(end) as u64;
     let mode = session.engine.guidance();
     let captured = claim.capture(parking, token_bytes, payload, || -> Result<_> {
@@ -573,6 +600,7 @@ pub(super) fn capture_claim(
         Ok(Some((
             Metadata {
                 tokens: tokens[..end].into(),
+                images: saved_images.into(),
                 mode,
                 shape,
                 ttl: capture.ttl,
@@ -621,6 +649,7 @@ pub(super) fn claim(
                 && meta.tokens.len() <= cap
                 && meta.tool_start.is_none_or(|start| tool_lookup && bounds.tool_bodies.iter()
                     .any(|body| body.contains_cut(start, meta.tokens.len())))
+                && *meta.images == *image_prefix(&bounds.images, meta.tokens.len())
                 && engine.checkpoint_compatible(&meta.shape),
             hint.is_some() && hint == *saved_hint,
         )
@@ -651,7 +680,7 @@ pub(super) fn pack_cut(
         return Ok(false);
     }
     let capture = Capture { at: tokens.len(), ttl, anchor: false, tool_start: Some(start) };
-    if !capture_claim(session, cache, &mut claim, tokens, capture, "tool-pack", &|| false)? {
+    if !capture_claim(session, cache, &mut claim, tokens, &[], capture, "tool-pack", &|| false)? {
         return Ok(false);
     }
     Ok(claim.complete(cache, at))
@@ -660,6 +689,15 @@ pub(super) fn pack_cut(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prefix_through_an_image_binds_its_position_and_payload() {
+        let a = [ImageIdentity { start: 3, digest: [1; 32] }];
+        let b = [ImageIdentity { start: 3, digest: [2; 32] }];
+        assert_eq!(image_prefix(&a, 3), image_prefix(&b, 3));
+        assert_ne!(image_prefix(&a, 4), image_prefix(&b, 4));
+        assert_ne!(image_prefix(&a, 4), image_prefix(&[], 4));
+    }
 
     #[test]
     fn a_hit_requires_strict_canonical_extension_and_compatibility() {
@@ -724,6 +762,7 @@ mod tests {
             marks: vec![],
             turns: vec![531, 793, 1049],
             tool_bodies: vec![],
+            images: Vec::new(),
         };
         let full = plan_capture(1049, &bounds, 128, 8192, |_| 0);
         assert_eq!((full.at, full.anchor, full.ttl), (1049, true, None));
@@ -772,8 +811,16 @@ mod tests {
             }
             request
         };
-        let encode = |request: &Request| {
-            encode_request(&protocol, &tk, request, "none").map_err(|_| "prompt encoding failed")
+        let encode = |request: &Request| -> Result<_> {
+            let (ids, bounds) = encode_request(&protocol, &tk, request, "none")
+                .map_err(|_| "prompt encoding failed")?;
+            let rendered = super::super::vision::Vision::default().prompt(
+                "/nonexistent-target-should-not-be-opened", &protocol, &tk, request, "none",
+            ).map_err(|_| "text-only prompt unexpectedly needed a projector")?;
+            assert_eq!(rendered.tokens, ids);
+            assert_eq!(rendered.bounds.turns, bounds.turns);
+            assert!(rendered.images.is_empty() && rendered.bounds.images.is_empty());
+            Ok((ids, bounds))
         };
         let (root, root_bounds) = encode(&request(&user, None))?;
         let (parent, parent_bounds) = encode(&request(&user, Some("Use Rowan Annex.")))?;

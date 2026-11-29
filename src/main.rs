@@ -29,6 +29,8 @@ mod gpu;
     feature = "serve"
 ))]
 mod serve;
+#[cfg(all(feature = "vision", target_os = "linux", target_arch = "x86_64", any(feature = "rocm", feature = "cuda"), any(test, not(feature = "cartridge"))))]
+use inkling::vision;
 #[cfg(all(
     any(
         test,

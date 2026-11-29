@@ -1387,6 +1387,25 @@ impl Device {
         Ok(())
     }
 
+    /// Places one already-normalized residual row in the arena row the embedding stage
+    /// writes for the same position. The copy queues on the stage's stream, so layer 0
+    /// reads it at the same point the lookup would have landed, without a host roundtrip.
+    pub(super) fn stage_media_row(
+        &mut self,
+        arena: Arena,
+        row: usize,
+        values: &[f32],
+    ) -> Result<()> {
+        let start = arena.rows(row..row + 1).start + Arena::vec(0) as usize;
+        let act = match &mut self.wide {
+            Some(wide) => wide.act.buffer_mut(),
+            None => &mut self.act,
+        };
+        let stream = self.stream.clone();
+        stream.memcpy_htod(values, &mut act.slice_mut(start..start + values.len()))?;
+        Ok(())
+    }
+
     pub(super) fn stage_embedding(&mut self, model: &RuntimeModel, ids: &[u32]) -> Result<()> {
         let embedding = self
             .wide

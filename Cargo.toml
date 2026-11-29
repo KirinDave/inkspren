@@ -15,8 +15,10 @@ cartridge = ["rocm"]
 rocm-iq3 = ["rocm", "iq3"]
 cuda-iq3 = ["cuda", "iq3"]
 serve = ["dep:axum", "dep:futures-util", "dep:tokio"]
+vision = ["serve"]
 
 [dependencies]
+base64 = "0.23.1"
 arrayvec = "0.7"
 bytes = "1"
 libc = "0.2"
