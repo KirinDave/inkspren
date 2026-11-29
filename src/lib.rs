@@ -1,43 +1,12 @@
-//! Inkling model metadata and portable text utilities, plus the Apple Metal engine API.
+//! Inkling 2 Mini portable core re-exports (and Metal backend on macOS).
 
-pub mod gguf;
-pub mod guidance;
-pub mod ikv;
-pub mod implant;
-pub mod multistream_imsa;
-pub mod multistream_tick;
-pub mod policy;
-pub mod renderer;
-pub mod sampler;
-pub mod tokenizer;
-pub mod traversal;
-pub mod unicode_tables;
-pub mod webui;
+pub use inkspren_core::*;
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod batch;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-mod context;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod engine;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod kv256k;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod kv_probe;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod kv_share;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod metal;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod metal_implant;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod multistream;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod offload;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod persona;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-pub mod session;
+pub use inkspren_metal::{
+    batch, cache, cartridge as metal_cartridge, engine, implant as metal_implant, kv256k, kv_probe,
+    kv_share, metal, multistream as metal_multistream, offload, persona, session,
+};
 
-#[cfg(all(feature = "vision", target_os = "linux"))]
-pub mod vision;
+#[cfg(all(target_os = "linux", feature = "vision"))]
+pub use inkspren_vision as vision;

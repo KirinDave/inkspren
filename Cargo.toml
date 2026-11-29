@@ -1,3 +1,14 @@
+[workspace]
+members = [
+    ".",
+    "crates/inkspren-core",
+    "crates/inkspren-serve",
+    "crates/inkspren-vision",
+    "crates/inkspren-gpu",
+    "crates/inkspren-metal",
+]
+resolver = "2"
+
 [package]
 name = "inkspren"
 version = "0.1.0"
@@ -7,65 +18,39 @@ license = "GPL-3.0-or-later"
 
 [features]
 default = ["metal", "rocm", "q4", "iq3", "serve", "cartridge"]
-metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:block2"]
-rocm = ["dep:rocmrc"]
-cuda = ["dep:cudarc"]
-q4 = []
-iq3 = []
-cartridge = ["rocm"]
+metal = ["dep:inkspren-metal"]
+rocm = ["dep:inkspren-gpu", "inkspren-gpu?/rocm"]
+cuda = ["dep:inkspren-gpu", "inkspren-gpu?/cuda"]
+q4 = ["inkspren-gpu?/q4"]
+iq3 = ["inkspren-gpu?/iq3"]
+cartridge = ["rocm", "inkspren-gpu?/cartridge"]
 rocm-q4 = ["rocm", "q4"]
 rocm-iq3 = ["rocm", "iq3"]
 cuda-q4 = ["cuda", "q4"]
 cuda-iq3 = ["cuda", "iq3"]
-serve = ["vision", "dep:axum", "dep:futures-util", "dep:tokio"]
-vision = ["dep:gemm", "dep:half", "dep:image", "dep:libm", "dep:rayon"]
+serve = ["dep:inkspren-serve", "vision", "inkspren-gpu?/serve"]
+vision = ["dep:inkspren-vision", "inkspren-gpu?/vision"]
 
 [dependencies]
-base64 = "0.23.1"
-arrayvec = "0.7"
-bytes = "1"
+inkspren-core = { path = "crates/inkspren-core" }
+inkspren-serve = { path = "crates/inkspren-serve", optional = true }
 facet = "0.46"
 facet-error = "0.46"
 figue = "=4.0.5"
-libc = "0.2"
-memchr = "2"
-ring = "0.17"
-rustc-hash = "2"
-serde_core = "1"
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 strip-ansi-escapes = "0.2.1"
-smallvec = "1"
-smol_str = { version = "0.3", features = ["serde"] }
-ureq = { version = "3.4", default-features = false, features = ["rustls"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3", optional = true }
-objc2-metal = { version = "0.3", optional = true }
-block2 = { version = "0.6", optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-gemm = { version = "0.19", default-features = false, features = ["std", "rayon"], optional = true }
-half = { version = "2.7", optional = true }
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"], optional = true }
-libm = { version = "0.2", optional = true }
-rayon = { version = "1.12", optional = true }
-rocmrc = { version = "=0.5.1", features = ["rocm-07024"], optional = true }
-cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "f16", "dynamic-loading", "cuda-12000"], optional = true }
-axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
-futures-util = { version = "0.3", default-features = false, optional = true }
-tokio = { version = "1", features = ["net", "rt", "sync", "time"], optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
-gemm = { version = "0.19", default-features = false, features = ["x86-v4"], optional = true }
+[target.'cfg(target_os = "macos")'.dependencies]
+inkspren-metal = { path = "crates/inkspren-metal", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+inkspren-gpu = { path = "crates/inkspren-gpu", optional = true }
+inkspren-vision = { path = "crates/inkspren-vision", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
 opt-level = 3

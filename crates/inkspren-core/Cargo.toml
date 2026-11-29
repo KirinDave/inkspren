@@ -1,0 +1,22 @@
+[package]
+name = "inkspren-core"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+arrayvec = "0.7"
+base64 = "0.23.1"
+bytes = "1"
+libc = "0.2"
+memchr = "2"
+ring = "0.17"
+rustc-hash = "2"
+serde_core = "1"
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+smallvec = "1"
+smol_str = { version = "0.3", features = ["serde"] }
+ureq = { version = "3.4", default-features = false, features = ["rustls"] }
+
+[dev-dependencies]
+tempfile = "3"

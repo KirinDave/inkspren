@@ -947,40 +947,110 @@ dependencies = [
 name = "inkspren"
 version = "0.1.0"
 dependencies = [
- "arrayvec",
- "axum",
- "base64",
- "block2",
- "bytes",
- "cudarc",
  "facet",
  "facet-error",
  "figue",
- "futures-util",
- "gemm",
- "half",
- "image",
+ "inkspren-core",
+ "inkspren-gpu",
+ "inkspren-metal",
+ "inkspren-serve",
+ "inkspren-vision",
+ "serde_json",
+ "strip-ansi-escapes",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "inkspren-core"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "base64",
+ "bytes",
  "libc",
- "libm",
  "memchr",
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "rayon",
  "ring",
- "rocmrc",
  "rustc-hash",
  "serde_core",
  "serde_json",
  "smallvec 1.16.3",
  "smol_str",
- "strip-ansi-escapes",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
+name = "inkspren-gpu"
+version = "0.1.0"
+dependencies = [
+ "arrayvec",
+ "cudarc",
+ "inkspren-core",
+ "inkspren-serve",
+ "inkspren-vision",
+ "libc",
+ "memchr",
+ "ring",
+ "rocmrc",
+ "rustc-hash",
+ "serde_json",
+ "smallvec 1.16.3",
+ "smol_str",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "inkspren-metal"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "inkspren-core",
+ "libc",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "rustc-hash",
+ "serde_json",
+ "smallvec 1.16.3",
+ "smol_str",
+]
+
+[[package]]
+name = "inkspren-serve"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "base64",
+ "bytes",
+ "futures-util",
+ "inkspren-core",
+ "libc",
+ "ring",
+ "rustc-hash",
+ "serde_core",
+ "serde_json",
+ "smallvec 1.16.3",
+ "smol_str",
  "tempfile",
  "tokio",
  "tower",
  "tracing",
- "tracing-subscriber",
- "ureq",
+]
+
+[[package]]
+name = "inkspren-vision"
+version = "0.1.0"
+dependencies = [
+ "gemm",
+ "half",
+ "image",
+ "inkspren-core",
+ "libm",
+ "rayon",
 ]
 
 [[package]]

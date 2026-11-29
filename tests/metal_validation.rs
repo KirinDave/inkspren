@@ -1,7 +1,7 @@
-#[path = "../src/metal_startup.rs"]
-mod metal_startup;
+#[path = "../src/cli/metal.rs"]
+mod metal;
 
-use metal_startup::{ReleaseAction, ReleaseOptions};
+use metal::{ReleaseAction, ReleaseOptions};
 
 #[test]
 fn metal_webui_and_persona_require_their_own_assets_before_model_loading() {

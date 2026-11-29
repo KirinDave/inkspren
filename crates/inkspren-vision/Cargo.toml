@@ -1,0 +1,16 @@
+[package]
+name = "inkspren-vision"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+inkspren-core = { path = "../inkspren-core" }
+gemm = { version = "0.19", default-features = false, features = ["std", "rayon"] }
+half = "2.7"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+libm = "0.2"
+rayon = "1.12"
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+gemm = { version = "0.19", default-features = false, features = ["x86-v4"] }

@@ -1,6 +1,6 @@
 # The inkspren command line
 
-`inkspren` parses its entire command line from a single typed schema (`startup::Cli` in [src/startup.rs](../src/startup.rs)), derived with Figue. That schema defines the help flag, the active `Command` subcommand, two repeatable per-invocation list flags (`--patch` and `--tool-prefix-file`), and a shared `Settings` root (which also holds their configured base lists `patches` and `tool_prefix_files`). Nothing gets rewritten or massaged before parsing: the same schema drives argument parsing, `--help` output, and this reference.
+`inkspren` parses its entire command line from a single typed schema (`startup::Cli` in [src/cli/startup.rs](../src/cli/startup.rs)), derived with Figue. That schema defines the help flag, the active `Command` subcommand, two repeatable per-invocation list flags (`--patch` and `--tool-prefix-file`), and a shared `Settings` root (which also holds their configured base lists `patches` and `tool_prefix_files`). Nothing gets rewritten or massaged before parsing: the same schema drives argument parsing, `--help` output, and this reference.
 
 ## Commands
 
@@ -110,15 +110,6 @@ All parse and configuration diagnostics go to stderr with origin spans and hints
 
 Under the hood, `figue` 4.0.5 and `facet` 0.46 derive the CLI schema and render diagnostics (so we don't stack extra error-formatting crates like `miette`, `eyre`, or `ariadne` on top). Boundary errors stay `Box<dyn Error>` with `Display` and `source`, and `facet-error` handles structured error types. Warnings and errors never depend on logging, and prompt or config contents are never logged.
 
-## Migrating from the previous CLI
-
-If you have scripts written for the older `inkspren` CLI, here's what changed:
-
-- **Full flag names for shared settings:** `-n` is now `--max-tokens`, `-c` is `--ctx`, `-m` is `--model`, `-p` is `--prompt`, `-f` is `--file`, `-q` is `--quiet`, `--ref` is `--reference`, and `--ticks PATH` is `--tick-script PATH` (while `--max-ticks` is a tick count on both backends). Because Figue 4.0.5 can't attach short flags to fields on a configuration root, short flags only remain on subcommand-specific arguments (`policy -m` and `fork-exact -m`).
-- **No duplicate scalar flags:** Passing the same scalar flag twice is now an error instead of silently taking the last one. `--file` and `--prompt` follow layer priority first, then position within a layer.
-- **Unified `--port`:** Omitting `--port` defaults to `8899` for Messages and `8765` for a WebUI.
-- **Configured lists and repeatable flags:** JSONC/env use the plural keys `patches` and `tool_prefix_files` while CLI repeats use the singular `--patch` and `--tool-prefix-file`. Configured `patches` apply before `--patch` repeats; any `--tool-prefix-file` repeat replaces `tool_prefix_files`.
-- **Known Figue 4.0.5 quirks:** Help output still emits ANSI colors for section headers when piped (use `less -R` to view it; tests strip color codes); root `--help` lists each shared setting twice—once as `--flag` and once as the dotted override `--cfg.flag`; and the configuration-root plural twins (`--patches`, `--tool-prefix-files`) appear in help but require two or more repeats, while a single-element `INKSPREN__PATCHES=x` (with no comma) is parsed as a scalar error—use JSONC arrays or singular `--patch` / `--tool-prefix-file` CLI flags instead.
 
 ## Testing the CLI without a model
 

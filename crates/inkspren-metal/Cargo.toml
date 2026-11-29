@@ -1,0 +1,19 @@
+[package]
+name = "inkspren-metal"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+inkspren-core = { path = "../inkspren-core" }
+libc = "0.2"
+rustc-hash = "2"
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+smallvec = "1"
+smol_str = { version = "0.3", features = ["serde"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-metal = "0.3"
