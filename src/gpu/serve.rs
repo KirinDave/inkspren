@@ -2,7 +2,7 @@ use super::Session;
 use crate::cli_runtime::{InferenceSession, Stats};
 use crate::sampler::Sampler;
 use crate::serve::tools::Turn;
-use crate::serve::{Failure, Reply, Request, Serialized};
+use crate::serve::{Failure, Outcome, Output, Reply, Request, Serialized};
 use crate::{effort_str, Opts, Result, Tokenizer};
 
 mod concurrent;
@@ -10,6 +10,9 @@ mod parking;
 mod prefix;
 mod quantum;
 mod tool_codec;
+
+#[cfg(all(test, feature = "serve"))]
+mod messages_fixture;
 
 struct Protocol {
     system: u32,
@@ -371,110 +374,147 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     if options.concurrency.active_requests > 1 {
         return concurrent::run(options, tk, &protocol, &effort, session.engine);
     }
-    let internal = |err: Box<dyn std::error::Error>| Failure::Internal(err.to_string());
-    let origin = std::time::Instant::now();
-    let cache = prefix::cache(options.parking.limits()?);
-    let device_after = options.parking.device_idle_after()?;
-    let device_idle = DeviceIdle::new(device_after);
+    let serial = Serial::new(options, tk, &protocol, &effort);
     crate::serve::run(
         options.port,
-        (&mut *session, cache, device_idle),
-        |state, request, output, request_id| {
-            let (session, cache, device_idle) = state;
-            let (tokens, bounds) = encode_request(&protocol, tk, &request, &effort)?;
-            check_budget(
-                tokens.len(),
-                request.max_tokens,
-                options.n,
-                session.engine.position_limit(),
-            )?;
-            if !output.start(tokens.len()) {
+        (
+            &mut *session,
+            prefix::cache(options.parking.limits()?),
+            DeviceIdle::new(options.parking.device_idle_after()?),
+        ),
+        |state, request, output, request_id| serial.infer(state, request, output, request_id),
+        |state| serial.idle(state),
+    )
+}
+
+/// The state beside the session in the serial job loop.
+type SerialState<'a, 'b> = (&'a mut Session<'b>, prefix::Cache, DeviceIdle);
+
+/// The single-active inference callbacks of `run`, shared verbatim with the host
+/// fixture worker (`gpu::serve::messages_fixture`).
+struct Serial<'a> {
+    options: &'a Opts,
+    tk: &'a Tokenizer,
+    protocol: &'a Protocol,
+    effort: &'a str,
+    origin: std::time::Instant,
+}
+
+impl<'a> Serial<'a> {
+    fn new(options: &'a Opts, tk: &'a Tokenizer, protocol: &'a Protocol, effort: &'a str) -> Self {
+        Self {
+            options,
+            tk,
+            protocol,
+            effort,
+            origin: std::time::Instant::now(),
+        }
+    }
+
+    fn infer(
+        &self,
+        state: &mut SerialState<'_, '_>,
+        request: Request,
+        output: &mut Output,
+        request_id: &str,
+    ) -> Outcome {
+        let internal = |err: Box<dyn std::error::Error>| Failure::Internal(err.to_string());
+        let (session, cache, device_idle) = state;
+        let (tokens, bounds) = encode_request(self.protocol, self.tk, &request, self.effort)?;
+        check_budget(
+            tokens.len(),
+            request.max_tokens,
+            self.options.n,
+            session.engine.position_limit(),
+        )?;
+        if !output.start(tokens.len()) {
+            return Err(Failure::Cancelled);
+        }
+        let result = (|| {
+            // Always reset before reuse, including after an interrupted prefill or decode.
+            session.reset().map_err(internal)?;
+            let mut parked = prefix::turn(
+                cache,
+                request.prefix_access,
+                &tokens,
+                &bounds,
+                session.engine,
+                self.origin.elapsed(),
+            );
+            let mut sampler = Sampler::new(
+                self.options.temp,
+                self.options.top_k,
+                self.options.top_p,
+                session.softcap(),
+                self.options.seed,
+            );
+            prefix::prefill(
+                session,
+                parked.as_mut(),
+                cache,
+                &tokens,
+                &bounds,
+                request_id,
+                &mut sampler,
+                || output.cancelled(),
+            )
+            .map_err(internal)?;
+            let first = session.pending.take().ok_or(Failure::Cancelled)?;
+            let mut decoder = tool_codec::Decoder::new(&request.tools);
+            let mut status = Ok(());
+            session
+                .generate(Some(first), request.max_tokens, &mut sampler, |token| {
+                    status = if output.cancelled() {
+                        Err(Failure::Cancelled)
+                    } else {
+                        decoder
+                            .push(
+                                self.protocol,
+                                token,
+                                self.tk.is_special(token),
+                                || self.tk.decode_bytes(token),
+                                |delta| output.delta(delta),
+                            )
+                            .and_then(|keep_going| {
+                                keep_going.then_some(()).ok_or(Failure::Cancelled)
+                            })
+                    };
+                    status.is_ok()
+                })
+                .map_err(internal)?;
+            status?;
+            if output.cancelled() {
                 return Err(Failure::Cancelled);
             }
-            let result = (|| {
-                // Always reset before reuse, including after an interrupted prefill or decode.
-                session.reset().map_err(internal)?;
-                let mut parked = prefix::turn(
-                    cache,
-                    request.prefix_access,
-                    &tokens,
-                    &bounds,
-                    session.engine,
-                    origin.elapsed(),
-                );
-                let mut sampler = Sampler::new(
-                    options.temp,
-                    options.top_k,
-                    options.top_p,
-                    session.softcap(),
-                    options.seed,
-                );
-                prefix::prefill(
-                    session,
-                    parked.as_mut(),
-                    cache,
-                    &tokens,
-                    &bounds,
-                    request_id,
-                    &mut sampler,
-                    || output.cancelled(),
-                )
-                .map_err(internal)?;
-                let first = session.pending.take().ok_or(Failure::Cancelled)?;
-                let mut decoder = tool_codec::Decoder::new(&request.tools);
-                let mut status = Ok(());
-                session
-                    .generate(Some(first), request.max_tokens, &mut sampler, |token| {
-                        status = if output.cancelled() {
-                            Err(Failure::Cancelled)
-                        } else {
-                            decoder
-                                .push(
-                                    &protocol,
-                                    token,
-                                    tk.is_special(token),
-                                    || tk.decode_bytes(token),
-                                    |delta| output.delta(delta),
-                                )
-                                .and_then(|keep_going| {
-                                    keep_going.then_some(()).ok_or(Failure::Cancelled)
-                                })
-                        };
-                        status.is_ok()
-                    })
-                    .map_err(internal)?;
-                status?;
-                if output.cancelled() {
-                    return Err(Failure::Cancelled);
-                }
-                let reply = protocol.reply(decoder, session.stats(), session.pending, |delta| {
-                    output.delta(delta)
-                })?;
-                if output.cancelled() {
-                    return Err(Failure::Cancelled);
-                }
-                if let Some(parked) = parked {
-                    prefix::complete_claim(parked, cache, origin.elapsed());
-                }
-                Ok(reply)
-            })();
-            // Even an interrupted engine request held the workspace until this point.
-            device_idle.finish(origin.elapsed());
-            result
-        },
-        |(session, cache, device_idle)| {
-            let now = origin.elapsed();
-            if device_idle.take_due(now) {
-                session.engine.release_idle_kv()?;
+            let reply = self.protocol.reply(decoder, session.stats(), session.pending, |delta| {
+                output.delta(delta)
+            })?;
+            if output.cancelled() {
+                return Err(Failure::Cancelled);
             }
-            prefix::maintain(cache, now);
-            Ok(prefix::next_deadline(cache)
-                .into_iter()
-                .chain(device_idle.deadline)
-                .min()
-                .and_then(|deadline| origin.checked_add(deadline)))
-        },
-    )
+            if let Some(parked) = parked {
+                prefix::complete_claim(parked, cache, self.origin.elapsed());
+            }
+            Ok(reply)
+        })();
+        // Even an interrupted engine request held the workspace until this point.
+        device_idle.finish(self.origin.elapsed());
+        result
+    }
+
+    fn idle(&self, state: &mut SerialState<'_, '_>) -> Result<Option<std::time::Instant>> {
+        let (session, cache, device_idle) = state;
+        let now = self.origin.elapsed();
+        if device_idle.take_due(now) {
+            session.engine.release_idle_kv()?;
+        }
+        prefix::maintain(cache, now);
+        Ok(prefix::next_deadline(cache)
+            .into_iter()
+            .chain(device_idle.deadline)
+            .min()
+            .and_then(|deadline| self.origin.checked_add(deadline)))
+    }
 }
 
 struct DeviceIdle {

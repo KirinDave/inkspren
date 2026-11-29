@@ -335,14 +335,42 @@ pub(crate) fn run_worker(
     limits: QueueLimits,
     drive: impl FnOnce(Worker) -> crate::Result<()>,
 ) -> crate::Result<()> {
+    let (sender, worker, wake) = channel(limits);
+    let (shutdown, stopped) = oneshot::channel::<()>();
+    let http = spawn_http(port, limits, sender, wake, stopped)?;
+    let result = drive(worker);
+    let _ = shutdown.send(());
+    let http_result = http.join().map_err(|_| "Messages HTTP thread panicked")?;
+    result?;
+    Ok(http_result?)
+}
+
+/// The queue halves of one worker: the router side and the inference side.
+fn channel(limits: QueueLimits) -> (mpsc::Sender<Job>, Worker, Arc<Wake>) {
     let (sender, jobs) = mpsc::channel(limits.admitted);
     let wake = Arc::new(Wake::default());
-    let http_wake = wake.clone();
-    let (shutdown, stopped) = oneshot::channel::<()>();
-    let http = thread::Builder::new()
+    (
+        sender,
+        Worker {
+            jobs,
+            wake: wake.clone(),
+        },
+        wake,
+    )
+}
+
+/// The loopback listener thread of `run_worker`.
+fn spawn_http(
+    port: u16,
+    limits: QueueLimits,
+    sender: mpsc::Sender<Job>,
+    wake: Arc<Wake>,
+    stopped: oneshot::Receiver<()>,
+) -> io::Result<thread::JoinHandle<io::Result<()>>> {
+    thread::Builder::new()
         .name("inkling-http".into())
         .spawn(move || {
-            let exit_wake = http_wake.clone();
+            let exit_wake = wake.clone();
             let result = (|| -> io::Result<()> {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -351,7 +379,7 @@ pub(crate) fn run_worker(
                     let listener =
                         tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
                     let addr = listener.local_addr()?;
-                    let app = router_with_limits(sender, limits, http_wake.clone());
+                    let app = router_with_limits(sender, limits, wake);
                     eprintln!("[inkling] Messages ready at http://{addr}/v1/messages");
                     let serve = axum::serve(listener, app).into_future();
                     match select(pin!(serve), stopped).await {
@@ -362,12 +390,12 @@ pub(crate) fn run_worker(
             })();
             exit_wake.notify();
             result
-        })?;
-    let result = drive(Worker { jobs, wake });
-    let _ = shutdown.send(());
-    let http_result = http.join().map_err(|_| "Messages HTTP thread panicked")?;
-    result?;
-    Ok(http_result?)
+        })
+}
+
+/// The default single-active limits of `run`, shared with the host fixture worker.
+fn serial_limits() -> crate::Result<QueueLimits> {
+    QueueLimits::new(1, 64 * 1024)
 }
 
 pub(crate) fn run<T>(
@@ -376,17 +404,28 @@ pub(crate) fn run<T>(
     infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
     idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
 ) -> crate::Result<()> {
-    run_serial(port, QueueLimits::new(1, 64 * 1024)?, state, infer, idle)
+    run_serial(port, serial_limits()?, state, infer, idle)
 }
 
 pub(crate) fn run_serial<T>(
     port: u16,
     limits: QueueLimits,
+    state: T,
+    infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
+    idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
+) -> crate::Result<()> {
+    run_worker(port, limits, |worker| drive_serial(worker, state, infer, idle))
+}
+
+/// The single-active job loop: execute one job at a time, and when none is queued,
+/// sleep on the wake flag bounded by the state's idle deadline.
+fn drive_serial<T>(
+    mut worker: Worker,
     mut state: T,
     mut infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
     mut idle: impl FnMut(&mut T) -> crate::Result<Option<Instant>>,
 ) -> crate::Result<()> {
-    run_worker(port, limits, |mut worker| loop {
+    loop {
         use mpsc::error::TryRecvError;
         match worker.try_recv() {
             Ok(mut job) => {
@@ -396,7 +435,47 @@ pub(crate) fn run_serial<T>(
             Err(TryRecvError::Disconnected) => return Ok(()),
             Err(TryRecvError::Empty) => worker.wait(idle(&mut state)?),
         }
-    })
+    }
+}
+
+/// The single-active worker without its listener, for host tests: the real router goes
+/// to the caller for in-process `oneshot` requests, and `OfflineSerial::drive` runs the
+/// real serial loop on the caller's thread (the engine must not cross threads). The
+/// Notify the returned wake flag after dropping the router, just as the listener does on exit.
+#[cfg(test)]
+pub(crate) fn offline_serial<T, I, D>(
+    state: T,
+    infer: I,
+    idle: D,
+) -> crate::Result<(Router, OfflineSerial<T, I, D>, Arc<Wake>)>
+where
+    I: FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
+    D: FnMut(&mut T) -> crate::Result<Option<Instant>>,
+{
+    let limits = serial_limits()?;
+    let (sender, worker, wake) = channel(limits);
+    let router = router_with_limits(sender, limits, wake.clone());
+    Ok((router, OfflineSerial { worker, state, infer, idle }, wake))
+}
+
+/// The drive half of `offline_serial`.
+#[cfg(test)]
+pub(crate) struct OfflineSerial<T, I, D> {
+    worker: Worker,
+    state: T,
+    infer: I,
+    idle: D,
+}
+
+#[cfg(test)]
+impl<T, I, D> OfflineSerial<T, I, D>
+where
+    I: FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
+    D: FnMut(&mut T) -> crate::Result<Option<Instant>>,
+{
+    pub(crate) fn drive(self) -> crate::Result<()> {
+        drive_serial(self.worker, self.state, self.infer, self.idle)
+    }
 }
 
 #[cfg(test)]
@@ -2330,4 +2409,26 @@ mod cache_control_tests {
             ]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn offline_serial_drains_when_router_closes() {
+    use std::sync::mpsc::channel;
+    let (ready, idle) = channel();
+    let (router, worker, wake) = offline_serial(
+        (),
+        |_, _, _, _| unreachable!(),
+        |_| {
+            let _ = ready.send(());
+            Ok(Some(Instant::now() + Duration::from_millis(200)))
+        },
+    ).unwrap();
+    let client = std::thread::spawn(move || {
+        idle.recv().unwrap();
+        drop(router);
+        wake.notify();
+    });
+    worker.drive().unwrap();
+    client.join().unwrap();
 }

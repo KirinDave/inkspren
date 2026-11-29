@@ -877,7 +877,6 @@ impl<'a> Step<'a> {
 
     // Journal-carrying twin of `go_in`: a verifier prefix reroutes the launch
     // to the prefix kernel so conv taps reach the trial journal as well.
-    #[cfg(feature = "rocm-iq3")]
     fn go_history<T: Argument>(
         &mut self,
         names: [KernelId; 2],
@@ -886,6 +885,7 @@ impl<'a> Step<'a> {
         threads: u32,
         act: Range<usize>,
     ) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
         if self.verifier_prefix != [0; 3] {
             return self.go_packed(
                 names[1],
