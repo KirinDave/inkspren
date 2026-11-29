@@ -340,6 +340,14 @@ pub(crate) struct Settings {
     /// Maximum queued response text per request in KiB in concurrent mode (Linux serve).
     #[facet(default = 64)]
     pub(crate) output_buffer_kib: usize,
+    /// Patches applied before the `--patch` repeats, in order; `off` in either resets all
+    /// (config file array or `INKSPREN__PATCHES` list; the command line spells them `--patch`).
+    #[facet(default)]
+    pub(crate) patches: Vec<String>,
+    /// File snapshots authorized for idle tool-prefix preparation until a `--tool-prefix-file`
+    /// repeat replaces them (Linux serve; config file array or `INKSPREN__TOOL_PREFIX_FILES`).
+    #[facet(default)]
+    pub(crate) tool_prefix_files: Vec<PathBuf>,
 }
 
 /// Native inference engine for Thinking Machines' Inkling 2 Mini.
@@ -511,7 +519,8 @@ pub(crate) const SETTING_FIELDS: &[&str] = &[
     "kv_v8_on_spill", "kv4", "kv_exact", "local_slots", "reuse_prefix_tokens", "port", "adapter", "max_kv",
     "max_ticks", "silence_penalty", "parking_ram_mib", "parking_sessions",
     "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "active_requests",
-    "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
+    "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib", "patches",
+    "tool_prefix_files",
 ];
 
 /// The fallback that applies when a backend ignores a setting.
@@ -574,7 +583,7 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
         (Backend::Metal, "max_tokens" | "max_ticks", "serve") => Some(Fallback::WebuiPaused),
         (Backend::Metal, "parking_ram_mib" | "parking_sessions" | "parking_device_after" | "parking_disk"
             | "parking_disk_mib" | "parking_disk_after" | "active_requests" | "active_kv_mib"
-            | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib", "serve") => Some(Fallback::WebuiNoScheduler),
+            | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib" | "tool_prefix_files", "serve") => Some(Fallback::WebuiNoScheduler),
         (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
         (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),
         (Backend::Metal, "device", "multistream") => Some(Fallback::MetalDevice),
@@ -947,6 +956,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), &format!(r#"{{"file": {path:?}}}"#));
         assert!(!parse_with(&["run", "--prompt", "hi"], &[], Some(dir.path().to_path_buf())).unwrap().prompt_from_file());
+    }
+
+    #[test]
+    fn configured_lists_come_from_the_file_or_the_environment_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), r#"{"patches": ["loopcd", "policy:p.json"], "tool_prefix_files": ["b.txt", "a.txt"]}"#);
+        let parsed = parse_with(&["serve"], &[], Some(dir.path().to_path_buf())).unwrap();
+        assert_eq!(parsed.startup.patches, ["loopcd", "policy:p.json"]);
+        assert_eq!(parsed.startup.tool_prefix_files, [PathBuf::from("b.txt"), PathBuf::from("a.txt")]);
+        assert_eq!(parsed.origin("patches"), Some(Origin::File));
+        assert_eq!(parsed.origin("tool_prefix_files"), Some(Origin::File));
+        assert_eq!(parsed.patch, Vec::<String>::new(), "no CLI repeat");
+        let parsed = parse_with(&["run"], &[("INKSPREN__PATCHES", "loopcd,policy:p.json")], None).unwrap();
+        assert_eq!(parsed.startup.patches, ["loopcd", "policy:p.json"]);
+        assert_eq!(parsed.origin("patches"), Some(Origin::Env));
+        assert_eq!(parse_with(&["run"], &[], None).unwrap().origin("patches"), None);
+        // the environment beats the file for the configured list, as for every setting
+        let parsed = parse_with(&["run"], &[("INKSPREN__PATCHES", "x,y")], Some(dir.path().to_path_buf())).unwrap();
+        assert_eq!(parsed.startup.patches, ["x", "y"]);
     }
 
     #[test]

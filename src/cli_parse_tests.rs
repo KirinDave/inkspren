@@ -5,6 +5,7 @@
 
 use super::*;
 use figue::MockEnv;
+use std::path::PathBuf;
 use startup::{Backend, Origin, ParseError, UsageError};
 
 fn layers(args: &[&str], env: &[(&str, &str)], config: Option<&str>) -> startup::Parsed {
@@ -281,4 +282,66 @@ fn cartridge_warnings_follow_the_action_and_the_origin() {
     assert_eq!(settings.effort.as_deref(), Some("low"));
     assert_eq!(settings.ctx, None, "omitted stays omitted");
     let _ = IgnoredSetting { setting: "", origin: Origin::Cli, backend: Backend::Rocm, fallback: Fallback::MetalDevice };
+}
+
+#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn cli_patch_repeats_append_to_the_configured_list_in_order() {
+    let configured = Some(r#"{"patches": ["loopcd", "off"]}"#);
+    // configured only
+    assert_eq!(options_config(&["run"], configured).1.patches, ["loopcd", "off"]);
+    // a singleton and repeats on the command line
+    assert_eq!(options(&["run", "--patch", "a"]).1.patches, ["a"]);
+    assert_eq!(options(&["run", "--patch", "a", "--patch", "b"]).1.patches, ["a", "b"]);
+    // both: configured first, then the repeats, in order; each keeps its origin
+    let parsed = layers(&["run", "--patch", "c", "--patch", "d"], &[], Some(r#"{"patches": ["a", "b"]}"#));
+    assert_eq!(validate("run", &parsed), Ok(()));
+    assert_eq!(startup_options("run", &parsed).unwrap().patches, ["a", "b", "c", "d"]);
+    assert_eq!((parsed.origin("patches"), parsed.origin("patch")), (Some(Origin::File), Some(Origin::Cli)));
+    // `off` keeps its reset meaning wherever it appears in the merged list
+    for patches in [["off", "a"], ["a", "off"]] {
+        let (_, o) = options_config(&["run"], Some(&format!(r#"{{"patches": {patches:?}}}"#)));
+        assert_eq!(inkspren::implant::presets::default_bundles("run", &o.patches, o.no_patch), Ok(Vec::new()));
+    }
+    assert_eq!(options(&["run", "--patch", "a", "--no-patch"]).1.patches, ["a"], "--no-patch is carried separately");
+}
+
+#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn cli_tool_prefix_files_replace_the_configured_authorization_set() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("inkspren")).unwrap();
+    std::fs::write(dir.path().join(startup::CONFIG_FILE), r#"{"tool_prefix_files": ["b.txt", "a.txt"]}"#).unwrap();
+    let config = Some(dir.path().to_path_buf());
+    let parse = |args: &[&str]| {
+        startup::parse(args.iter().map(|s| s.to_string()), Some(MockEnv::default()), config.clone())
+            .unwrap_or_else(|error| panic!("{}: {error:?}", args.join(" ")))
+    };
+    let resolve = |parsed: &startup::Parsed| startup_options("serve", parsed).unwrap().tool_prefix_files;
+    // configured only: the exact configured set, in order
+    let files = resolve(&parse(&["serve"]));
+    assert_eq!(files, [PathBuf::from("b.txt"), PathBuf::from("a.txt")]);
+    assert_eq!(parse(&["serve"]).origin("tool_prefix_files"), Some(Origin::File));
+    // a singleton repeat replaces the whole configured set
+    assert_eq!(resolve(&parse(&["serve", "--tool-prefix-file", "solo.txt"])), [PathBuf::from("solo.txt")]);
+    // repeats replace it with exactly the repeated entries, in order
+    assert_eq!(resolve(&parse(&["serve", "--tool-prefix-file", "x.txt", "--tool-prefix-file", "y.txt"])), [PathBuf::from("x.txt"), PathBuf::from("y.txt")]);
+    // configured files outside serve are unused, like every serve-only setting; a CLI repeat is scoped
+    assert_eq!(validate("run", &parse(&["run"])), Ok(()));
+    assert_eq!(validate("run", &parse(&["run", "--tool-prefix-file", "x.txt"])), Err(UsageError::CommandScope { flag: "tool-prefix-file".into(), commands: "serve" }));
+    // two repeats of the config-root twin do reach the scope rule (a lone value is a sequence error in Figue)
+    assert_eq!(validate("run", &parse(&["run", "--tool-prefix-files", "x.txt", "--tool-prefix-files", "y.txt"])), Err(UsageError::CommandScope { flag: "tool-prefix-files".into(), commands: "serve" }));
+    // the WebUI ignores the configured set with the scheduler fallback, by origin
+    let warnings = ignored_warnings_on(Backend::Metal, "serve", &parse(&["serve"]));
+    assert_eq!(warnings.iter().find(|w| w.setting == "tool_prefix_files").map(|w| (w.origin, w.fallback)), Some((Origin::File, startup::Fallback::WebuiNoScheduler)));
+    let _ = dir;
+}
+
+#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+fn options_config(args: &[&str], config: Option<&str>) -> (String, Opts) {
+    let parsed = layers(args, &[], config);
+    let command = parsed.command.as_str().to_string();
+    validate(&command, &parsed).unwrap_or_else(|error| panic!("{}: {error:?}", args.join(" ")));
+    let options = startup_options(&command, &parsed).unwrap();
+    (command, options)
 }

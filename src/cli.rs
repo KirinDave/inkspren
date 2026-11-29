@@ -140,6 +140,7 @@ const COMMAND_SETTINGS: &[(&str, &[&str], &str)] = &[
     ("max_kv", &["serve", "multistream"], "serve and multistream"),
     ("max_ticks", &["serve", "multistream"], "serve and multistream"),
     ("silence_penalty", &["serve", "multistream"], "serve and multistream"),
+    ("tool_prefix_files", &["serve"], "serve"),
     ("reference", &["check"], "check"),
 ];
 
@@ -331,7 +332,10 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
             disk_after_s: c.parking_disk_after,
         },
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-        tool_prefix_files: parsed.tool_prefix_file.clone(),
+        tool_prefix_files: match parsed.tool_prefix_file.as_slice() {
+            [] => c.tool_prefix_files.clone(),
+            repeated => repeated.to_vec(),
+        },
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         concurrency: ConcurrencyOptions {
             active_requests: c.active_requests,
@@ -370,7 +374,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
             any(feature = "rocm", feature = "cuda")
         ))]
         gpu_profile: c.profile.map(|profile| match profile { startup::Profile::Fast => gpu::Profile::Fast, startup::Profile::Reference => gpu::Profile::Reference }),
-        patches: parsed.patch.clone(),
+        patches: c.patches.iter().cloned().chain(parsed.patch.iter().cloned()).collect(),
         no_patch: parsed.no_patch,
         drafter: c.drafter,
         registered_iq3: false,
