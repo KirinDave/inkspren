@@ -96,7 +96,7 @@ public:
     bool restore_checkpoint(const Checkpoint & ckpt);
 
 private:
-    size_t checkpoint_blob_bytes() const;
+    size_t checkpoint_blob_bytes(int pos) const;
 
     struct Layer {
         const uint16_t * in_norm = nullptr;

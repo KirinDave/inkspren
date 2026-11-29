@@ -59,10 +59,9 @@ fn turn<K: Eq + Clone, M, R: Payload>(
 fn save(cache: &mut Parking<&'static str, u32, Words>, key: &'static str, words: &[u16], at: u64) {
     let mut claim = turn(cache, key, 0);
     assert!(claim
-        .capture(cache, 4, size_of_val(words) as u64, || Ok::<_, io::Error>(Some((
-            123,
-            Words(words.to_vec())
-        ))))
+        .capture(cache, 4, size_of_val(words) as u64, || Ok::<_, io::Error>(
+            Some((123, Words(words.to_vec())))
+        ))
         .unwrap());
     claim.complete(cache, secs(at));
 }
@@ -129,13 +128,16 @@ fn partial_capture_cancellation_and_unusable_paths_do_not_publish_state() {
         })
         .unwrap());
     assert!(a
-        .capture(&mut p, 4, 4, || Err::<Option<(u32, Words)>, _>(io::Error::other(
-            "test copy fault"
-        )))
+        .capture(&mut p, 4, 4, || Err::<Option<(u32, Words)>, _>(
+            io::Error::other("test copy fault")
+        ))
         .is_err());
     assert!(a.checkpoint().is_none());
     assert!(a
-        .capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((123, Words(vec![1, 2])))))
+        .capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((
+            123,
+            Words(vec![1, 2])
+        ))))
         .unwrap());
     drop(a);
     assert!(turn(&mut p, "A", 0).checkpoint().is_none());
@@ -201,14 +203,20 @@ fn cancelled_or_failed_replacement_preserves_authoritative_entry_and_budget() {
         .is_err());
     a.discard();
     assert!(a
-        .capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((456, Words(vec![5, 6])))))
+        .capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((
+            456,
+            Words(vec![5, 6])
+        ))))
         .unwrap());
     assert_eq!(*a.checkpoint().unwrap().0, 123);
     drop(a);
     let mut a = turn(&mut p, "A", 0);
     assert_eq!(*a.checkpoint().unwrap().0, 123);
     assert!(a
-        .capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((456, Words(vec![5, 6])))))
+        .capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((
+            456,
+            Words(vec![5, 6])
+        ))))
         .unwrap());
     a.complete(&mut p, secs(2));
     assert_eq!(p.ram_bytes(), 8);
@@ -222,7 +230,9 @@ fn cancelled_capture_cannot_indirectly_evict_its_parked_disk_entry() {
     p.maintain(secs(10));
     save(&mut p, "B", &[22; 4], 10);
     let mut a = turn(&mut p, "A", 0);
-    assert!(!a.capture(&mut p, 4, 16, || Ok::<_, io::Error>(None)).unwrap());
+    assert!(!a
+        .capture(&mut p, 4, 16, || Ok::<_, io::Error>(None))
+        .unwrap());
     drop(a);
     let a = turn(&mut p, "A", 0);
     let mut words = [0; 4];
@@ -421,7 +431,8 @@ fn expiry_refresh_requires_successful_reuse() {
     let mut failed = p.claim_distinct("A", 0, match_key("A"));
     failed.used();
     drop(failed);
-    p.claim_distinct("A", 0, match_key("A")).complete(&mut p, secs(250));
+    p.claim_distinct("A", 0, match_key("A"))
+        .complete(&mut p, secs(250));
     let mut used = p.claim_distinct("B", 0, match_key("B"));
     used.used();
     used.complete(&mut p, secs(200));
@@ -461,9 +472,12 @@ fn content_selects_longest_complete_checkpoint_across_scopes() {
     ] {
         let mut claim = cache.claim_distinct(hint, 0, |_, _: &(&[u32], Option<&str>)| None::<()>);
         assert!(claim
-            .capture(&mut cache, size_of_val(tokens) as u64, 2, || Ok::<_, io::Error>(Some(
-                ((tokens, hint), Words(vec![0]))
-            )))
+            .capture(&mut cache, size_of_val(tokens) as u64, 2, || Ok::<
+                _,
+                io::Error,
+            >(
+                Some(((tokens, hint), Words(vec![0])))
+            ))
             .unwrap());
         claim.complete(&mut cache, secs(1));
     }
@@ -641,4 +655,25 @@ fn optional_older_anchor_does_not_take_an_unavailable_slot_or_displace_a_claim()
             assert_eq!(p.ram_bytes(), 32);
         }
     }
+}
+
+#[cfg(feature = "rocm-iq3")]
+#[test]
+fn companion_uses_slack_and_shares_target_claim_lifetime() {
+    let mut p = cache(24, 2, None);
+    save(&mut p, "B", &[1, 2], 0);
+    let mut a = turn(&mut p, "A", 0);
+    assert!(a.capture(&mut p, 4, 4, || Ok::<_, io::Error>(Some((123, Words(vec![3, 4]))))).unwrap());
+    assert!(!a.attach(&p, 9, |_| -> io::Result<bool> { panic!("must not evict a target") }).unwrap());
+    assert!(a.attach(&p, 8, |meta| { *meta = 456; Ok::<_, io::Error>(true) }).unwrap());
+    assert_eq!(p.ram_bytes(), 24);
+    assert!(a.complete(&mut p, secs(1)));
+    assert!(turn(&mut p, "B", 0).checkpoint().is_some());
+    let held = turn(&mut p, "A", 0);
+    assert_eq!(*held.checkpoint().unwrap().0, 456);
+    p.expire(secs(2), |m| (*m == 456).then_some(secs(1)));
+    assert!(turn(&mut p, "A", 0).checkpoint().is_none());
+    assert_eq!(p.ram_bytes(), 24);
+    drop(held);
+    assert_eq!(p.ram_bytes(), 8);
 }

@@ -519,15 +519,15 @@ void DSparkDrafter::set_context_rows(int rows) {
     }
 }
 
-size_t DSparkDrafter::checkpoint_blob_bytes() const {
+size_t DSparkDrafter::checkpoint_blob_bytes(int pos) const {
     size_t total_bytes = 0;
     for (int l = 0; l < 3; ++l) {
         const Layer & L = layers_[l];
         if (L.local) {
-            const size_t slots = (size_t)WINDOW + BLOCK;
-            total_bytes += 2 * slots * N_KV * 2 + (size_t)WINDOW * 4;
+            const size_t slots = std::min(pos, WINDOW);
+            total_bytes += 2 * slots * N_KV * 2 + slots * sizeof(int32_t);
         } else {
-            const size_t slots = (size_t)ctx_;
+            const size_t slots = std::min(pos, ctx_);
             total_bytes += 2 * slots * N_KV + 2 * slots * N_HEAD_KV * 4 * 2;
         }
     }
@@ -536,13 +536,14 @@ size_t DSparkDrafter::checkpoint_blob_bytes() const {
 
 size_t DSparkDrafter::checkpoint_bytes(int pos) const {
     if (pos <= 0 || length_ != pos) return 0;
-    return sizeof(Checkpoint) + checkpoint_blob_bytes() + N_EMBD * sizeof(uint16_t)
+    return sizeof(Checkpoint) + checkpoint_blob_bytes(pos) + N_EMBD * sizeof(uint16_t)
         + short_extra_.size() * sizeof(int32_t);
 }
 
 bool DSparkDrafter::save_checkpoint(Checkpoint & out) const {
     if (checkpoint_bytes(length_) == 0) return false;
-    const auto total_bytes = checkpoint_blob_bytes();
+    const int pos = length_;
+    const auto total_bytes = checkpoint_blob_bytes(pos);
     out.layers_blob.resize(total_bytes);
     out.f_rnn.resize((size_t)N_EMBD);
 
@@ -550,8 +551,9 @@ bool DSparkDrafter::save_checkpoint(Checkpoint & out) const {
     for (int l = 0; l < 3; ++l) {
         const Layer & L = layers_[l];
         if (L.local) {
-            const size_t kv_bytes = ((size_t)WINDOW + BLOCK) * N_KV * 2;
-            const size_t pos_bytes = (size_t)WINDOW * 4;
+            const size_t slots = std::min(pos, WINDOW);
+            const size_t kv_bytes = slots * N_KV * sizeof(uint16_t);
+            const size_t pos_bytes = slots * sizeof(int32_t);
             if (hipMemcpyAsync(out.layers_blob.data() + off, L.k_ctx, kv_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
             off += kv_bytes;
             if (hipMemcpyAsync(out.layers_blob.data() + off, L.v_ctx, kv_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
@@ -559,8 +561,9 @@ bool DSparkDrafter::save_checkpoint(Checkpoint & out) const {
             if (hipMemcpyAsync(out.layers_blob.data() + off, L.ctx_pos, pos_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
             off += pos_bytes;
         } else {
-            const size_t kv_bytes = (size_t)ctx_ * N_KV;
-            const size_t d_bytes  = (size_t)ctx_ * N_HEAD_KV * 4 * 2;
+            const size_t slots = std::min(pos, ctx_);
+            const size_t kv_bytes = slots * N_KV;
+            const size_t d_bytes = slots * N_HEAD_KV * 4 * sizeof(__half);
             if (hipMemcpyAsync(out.layers_blob.data() + off, L.k_ctx, kv_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
             off += kv_bytes;
             if (hipMemcpyAsync(out.layers_blob.data() + off, L.d_ctx, d_bytes, hipMemcpyDeviceToHost, stream_) != hipSuccess) return false;
@@ -582,10 +585,11 @@ bool DSparkDrafter::save_checkpoint(Checkpoint & out) const {
 }
 
 bool DSparkDrafter::restore_checkpoint(const Checkpoint & ckpt) {
-    if (ckpt.length <= 0 || ckpt.ctx != ctx_ || f_rnn_ == nullptr) return false;
+    const int pos = ckpt.length;
+    if (pos <= 0 || ckpt.ctx != ctx_ || f_rnn_ == nullptr) return false;
     if (ckpt.short_E < 0 || ckpt.short_E > MAX_CTX_ROWS ||
         (int)ckpt.short_extra.size() != ckpt.short_E ||
-        ckpt.layers_blob.size() != checkpoint_blob_bytes() || ckpt.f_rnn.size() != (size_t)N_EMBD) {
+        ckpt.layers_blob.size() != checkpoint_blob_bytes(pos) || ckpt.f_rnn.size() != (size_t)N_EMBD) {
         return false;
     }
 
@@ -599,8 +603,9 @@ bool DSparkDrafter::restore_checkpoint(const Checkpoint & ckpt) {
     for (int l = 0; l < 3; ++l) {
         const Layer & L = layers_[l];
         if (L.local) {
-            const size_t kv_bytes = ((size_t)WINDOW + BLOCK) * N_KV * 2;
-            const size_t pos_bytes = (size_t)WINDOW * 4;
+            const size_t slots = std::min(pos, WINDOW);
+            const size_t kv_bytes = slots * N_KV * sizeof(uint16_t);
+            const size_t pos_bytes = slots * sizeof(int32_t);
             if (hipMemcpyAsync(L.k_ctx, ckpt.layers_blob.data() + off, kv_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
             off += kv_bytes;
             if (hipMemcpyAsync(L.v_ctx, ckpt.layers_blob.data() + off, kv_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
@@ -608,8 +613,9 @@ bool DSparkDrafter::restore_checkpoint(const Checkpoint & ckpt) {
             if (hipMemcpyAsync(L.ctx_pos, ckpt.layers_blob.data() + off, pos_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
             off += pos_bytes;
         } else {
-            const size_t kv_bytes = (size_t)ctx_ * N_KV;
-            const size_t d_bytes  = (size_t)ctx_ * N_HEAD_KV * 4 * 2;
+            const size_t slots = std::min(pos, ctx_);
+            const size_t kv_bytes = slots * N_KV;
+            const size_t d_bytes = slots * N_HEAD_KV * 4 * sizeof(__half);
             if (hipMemcpyAsync(L.k_ctx, ckpt.layers_blob.data() + off, kv_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
             off += kv_bytes;
             if (hipMemcpyAsync(L.d_ctx, ckpt.layers_blob.data() + off, d_bytes, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
