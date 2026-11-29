@@ -31,6 +31,15 @@ struct FoldArgs {
 };
 static_assert(sizeof(FoldArgs) == 808 && alignof(FoldArgs) == 4);
 
+// Exact-recent hybrid: the native paged splits are reduced into an external
+// [row][head][HD+2] buffer while A.part_off is reused for the far fold's packed state.
+struct RecentArgs {
+    PagedArgs chunk;
+    WideWords recent;
+    uint visit;      // pool slot; the save pass ignores it
+};
+static_assert(sizeof(RecentArgs) == 712 && alignof(RecentArgs) == 4);
+
 __device__ inline uint *mask_for(SparseArgs a, uint group, uint g) {
     return reinterpret_cast<uint *>(a.work.value()) +
         (size_t(group) * NKV + g) * (a.far + a.words) + a.far;
@@ -95,6 +104,38 @@ INK_KERNEL(k_wht_query) {
     float ss = r * r;
     for (uint s = 1; s < NREL; s <<= 1) ss += simd_shuffle_xor(ss, s);
     if (h < 3) act[d.r_off + ci] = r * clamp(REL_CLIP / (sqrtf(ss) + 1e-6f), 0.0f, 1.0f) * c.tau[row];
+}
+
+// Move one complete 128-row page of already normalized native head-strided FP16 K/V
+// into the pool: the slot's sign seasoning and WHT rotation are applied exactly as the
+// append path would, so folds and summaries read imported pages like any other page.
+extern "C" __global__ void k_wht_import_page(const half *source, half *target, uint visit,
+                                             size_t k_base, size_t v_base, size_t head_stride) {
+    const uint row = blockIdx.x, g = blockIdx.y, tid = threadIdx.x;
+    const auto l = pool::Layout{page_rows, 1, pool::Mode::KV4};
+    auto *codes = reinterpret_cast<uint32_t *>(target);
+    auto *sc = scales(target, l);
+    __shared__ float scratch[HD], reduce[4];
+    pool::Wave32 wave;
+    const size_t at = size_t(g) * head_stride + size_t(row) * HD + tid;
+    for (bool value : {false, true}) {
+        const float x = __half2float(source[(value ? v_base : k_base) + at]);
+        const float rot = pool::transform(wave, x * pool::sign(visit, g, tid), tid, scratch);
+        const uint bits = value ? pool::value_bits(l.mode) : pool::key_bits(l.mode);
+        pool::pack(wave, rot, bits, tid, reduce, codes + l.word(0, 0, g, value, row),
+                   sc + l.scale(0, 0, g, value, row));
+    }
+}
+
+// Per-head Wht2 sketch of the freshly imported page, keyed by its logical page id.
+extern "C" __global__ void k_wht_import_summary(const half *page, void *summary, uint logical_page) {
+    const auto l = pool::Layout{page_rows, 1, pool::Mode::KV4};
+    const auto *code = reinterpret_cast<const uint *>(page);
+    const auto *scale = reinterpret_cast<const ink_f16 *>(code + l.words_per_page());
+    auto *sums = reinterpret_cast<sp::Wht2 *>(summary);
+    __shared__ float scratch[4];
+    sp::summarize(sums[logical_page * NKV + blockIdx.x], code, scale, l, page_rows,
+                  logical_page, blockIdx.x, threadIdx.x, scratch);
 }
 
 namespace {
@@ -629,6 +670,58 @@ INK_KERNEL(k_wht_merge_pages) {
     }
     __shared__ float scratch[HD];
     resolve_range(act, f, h, tid, high, mass, value, scratch);
+}
+
+// Stage one of the exact-recent hybrid, launched before WhtQuery: fold the eight native
+// paged splits into the external [row][head][HD+2] buffer. Values stay in the original V
+// basis; sink and gate are applied later, once, by the finish pass.
+INK_KERNEL(k_wht_recent_save) {
+    const auto a = arg<RecentArgs>(packed_args);
+    const uint h = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    const float *part = a.chunk.arena(A, row) + a.chunk.attn.part_off + (h * PAGED_SPLITS) * (HD + 2);
+    float *out = reinterpret_cast<float *>(a.recent.value()) + (row * NH + h) * (HD + 2);
+    float m = -INFINITY, mass = 0.f, v = 0.f;
+    for (uint s = 0; s < PAGED_SPLITS; ++s) {
+        const float *p = part + s * (HD + 2);
+        if (p[0] == -INFINITY) continue;
+        if (m == -INFINITY) {
+            m = p[0]; mass = p[1]; v = p[2 + tid];
+            continue;
+        }
+        const float high = max(m, p[0]);
+        const float old = expf(m - high), fresh = expf(p[0] - high);
+        m = high;
+        mass = mass * old + p[1] * fresh;
+        v = v * old + p[2 + tid] * fresh;
+    }
+    if (tid == 0) { out[0] = m; out[1] = mass; }
+    out[2 + tid] = v;
+}
+
+// Stage two, after the far folds packed {m, mass, rotated V} per head into A.part_off:
+// undo the rotation and seasoning once, merge with the saved recent state, then apply
+// the zero-logit sink and output gate once. Far pages always exist in this mode.
+INK_KERNEL(k_wht_recent_finish) {
+    const auto a = arg<RecentArgs>(packed_args);
+    const auto &d = a.chunk.attn;
+    const uint h = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    float *act = a.chunk.arena(A, row);
+    const float *saved = reinterpret_cast<const float *>(a.recent.value())
+        + (row * NH + h) * (HD + 2);
+    float m = saved[0], mass = saved[1], v = saved[2 + tid];
+    const float *far = act + d.part_off + h * (HD + 2);
+    __shared__ float scratch[HD];
+    pool::Wave32 wave;
+    const float unrotated = pool::transform(wave, far[2 + tid], tid, scratch)
+        * pool::sign(a.visit, h / 3, tid);
+    const float merged = max(m, far[0]);
+    const float old = expf(m - merged), fresh = expf(far[0] - merged);
+    mass = mass * old + far[1] * fresh;
+    v = v * old + unrotated * fresh;
+    const float high = max(0.f, merged), w = expf(merged - high);
+    const float norm = expf(-high) + mass * w;
+    const uint i = h * HD + tid;
+    act[d.out_off + i] = v * w / norm * sigm(act[d.gate_off + i]);
 }
 
 namespace {

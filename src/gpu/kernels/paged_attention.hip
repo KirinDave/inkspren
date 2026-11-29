@@ -352,6 +352,22 @@ INK_KERNEL(k_paged_kv_pack) {
     out[width + c] = __float2half_rn(row[chunk.attn.v_off + c]);
 }
 
+// Commit this chunk's normalized FP32 K/V to the head-strided FP16 Full ring at the
+// rows' physical ring slots, rounding to half like every other ring writer. FP16
+// modules only: the KV8 pager never binds this kernel.
+INK_KERNEL(k_paged_kv_commit_recent) {
+    const auto chunk = arg<PagedArgs>(packed_args);
+    const auto &a = chunk.attn;
+    const uint g = blockIdx.y, c = g * HD + threadIdx.x;
+    const size_t slot = size_t(a.pos + blockIdx.x) % a.cap;
+    const size_t head = size_t(g) * chunk.tile.head_stride.value();
+    float *act = chunk.arena(A, blockIdx.x);
+    half *k = KV + chunk.tile.k_base.value() + slot * chunk.tile.row_stride + head;
+    half *v = KV + chunk.tile.v_base.value() + slot * chunk.tile.row_stride + head;
+    k[threadIdx.x] = __float2half_rn(act[a.k_off + c]);
+    v[threadIdx.x] = __float2half_rn(act[a.v_off + c]);
+}
+
 extern "C" __global__ void k_paged_seal_v8(const half *source, uchar *target) {
     const uint g = blockIdx.y, lane = threadIdx.x, c = g * HD + lane;
     const half *row = source + size_t(blockIdx.x) * 2 * V8_PLANE;

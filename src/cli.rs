@@ -123,6 +123,8 @@ pub(crate) struct Opts {
     pub(crate) kv_v8_on_spill: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     pub(crate) kv4: Option<gpu::Kv4Selection>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    pub(crate) kv_exact: bool,
     pub(crate) reuse_prefix_tokens: Option<usize>,
     pub(crate) local_slots: bool,
     #[cfg(all(
@@ -182,6 +184,10 @@ fn print_usage(command: &str) {
     if matches!(command, "run" | "help" | "--help" | "-h") {
         println!("  --kv4 full|sparse    ROCm run: lossy Full-attention K/V, FP16 sliding window");
     }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    if matches!(command, "run" | "chat" | "serve" | "help" | "--help" | "-h") {
+        println!("  --kv-exact           ROCm: keep FP16 KV at all context lengths (may page to RAM/file)");
+    }
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     if command == "serve" {
         println!("  --parking-ram-mib N    total host checkpoint budget (default 512; 0 disables)
@@ -239,6 +245,8 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
         kv_v8_on_spill: false,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         kv4: None,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        kv_exact: false,
         kv8: false, kv_disk: false, patches: Vec::new(), no_patch: false, drafter: DrafterChoice::Auto, registered_iq3: false, model: "auto".into(), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
@@ -377,6 +385,8 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
                     std::process::exit(2);
                 }));
             }
+            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+            "--kv-exact" if matches!(cmd.as_str(), "run" | "chat" | "serve") => o.kv_exact = true,
             "--kv8" => o.kv8 = true,
             "--kv-disk" => o.kv_disk = true,
             "--effort" => o.effort = v(),
@@ -422,6 +432,11 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     if o.concurrency.active_requests > o.concurrency.admitted_requests {
         eprintln!("--active-requests cannot exceed --admitted-requests");
+        std::process::exit(2);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    if o.kv_exact && (o.kv8 || o.kv4.is_some() || o.kv_v8_on_spill) {
+        eprintln!("--kv-exact cannot be combined with lossy cache options");
         std::process::exit(2);
     }
     if o.local_slots && o.reuse_prefix_tokens.is_some() {

@@ -1457,6 +1457,12 @@ impl Device {
         false
     }
 
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn uses_resident_native_iq3(&self) -> bool {
+        matches!(&self.weights, WeightStorage::Iq3 { backend, spill: None, .. }
+            if matches!(backend.as_ref(), Iq3Backend::Native(_)))
+    }
+
     pub(super) fn patch_plan(&self) -> &inkling::implant::PatchPlan {
         self.implants.plan()
     }
@@ -1931,6 +1937,10 @@ impl Device {
             let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
             for id in [
                 KernelId::WhtQuery,
+                KernelId::WhtImportPage,
+                KernelId::WhtImportSummary,
+                KernelId::WhtRecentSave,
+                KernelId::WhtRecentFinish,
                 KernelId::WhtAppendChunk,
                 KernelId::WhtFoldPages,
                 KernelId::WhtFoldPagesKv4,
@@ -1942,6 +1952,31 @@ impl Device {
                 self.functions.bind(id, module.load_function(id.name())?);
             }
         }
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm")]
+    pub(in crate::gpu) fn import_wht_page(
+        &self,
+        target: &mut Buffer<u16>,
+        summary: &mut Buffer<u32>,
+        slot: usize,
+        [k, v, stride]: [usize; 3],
+        page: usize,
+    ) -> Result<()> {
+        use super::model::NKV;
+        let visit = slot as u32;
+        let mut pack = self.stream.launch_builder(self.functions.require(KernelId::WhtImportPage));
+        pack.arg(self.full.buffer()).arg(&mut *target).arg(&visit)
+            .arg(&k).arg(&v).arg(&stride);
+        let config = |grid_dim| LaunchConfig {
+            grid_dim, block_dim: (128, 1, 1), shared_mem_bytes: 0,
+        };
+        unsafe { pack.launch(config((128, NKV as u32, 1)))? };
+        let logical = u32::try_from(page)?;
+        let mut seal = self.stream.launch_builder(self.functions.require(KernelId::WhtImportSummary));
+        seal.arg(&*target).arg(summary).arg(&logical);
+        unsafe { seal.launch(config((NKV as u32, 1, 1)))? };
         Ok(())
     }
 
@@ -1966,6 +2001,11 @@ impl Device {
             KernelId::PagedAttnPages,
             KernelId::PagedAttnMerge,
         ] {
+            self.functions.bind(id, module.load_function(id.name())?);
+        }
+        #[cfg(feature = "rocm")]
+        if !encoding.is_kv8() {
+            let id = KernelId::PagedKvCommitRecent;
             self.functions.bind(id, module.load_function(id.name())?);
         }
         let bytes: &[u8] = if encoding.is_kv8() {

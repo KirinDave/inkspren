@@ -10,8 +10,37 @@ use crate::gpu::paged_attention::PagedArgs;
 pub(in crate::gpu) const PAGE_ROWS: usize = 128;
 pub(in crate::gpu) const QUERY_GROUP: usize = 16;
 
-fn far_pages(first_query: usize) -> usize {
+pub(in crate::gpu) fn far_pages(first_query: usize) -> usize {
     first_query.saturating_add(1).saturating_sub(EXT) / PAGE_ROWS
+}
+
+#[cfg(test)]
+#[test]
+fn recent_ring_covers_a_full_tile_past_256k() {
+    let qw = super::super::super::paged_attention::MAX_QUERIES;
+    for pos in (262_144 - PAGE_ROWS)..(262_144 + 2 * PAGE_ROWS) {
+        let old = far_pages(pos) * PAGE_ROWS;
+        assert!(old + EXT - 1 <= pos);
+        assert!(pos + qw - old <= RECENT_ROWS);
+        assert!((old % RECENT_ROWS) + PAGE_ROWS <= RECENT_ROWS);
+    }
+    assert!(far_pages(262_145) > 2_000);
+}
+
+pub(in crate::gpu) const RECENT_ROWS: usize = EXT + 2 * PAGE_ROWS;
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(in crate::gpu) struct RecentArgs {
+    base: PagedArgs,
+    states: [u32; 2],
+    visit: u32,
+}
+const _: () = assert!(size_of::<RecentArgs>() == 712 && align_of::<RecentArgs>() == 4);
+unsafe impl Argument for RecentArgs {}
+impl RecentArgs {
+    pub fn new(base: PagedArgs, states: usize, visit: usize) -> Self {
+        Self { base, states: address(states), visit: visit as u32 }
+    }
 }
 
 const SUMMARY_PAGE_BYTES: usize = NKV * 416;
@@ -418,6 +447,17 @@ pub(in crate::gpu) struct Visit {
     pub(in crate::gpu) table: Option<Buffer<u64>>,
 }
 
+pub(in crate::gpu) struct Recent {
+    pub states: Buffer<f32>,
+    scratch: DevicePage,
+}
+
+impl Drop for Recent {
+    fn drop(&mut self) {
+        crate::gpu::cache::fence_for_drop(self.scratch.buffer().stream());
+    }
+}
+
 pub(in crate::gpu) struct Pool {
     pub(in crate::gpu) mode: Mode,
     pub(in crate::gpu) visits: [Visit; N_SLOT],
@@ -426,6 +466,7 @@ pub(in crate::gpu) struct Pool {
     pub selection: Option<Selection>,
     pub cold: cold::Cold,
     pub fetch: Option<Buffer<u32>>,
+    pub recent: Option<Recent>,
     payload_cap: Option<usize>,
 }
 
@@ -446,6 +487,7 @@ impl Pool {
             selection: None,
             cold: cold::Cold::new(cold::Backing::new(mode.page_bytes(), bytes, bytes, None)),
             fetch: None,
+            recent: None,
             payload_cap,
         })
     }
@@ -460,12 +502,98 @@ impl Pool {
             + self.partial.as_ref().map_or(0, Buffer::num_bytes)
             + self.fetch.as_ref().map_or(0, Buffer::num_bytes)
             + self.cold.workspace()[0]
+            + self.recent.as_ref().map_or(0, |recent| {
+                recent.states.num_bytes() + recent.scratch.buffer().num_bytes()
+            })
             + self
                 .visits
                 .iter()
                 .filter_map(|v| v.table.as_ref())
                 .map(Buffer::num_bytes)
                 .sum::<usize>()
+    }
+
+    pub(in crate::gpu) fn enable_recent(&mut self, device: &Device, overhead: usize) -> Result<()> {
+        let words = super::super::super::paged_attention::MAX_QUERIES * PARTIAL_WORDS;
+        let bytes = self.mode.page_bytes();
+        device.check_required_kv(overhead, words * size_of::<f32>() + bytes + self.cold.staging_pending_bytes())?;
+        let scratch = DevicePage::allocate_words(&device.stream, bytes / size_of::<u16>())?
+            .ok_or("HIP could not allocate WHT conversion page")?;
+        self.recent = Some(Recent { states: device.stream.alloc_zeros(words)?, scratch });
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn restrict_backing(&mut self, ram: Option<u64>, file: Option<u64>) {
+        self.cold.restrict_backing(ram, file);
+    }
+
+    // Imported pages are complete. Packed history ends on a page boundary;
+    // the unchanged FP16 ring owns everything after it.
+    pub(in crate::gpu) fn import_until(
+        &mut self, device: &Device, overhead: usize, slot: usize,
+        [k, v, cap]: [usize; 3], pos: usize, migrating: bool,
+    ) -> Result<()> {
+        let previous = self.visits[slot].rows;
+        let count = far_pages(pos);
+        let end = count * PAGE_ROWS;
+        assert!(previous <= end);
+        if previous == end { return Ok(()); }
+        let occupied = overhead + self.allocation();
+        self.selection.as_mut().expect("recent mode needs selection").grow(device, occupied, slot, previous, end)?;
+        let words = count.div_ceil(32);
+        if words != 0 && self.fetch.as_ref().is_none_or(|f| f.len() < words) {
+            let len = table_capacity(words)?;
+            device.check_required_kv(overhead + self.allocation(), len * size_of::<u32>())?;
+            self.fetch = Some(device.stream.alloc_zeros(len)?);
+        }
+        self.reserve_decode_partial(device, overhead, end)?;
+        let stride = cap * HD;
+        for index in previous / PAGE_ROWS..count {
+            let physical = index * PAGE_ROWS % cap;
+            assert!(physical + PAGE_ROWS <= cap);
+            let charge = overhead + self.allocation();
+            let mut resident = None;
+            if !migrating {
+                let free = device.pager_headroom(charge, self.cold.staging_pending_bytes())?.available();
+                let (_, len) = self.page_growth(slot, end)?;
+                if self.payload_room(free.saturating_sub(len * size_of::<u64>())) > 0 {
+                    resident = DevicePage::allocate_words(&device.stream, self.mode.page_bytes() / size_of::<u16>())?;
+                }
+                if resident.is_none() {
+                    resident = self.evict(device, overhead)?;
+                }
+                if resident.is_some() && len != 0 {
+                    device.check_required_kv(overhead + self.allocation(), len * size_of::<u64>() + self.mode.page_bytes())?;
+                    let mut next = device.stream.alloc_zeros(len)?;
+                    let visit = &mut self.visits[slot];
+                    if let Some(previous) = &visit.table {
+                        device.stream.memcpy_dtod(previous, &mut next.slice_mut(..previous.len()))?;
+                    }
+                    visit.table = Some(next);
+                }
+            }
+            let charge = overhead + self.allocation();
+            let scratch = &mut self.recent.as_mut().unwrap().scratch;
+            let owner = resident.as_mut().unwrap_or(scratch);
+            let summary = self.selection.as_mut().unwrap().summaries[slot].as_mut().unwrap();
+            device.import_wht_page(owner.buffer_mut(), summary.buffer_mut(), slot,
+                                   [k + physical * HD, v + physical * HD, stride], index)?;
+            let visit = &mut self.visits[slot];
+            let page = if let Some(owner) = resident {
+                device.publish_page_encoding(owner.buffer(), visit.table.as_mut().unwrap(), index, false)?;
+                self.pages += 1;
+                Page::Device(owner)
+            } else {
+                let location = self.cold.spill(device, scratch, charge)?;
+                assert_eq!(visit.first_device, index);
+                visit.first_device += 1;
+                Page::Backed(location)
+            };
+            visit.pages.push(page);
+            visit.rows += PAGE_ROWS;
+        }
+        Ok(())
     }
 
     pub fn reserve_decode_partial(
@@ -509,7 +637,10 @@ impl Pool {
         self.visits
             .iter()
             .enumerate()
-            .filter(|(_, visit)| visit.first_device < far_pages(visit.rows))
+            .filter(|(_, visit)| {
+                let sealed = if self.recent.is_some() { visit.rows / PAGE_ROWS } else { far_pages(visit.rows) };
+                visit.first_device < sealed
+            })
             .min_by_key(|(_, visit)| visit.first_device)
             .map(|(slot, _)| slot)
     }

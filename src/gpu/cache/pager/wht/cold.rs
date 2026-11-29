@@ -163,6 +163,16 @@ impl Cold {
         self.backing.bytes()
     }
 
+    #[cfg(test)]
+    pub(super) fn restrict_backing(&mut self, ram: Option<u64>, file: Option<u64>) {
+        assert_eq!(self.bytes(), [0, 0]);
+        if let Some(bytes) = ram {
+            self.backing.ram_limit = bytes;
+            self.backing.ram = PageBacking::ram(bytes);
+        }
+        if let Some(bytes) = file { self.backing.file_limit = bytes; }
+    }
+
     pub(in crate::gpu) fn staging_pending_bytes(&self) -> usize {
         if self.stages.is_none() {
             2 * FETCH_PAGES * (self.backing.page_bytes + size_of::<u64>())

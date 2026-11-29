@@ -112,6 +112,11 @@ impl PagedArgs {
         }
     }
 
+    #[cfg(feature = "rocm")]
+    pub(super) fn commit_recent(self, tile: HistoryTile) -> Self {
+        Self { tile, ..self }
+    }
+
     pub(super) fn pack(self, word_offset: usize) -> Self {
         Self {
             tile: HistoryTile {

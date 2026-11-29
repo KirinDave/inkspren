@@ -29,6 +29,8 @@ mod local_slots;
 mod model;
 #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
 mod mixed_iq_witness;
+#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+mod wht_migration_witness;
 #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
 mod multistream;
 #[cfg(feature = "rocm")]
@@ -150,6 +152,12 @@ struct PagerPolicy {
     v8_on_spill: bool,
     #[cfg(feature = "rocm")]
     kv4: Option<Kv4Selection>,
+    #[cfg(feature = "rocm")]
+    auto_sparse: bool,
+    #[cfg(all(test, feature = "rocm"))]
+    migration_ram_cap: Option<u64>,
+    #[cfg(all(test, feature = "rocm"))]
+    migration_file_cap: Option<u64>,
 }
 
 impl Engine {
@@ -317,7 +325,13 @@ impl Engine {
         if self.pager.is_some() {
             return self.cache.reserve_swa(end, &mut self.device);
         }
-        if self.cache.reserve_dense(
+        #[allow(unused_mut)]
+        let mut attempt_dense = true;
+        #[cfg(all(test, feature = "rocm"))]
+        if self.pager_policy.auto_sparse && self.pager_policy.contiguous_cap == Some(0) {
+            attempt_dense = false;
+        }
+        if attempt_dense && self.cache.reserve_dense(
             end,
             self.position_limit(),
             &mut self.device,
@@ -332,10 +346,55 @@ impl Engine {
         }
         assert!(start <= self.cache.capacities_now()[1]);
         self.cache.reserve_swa(end, &mut self.device)?;
+        #[cfg(feature = "rocm")]
+        if self.pager_policy.auto_sparse && start >= cache::pager::wht::RECENT_ROWS {
+            return self.migrate_sparse(start);
+        }
         let mut pager = self.start_pager(start)?;
         if self.pager_policy.v8_on_spill {
             pager.enable_v8();
         }
+        self.pager = Some(pager);
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm")]
+    fn migrate_sparse(&mut self, pos: usize) -> Result<()> {
+        use cache::pager::wht::{far_pages, Mode, Pool, Selection, PAGE_ROWS, RECENT_ROWS};
+        let started = Instant::now();
+        self.device.stream.synchronize()?;
+        self.device.release_hot_pairs()?;
+        let encoding = self.cache.encoding();
+        assert_eq!(encoding, cache::Encoding::Fp16);
+        self.device.load_paged(encoding, false)?;
+        self.device.load_wht()?;
+        let full = |slot| self.cache.is_full(slot);
+        let visits = (0..N_SLOT).filter(|&slot| full(slot));
+        let mut pager = cache::pager::Pager::new(&self.device, 0, self.position_limit(),
+            self.prefill_width, encoding, full, self.pager_policy.page_device_cap)?;
+        let mut pool = Pool::new(Mode::Kv4, self.position_limit(), visits.clone().count(),
+                                 self.pager_policy.page_device_cap)?;
+        #[cfg(test)]
+        pool.restrict_backing(self.pager_policy.migration_ram_cap, self.pager_policy.migration_file_cap);
+        pool.selection = Some(Selection::new(&self.device, Some(24), self.position_limit(), &[])?);
+        let overhead = pager.allocated_workspace().0;
+        pool.enable_recent(&self.device, overhead + pool.allocation())?;
+        for slot in visits {
+            let shape = self.cache.slot(slot);
+            pool.import_until(&self.device, overhead, slot,
+                              [shape.0 as usize, shape.1 as usize, shape.2 as usize], pos, true)?;
+        }
+        let first = far_pages(pos) * PAGE_ROWS;
+        let recent = self.cache.recent_candidate(&self.device, first, pos, RECENT_ROWS,
+                                                 overhead + pool.allocation())?;
+        self.device.stream.synchronize()?;
+        // No source owners are retired until every imported page and the tail are ready.
+        #[cfg(feature = "rocm-iq3")]
+        self.bypass_drafting("sparse Full cache uses ordinary decode", true)?;
+        let [ram, file] = pool.backing_bytes();
+        eprintln!("[inkling] Full KV migrated at row {pos}: sparse before {first}, FP16 recent from {first}, {ram} RAM + {file} file B, {:.3} s", started.elapsed().as_secs_f64());
+        pager.wht = Some(pool);
+        self.cache.install_recent(&mut self.device, recent, RECENT_ROWS);
         self.pager = Some(pager);
         Ok(())
     }
@@ -533,6 +592,8 @@ impl Engine {
         let end = pos.checked_add(1).ok_or("token position overflow")?;
         self.reserve_token_tape(end)?;
         self.prepare_range(pos, end)?;
+        #[cfg(feature = "rocm-iq3")]
+        let tapped = _tap && self.device.draft_capacity().is_some();
         let arena = self
             .device
             .prefill_geometry(self.arena, self.prefill_width)
@@ -548,7 +609,7 @@ impl Engine {
         );
         step.use_pager(self.pager.as_mut());
         #[cfg(feature = "rocm-iq3")]
-        if _tap {
+        if tapped {
             step.enable_draft_taps(1);
         }
         step.decode(pos, token, logits, argmax, generation)
@@ -947,6 +1008,12 @@ impl Session<'_> {
             .checked_add(input.len())
             .ok_or("token position overflow")?;
         self.engine.reserve(end)?;
+        // If this retained turn will require migration, do it while no writes from
+        // the turn exist. The pending token remains outside the committed rows.
+        #[cfg(feature = "rocm")]
+        if self.engine.pager_policy.auto_sparse && self.pos >= cache::pager::wht::RECENT_ROWS {
+            self.engine.prepare_range(self.pos, end)?;
+        }
         if !self
             .engine
             .prefill_with_lease(self.pos, &input, true, cancelled.as_ref())?
@@ -1241,6 +1308,25 @@ fn compare(expected: &[f32], actual: &[f32]) -> Result<Scores> {
     })
 }
 
+#[cfg(feature = "rocm-iq3")]
+impl Engine {
+    fn configure_sparse_migration(&mut self, cmd: &str, options: &Opts) {
+        self.pager_policy.auto_sparse = matches!(cmd, "run" | "chat")
+            && self.prefill.is_fast()
+            && self.guidance() == Guidance::Hidden
+            && options.ctx != Some(65_536)
+            && !options.kv_exact && !options.kv8 && !options.kv_v8_on_spill
+            && options.kv4.is_none()
+            && !options.local_slots && options.reuse_prefix_tokens.is_none()
+            && self.model.uses_packed_iq()
+            && !self.model.uses_mixed_iq()
+            && self.device.uses_resident_native_iq3()
+            && self.device.patch_plan().is_empty()
+            && !self.device.has_imsa()
+            && self.draft.is_none();
+    }
+}
+
 fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)> {
     if options.kv_disk {
         return Err("--kv-disk is a Metal-only option".into());
@@ -1285,6 +1371,7 @@ fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)>
         #[cfg(not(feature = "serve"))]
         let exclusive = true;
         engine.configure_decode(options, cmd, exclusive)?;
+        engine.configure_sparse_migration(cmd, options);
     }
     report_policy(&engine);
     Ok((engine, tk))
@@ -1411,7 +1498,10 @@ fn ordinary_chat(
         let tk = Tokenizer::load(&engine.model.g);
         engine.attach_patches("chat", &options.patches, options.no_patch, options.quiet, Some(&tk))?;
         #[cfg(feature = "rocm-iq3")]
-        engine.configure_decode(options, "chat", true)?;
+        {
+            engine.configure_decode(options, "chat", true)?;
+            engine.configure_sparse_migration("chat", options);
+        }
         report_policy(&engine);
         let allow_reload = !engine.model.uses_packed_iq();
         let session = fresh_session(&mut engine, tk.eos);

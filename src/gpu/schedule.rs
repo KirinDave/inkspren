@@ -309,16 +309,26 @@ impl<'a> Step<'a> {
         act: std::ops::Range<usize>,
     ) -> Result<()> {
         use super::cache::pager::wht::{
-            fold_shape, FetchArgs, FoldArgs, Page, SparseArgs, WhtArgs, PAGE_ROWS, QUERY_GROUP,
+            far_pages, fold_shape, FetchArgs, FoldArgs, Page, RecentArgs, SparseArgs, WhtArgs,
+            PAGE_ROWS, QUERY_GROUP,
         };
         use super::driver::Buffer;
+        use super::paged_attention::{HistoryTile, PAGE_ROWS as RAW_TILE, SPLITS};
         use super::driver::{DevicePtr, DevicePtrMut};
         let pager = self.pager.as_deref_mut().unwrap();
         let overhead = pager.allocated_workspace().0;
         let pool = pager.wht.as_mut().unwrap();
         let end = pos + rows;
-        assert_eq!(pool.visits[slot].rows, pos);
-        pool.reserve(self.device, overhead, slot, end)?;
+        let hybrid = pool.recent.is_some();
+        let (k, v, cap) = self.cache.slot(slot);
+        let [k, v, cap] = [k as usize, v as usize, cap as usize];
+        if hybrid {
+            pool.import_until(self.device, overhead, slot, [k, v, cap], pos, false)?;
+        } else {
+            assert_eq!(pool.visits[slot].rows, pos);
+            pool.reserve(self.device, overhead, slot, end)?;
+        }
+        let stream = self.device.stream.clone();
         let launch = |device: &mut Device,
                       name,
                       args: &ArgPack,
@@ -361,6 +371,28 @@ impl<'a> Step<'a> {
             None,
         )?;
         let head_grid = (rows as u32, NKV as u32, 1);
+        // Compute exact recent partials before the sparse query transform overwrites Q/R.
+        let recent = if let Some(recent) = &mut pool.recent {
+            let start = far_pages(pos) * PAGE_ROWS;
+            assert!(end - start <= cap);
+            let grid = (rows as u32, SPLITS as u32, NKV as u32);
+            let mut first = start;
+            while first < pos {
+                let ring = first % cap;
+                let count = (pos - first).min(RAW_TILE).min(cap - ring);
+                let tile = HistoryTile::prefix(first, count, k + ring * HD, v + ring * HD,
+                                               cap * HD, HD);
+                issue(self.device, KernelId::PagedAttnHistory,
+                      &ArgPack::new(&[base.history(tile, first == start)]), grid, None)?;
+                first += count;
+            }
+            issue(self.device, KernelId::PagedAttnCurrent,
+                  &ArgPack::new(&[base.current(pos == start)]), grid, None)?;
+            let (ptr, guard) = recent.states.device_ptr_mut(&stream);
+            let args = ArgPack::new(&[RecentArgs::new(base, ptr as usize, slot)]);
+            issue(self.device, KernelId::WhtRecentSave, &args, (NH as u32, rows as u32, 1), None)?;
+            Some((args, guard))
+        } else { None };
         issue(
             self.device,
             KernelId::WhtQuery,
@@ -368,17 +400,19 @@ impl<'a> Step<'a> {
             head_grid,
             None,
         )?;
-        let stream = self.device.stream.clone();
         let fold_kernel = match pool.mode {
             super::cache::pager::wht::Mode::Kv4 => KernelId::WhtFoldPagesKv4,
             #[cfg(test)]
             super::cache::pager::wht::Mode::K3V2 => KernelId::WhtFoldPages,
         };
         let visit = &mut pool.visits[slot];
-        let logical_pages = end.div_ceil(PAGE_ROWS);
+        let logical_pages = if hybrid { far_pages(pos) } else { end.div_ceil(PAGE_ROWS) };
         let hot = visit.first_device..logical_pages;
-        let table = visit.table.as_ref().unwrap().slice(hot.clone());
-        let (table, table_guard) = table.device_ptr(&stream);
+        let table_slice = (!hot.is_empty()).then(|| visit.table.as_ref().unwrap().slice(hot.clone()));
+        let (table, table_guard) = table_slice.as_ref().map_or((0, None), |table| {
+            let (ptr, guard) = table.device_ptr(&stream);
+            (ptr as usize, Some(guard))
+        });
         let (_, tiles) = fold_shape(logical_pages, rows);
         let (partial, partial_guard) = if tiles > 1 {
             let (ptr, guard) = pool.partial.as_mut().unwrap().device_ptr_mut(&stream);
@@ -399,25 +433,27 @@ impl<'a> Step<'a> {
                     None,
                 )?;
             }
-            let append = ArgPack::new(&[FoldArgs::new(
-                prepared,
-                sparse,
-                table as usize,
-                partial,
-                hot.clone(),
-                rows,
-                true,
-            )]);
-            issue(device, KernelId::WhtAppendChunk, &append, head_grid, None)?;
-            let sealed = end / PAGE_ROWS - pos / PAGE_ROWS;
-            if sparse.is_some() && sealed != 0 {
-                issue(
-                    device,
-                    KernelId::WhtSealChunk,
-                    &append,
-                    (NKV as u32, sealed as u32, 1),
-                    None,
-                )?;
+            if !hybrid {
+                let append = ArgPack::new(&[FoldArgs::new(
+                    prepared,
+                    sparse,
+                    table as usize,
+                    partial,
+                    hot.clone(),
+                    rows,
+                    true,
+                )]);
+                issue(device, KernelId::WhtAppendChunk, &append, head_grid, None)?;
+                let sealed = end / PAGE_ROWS - pos / PAGE_ROWS;
+                if sparse.is_some() && sealed != 0 {
+                    issue(
+                        device,
+                        KernelId::WhtSealChunk,
+                        &append,
+                        (NKV as u32, sealed as u32, 1),
+                        None,
+                    )?;
+                }
             }
             let fold = |device: &mut Device,
                         table: usize,
@@ -487,7 +523,9 @@ impl<'a> Step<'a> {
                     drop(guard);
                 }
             }
-            fold(device, table as usize, hot.clone(), true)?;
+            if !hot.is_empty() {
+                fold(device, table, hot.clone(), !hybrid)?;
+            }
             Ok(())
         };
         if let Some(s) = &mut pool.selection {
@@ -498,7 +536,15 @@ impl<'a> Step<'a> {
             attend(self.device, None)?;
         }
         drop((table_guard, partial_guard));
-        visit.rows = end;
+        if let Some((args, guard)) = recent {
+            issue(self.device, KernelId::WhtRecentFinish, &args, (NH as u32, rows as u32, 1), None)?;
+            let tile = HistoryTile::prefix(0, cap, k, v, cap * HD, HD);
+            issue(self.device, KernelId::PagedKvCommitRecent,
+                  &ArgPack::new(&[base.commit_recent(tile)]), head_grid, None)?;
+            drop(guard);
+        } else {
+            visit.rows = end;
+        }
         Ok(())
     }
 

@@ -89,7 +89,16 @@ and full attention, including pages that spill. It cannot be combined with
 inkling run -m /path/to/model.gguf --kv8 -f prompt.txt
 ```
 
-### ROCm KV4 (opt-in)
+### ROCm growing KV
+
+Resident native IQ3 `run` and ordinary `chat` start with FP16 KV. For
+Fast/Hidden sessions without active drafting or patches, a dense growth
+failure can move older Full-attention pages to sparse WHT KV4. Recent Full and
+sliding-window KV stay FP16; cold pages use RAM or a private backing file.
+Use `--kv-exact` to keep FP16 storage even when paging. Explicit KV formats,
+slots, private prefix reuse, and Messages serving retain their existing policies.
+
+### ROCm KV4 from the first token (opt-in)
 
 ```sh
 inkling run -m /path/to/model.gguf --kv4 full -f prompt.txt

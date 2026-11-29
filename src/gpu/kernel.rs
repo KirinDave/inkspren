@@ -94,6 +94,10 @@ kernels! {
 
     // `wht_attention.module`
     WhtQuery => "k_wht_query",
+    WhtImportPage => "k_wht_import_page",
+    WhtImportSummary => "k_wht_import_summary",
+    WhtRecentSave => "k_wht_recent_save",
+    WhtRecentFinish => "k_wht_recent_finish",
     WhtAppendChunk => "k_wht_append_chunk",
     WhtFoldPages => "k_wht_fold_pages",
     WhtFoldPagesKv4 => "k_wht_fold_pages_kv4",
@@ -108,6 +112,7 @@ kernels! {
     PagedAttnCurrent => "k_paged_attn_current",
     PagedAttnFinish => "k_paged_attn_finish",
     PagedKvPack => "k_paged_kv_pack",
+    PagedKvCommitRecent => "k_paged_kv_commit_recent",
     PagedPublish => "k_paged_publish",
     PagedAttnPages => "k_paged_attn_pages",
     PagedAttnMerge => "k_paged_attn_merge",
