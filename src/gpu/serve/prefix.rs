@@ -21,6 +21,7 @@ pub(super) struct Bound {
 pub(super) struct Boundaries {
     pub marks: Vec<Bound>,
     pub turns: Vec<usize>,
+    pub tool_bodies: Vec<super::tool_prefix::Body>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,6 +53,7 @@ pub(super) struct Metadata {
     shape: CheckpointShape,
     ttl: Option<Ttl>,
     anchor: bool,
+    tool_start: Option<usize>,
     #[cfg(feature = "rocm-iq3")]
     draft: Option<(super::super::native_draft::Checkpoint, u64)>,
 }
@@ -118,6 +120,7 @@ fn plan_capture(
             at,
             ttl,
             anchor: ttl.is_some(),
+            tool_start: None,
         };
     }
     // Exact message ends may be ragged, including the last input row. A lookup
@@ -133,12 +136,14 @@ fn plan_capture(
             at: end,
             ttl: None,
             anchor: true,
+            tool_start: None,
         };
     }
     Capture {
         at,
         ttl: None,
         anchor: false,
+        tool_start: None,
     }
 }
 
@@ -170,6 +175,7 @@ pub(super) fn turn(
     let score = |saved_hint: &Option<PrefixScope>, meta: &Metadata| {
         let compatible = mode == meta.mode
             && meta.tokens.len() <= cap
+            && meta.tool_start.is_none()
             && engine.checkpoint_compatible(&meta.shape);
         match_score(
             &meta.tokens,
@@ -285,6 +291,7 @@ pub(super) fn prefill(
                     shape,
                     ttl: plan.ttl,
                     anchor: plan.anchor,
+                    tool_start: None,
                     #[cfg(feature = "rocm-iq3")]
                     draft: None,
                 };
@@ -447,6 +454,7 @@ pub(super) type RequestClaim = super::parking::Claim<Option<PrefixScope>, Metada
 
 pub(super) struct PlannedPrefix {
     pub reused: usize,
+    pub tool_reused: usize,
     pub restored_bytes: u64,
     pub capture: Option<Capture>,
 }
@@ -456,6 +464,7 @@ pub(super) struct Capture {
     pub at: usize,
     ttl: Option<Ttl>,
     anchor: bool,
+    tool_start: Option<usize>,
 }
 
 pub(super) fn prepare_claim(
@@ -465,15 +474,18 @@ pub(super) fn prepare_claim(
     tokens: &[u32],
     bounds: &Boundaries,
     request_id: &str,
+    tool_request: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<PlannedPrefix>> {
     if cancelled() {
         return Ok(None);
     }
     let mut reused = 0;
+    let mut tool_reused = 0;
     let mut restored_bytes = 0;
     if let Some(claim) = claim.as_deref_mut() {
         if let Some((meta, snapshot)) = claim.checkpoint() {
+            let tool_start = meta.tool_start;
             let (read, status) = read_snapshot(session, meta, snapshot, cancelled)?;
             let Some((_, n, bytes, _)) = read else {
                 return Ok(None);
@@ -484,6 +496,9 @@ pub(super) fn prepare_claim(
                 _ => {}
             }
             reused = n;
+            if n != 0 {
+                tool_reused = tool_start.map_or(0, |start| n - start);
+            }
             restored_bytes = bytes - size_of_val(&tokens[..n]) as u64;
         }
     }
@@ -494,12 +509,32 @@ pub(super) fn prepare_claim(
     if reused != 0 {
         let paired = claim.as_ref().and_then(|claim| claim.checkpoint())
             .and_then(|(meta, _)| meta.draft.as_ref());
-        resume_draft(session.engine, reused, paired, request_id)?;
+        if tool_reused != 0 && session.engine.device.draft_capacity().is_some() {
+            let resumed = if let Some((state, _)) = paired {
+                match session.engine.resume_draft_checkpoint(reused, state) {
+                    Ok(state) => state.is_some(),
+                    Err(_) => {
+                        super::super::reload::drain(&session.engine.device.stream)?;
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            if !resumed {
+                session.engine.reset()?;
+                reused = 0;
+                tool_reused = 0;
+                restored_bytes = 0;
+            }
+        } else if tool_reused == 0 {
+            resume_draft(session.engine, reused, paired, request_id)?;
+        }
     }
     #[cfg(not(feature = "rocm-iq3"))]
     let _ = request_id;
     session.engine.reserve(tokens.len())?;
-    let capture = claim.and_then(|claim| {
+    let capture = claim.filter(|_| !tool_request && tool_reused == 0).and_then(|claim| {
         let plan = plan_capture(
             tokens.len(),
             bounds,
@@ -512,6 +547,7 @@ pub(super) fn prepare_claim(
     session.pos = reused;
     Ok(Some(PlannedPrefix {
         reused,
+        tool_reused,
         restored_bytes,
         capture,
     }))
@@ -541,6 +577,7 @@ pub(super) fn capture_claim(
                 shape,
                 ttl: capture.ttl,
                 anchor: capture.anchor,
+                tool_start: capture.tool_start,
                 #[cfg(feature = "rocm-iq3")]
                 draft: None,
             },
@@ -549,7 +586,11 @@ pub(super) fn capture_claim(
     })?;
     #[cfg(feature = "rocm-iq3")]
     if captured && !cancelled() {
-        capture_draft(session.engine, claim, parking, end, request_id)?;
+        let with_draft = session.engine.device.draft_capacity().is_some();
+        let draft = capture_draft(session.engine, claim, parking, end, request_id)?;
+        if capture.tool_start.is_some() && with_draft && draft.is_none() {
+            return Ok(false);
+        }
     }
     #[cfg(not(feature = "rocm-iq3"))]
     let _ = request_id;
@@ -562,6 +603,7 @@ pub(super) fn claim(
     tokens: &[u32],
     bounds: &Boundaries,
     engine: &Engine,
+    tool_lookup: bool,
 ) -> Option<RequestClaim> {
     let hint = match access {
         PrefixAccess::Headerless => None,
@@ -577,6 +619,8 @@ pub(super) fn claim(
             tokens,
             mode == meta.mode
                 && meta.tokens.len() <= cap
+                && meta.tool_start.is_none_or(|start| tool_lookup && bounds.tool_bodies.iter()
+                    .any(|body| body.contains_cut(start, meta.tokens.len())))
                 && engine.checkpoint_compatible(&meta.shape),
             hint.is_some() && hint == *saved_hint,
         )
@@ -586,6 +630,31 @@ pub(super) fn claim(
     } else {
         cache.claim_distinct(None, hint_bytes, score)
     })
+}
+
+pub(super) fn has_tool_cut(cache: &Cache, tokens: &[u32], start: usize) -> bool {
+    cache.any(|meta| meta.tool_start == Some(start) && meta.tokens.as_ref() == tokens)
+}
+
+pub(super) fn pack_cut(
+    session: &mut Session<'_>,
+    cache: &mut Cache,
+    tokens: &[u32],
+    start: usize,
+    ttl: Option<Ttl>,
+    at: Duration,
+) -> Result<bool> {
+    let mut claim = cache.claim_distinct(None, 0, |_, meta| {
+        (meta.tool_start == Some(start) && meta.tokens.as_ref() == tokens).then_some(())
+    });
+    if claim.checkpoint().is_some() {
+        return Ok(false);
+    }
+    let capture = Capture { at: tokens.len(), ttl, anchor: false, tool_start: Some(start) };
+    if !capture_claim(session, cache, &mut claim, tokens, capture, "tool-pack", &|| false)? {
+        return Ok(false);
+    }
+    Ok(claim.complete(cache, at))
 }
 
 #[cfg(test)]
@@ -654,6 +723,7 @@ mod tests {
         let mut bounds = Boundaries {
             marks: vec![],
             turns: vec![531, 793, 1049],
+            tool_bodies: vec![],
         };
         let full = plan_capture(1049, &bounds, 128, 8192, |_| 0);
         assert_eq!((full.at, full.anchor, full.ttl), (1049, true, None));

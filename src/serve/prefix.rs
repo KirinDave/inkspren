@@ -21,6 +21,21 @@ pub(crate) enum PrefixAccess {
 
 impl PrefixAccess {
     pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
+        if headers
+            .get_all(axum::http::header::CACHE_CONTROL)
+            .iter()
+            .any(|value| {
+                value.to_str().map_or(true, |value| {
+                    value.split(',').any(|directive| {
+                        let name = directive.split('=').next().unwrap().trim();
+                        name.eq_ignore_ascii_case("no-store")
+                            || name.eq_ignore_ascii_case("private")
+                    })
+                })
+            })
+        {
+            return Self::Cold;
+        }
         if let Some(scope) = PrefixScope::from_headers(headers) {
             Self::Scoped(scope)
         } else if [
@@ -142,6 +157,21 @@ mod tests {
             headers.append(CONVERSATION_HEADER, HeaderValue::from_bytes(value).unwrap());
         }
         PrefixScope::from_headers(&headers)
+    }
+
+    #[test]
+    fn private_or_no_store_cannot_enable_prefix_caching() {
+        use axum::http::header::CACHE_CONTROL;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONVERSATION_ID, HeaderValue::from_static("same"));
+        assert!(matches!(
+            PrefixAccess::from_headers(&headers),
+            PrefixAccess::Scoped(_)
+        ));
+        for value in ["max-age=0, No-Store", "private=\"answer\""] {
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static(value));
+            assert_eq!(PrefixAccess::from_headers(&headers), PrefixAccess::Cold);
+        }
     }
 
     #[test]

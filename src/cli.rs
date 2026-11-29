@@ -111,6 +111,8 @@ pub(crate) struct Opts {
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) parking: serve::parking::Options,
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) tool_prefix_files: Vec<std::path::PathBuf>,
+    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) concurrency: ConcurrencyOptions,
     pub(crate) kv8: bool, pub(crate) kv_disk: bool,
     #[cfg(all(
@@ -184,6 +186,7 @@ fn print_usage(command: &str) {
     if command == "serve" {
         println!("  --parking-ram-mib N    total host checkpoint budget (default 512; 0 disables)
   --parking-sessions N   retained checkpoint count (default 8, max 64)
+  --tool-prefix-file FILE  authorize one file snapshot for idle tool-prefix preparation (repeatable)
   --parking-device-after S release idle device KV after S seconds (default 60; 0 disables)
   --parking-disk DIR     opt in to anonymous temporary checkpoints in DIR
   --parking-disk-mib N   total temporary checkpoint budget (default 2048)
@@ -210,6 +213,8 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
         port: 8899,
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         parking: Default::default(),
+        #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+        tool_prefix_files: Vec::new(),
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         concurrency: ConcurrencyOptions { active_requests: 3, active_kv_mib: 2048, active_device_kv_mib: None, admitted_requests: 8, output_buffer_kib: 64 },
         reuse_prefix_tokens: None,
@@ -292,6 +297,8 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
             "--raw" => o.raw = true,
             #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
             "--port" if cmd == "serve" => o.port = v().parse().unwrap_or_else(|_| { eprintln!("--port expects an integer from 0 to 65535"); std::process::exit(2) }),
+            #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+            "--tool-prefix-file" if cmd == "serve" => o.tool_prefix_files.push(v().into()),
             #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
             "--parking-ram-mib" | "--parking-sessions" | "--parking-device-after" | "--parking-disk" | "--parking-disk-mib" | "--parking-disk-after" if cmd == "serve" => {
                 let value = v();

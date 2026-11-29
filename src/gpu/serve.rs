@@ -10,6 +10,7 @@ mod parking;
 mod prefix;
 mod quantum;
 mod tool_codec;
+mod tool_prefix;
 
 #[cfg(all(test, feature = "serve"))]
 mod messages_fixture;
@@ -80,6 +81,7 @@ impl Protocol {
                 }
             })
         });
+        let mut tool_bodies = Vec::new();
         let mut message = |tokens: &mut Vec<u32>,
                            bounds: &mut Vec<prefix::Bound>,
                            role,
@@ -107,6 +109,15 @@ impl Protocol {
                     bounds.push(prefix::Bound {
                         tokens: tokens.len() + measure(content, &encoded, end),
                         ttl: mark.ttl,
+                    });
+                }
+            }
+            if role == self.tool && kind == self.text {
+                if let Some(Site::Text(turn)) = site {
+                    tool_bodies.push(tool_prefix::Body {
+                        turn,
+                        start: tokens.len(),
+                        end: tokens.len() + encoded.len(),
                     });
                 }
             }
@@ -214,6 +225,7 @@ impl Protocol {
             prefix::Boundaries {
                 marks: bounds,
                 turns,
+                tool_bodies,
             },
         ))
     }
@@ -373,6 +385,9 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
     let effort = effort_str(&options.effort);
     if options.concurrency.active_requests > 1 {
         return concurrent::run(options, tk, &protocol, &effort, session.engine);
+    }
+    if !options.tool_prefix_files.is_empty() {
+        return Err("--tool-prefix-file requires the concurrent Messages worker (--active-requests >= 2)".into());
     }
     let serial = Serial::new(options, tk, &protocol, &effort);
     crate::serve::run(
@@ -767,6 +782,7 @@ mod tests {
             rendered
         };
         let (error, bounds) = encode(&request);
+        assert!(bounds.tool_bodies.is_empty());
         let start = bounds.turns[0];
         let marker = start + 1 + name.len();
         let end = bounds.turns[1];
@@ -786,6 +802,12 @@ mod tests {
         *is_error = false;
         let (success, success_bounds) = encode(&request);
         assert_eq!(success[marker], TEXT);
+        let [span] = success_bounds.tool_bodies.as_slice() else {
+            panic!("expected one successful tool body");
+        };
+        assert_eq!(span.turn, 1);
+        assert_eq!((span.start, span.end), (marker + 1, end - 1));
+        assert!(success[span.start..span.end].iter().copied().eq(literal(body)));
         assert_eq!(success[..marker], error[..marker]);
         assert_eq!(success[marker + 1..], error[marker + 1..]);
         assert_eq!(success_bounds.turns, bounds.turns);

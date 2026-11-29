@@ -106,6 +106,10 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         }
     }
 
+    pub(super) fn any(&self, mut predicate: impl FnMut(&M) -> bool) -> bool {
+        self.entries.iter().any(|entry| predicate(&entry.image.metadata))
+    }
+
     pub(super) fn claim(&mut self, key: K, key_bytes: u64) -> Claim<K, M, R> {
         let destination = key.clone();
         self.claim_by(key, key_bytes, |key, _| (*key == destination).then_some(()))

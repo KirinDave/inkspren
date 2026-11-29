@@ -1,6 +1,6 @@
 use super::{
     check_budget, encode_request, prefix, quantum, tool_codec, Failure, Opts, Protocol, Result,
-    Sampler, Tokenizer,
+    tool_prefix, Sampler, Tokenizer,
 };
 use crate::gpu::concurrent_state::{ActiveBudget, Capacity, Live};
 use crate::gpu::Engine;
@@ -22,6 +22,8 @@ struct Waiting {
     bounds: prefix::Boundaries,
     max_tokens: usize,
     charge: usize,
+    pack: Option<tool_prefix::Plan>,
+    tool_lookup: bool,
 }
 
 impl Waiting {
@@ -32,6 +34,7 @@ impl Waiting {
         tk: &Tokenizer,
         protocol: &Protocol,
         effort: &str,
+        files: &tool_prefix::ApprovedFiles,
     ) -> Option<Self> {
         let queued_at = Instant::now();
         let (request, output, completion) = job.start_parts();
@@ -57,6 +60,9 @@ impl Waiting {
             }
         };
         let charge = engine.sequence_charge(tokens.len(), engine.draft_charge(tokens.len()));
+        let tool_lookup = !files.is_empty() && request.prefix_access != PrefixAccess::Cold;
+        let cache_boundary = bounds.marks.last().map_or(tokens.len(), |mark| mark.tokens);
+        let pack = files.schedule(&request, &bounds.tool_bodies, &tokens, cache_boundary, engine.prefill_width);
         Some(Self {
             output,
             completion,
@@ -67,6 +73,8 @@ impl Waiting {
             bounds,
             max_tokens: request.max_tokens,
             charge,
+            pack,
+            tool_lookup,
         })
     }
 
@@ -84,7 +92,7 @@ impl Waiting {
             }
         };
         let access = std::mem::take(&mut self.access);
-        let claim = prefix::claim(cache, access, &self.tokens, &self.bounds, engine);
+        let claim = prefix::claim(cache, access, &self.tokens, &self.bounds, engine, self.tool_lookup);
         let sampler = Sampler::new(
             opts.temp,
             opts.top_k,
@@ -104,6 +112,7 @@ impl Waiting {
             solo_decode_started: false,
             width: 0,
             drafted: None,
+            used_tool_cut: false,
         })
     }
 }
@@ -139,6 +148,7 @@ struct Active {
     solo_decode_started: bool,
     width: usize,
     drafted: Option<(&'static str, u64, u64)>,
+    used_tool_cut: bool,
 }
 
 impl Active {
@@ -155,6 +165,7 @@ impl Active {
         active: usize,
         solo: bool,
     ) -> std::result::Result<bool, Failure> {
+        let tool_request = self.waiting.pack.is_some();
         let Waiting {
             tokens,
             bounds,
@@ -176,14 +187,16 @@ impl Active {
                             tokens,
                             bounds,
                             completion.request_id(),
+                            tool_request,
                             &cancel,
                         )
                     })
                     .map_err(quantum::internal)?
                     .ok_or(Failure::Cancelled)?;
+                self.used_tool_cut = plan.tool_reused != 0;
                 if let Some(claim) = &self.claim {
-                    eprintln!("[concurrency] event=cache-read request={} active={active} revision={} claim_revision={} reused={} restored_bytes={}",
-                        completion.request_id(), claim.source_revision().unwrap_or(0), claim.revision(), plan.reused, plan.restored_bytes);
+                    eprintln!("[concurrency] event=cache-read request={} active={active} revision={} claim_revision={} reused={} restored_bytes={} tool_reused={}",
+                        completion.request_id(), claim.source_revision().unwrap_or(0), claim.revision(), plan.reused, plan.restored_bytes, plan.tool_reused);
                 }
                 self.phase = Phase::Prefill {
                     capture: plan.capture,
@@ -191,7 +204,8 @@ impl Active {
             }
             Phase::Prefill { capture } => {
                 let capture_at = capture.map(|plan| plan.at);
-                let plan_wide = solo && !self.solo_prefill_planned;
+                let tool_rows = tool_request || self.used_tool_cut;
+                let plan_wide = solo && !self.solo_prefill_planned && !tool_rows;
                 self.solo_prefill_planned = solo;
                 self.width = engine.with_live(&mut self.live, tk.eos, |session| {
                     quantum::prefill(
@@ -278,7 +292,7 @@ impl Active {
         active: usize,
         charged: usize,
         result: std::result::Result<(), Failure>,
-    ) {
+    ) -> Option<tool_prefix::Plan> {
         let Self {
             waiting,
             claim,
@@ -290,6 +304,8 @@ impl Active {
             mut output,
             completion,
             decoder,
+            pack,
+            bounds,
             ..
         } = waiting;
         let result = result.and_then(|()| {
@@ -322,7 +338,16 @@ impl Active {
         let (drafter, windows, kept) = self.drafted.unwrap_or(("off", 0, 0));
         drop(live);
         eprintln!("[concurrency] event=retire request={} active={active} outcome={outcome} pos={pos} total_charge_bytes={charged} token_digest={token_digest:016x} drafter={drafter} W4_windows={windows} W4_kept={kept} gen_tokens={} decode_us={} request_us={}", completion.request_id(), stats.gen_tokens, stats.gen_time.as_micros(), waiting.queued_at.elapsed().as_micros());
+        let done = result.is_ok();
         completion.finish(output, result);
+        if done {
+            pack.map(|mut plan| {
+                plan.ttl = bounds.marks.last().map(|mark| mark.ttl);
+                plan
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -338,6 +363,9 @@ struct Scheduler<'a> {
     origin: Instant,
     requests: VecDeque<Active>,
     waiting: Option<Waiting>,
+    approved: tool_prefix::ApprovedFiles,
+    packs: VecDeque<tool_prefix::Plan>,
+    packing: Option<tool_prefix::Pack>,
     /// Per-quantum telemetry is opt-in (`INK_CONCURRENCY_TRACE`): it costs a formatted
     /// line on the critical path of every decode step.
     trace: bool,
@@ -355,6 +383,7 @@ impl Scheduler<'_> {
                         self.tk,
                         self.protocol,
                         self.effort,
+                        &self.approved,
                     )
                 }
                 Err(TryRecvError::Empty) => return Ok((false, false)),
@@ -364,6 +393,9 @@ impl Scheduler<'_> {
         let Some(waiting) = self.waiting.take() else {
             return Ok((true, false));
         };
+        if self.packing.take().is_some() {
+            eprintln!("[tool-prefix] event=preempted kind=exact");
+        }
         if waiting.output.cancelled() {
             waiting
                 .completion
@@ -595,7 +627,7 @@ impl Scheduler<'_> {
                 self.engine.device.reset()?;
             }
             self.budget.release(request.waiting.charge);
-            request.finish(
+            let pack = request.finish(
                 self.protocol,
                 &mut self.cache,
                 self.origin.elapsed(),
@@ -603,9 +635,54 @@ impl Scheduler<'_> {
                 self.budget.bytes,
                 terminal,
             );
+            if let Some(plan) = pack {
+                if self.packs.len() < 2
+                    && !self.packs.iter().any(|other| other.tokens == plan.tokens)
+                    && !prefix::has_tool_cut(&self.cache, &plan.tokens, plan.start)
+                {
+                    eprintln!("[tool-prefix] event=queued kind=exact rows={}", plan.tokens.len());
+                    self.packs.push_back(plan);
+                }
+            }
             return Ok((true, wake));
         }
         Ok((false, wake))
+    }
+
+    fn pack_idle(&mut self) -> Result<bool> {
+        if self.packing.is_none() {
+            let Some(plan) = self.packs.pop_front() else { return Ok(false) };
+            let extent = plan.tokens.len();
+            let charge = self.engine.sequence_charge(extent, self.engine.draft_charge(extent));
+            if !self.budget.fits_empty(charge)
+                || self.device_cap.is_some_and(|cap| self.engine.live_device_minimum(extent) > cap)
+            {
+                eprintln!("[tool-prefix] event=skipped kind=exact reason=budget rows={extent}");
+                return Ok(true);
+            }
+            match tool_prefix::Pack::new(self.engine, plan) {
+                Ok(pack) => self.packing = Some(pack),
+                Err(_) => {
+                    self.engine.device.stream.synchronize()?;
+                    eprintln!("[tool-prefix] event=skipped kind=exact reason=allocation rows={extent}");
+                    return Ok(true);
+                }
+            }
+        }
+        let mut pack = self.packing.take().unwrap();
+        self.engine.device.set_live_device_capacity(self.device_cap, self.engine.draft_charge(pack.extent()));
+        let advanced = pack.advance(self.engine, &mut self.cache, self.tk.eos, self.origin.elapsed());
+        self.engine.device.set_live_device_capacity(None, 0);
+        match advanced {
+            Ok(true) => self.packing = Some(pack),
+            Ok(false) => {},
+            Err(_) => {
+                self.engine.device.stream.synchronize()?;
+                self.engine.device.reset()?;
+                eprintln!("[tool-prefix] event=skipped kind=exact reason=preparation");
+            }
+        }
+        Ok(true)
     }
 
     fn drive(&mut self, mut worker: Worker) -> Result<()> {
@@ -617,6 +694,9 @@ impl Scheduler<'_> {
                 return Ok(());
             }
             if !admitted && !advanced {
+                if self.requests.is_empty() && self.waiting.is_none() && self.pack_idle()? {
+                    continue;
+                }
                 let maintenance =
                     prefix::next_deadline(&self.cache).and_then(|t| self.origin.checked_add(t));
                 worker.wait(blocked_until.into_iter().chain(maintenance).min());
@@ -633,6 +713,10 @@ pub(super) fn run(
     engine: &mut Engine,
 ) -> Result<()> {
     let cfg = &opts.concurrency;
+    let approved = tool_prefix::ApprovedFiles::load(&opts.tool_prefix_files)?;
+    if !approved.is_empty() && !tool_prefix::supported(engine) {
+        return Err("--tool-prefix-file requires resident native Fast IQ3 with dense FP16 and no patches".into());
+    }
     let limits = QueueLimits::new(cfg.admitted_requests, cfg.output_buffer_kib * 1024)?;
     let bytes = cfg.active_kv_mib * 1024 * 1024;
     let device_cap = cfg.active_device_kv_mib.map(|mib| mib * 1024 * 1024);
@@ -652,6 +736,9 @@ pub(super) fn run(
         origin: Instant::now(),
         requests: VecDeque::new(),
         waiting: None,
+        approved,
+        packs: VecDeque::new(),
+        packing: None,
         trace: std::env::var_os("INK_CONCURRENCY_TRACE").is_some(),
     };
     crate::serve::run_worker(opts.port, limits, |worker| scheduler.drive(worker))

@@ -234,6 +234,16 @@ Pass `--active-requests 1` to use the serial path. Messages `max_tokens` is an
 output ceiling, not a reservation; `-n` sets an optional server output limit and
 `--ctx` limits the context actually used.
 
+On the concurrent resident native Fast IQ3 server with dense FP16 KV and no
+patches, `--tool-prefix-file FILE` authorizes a UTF-8 file snapshot (up to
+256 KiB; repeat up to eight times). The server prepares exact tool-result
+checkpoints at idle after a successful request returns matching content. It
+never opens paths named in Messages requests. Reuse requires the same framed
+prompt through a cut inside the returned content; a real remaining suffix is
+still prefetched from the request. `Cache-Control: private` or `no-store`
+bypasses preparation and reuse. The snapshots are read once at startup; restart
+to change which content can trigger preparation.
+
 - `--active-kv-mib` limits the combined reservation for overlapping requests
   (default 2048 MiB), including each native draft context when enabled. Active
   requests are charged for their prompt and growing state, not their reply

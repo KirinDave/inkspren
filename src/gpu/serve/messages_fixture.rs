@@ -158,7 +158,7 @@ fn observe_prefix(
     bounds: &prefix::Boundaries,
 ) -> bool {
     let (session, cache, _device_idle) = state;
-    let probe = prefix::claim(cache, access, tokens, bounds, session.engine);
+    let probe = prefix::claim(cache, access, tokens, bounds, session.engine, false);
     let matched = probe
         .as_ref()
         .and_then(|claim| claim.checkpoint())
