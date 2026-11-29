@@ -2,7 +2,7 @@ use crate::cli_runtime::{InferenceSession, Stats};
 use crate::engine::{self, Engine};
 use crate::sampler::Sampler;
 use crate::session::Session;
-use crate::{first_turn, softcap, Opts, Tokenizer, USAGE};
+use crate::{first_turn, softcap, Opts, Tokenizer};
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 
 /// the K/V cache as it is held right now (with --kv-disk: the part in memory and the part that is only in the file)
@@ -452,7 +452,7 @@ fn diagnostics(cmd: &str, o: &Opts) {
                          eng.kbench_down(n, nr * nsg, 32 * nsg, 8), eng.kbench_down(n, nr * nsg, 32 * nsg, 6));
             }
         }
-        _ => println!("{USAGE}"),
+        _ => println!("{}", crate::startup::help_text()),
     }
 }
 

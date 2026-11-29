@@ -1,6 +1,8 @@
 use std::str::FromStr;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, facet::Facet)]
+#[repr(u8)]
+#[facet(rename_all = "kebab-case")]
 pub enum Guidance {
     Off,
     Hidden,

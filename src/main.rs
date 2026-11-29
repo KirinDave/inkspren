@@ -50,8 +50,6 @@ use cli::context;
     )
 ))]
 use cli::effort_str;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-use cli::USAGE;
 #[cfg(any(
     test,
     not(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))

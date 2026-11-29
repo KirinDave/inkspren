@@ -27,72 +27,17 @@ pub(crate) mod policy_cli;
     target_arch = "x86_64"
 ))]
 use crate::serve;
+#[path = "startup.rs"]
+pub(crate) mod startup;
+#[cfg(test)]
+#[path = "cli_parse_tests.rs"]
+mod parse_tests;
 
 use std::error::Error;
+pub(crate) use startup::DrafterChoice;
 pub(crate) use tokenizer::Tokenizer;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum DrafterChoice {
-    #[default]
-    Auto,
-    DSpark,
-    DFlash2,
-    Off,
-}
-
-impl DrafterChoice {
-    pub(crate) fn explicit(self) -> bool {
-        matches!(self, Self::DSpark | Self::DFlash2)
-    }
-}
-
-impl std::str::FromStr for DrafterChoice {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value {
-            "auto" => Ok(Self::Auto),
-            "dspark" => Ok(Self::DSpark),
-            "dflash2" => Ok(Self::DFlash2),
-            "off" => Ok(Self::Off),
-            _ => Err("--drafter must be auto, dspark, dflash2, or off"),
-        }
-    }
-}
-
-pub(crate) const USAGE: &str = "inkling - a native inference engine for Thinking Machines Inkling 2 Mini
-
-usage: inkling <command> [options]
-
-commands:
-  chat              interactive multi-turn chat (KV cache reused across turns)
-  run -p TEXT       one prompt, streamed
-  serve             opt-in loopback service (Messages on Linux; Multi-Stream on Metal)
-  bench             greedy prefill + decode benchmark
-  check --ref P     compare logits against a llama.cpp reference dump (tools/ref_logits)
-  policy            typed policy JSONL (see inkling policy --help)
-
-options:
-  -m, --model MODEL  named quant or local GGUF (default: auto)
-      --drafter MODE  auto (default), dspark, dflash2, or off
-  -p, --prompt TEXT prompt text (run/bench)      -f FILE  read the prompt from a file
-  -n N              max new tokens (default 2048, bench 128)
-  -c, --ctx N       logical context cap (default: no configured cap)
-  --effort E        reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (default high)
-  --system TEXT     system prompt
-  --temp T          temperature (default 0.7; 0 = greedy)
-  --top-p P, --top-k K, --seed S
-  --greedy          same as --temp 0
-  --hide-thinking   do not print the reasoning stream
-  --kv-disk         (Metal) keep only half of the (exact) K/V cache in memory while generating; the older half lives in a
-                    temporary file and is read back for every token (slower generation)
-  --port PORT       serve on 127.0.0.1 (default 8899; 0 selects a free port)
-  --patch SPEC      attach a runtime model implant/patch (repeatable: loop-escape, loopcd,
-                    policy:<path>, imsa:<path>, persona:<p0>,<p1>, manifest:<path.json>, off)
-  --no-patch        disable default runtime implants (e.g. loop-escape)
-  --raw             do not apply the chat template; print special tokens";
 
 #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
 pub(crate) struct ConcurrencyOptions {
@@ -103,6 +48,7 @@ pub(crate) struct ConcurrencyOptions {
     pub(crate) output_buffer_kib: usize,
 }
 
+/// The runtime's view of the startup configuration: backend code reads this, never the layers.
 pub(crate) struct Opts {
     #[cfg(all(target_os = "macos", feature = "metal"))]
     release: Option<metal_release_cli::Options>,
@@ -159,29 +105,45 @@ fn supports_private_chat(command: &str) -> bool {
     )) && command == "chat"
 }
 
-fn print_usage(command: &str) {
-    println!("{USAGE}");
-    #[cfg(all(
-        feature = "serve",
-        feature = "rocm-iq3",
-        target_os = "linux",
-        target_arch = "x86_64"
-    ))]
-    println!("  fork-exact       local shared-FP16 fork (see inkling fork-exact --help)");
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    metal_release_cli::print_usage(command);
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    println!("  --kv8             (Metal) 8-bit K/V cache: half the cache memory, NOT exact (the default fp16 cache is)");
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        any(feature = "rocm", feature = "cuda")
-    ))]
-    {
-        println!("  --loopcd hidden|off  ROCm/CUDA run/chat/serve guidance (default: hidden, alpha=0.30)\n  --kv-v8-on-spill     ROCm/CUDA run/chat/serve: allow lossy V8 on old GPU pages before spill");
-        println!("  --kv8                ROCm/CUDA run/chat/serve: store both K and V as lossy 8-bit vectors from the first token");
-        if gpu::Profile::selectable(command) || matches!(command, "help" | "--help" | "-h") {
-            println!("  --profile fast|reference  ROCm/CUDA inference profile (default: fast)");
+/// Resolve the typed layers into [`Opts`] for one command, applying the rules that need both.
+///
+/// Rules about flags a command does not accept look at what the command line itself set: a value
+/// that arrived through the environment or the config file is simply unused by that command.
+pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result<Opts> {
+    let c = &parsed.startup;
+    let given = |field: &str| parsed.given_on_cli(field);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    if command == "serve" {
+        for flag in ["system", "raw", "prompt", "file", "quiet", "hide-thinking", "reference", "stop"] {
+            if given(flag) {
+                return Err(format!("--{flag} is not supported by serve").into());
+            }
+        }
+    }
+    if c.ctx.is_some_and(|ctx| ctx < 64) {
+        return Err("--ctx must be an integer of at least 64 tokens".into());
+    }
+    let private_chat = supports_private_chat(command);
+    if c.local_slots && !private_chat {
+        return Err("--local-slots is only supported by native GPU chat".into());
+    }
+    if c.reuse_prefix_tokens.is_some() {
+        if !private_chat {
+            return Err("--reuse-prefix-tokens is only supported by native GPU chat".into());
+        }
+        if !c.reuse_prefix_tokens.is_some_and(|n| n.is_multiple_of(16)) {
+            return Err("--reuse-prefix-tokens expects a positive multiple of 16".into());
+        }
+    }
+    if c.local_slots && c.reuse_prefix_tokens.is_some() {
+        return Err("--local-slots cannot be combined with --reuse-prefix-tokens".into());
+    }
+    if let Some(cap) = c.ctx {
+        if c.reuse_prefix_tokens.is_some_and(|prefix| prefix >= cap) {
+            return Err(format!(
+                "--reuse-prefix-tokens must be less than the context cap ({cap})"
+            )
+            .into());
         }
     }
     #[cfg(all(
@@ -189,57 +151,96 @@ fn print_usage(command: &str) {
         target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     ))]
-    if matches!(command, "run" | "help" | "--help" | "-h") {
-        println!("  --kv4 full|sparse    ROCm/CUDA run: lossy Full-attention K/V, FP16 sliding window");
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-    if matches!(command, "run" | "chat" | "serve" | "help" | "--help" | "-h") {
-        println!("  --kv-exact           ROCm: keep FP16 KV at all context lengths (may page to RAM/file)");
+    {
+        use gpu::Profile;
+        if c.profile.is_some() && !Profile::selectable(command) {
+            return Err("--profile requires a native GPU inference command".into());
+        }
+        if !matches!(command, "run" | "chat" | "serve") {
+            if c.kv_v8_on_spill {
+                return Err("--kv-v8-on-spill is only supported by run, chat, and serve".into());
+            }
+            #[cfg(feature = "rocm")]
+            if c.kv_exact {
+                return Err("--kv-exact is only supported by run, chat, and serve".into());
+            }
+        }
+        #[cfg(feature = "rocm")]
+        if c.kv_exact && (c.kv8 || c.kv4.is_some() || c.kv_v8_on_spill) {
+            return Err("--kv-exact cannot be combined with lossy cache options".into());
+        }
     }
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-    if command == "serve" {
-        println!("  --parking-ram-mib N    total host checkpoint budget (default 512; 0 disables)
-  --parking-sessions N   retained checkpoint count (default 8, max 64)
-  --tool-prefix-file FILE  authorize one file snapshot for idle tool-prefix preparation (repeatable)
-  --parking-device-after S release idle device KV after S seconds (default 60; 0 disables)
-  --parking-disk DIR     opt in to anonymous temporary checkpoints in DIR
-  --parking-disk-mib N   total temporary checkpoint budget (default 2048)
-  --parking-disk-after S demote after S seconds idle, or under RAM pressure (default 900)
-  --active-requests N    maximum live requests (default 3; 1 selects serial)
-  --active-kv-mib N      charged KV/state budget for overlapping requests (default 2048)
-  --active-device-kv-mib N cap aggregate live device KV/state (default: device headroom)
-  --admitted-requests N total active and waiting HTTP requests in concurrent mode (default 8)
-  --output-buffer-kib N per-response queued text bytes in concurrent mode (default 64)");
+    {
+        if c.active_requests > c.admitted_requests {
+            return Err("--active-requests cannot exceed --admitted-requests".into());
+        }
+        for (flag, value, maximum) in [
+            ("--active-requests", c.active_requests, 64),
+            ("--active-kv-mib", c.active_kv_mib, 1_048_576),
+            ("--admitted-requests", c.admitted_requests, 256),
+            ("--output-buffer-kib", c.output_buffer_kib, 1024),
+        ] {
+            if !(1..=maximum).contains(&value) {
+                return Err(format!("{flag} expects a value from 1 to {maximum}").into());
+            }
+        }
+        if c.active_device_kv_mib.is_some_and(|mib| !(1..=1_048_576).contains(&mib)) {
+            return Err("--active-device-kv-mib expects a nonzero capacity in MiB".into());
+        }
     }
-    if supports_private_chat(command) {
-        println!("  --local-slots            up to four private RAM-backed chats with independent sampling");
-        println!("  --reuse-prefix-tokens N  keep N tokens' state across /reuse (positive multiple of 16, less than context length)");
-    }
-}
-
-fn parse_value<T: std::str::FromStr>(option: &str, value: &str) -> T {
-    value.parse().unwrap_or_else(|_| {
-        eprintln!("invalid value for {option}: {value}");
-        std::process::exit(2);
-    })
-}
-
-pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opts) {
-    let cmd = args.next().unwrap_or_else(|| "help".into());
-    let mut guidance = None;
+    let prompt = match &c.file {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|error| format!("read prompt file {}: {error}", path.display()))?,
+        None => c.prompt.clone(),
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    let (kv4, kv_exact) = (c.kv4, c.kv_exact);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")))]
+    let (kv4, kv_exact) = (None, false);
     let mut o = Opts {
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        release: metal_release_cli::supports(&cmd).then(metal_release_cli::Options::default),
+        release: metal_release_cli::supports(command)
+            .then(|| metal_release_cli::Options { temp_set: c.temp.is_some(), ..Default::default() }),
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-        port: 8899,
+        port: c.port,
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-        parking: Default::default(),
+        parking: serve::parking::Options {
+            ram_mib: c.parking_ram_mib,
+            sessions: c.parking_sessions,
+            device_after_s: c.parking_device_after,
+            disk_dir: c.parking_disk.clone(),
+            disk_mib: c.parking_disk_mib,
+            disk_after_s: c.parking_disk_after,
+        },
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-        tool_prefix_files: Vec::new(),
+        tool_prefix_files: c.tool_prefix_file.clone(),
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-        concurrency: ConcurrencyOptions { active_requests: 3, active_kv_mib: 2048, active_device_kv_mib: None, admitted_requests: 8, output_buffer_kib: 64 },
-        reuse_prefix_tokens: None,
-        local_slots: false,
+        concurrency: ConcurrencyOptions {
+            active_requests: c.active_requests,
+            active_kv_mib: c.active_kv_mib,
+            active_device_kv_mib: c.active_device_kv_mib,
+            admitted_requests: c.admitted_requests,
+            output_buffer_kib: c.output_buffer_kib,
+        },
+        kv8: c.kv8,
+        kv_disk: c.kv_disk,
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            any(feature = "rocm", feature = "cuda")
+        ))]
+        kv_v8_on_spill: c.kv_v8_on_spill,
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            any(feature = "rocm", feature = "cuda")
+        ))]
+        kv4,
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        kv_exact,
+        reuse_prefix_tokens: c.reuse_prefix_tokens,
+        local_slots: c.local_slots,
         #[cfg(all(
             target_os = "linux",
             target_arch = "x86_64",
@@ -251,247 +252,67 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
             target_arch = "x86_64",
             any(feature = "rocm", feature = "cuda")
         ))]
-        gpu_profile: None,
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            any(feature = "rocm", feature = "cuda")
-        ))]
-        kv_v8_on_spill: false,
-        #[cfg(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            any(feature = "rocm", feature = "cuda")
-        ))]
-        kv4: None,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-        kv_exact: false,
-        kv8: false, kv_disk: false, patches: Vec::new(), no_patch: false, drafter: DrafterChoice::Auto, registered_iq3: false, model: "auto".into(), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
-                       raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
-                       temp: 0.7, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
-    while let Some(a) = args.next() {
-        if cfg!(target_os = "linux") && cmd == "serve" && matches!(a.as_str(), "--system" | "--raw" | "-p" | "--prompt" | "-f" | "--file" | "-q" | "--hide-thinking" | "--ref" | "--stop") {
-            eprintln!("{a} is not supported by serve");
-            std::process::exit(2);
-        }
-        let mut v = || args.next().unwrap_or_else(|| { eprintln!("missing value for {a}"); std::process::exit(2) });
-        match a.as_str() {
-            "-m" | "--model" => o.model = v(),
-            "-p" | "--prompt" => o.prompt = v(),
-            "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
-            "-n" => { o.n = parse_value(&a, &v()); o.n_set = true; }
-            "-c" | "--ctx" => {
-                o.ctx = Some(v().parse::<usize>().ok().filter(|&n| n >= 64).unwrap_or_else(|| {
-                    eprintln!("--ctx must be an integer of at least 64 tokens");
-                    std::process::exit(2);
-                }));
-            }
-            #[cfg(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                any(feature = "rocm", feature = "cuda")
-            ))]
-            "--profile" => {
-                if !gpu::Profile::selectable(&cmd) {
-                    eprintln!("--profile requires a native GPU inference command");
-                    std::process::exit(2);
-                }
-                if o.gpu_profile.is_some() {
-                    eprintln!("--profile may only be specified once");
-                    std::process::exit(2);
-                }
-                o.gpu_profile = Some(v().parse().unwrap_or_else(|error| {
-                    eprintln!("{error}");
-                    std::process::exit(2);
-                }));
-            }
-            "--loopcd" => {
-                if guidance.is_some() {
-                    eprintln!("--loopcd may only be specified once");
-                    std::process::exit(2);
-                }
-                guidance = Some(v().parse().unwrap_or_else(|error| {
-                    eprintln!("{error}");
-                    std::process::exit(2);
-                }));
-            }
-            "--patch" => o.patches.push(v()),
-            "--no-patch" => o.no_patch = true,
-            "--drafter" => o.drafter = v().parse().unwrap_or_else(|error| {
-                eprintln!("{error}");
-                std::process::exit(2);
-            }),
-            "--raw" => o.raw = true,
-            #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-            "--port" if cmd == "serve" => o.port = v().parse().unwrap_or_else(|_| { eprintln!("--port expects an integer from 0 to 65535"); std::process::exit(2) }),
-            #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-            "--tool-prefix-file" if cmd == "serve" => o.tool_prefix_files.push(v().into()),
-            #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-            "--parking-ram-mib" | "--parking-sessions" | "--parking-device-after" | "--parking-disk" | "--parking-disk-mib" | "--parking-disk-after" if cmd == "serve" => {
-                let value = v();
-                let number = || value.parse::<u64>().unwrap_or_else(|_| {
-                    eprintln!("{a} expects a nonnegative integer");
-                    std::process::exit(2);
-                });
-                match a.as_str() {
-                    "--parking-ram-mib" => o.parking.ram_mib = number(),
-                    "--parking-sessions" => o.parking.sessions = number().try_into().unwrap(),
-                    "--parking-device-after" => o.parking.device_after_s = number(),
-                    "--parking-disk" => o.parking.disk_dir = Some(value.into()),
-                    "--parking-disk-mib" => o.parking.disk_mib = number(),
-                    "--parking-disk-after" => o.parking.disk_after_s = number(),
-                    _ => unreachable!(),
-                }
-            }
-            #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-            "--active-device-kv-mib" if cmd == "serve" => {
-                o.concurrency.active_device_kv_mib = Some(v().parse().ok().filter(|n| (1..=1_048_576).contains(n)).unwrap_or_else(|| {
-                    eprintln!("{a} expects a nonzero capacity in MiB");
-                    std::process::exit(2);
-                }));
-            }
-            #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-            "--active-requests" | "--active-kv-mib" | "--admitted-requests" | "--output-buffer-kib" if cmd == "serve" => {
-                let (target, maximum) = match a.as_str() {
-                    "--active-requests" => (&mut o.concurrency.active_requests, 64),
-                    "--active-kv-mib" => (&mut o.concurrency.active_kv_mib, 1_048_576),
-                    "--admitted-requests" => (&mut o.concurrency.admitted_requests, 256),
-                    "--output-buffer-kib" => (&mut o.concurrency.output_buffer_kib, 1024),
-                    _ => unreachable!(),
-                };
-                *target = v().parse().ok().filter(|n| (1..=maximum).contains(n)).unwrap_or_else(|| {
-                    eprintln!("{a} expects a value from 1 to {maximum}");
-                    std::process::exit(2);
-                });
-            }
-            "--local-slots" => {
-                if !supports_private_chat(&cmd) {
-                    eprintln!("--local-slots is only supported by native GPU chat");
-                    std::process::exit(2);
-                }
-                o.local_slots = true;
-            }
-            "--reuse-prefix-tokens" => {
-                if !supports_private_chat(&cmd) {
-                    eprintln!("--reuse-prefix-tokens is only supported by native GPU chat");
-                    std::process::exit(2);
-                }
-                let tokens = v()
-                    .parse::<usize>()
-                    .ok()
-                    .filter(|&n| n > 0 && n.is_multiple_of(16));
-                o.reuse_prefix_tokens = Some(tokens.unwrap_or_else(|| {
-                    eprintln!("--reuse-prefix-tokens expects a positive multiple of 16");
-                    std::process::exit(2);
-                }));
-            }
-            #[cfg(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                any(feature = "rocm", feature = "cuda")
-            ))]
-            "--kv-v8-on-spill" if matches!(cmd.as_str(), "run" | "chat" | "serve") => {
-                o.kv_v8_on_spill = true;
-            }
-            #[cfg(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                any(feature = "rocm", feature = "cuda")
-            ))]
-            "--kv4" => {
-                if o.kv4.is_some() {
-                    eprintln!("--kv4 may be specified only once");
-                    std::process::exit(2);
-                }
-                o.kv4 = Some(v().parse().unwrap_or_else(|error| {
-                    eprintln!("{error}");
-                    std::process::exit(2);
-                }));
-            }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-            "--kv-exact" if matches!(cmd.as_str(), "run" | "chat" | "serve") => o.kv_exact = true,
-            "--kv8" => o.kv8 = true,
-            "--kv-disk" => o.kv_disk = true,
-            "--effort" => o.effort = v(),
-            "--system" => o.system = v(),
-            "--temp" => {
-                o.temp = parse_value(&a, &v());
-                #[cfg(all(target_os = "macos", feature = "metal"))]
-                if let Some(release) = &mut o.release { release.temp_set = true; }
-            }
-            "--top-p" => o.top_p = parse_value(&a, &v()),
-            "--top-k" => o.top_k = parse_value(&a, &v()),
-            "--seed" => o.seed = parse_value(&a, &v()),
-            "--greedy" => {
-                o.temp = 0.0;
-                #[cfg(all(target_os = "macos", feature = "metal"))]
-                if let Some(release) = &mut o.release { release.temp_set = true; }
-            }
-            "--hide-thinking" => o.hide_thinking = true,
-            "--ref" => o.reference = v(),
-            "-q" => o.quiet = true,
-            "--stop" => o.stop = parse_value(&a, &v()),
-            "-h" | "--help" => {
-                print_usage(&cmd);
-                std::process::exit(0);
-            }
-            _ => {
-                #[cfg(all(target_os = "macos", feature = "metal"))]
-                if let Some(release) = &mut o.release {
-                    match release.parse(&a, &mut v) {
-                        Ok(true) => continue,
-                        Ok(false) => {},
-                        Err(error) => {
-                            eprintln!("invalid {a}: {error}");
-                            std::process::exit(2);
-                        }
-                    }
-                }
-                eprintln!("unknown option {a}\n\n{USAGE}");
-                std::process::exit(2);
-            }
-        }
-    }
-    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-    if o.concurrency.active_requests > o.concurrency.admitted_requests {
-        eprintln!("--active-requests cannot exceed --admitted-requests");
-        std::process::exit(2);
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-    if o.kv_exact && (o.kv8 || o.kv4.is_some() || o.kv_v8_on_spill) {
-        eprintln!("--kv-exact cannot be combined with lossy cache options");
-        std::process::exit(2);
-    }
-    if o.local_slots && o.reuse_prefix_tokens.is_some() {
-        eprintln!("--local-slots cannot be combined with --reuse-prefix-tokens");
-        std::process::exit(2);
-    }
-    if let (Some(prefix), Some(cap)) = (o.reuse_prefix_tokens, o.ctx) {
-        if prefix >= cap {
-            eprintln!("--reuse-prefix-tokens must be less than the context cap ({cap})");
-            std::process::exit(2);
-        }
-    }
-    let _selected = guidance::select(
-        guidance,
-        cfg!(all(
-            target_os = "linux",
-            target_arch = "x86_64",
-            any(feature = "rocm", feature = "cuda")
-        )),
-        &cmd,
-    ).unwrap_or_else(|error| {
-        eprintln!("{error}");
-        std::process::exit(2);
-    });
+        gpu_profile: c.profile,
+        patches: c.patch.clone(),
+        no_patch: c.no_patch,
+        drafter: c.drafter,
+        registered_iq3: false,
+        model: c.model.clone(),
+        prompt,
+        n: c.n.unwrap_or(2048),
+        n_set: c.n.is_some(),
+        ctx: c.ctx,
+        raw: c.raw,
+        effort: c.effort.clone(),
+        reference: c.reference.clone(),
+        quiet: c.quiet,
+        stop: c.stop,
+        system: c.system.clone(),
+        temp: parsed.temperature(),
+        top_p: c.top_p,
+        top_k: c.top_k,
+        seed: c.seed,
+        hide_thinking: c.hide_thinking,
+    };
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     ))]
-    { o.guidance = _selected; }
-    if o.seed == 0 { o.seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64; }
-    (cmd, o)
+    {
+        o.guidance = guidance::select(c.loopcd, true, command)?;
+    }
+    if o.seed == 0 {
+        o.seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos() as u64;
+    }
+    Ok(o)
+}
+
+/// Parse the command line the way the executable does: help prints and exits 0, an invalid
+/// invocation reports and exits 2, anything else becomes the command's [`Opts`].
+pub(crate) fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<(String, Opts)> {
+    let parsed = match startup::parse(argv, None, startup::xdg_config_home()) {
+        Ok(parsed) => parsed,
+        Err(startup::ParseError::Help) => {
+            println!("{}", startup::help_text());
+            std::process::exit(0);
+        }
+        Err(startup::ParseError::Usage(report)) => {
+            eprintln!("{report}");
+            std::process::exit(2);
+        }
+        Err(startup::ParseError::Other(error)) => return Err(error.into()),
+    };
+    let command = parsed.command;
+    if command == startup::Command::Help {
+        println!("{}", startup::help_text());
+        std::process::exit(0);
+    }
+    let command = command.as_str().to_string();
+    let options = startup_options(&command, &parsed)?;
+    Ok((command, options))
 }
 
 /// reasoning effort as rendered by the GGUF chat template
@@ -571,23 +392,29 @@ pub(crate) fn main() -> Result<()> {
             return gpu::run_multistream(args);
         }
     }
-    let mut args = std::env::args_os().skip(1);
-    match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-        Some("policy") => return policy_cli::run(args),
+    let mut args = std::env::args_os().skip(1).peekable();
+    match args.peek().and_then(|arg| arg.to_str()) {
+        Some("policy") => {
+            args.next();
+            return policy_cli::run(args);
+        }
         #[cfg(all(
             feature = "serve",
             feature = "rocm-iq3",
             target_os = "linux",
             target_arch = "x86_64"
         ))]
-        Some("fork-exact") => return gpu::local_fork::run(args),
+        Some("fork-exact") => {
+            args.next();
+            return gpu::local_fork::run(args);
+        }
         _ => {}
     }
-    let (command, mut options) = parse_args(std::env::args().skip(1));
-    if matches!(command.as_str(), "help" | "--help" | "-h") {
-        print_usage(&command);
-        return Ok(());
-    }
+    let argv = args
+        .map(|arg| arg.into_string())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| "command-line arguments must be valid UTF-8".to_string())?;
+    let (command, mut options) = parse_args(argv)?;
     resolve_startup(&command, &mut options)?;
     #[cfg(all(target_os = "macos", feature = "metal"))]
     if options.release.is_some() {
@@ -615,23 +442,3 @@ pub(crate) fn main() -> Result<()> {
 compile_error!(
     "inkling requires the metal feature on macOS or the rocm/cuda feature on x86_64 Linux"
 );
-
-#[cfg(test)]
-mod drafter_options_tests {
-    use super::*;
-    use crate::assets::{TargetChoice, TargetKind};
-
-    #[test]
-    fn options_keep_existing_sampling_seed_and_unmapped_local_model() {
-        let args = ["chat", "--drafter", "dflash2", "--temp", "0.6", "--seed", "41", "--model", "./q4"];
-        let (command, mut opts) = parse_args(args.into_iter().map(String::from));
-        assert_eq!(command, "chat");
-        assert_eq!(opts.temp, 0.6);
-        assert_eq!(opts.seed, 41);
-        assert_eq!(opts.drafter, DrafterChoice::DFlash2);
-        assert!(resolve_startup(&command, &mut opts).is_err());
-        assert!(matches!(target_choice("./q4", TargetKind::Iq3), TargetChoice::Local(path) if path == std::path::PathBuf::from("./q4")));
-        assert!(matches!(target_choice("UD-IQ2_XXS", TargetKind::Iq3), TargetChoice::Registered(TargetKind::Iq2)));
-        assert!("unknown".parse::<DrafterChoice>().is_err());
-    }
-}

@@ -356,7 +356,7 @@ fn stock_w4_cuts_before_the_gate_and_publishes_only_the_prefix() -> Result<()> {
     e.reset()?;
     let (command, mut opts) = crate::cli::parse_args(
         ["chat", "--model", "iq3", "--drafter", "dspark"].into_iter().map(String::from),
-    );
+    )?;
     crate::cli::resolve_startup(&command, &mut opts)?;
     e.configure_decode(&opts, &command, true)?;
     let mut s = fresh_session(e, tk.eos);
@@ -537,7 +537,7 @@ fn composed_w4_applies_static_heads_and_publishes_only_safe_signal_state() -> Re
 
     let (command, mut opts) = crate::cli::parse_args(
         ["chat", "--model", "iq3", "--drafter", "dspark"].into_iter().map(String::from),
-    );
+    )?;
     crate::cli::resolve_startup(&command, &mut opts)?;
     engine.configure_decode(&opts, &command, true)?;
     let mut s = fresh_session(engine, tk.eos);

@@ -1,21 +1,9 @@
-use std::str::FromStr;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, facet::Facet)]
+#[repr(u8)]
+#[facet(rename_all = "kebab-case")]
 pub(crate) enum Profile {
     Reference,
     Fast,
-}
-
-impl FromStr for Profile {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "reference" => Ok(Self::Reference),
-            "fast" => Ok(Self::Fast),
-            _ => Err("--profile expects fast or reference"),
-        }
-    }
 }
 
 impl Profile {

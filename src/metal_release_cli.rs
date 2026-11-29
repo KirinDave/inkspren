@@ -362,7 +362,7 @@ fn bench_batch(o: &Invocation<'_>) {
         .split(',')
         .map(|s| s.trim().parse().expect("batch size"))
         .collect();
-    let sample = if o.temp <= 0.0 || !std::env::args().any(|a| a == "--temp") {
+    let sample = if o.temp <= 0.0 || !o.release.temp_set {
         None
     } else {
         Some(SampleCfg {
@@ -724,7 +724,7 @@ fn prof_batch(o: &Invocation<'_>) {
     let ctx_pos = if o.n_set { o.n } else { 256 };
     let shared = o.release.shared || !o.release.independent;
     let max_mem = BatchEngine::safe_mem_limit(&eng, o.release.max_mem);
-    let sample = if std::env::args().any(|a| a == "--temp") && o.temp > 0.0 {
+    let sample = if o.release.temp_set && o.temp > 0.0 {
         Some(SampleCfg {
             temp: o.temp,
             top_k: o.top_k,

@@ -64,7 +64,7 @@ fn messages_oneshot_fixture_worker() -> Result<()> {
         args.push("--drafter".into());
         args.push(drafter);
     }
-    let (command, mut options) = crate::cli::parse_args(args.into_iter());
+    let (command, mut options) = crate::cli::parse_args(args.into_iter()).map_err(|error| error.to_string())?;
     crate::cli::resolve_startup(&command, &mut options).map_err(|error| error.to_string())?;
     let (mut engine, tk) = crate::gpu::load_command_engine(&command, &options)?;
     let mut session = crate::gpu::fresh_session(&mut engine, tk.eos);

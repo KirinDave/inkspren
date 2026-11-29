@@ -1682,22 +1682,12 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     cli_runtime::command(cmd, options, &tk, &mut session)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, facet::Facet)]
+#[repr(u8)]
+#[facet(rename_all = "kebab-case")]
 pub(crate) enum Kv4Selection {
     Full,
     Sparse,
-}
-
-impl std::str::FromStr for Kv4Selection {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
-        match value {
-            "full" => Ok(Self::Full),
-            "sparse" => Ok(Self::Sparse),
-            _ => Err("--kv4 expects full or sparse"),
-        }
-    }
 }
 
 fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<()> {
