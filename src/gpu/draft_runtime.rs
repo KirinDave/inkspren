@@ -110,10 +110,6 @@ impl Engine {
         if opts.drafter == DrafterChoice::Off || !valid_command {
             return Ok(());
         }
-        if opts.drafter == DrafterChoice::Auto && opts.temp > 0.0 {
-            eprintln!("[inkling] drafter auto: ordinary sampled decode; choose dspark or dflash2 to opt in");
-            return Ok(());
-        }
         if let Some(reason) = blocked {
             if opts.drafter.explicit() {
                 return Err(format!("requested native drafter is unavailable: {reason}; use --drafter off for ordinary decode").into());
