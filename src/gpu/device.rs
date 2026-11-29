@@ -2695,7 +2695,7 @@ mod expert_mode_tests {
         engine.device.attach_imsa_raw(&engine.model, "fixture".into(), raw)?;
         assert!(engine.device.has_imsa());
         assert!(engine.device.imsa_adapter().is_some());
-        engine.device.reset_implants()?;
+        engine.device.set_patch_plan(&engine.model, inkling::implant::PatchPlan::default())?;
         assert!(!engine.device.has_imsa());
         assert!(engine.device.imsa_adapter().is_none());
         Ok(())

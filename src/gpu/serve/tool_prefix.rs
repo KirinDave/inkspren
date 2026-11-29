@@ -243,7 +243,7 @@ mod tests {
         let raw = inkling::multistream_imsa::Adapter::parse(std::fs::read(adapter)?)?;
         engine.device.attach_imsa_raw(&engine.model, "fixture".into(), raw)?;
         assert!(tool_prefix_imsa(&engine));
-        engine.device.reset_implants()?;
+        engine.device.set_patch_plan(&engine.model, inkling::implant::PatchPlan::default())?;
         assert!(!tool_prefix_imsa(&engine));
         Ok(())
     }
