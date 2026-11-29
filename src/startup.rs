@@ -9,6 +9,7 @@
 
 use facet::Facet;
 use figue::{self as args, Driver, DriverError, HelpConfig, MockEnv};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// The optional configuration file, relative to the XDG configuration home.
@@ -270,6 +271,17 @@ impl Parsed {
             .unwrap_or(usize::MAX)
     }
 
+    /// Whether the prompt comes from `--file` rather than `--prompt`: when both are set, the one
+    /// from the higher layer wins and, within one layer, the one written last, as the sequential
+    /// parser's last assignment did.
+    pub(crate) fn prompt_from_file(&self) -> bool {
+        match self.rank("file").cmp(&self.rank("prompt")) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => self.rank("file") > 0 && self.position("file") > self.position("prompt"),
+        }
+    }
+
     /// The temperature to run with. `--greedy` means 0; when both it and `--temp` are set, the
     /// one from the higher layer wins and, within one layer, the one written last.
     pub(crate) fn temperature(&self) -> f32 {
@@ -327,6 +339,20 @@ const VALUELESS_FLAGS: &[&str] = &[
 /// one-element list, so a flag given exactly once is rewritten to the indexed override it accepts.
 const LIST_FLAGS: &[&str] = &["patch", "tool-prefix-file"];
 
+/// The name of a long flag, without `--` and any inline value.
+fn flag_name(arg: &str) -> Option<&str> {
+    let flag = arg.strip_prefix("--")?;
+    Some(flag.split('=').next().unwrap_or(flag))
+}
+
+/// Whether the token after `arg` is that flag's value.
+fn takes_value(arg: &str) -> bool {
+    match flag_name(arg) {
+        Some(flag) => !arg.contains('=') && !VALUELESS_FLAGS.contains(&flag) && !flag.starts_with("no-"),
+        None => false,
+    }
+}
+
 /// Rewrite `-m VALUE` as `--model VALUE` (and `-m=VALUE` as `--model=VALUE`).
 fn expand_short_flags(argv: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut expects_value = false;
@@ -359,48 +385,56 @@ fn expand_short_flags(argv: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-/// The name of a long flag, without `--` and any inline value.
-fn flag_name(arg: &str) -> Option<&str> {
-    let flag = arg.strip_prefix("--")?;
-    Some(flag.split('=').next().unwrap_or(flag))
-}
-
-/// Whether the token after `arg` is that flag's value.
-fn takes_value(arg: &str) -> bool {
-    match flag_name(arg) {
-        Some(flag) => !arg.contains('=') && !VALUELESS_FLAGS.contains(&flag) && !flag.starts_with("no-"),
-        None => false,
-    }
-}
-
-/// Rewrite the spellings Figue 4.0.5 cannot derive from a flattened configuration root:
-/// `-m VALUE` becomes `--model VALUE` (and `-m=VALUE` becomes `--model=VALUE`), and a repeatable
-/// flag given once becomes `--cfg.patch.0 VALUE`. Nothing else changes: bundles such as `-qm` and
-/// attached values such as `-n7` stay unknown, as before.
-fn adapt_argv(argv: impl IntoIterator<Item = String>) -> Vec<String> {
-    let argv: Vec<String> = expand_short_flags(argv);
-    let mut occurrences = [0usize; LIST_FLAGS.len()];
+/// Where each flag was last written, and how often, counting only tokens in flag position.
+fn flag_positions(argv: &[String]) -> (HashMap<String, usize>, HashMap<String, usize>) {
+    let mut last = HashMap::new();
+    let mut count = HashMap::new();
     let mut expects_value = false;
-    for arg in &argv {
+    for (index, arg) in argv.iter().enumerate() {
         if !expects_value {
-            if let Some(list) = flag_name(arg).and_then(|flag| LIST_FLAGS.iter().position(|name| *name == flag)) {
-                occurrences[list] += 1;
+            if let Some(flag) = flag_name(arg) {
+                last.insert(flag.to_string(), index);
+                *count.entry(flag.to_string()).or_insert(0) += 1;
             }
         }
         expects_value = takes_value(arg);
     }
+    (last, count)
+}
+
+/// Rewrite the spellings Figue 4.0.5 cannot derive from a flattened configuration root, keeping the
+/// sequential parser's semantics: `-m VALUE` becomes `--model VALUE` (and `-m=VALUE` becomes
+/// `--model=VALUE`); a repeatable flag given once becomes `--cfg.patch.0 VALUE`; a scalar or boolean
+/// flag given more than once keeps only its last occurrence. Nothing else changes: bundles such as
+/// `-qm` and attached values such as `-n7` stay unknown, as before.
+fn adapt_argv(argv: impl IntoIterator<Item = String>) -> Vec<String> {
+    let argv: Vec<String> = expand_short_flags(argv);
+    let (last, count) = flag_positions(&argv);
     let mut expects_value = false;
+    let mut skip_value = false;
     argv.into_iter()
-        .map(|arg| {
-            let rewrite = (!expects_value)
-                .then(|| {
-                    let flag = flag_name(&arg)?;
-                    let list = LIST_FLAGS.iter().position(|name| *name == flag)?;
-                    (occurrences[list] == 1).then(|| arg.replacen(&format!("--{flag}"), &format!("--cfg.{flag}.0"), 1))
-                })
-                .flatten();
+        .enumerate()
+        .filter_map(|(index, arg)| {
+            let flag = (!expects_value).then(|| flag_name(&arg)).flatten().map(str::to_string);
             expects_value = takes_value(&arg);
-            rewrite.unwrap_or(arg)
+            if skip_value {
+                skip_value = false;
+                return None;
+            }
+            let Some(flag) = flag else { return Some(arg) };
+            let repeated = count.get(&flag).copied().unwrap_or(0) > 1;
+            if repeated && !LIST_FLAGS.contains(&flag.as_str()) {
+                if last[&flag] != index {
+                    skip_value = takes_value(&arg);
+                    return None;
+                }
+                return Some(arg);
+            }
+            let rewrite = (count.get(&flag).copied() == Some(1))
+                .then(|| LIST_FLAGS.iter().position(|name| *name == flag))
+                .flatten()
+                .map(|_| arg.replacen(&format!("--{flag}"), &format!("--cfg.{flag}.0"), 1));
+            Some(rewrite.unwrap_or(arg))
         })
         .collect()
 }
@@ -543,8 +577,9 @@ mod tests {
                 "run", "-m", "q4", "-p", "-m", "-n=7", "-c", "64", "-qm", "-n7", "--prompt=-c", "-f",
                 "p.txt", "--patch", "a", "--patch", "b",
             ])),
+            // `-p -m` expands to `--prompt -m`, but the later `--prompt=-c` is the one that counts
             argv(&[
-                "run", "--model", "q4", "--prompt", "-m", "--n=7", "--ctx", "64", "-qm", "-n7",
+                "run", "--model", "q4", "--n=7", "--ctx", "64", "-qm", "-n7",
                 "--prompt=-c", "--file", "p.txt", "--patch", "a", "--patch", "b",
             ])
         );
@@ -557,6 +592,10 @@ mod tests {
         assert_eq!(
             adapt_argv(argv(&["serve", "--tool-prefix-file", "f.txt"])),
             argv(&["serve", "--cfg.tool-prefix-file.0", "f.txt"])
+        );
+        assert_eq!(
+            adapt_argv(argv(&["run", "--temp", "0.1", "--ctx=8", "--temp=0.2", "--temp", "0.3", "--ctx", "64", "--raw", "--raw"])),
+            argv(&["run", "--temp", "0.3", "--ctx", "64", "--raw"])
         );
     }
 

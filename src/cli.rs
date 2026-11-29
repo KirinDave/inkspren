@@ -105,11 +105,11 @@ fn supports_private_chat(command: &str) -> bool {
     )) && command == "chat"
 }
 
-/// Resolve the typed layers into [`Opts`] for one command, applying the rules that need both.
+/// The rules that need both the command and the layers, checked before anything is read.
 ///
 /// Rules about flags a command does not accept look at what the command line itself set: a value
 /// that arrived through the environment or the config file is simply unused by that command.
-pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result<Opts> {
+pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::Result<(), String> {
     let c = &parsed.startup;
     let given = |field: &str| parsed.given_on_cli(field);
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
@@ -125,7 +125,19 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
             ("stop", "--stop"),
         ] {
             if given(field) {
-                return Err(format!("{flag} is not supported by serve").into());
+                return Err(format!("{flag} is not supported by serve"));
+            }
+        }
+    }
+    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+    if command != "serve" {
+        for field in [
+            "port", "tool_prefix_file", "parking_ram_mib", "parking_sessions", "parking_device_after",
+            "parking_disk", "parking_disk_mib", "parking_disk_after", "active_requests", "active_kv_mib",
+            "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
+        ] {
+            if given(field) {
+                return Err(format!("--{} is only supported by serve", field.replace('_', "-")));
             }
         }
     }
@@ -151,8 +163,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
         if c.reuse_prefix_tokens.is_some_and(|prefix| prefix >= cap) {
             return Err(format!(
                 "--reuse-prefix-tokens must be less than the context cap ({cap})"
-            )
-            .into());
+            ));
         }
     }
     #[cfg(all(
@@ -178,6 +189,9 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
         if c.kv_exact && (c.kv8 || c.kv4.is_some() || c.kv_v8_on_spill) {
             return Err("--kv-exact cannot be combined with lossy cache options".into());
         }
+        if let Err(error) = guidance::select(c.loopcd, true, command) {
+            return Err(error.into());
+        }
     }
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     {
@@ -191,14 +205,20 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
             ("--output-buffer-kib", c.output_buffer_kib, 1024),
         ] {
             if !(1..=maximum).contains(&value) {
-                return Err(format!("{flag} expects a value from 1 to {maximum}").into());
+                return Err(format!("{flag} expects a value from 1 to {maximum}"));
             }
         }
         if c.active_device_kv_mib.is_some_and(|mib| !(1..=1_048_576).contains(&mib)) {
             return Err("--active-device-kv-mib expects a nonzero capacity in MiB".into());
         }
     }
-    let prompt = match &c.file {
+    Ok(())
+}
+
+/// Resolve the typed layers into [`Opts`] for one command, after [`validate`] accepted them.
+pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result<Opts> {
+    let c = &parsed.startup;
+    let prompt = match c.file.as_ref().filter(|_| parsed.prompt_from_file()) {
         Some(path) => std::fs::read_to_string(path)
             .map_err(|error| format!("read prompt file {}: {error}", path.display()))?,
         None => c.prompt.clone(),
@@ -289,7 +309,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
         any(feature = "rocm", feature = "cuda")
     ))]
     {
-        o.guidance = guidance::select(c.loopcd, true, command)?;
+        o.guidance = guidance::select(c.loopcd, true, command).expect("validated");
     }
     if o.seed == 0 {
         o.seed = std::time::SystemTime::now()
@@ -319,6 +339,10 @@ pub(crate) fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<(Stri
         Err(startup::ParseError::Other(error)) => return Err(error.into()),
     };
     let command = parsed.command.as_str().to_string();
+    if let Err(message) = validate(&command, &parsed) {
+        eprintln!("{message}");
+        std::process::exit(2);
+    }
     let options = startup_options(&command, &parsed)?;
     Ok((command, options))
 }

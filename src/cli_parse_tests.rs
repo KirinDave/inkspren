@@ -18,7 +18,9 @@ fn parse(args: &[&str]) -> (String, Opts) {
     )
     .unwrap_or_else(|error| panic!("{}: {error:?}", args.join(" ")));
     let command = parsed.command.as_str().to_string();
-    startup_options(&command, &parsed).map(|options| (command, options))
+    validate(&command, &parsed).unwrap_or_else(|message| panic!("{}: {message}", args.join(" ")));
+    startup_options(&command, &parsed)
+        .map(|options| (command, options))
         .unwrap_or_else(|error| panic!("{}: {error}", args.join(" ")))
 }
 
@@ -220,4 +222,45 @@ fn drafter_values_and_sampling_survive_into_resolve_startup() {
     assert_eq!(o.drafter, DrafterChoice::DFlash2);
     assert!(resolve_startup(&command, &mut o).is_err(), "./q4 does not exist");
     assert!(matches!(target_choice("./q4", crate::assets::TargetKind::Iq3), crate::assets::TargetChoice::Local(path) if path == std::path::PathBuf::from("./q4")));
+}
+
+#[test]
+fn a_scalar_or_boolean_flag_given_twice_keeps_the_last_one_like_the_sequential_parser() {
+    let (_, o) = parse(&["run", "--temp", "0.1", "--temp", "0.2", "-m", "a", "--model", "b", "--raw"]);
+    assert_eq!(o.temp, 0.2);
+    assert_eq!(o.model, "b");
+    assert!(o.raw);
+    let (_, o) = parse(&["run", "--temp=0.3", "--temp", "0.4"]);
+    assert_eq!(o.temp, 0.4);
+    let (_, o) = parse(&["run", "--patch", "a", "--patch", "b", "--patch", "c"]);
+    assert_eq!(o.patches, ["a", "b", "c"], "lists still accumulate in order");
+}
+
+#[test]
+fn prompt_file_and_prompt_text_follow_the_last_one_written() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), "from a file").unwrap();
+    let path = file.path().to_str().unwrap();
+    let (_, o) = parse(&["run", "-p", "hi", "-f", path]);
+    assert_eq!(o.prompt, "from a file");
+    let (_, o) = parse(&["run", "-f", path, "-p", "hi"]);
+    assert_eq!(o.prompt, "hi");
+}
+
+#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn serve_only_flags_on_other_commands_are_rejected_but_ignored_from_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let parsed = startup::parse(
+        ["run", "--port", "9"].map(String::from),
+        Some(MockEnv::default()),
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap();
+    assert_eq!(validate("run", &parsed).unwrap_err(), "--port is only supported by serve");
+    std::fs::create_dir_all(dir.path().join("inkspren")).unwrap();
+    std::fs::write(dir.path().join("inkspren/config.jsonc"), r#"{"port": 9}"#).unwrap();
+    let parsed = startup::parse(["run"].map(String::from), Some(MockEnv::default()), Some(dir.path().to_path_buf())).unwrap();
+    assert!(validate("run", &parsed).is_ok(), "a value from the file is merely unused");
+    assert_eq!(startup_options("run", &parsed).unwrap().port, 9);
 }
