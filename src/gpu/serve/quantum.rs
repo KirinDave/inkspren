@@ -62,11 +62,12 @@ pub(super) fn prefill(
     if !result.map_err(internal)? || cancelled() {
         return Err(Failure::Cancelled);
     }
+    // Greedy selection reads the tape at the committed cursor.
+    session.pos = end;
     if emit {
         session.pending = Some(session.choose(sampler).map_err(internal)?);
         session.stats.prompt_tokens = full.len();
     }
-    session.pos = end;
     session.stats.prompt_time += started.elapsed();
     Ok(width)
 }
