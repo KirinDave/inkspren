@@ -16,14 +16,13 @@ pub(crate) mod metal_release_cli;
 use metal_startup::ReleaseAction;
 #[cfg(all(
     target_os = "linux",
-    target_arch = "x86_64",
     any(feature = "rocm", feature = "cuda")
 ))]
 use crate::gpu;
 #[path = "policy_cli.rs"]
 pub(crate) mod policy_cli;
 #[cfg(any(
-    all(target_os = "linux", target_arch = "x86_64", feature = "rocm"),
+    all(target_os = "linux", feature = "rocm"),
     all(target_os = "macos", feature = "metal")
 ))]
 #[path = "multistream_args.rs"]
@@ -31,8 +30,7 @@ pub(crate) mod multistream_args;
 #[cfg(all(
     feature = "serve",
     any(feature = "rocm", feature = "cuda"),
-    target_os = "linux",
-    target_arch = "x86_64"
+    target_os = "linux"
 ))]
 use crate::serve;
 #[path = "startup.rs"]
@@ -50,7 +48,7 @@ pub(crate) use tokenizer::Tokenizer;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "serve", target_os = "linux"))]
 pub(crate) struct ConcurrencyOptions {
     pub(crate) active_requests: usize,
     pub(crate) active_kv_mib: usize,
@@ -66,39 +64,36 @@ pub(crate) struct Opts {
     /// whether --port was set by any layer (on Linux multistream it implies the WebUI)
     pub(crate) port_configured: bool,
     /// Metal diagnostics step stop (kept for the diagnostics handlers)
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) stop: usize,
-    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(feature = "serve", target_os = "linux"))]
     pub(crate) parking: serve::parking::Options,
-    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(feature = "serve", target_os = "linux"))]
     pub(crate) tool_prefix_files: Vec<std::path::PathBuf>,
-    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(feature = "serve", target_os = "linux"))]
     pub(crate) concurrency: ConcurrencyOptions,
     pub(crate) kv8: bool, pub(crate) kv_disk: bool,
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     ))]
     pub(crate) kv_v8_on_spill: bool,
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     ))]
     pub(crate) kv4: Option<gpu::Kv4Selection>,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(target_os = "linux", feature = "rocm"))]
     pub(crate) kv_exact: bool,
     pub(crate) reuse_prefix_tokens: Option<usize>,
     pub(crate) local_slots: bool,
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     ))]
     pub(crate) guidance: guidance::Guidance,
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     ))]
     pub(crate) gpu_profile: Option<gpu::Profile>,
@@ -115,7 +110,6 @@ pub(crate) struct Opts {
 fn supports_private_chat(command: &str) -> bool {
     cfg!(all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     )) && command == "chat"
 }
@@ -146,7 +140,7 @@ const COMMAND_SETTINGS: &[(&str, &[&str], &str)] = &[
 
 /// Generation-only settings that `serve` on Linux has no use for at all (the Messages API carries
 /// them per request). On Metal the WebUI warns instead (see `startup::ignored`).
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+#[cfg(all(target_os = "linux", feature = "rocm"))]
 const SERVE_GENERATION_SETTINGS: &[&str] = &["system", "raw", "prompt", "file", "quiet", "hide_thinking"];
 
 /// The rules that need both the command and the layers, checked before anything is read.
@@ -162,7 +156,7 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
     if command != "serve" && parsed.origin("tool_prefix_file") == Some(startup::Origin::Cli) {
         return Err(UsageError::CommandScope { flag: "tool-prefix-file".into(), commands: "serve" });
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(target_os = "linux", feature = "rocm"))]
     if command == "serve" {
         for flag in SERVE_GENERATION_SETTINGS {
             if parsed.origin(*flag) == Some(startup::Origin::Cli) {
@@ -205,7 +199,6 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
     }
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     ))]
     {
@@ -230,10 +223,13 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
             return Err(UsageError::LoopcdCommand);
         }
     }
-    if c.drafter.explicit() && !matches!(command, "run" | "chat" | "serve") {
+    if c.drafter.explicit()
+        && !matches!(command, "run" | "chat" | "serve")
+        && !matches!(&parsed.command, startup::Command::Cartridge(args) if args.uses_setting("drafter"))
+    {
         return Err(UsageError::DrafterCommand);
     }
-    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(feature = "serve", target_os = "linux"))]
     if command == "serve" {
         if c.active_requests > c.admitted_requests {
             return Err(UsageError::ActiveExceedsAdmitted);
@@ -314,15 +310,15 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         None => c.prompt.clone(),
     };
     let webui = matches!(command, "serve" | "multistream");
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(target_os = "linux", feature = "rocm"))]
     let (kv4, kv_exact) = (c.kv4.map(|kv4| match kv4 { startup::Kv4::Full => gpu::Kv4Selection::Full, startup::Kv4::Sparse => gpu::Kv4Selection::Sparse }), c.kv_exact);
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")))]
+    #[cfg(not(all(target_os = "linux", feature = "rocm")))]
     let (kv4, kv_exact) = (None, false);
     let mut o = Opts {
         port: c.port.unwrap_or(if backend_is_metal() || command == "multistream" { 8765 } else { 8899 }),
         port_configured: c.port.is_some(),
         stop: 1,
-        #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(feature = "serve", target_os = "linux"))]
         parking: serve::parking::Options {
             ram_mib: c.parking_ram_mib,
             sessions: c.parking_sessions,
@@ -331,12 +327,12 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
             disk_mib: c.parking_disk_mib,
             disk_after_s: c.parking_disk_after,
         },
-        #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(feature = "serve", target_os = "linux"))]
         tool_prefix_files: match parsed.tool_prefix_file.as_slice() {
             [] => c.tool_prefix_files.clone(),
             repeated => repeated.to_vec(),
         },
-        #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(feature = "serve", target_os = "linux"))]
         concurrency: ConcurrencyOptions {
             active_requests: c.active_requests,
             active_kv_mib: c.active_kv_mib,
@@ -348,29 +344,25 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         kv_disk: c.kv_disk,
         #[cfg(all(
             target_os = "linux",
-            target_arch = "x86_64",
             any(feature = "rocm", feature = "cuda")
         ))]
         kv_v8_on_spill: c.kv_v8_on_spill,
         #[cfg(all(
             target_os = "linux",
-            target_arch = "x86_64",
             any(feature = "rocm", feature = "cuda")
         ))]
         kv4,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        #[cfg(all(target_os = "linux", feature = "rocm"))]
         kv_exact,
         reuse_prefix_tokens: c.reuse_prefix_tokens,
         local_slots: c.local_slots,
         #[cfg(all(
             target_os = "linux",
-            target_arch = "x86_64",
             any(feature = "rocm", feature = "cuda")
         ))]
         guidance: guidance::select(c.loopcd, true, command).expect("validated"),
         #[cfg(all(
             target_os = "linux",
-            target_arch = "x86_64",
             any(feature = "rocm", feature = "cuda")
         ))]
         gpu_profile: c.profile.map(|profile| match profile { startup::Profile::Fast => gpu::Profile::Fast, startup::Profile::Reference => gpu::Profile::Reference }),
@@ -380,7 +372,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         registered_iq3: false,
         model: c.model.clone(),
         prompt,
-        n: c.max_tokens.unwrap_or(2048),
+        n: c.max_tokens.unwrap_or(16384),
         n_set: c.max_tokens.is_some(),
         ctx: c.ctx,
         raw: c.raw,
@@ -430,6 +422,7 @@ pub(crate) fn usage<E: Into<startup::UsageError>>(result: std::result::Result<()
 
 /// Parse the command line the way the executable does: help prints and exits 0, an invalid
 /// invocation reports and exits 2, anything else becomes the command's [`Opts`].
+#[cfg(test)]
 pub(crate) fn parse_args(
     argv: impl IntoIterator<Item = String>,
 ) -> Result<(String, Opts)> {
@@ -496,13 +489,17 @@ const Q4_VRAM_THRESHOLD: u64 = 20 * GIB;
 const IQ3_VRAM_THRESHOLD: u64 = 13 * GIB;
 const IQ2_VRAM_THRESHOLD: u64 = 10 * GIB;
 
-fn auto_target_for_vram(available_vram: Option<u64>, has_iq3: bool) -> crate::assets::TargetKind {
+fn auto_target_for_vram(
+    available_vram: Option<u64>,
+    has_q4: bool,
+    has_iq3: bool,
+) -> crate::assets::TargetKind {
     use crate::assets::TargetKind;
     if !has_iq3 {
         return TargetKind::Q4;
     }
     match available_vram {
-        Some(vram) if vram >= Q4_VRAM_THRESHOLD => TargetKind::Q4,
+        Some(vram) if has_q4 && vram >= Q4_VRAM_THRESHOLD => TargetKind::Q4,
         Some(vram) if vram >= IQ3_VRAM_THRESHOLD => TargetKind::Iq3,
         Some(vram) if vram >= IQ2_VRAM_THRESHOLD => TargetKind::Iq2,
         // When no model fits cleanly in VRAM + KV headroom (or VRAM cannot be queried),
@@ -513,10 +510,34 @@ fn auto_target_for_vram(available_vram: Option<u64>, has_iq3: bool) -> crate::as
     }
 }
 
+pub(crate) fn resolve_model_path(value: &str) -> Result<(String, bool)> {
+    let has_iq3 = cfg!(all(target_os = "linux", feature = "iq3"));
+    let has_q4 = cfg!(any(
+        all(target_os = "macos", feature = "metal"),
+        all(target_os = "linux", feature = "q4")
+    ));
+    let default = if value == "auto" {
+        auto_target_for_vram(available_vram_bytes(), has_q4, has_iq3)
+    } else if has_iq3 {
+        crate::assets::TargetKind::Iq3
+    } else {
+        crate::assets::TargetKind::Q4
+    };
+    let choice = target_choice(value, default);
+    let registered_iq3 = matches!(
+        choice,
+        crate::assets::TargetChoice::Registered(crate::assets::TargetKind::Iq3)
+    );
+    let path = crate::assets::resolve_target(choice)?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "target GGUF path is not UTF-8")?;
+    Ok((path, registered_iq3))
+}
+
 fn available_vram_bytes() -> Option<u64> {
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     ))]
     {
@@ -524,7 +545,6 @@ fn available_vram_bytes() -> Option<u64> {
     }
     #[cfg(not(all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     )))]
     {
@@ -553,32 +573,19 @@ pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
         return Err("serve requires building with the serve feature".into());
     }
     if options.drafter.explicit() {
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm-iq3")) {
-            return Err("a native drafter requires an x86_64 Linux ROCm IQ3 build; use --drafter off".into());
+        if !cfg!(all(target_os = "linux", feature = "rocm", feature = "iq3")) {
+            return Err("a native drafter requires a Linux ROCm IQ3 build; use --drafter off".into());
         }
         if !matches!(command, "run" | "chat" | "serve") {
-            return Err("native drafters are available for run, chat, and serve".into());
+            return Err("native drafters are available for run, chat, serve, and ROCm cartridge read".into());
         }
     }
     if options.kv8 && options.kv_disk {
         return Err("--kv8 and --kv-disk are mutually exclusive".into());
     }
-    let has_iq3 = cfg!(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        any(feature = "iq3", feature = "rocm-iq3", feature = "cuda-iq3")
-    ));
-    let default = if options.model == "auto" {
-        auto_target_for_vram(available_vram_bytes(), has_iq3)
-    } else if has_iq3 {
-        crate::assets::TargetKind::Iq3
-    } else {
-        crate::assets::TargetKind::Q4
-    };
-    let choice = target_choice(&options.model, default);
-    options.registered_iq3 = matches!(choice, crate::assets::TargetChoice::Registered(crate::assets::TargetKind::Iq3));
-    options.model = crate::assets::resolve_target(choice)?
-        .into_os_string().into_string().map_err(|_| "target GGUF path is not UTF-8")?;
+    let (model, registered_iq3) = resolve_model_path(&options.model)?;
+    options.registered_iq3 = registered_iq3;
+    options.model = model;
     Ok(())
 }
 
@@ -625,7 +632,7 @@ pub(crate) fn main() -> Result<()> {
     let model_explicit = parsed.origin("model").is_some();
     #[cfg(all(target_os = "macos", feature = "metal"))]
     let release = release_options(&parsed, &options);
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(target_os = "linux", feature = "rocm"))]
     if let startup::Command::Multistream(args) = &parsed.command {
         usage(args.validate(&options, &parsed))?;
     }
@@ -640,13 +647,12 @@ pub(crate) fn main() -> Result<()> {
             return policy_cli::run(args);
         }
         startup::Command::Cartridge(_) => unreachable!("handled above"),
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        #[cfg(all(target_os = "linux", feature = "rocm"))]
         startup::Command::Multistream(args) => return gpu::run_multistream(args, &options),
         #[cfg(all(
             feature = "serve",
-            feature = "rocm-iq3",
-            target_os = "linux",
-            target_arch = "x86_64"
+            all(feature = "rocm", feature = "iq3"),
+            target_os = "linux"
         ))]
         startup::Command::ForkExact(args) => return gpu::local_fork::run(args),
         #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -749,7 +755,6 @@ pub(crate) fn main() -> Result<()> {
     metal_cli::command(&command, &options)?;
     #[cfg(all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     ))]
     gpu::command(&command, &options)?;
@@ -771,6 +776,7 @@ fn cartridge_settings(parsed: &startup::Parsed) -> crate::cartridge_cli::Cartrid
         top_p: explicit("top_p").then_some(c.top_p),
         effort: explicit("effort").then(|| c.effort.clone()),
         loopcd: c.loopcd,
+        drafter: explicit("drafter").then_some(c.drafter),
     }
 }
 
@@ -810,12 +816,11 @@ fn metal_release(
     all(target_os = "macos", feature = "metal"),
     all(
         target_os = "linux",
-        target_arch = "x86_64",
         any(feature = "rocm", feature = "cuda")
     )
 )))]
 compile_error!(
-    "inkspren requires the metal feature on macOS or the rocm/cuda feature on x86_64 Linux"
+    "inkspren requires the metal feature on macOS or the rocm/cuda feature on Linux"
 );
 
 #[cfg(test)]
@@ -825,17 +830,22 @@ mod auto_model_tests {
 
     #[test]
     fn auto_target_selects_by_vram() {
+        // Both Q4 and IQ3 enabled:
         // 24 GiB GPU (~22 GiB free) -> Q4
-        assert_eq!(auto_target_for_vram(Some(22 * GIB), true), TargetKind::Q4);
+        assert_eq!(auto_target_for_vram(Some(22 * GIB), true, true), TargetKind::Q4);
         // 16 GiB GPU (~14.2 GiB free with desktop usage) -> IQ3
-        assert_eq!(auto_target_for_vram(Some(14 * GIB), true), TargetKind::Iq3);
+        assert_eq!(auto_target_for_vram(Some(14 * GIB), true, true), TargetKind::Iq3);
         // 12 GiB GPU (~11 GiB free) -> IQ2
-        assert_eq!(auto_target_for_vram(Some(11 * GIB), true), TargetKind::Iq2);
+        assert_eq!(auto_target_for_vram(Some(11 * GIB), true, true), TargetKind::Iq2);
         // Below 10 GiB or unknown VRAM -> falls back to IQ3 until IQ2 has parity
-        assert_eq!(auto_target_for_vram(Some(8 * GIB), true), TargetKind::Iq3);
-        assert_eq!(auto_target_for_vram(None, true), TargetKind::Iq3);
-        // Non-IQ3 builds (e.g. Metal) always default to Q4
-        assert_eq!(auto_target_for_vram(Some(14 * GIB), false), TargetKind::Q4);
-        assert_eq!(auto_target_for_vram(None, false), TargetKind::Q4);
+        assert_eq!(auto_target_for_vram(Some(8 * GIB), true, true), TargetKind::Iq3);
+        assert_eq!(auto_target_for_vram(None, true, true), TargetKind::Iq3);
+        // IQ3-only build never selects Q4 even with 24+ GiB free
+        assert_eq!(auto_target_for_vram(Some(22 * GIB), false, true), TargetKind::Iq3);
+        assert_eq!(auto_target_for_vram(Some(11 * GIB), false, true), TargetKind::Iq2);
+        assert_eq!(auto_target_for_vram(None, false, true), TargetKind::Iq3);
+        // Q4-only / Metal builds always default to Q4
+        assert_eq!(auto_target_for_vram(Some(14 * GIB), true, false), TargetKind::Q4);
+        assert_eq!(auto_target_for_vram(None, true, false), TargetKind::Q4);
     }
 }

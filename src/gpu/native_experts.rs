@@ -244,7 +244,7 @@ pub(super) struct NativeExperts {
 }
 
 impl NativeExperts {
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn activations(&self) -> &Buffer<f32> {
         &self.act
     }
@@ -263,9 +263,9 @@ impl NativeExperts {
                 grouped_indirect: module.load_function(&format!("k_grouped_{name}_indirect"))?,
             })
         };
-        #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+        #[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
         let fast_paths = super::mixed_iq_witness::matrix_enabled();
-        #[cfg(not(all(test, feature = "serve", feature = "rocm-iq3")))]
+        #[cfg(not(all(test, feature = "serve", all(feature = "rocm", feature = "iq3"))))]
         let fast_paths = true;
         let matrix = if fast_paths && capacity >= MATRIX_MIN {
             let bounded = capacity == FAST_PREFILL_WIDTH;
@@ -622,7 +622,7 @@ impl NativeExperts {
         let mmvq_gu = self.mmvq.is_some() && ((generation && !grouped) || mmvq_grouped);
         let mmvq_down = self.mmvq.as_ref().is_some_and(|(_, full)| *full)
             && ((generation && !grouped) || mmvq_grouped);
-        #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+        #[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
         super::mixed_iq_witness::expert(
             layer,
             gf.suffix(),

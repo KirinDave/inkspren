@@ -64,6 +64,7 @@ public:
               int vocab, hipStream_t stream, int draft_ctx_cap = 0);
 
     void reset();
+    void seek_empty(int pos);
     void fork_context(const DFlash2Drafter &owner);
     size_t context_bytes() const { return context_bytes_; }
     void commit(const uint16_t * d_feats, int n, int start);
@@ -82,6 +83,7 @@ public:
     // proposal rows at slots WINDOW..WINDOW+BLOCK-1 are scratch and never saved.
     struct Checkpoint {
         int length = 0;
+        int valid_from = 0;
         std::vector<uint8_t> layers_blob;
     };
     // Exact byte size of the image `save_checkpoint` produces at `pos`, or 0 when
@@ -125,8 +127,9 @@ private:
 
     const ModelWeights * w_      = nullptr;
     hipStream_t          stream_ = nullptr;
-    int                  vocab_  = 0;
-    int                  length_ = 0;
+    int                  vocab_      = 0;
+    int                  length_     = 0;
+    int                  valid_from_ = 0;
     size_t               vram_bytes_ = 0;
     std::vector<void *>  allocs_;
 

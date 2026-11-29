@@ -28,7 +28,7 @@ impl Step<'_> {
     }
 
     fn final_dense_fast(&self, visit: Visit, end: usize) -> bool {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.verifier_prefix != [0; 3] {
             return false;
         }

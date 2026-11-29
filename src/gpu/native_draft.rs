@@ -8,11 +8,8 @@ use std::{
     ffi::{c_char, c_void, CStr, CString},
     os::unix::ffi::OsStrExt,
     ptr::{self, NonNull},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
-
-#[cfg(feature = "serve")]
-use std::sync::Weak;
 
 #[repr(C)]
 struct Config {
@@ -34,6 +31,9 @@ unsafe extern "C" {
     fn ink_draft_context_bytes(draft: *const c_void) -> usize;
     fn ink_draft_close(draft: *mut c_void);
     fn ink_draft_reset(draft: *mut c_void, error: *mut c_char, len: usize) -> i32;
+    fn ink_draft_seek_empty(draft: *mut c_void, pos: i32, error: *mut c_char, len: usize) -> i32;
+    #[cfg(feature = "serve")]
+    fn ink_draft_supports_seek_empty(draft: *const c_void) -> i32;
     fn ink_draft_commit(
         draft: *mut c_void,
         features: *const u16,
@@ -52,23 +52,19 @@ unsafe extern "C" {
         len: usize,
     ) -> i32;
     fn ink_draft_bytes(draft: *mut c_void, bytes: &mut [usize; 2]);
-    #[cfg(feature = "serve")]
     fn ink_draft_checkpoint_bytes(draft: *const c_void, pos: i32) -> usize;
-    #[cfg(feature = "serve")]
     fn ink_draft_checkpoint_save(
         draft: *mut c_void,
         pos: i32,
         error: *mut c_char,
         len: usize,
     ) -> *mut c_void;
-    #[cfg(feature = "serve")]
     fn ink_draft_checkpoint_restore(
         draft: *mut c_void,
         snapshot: *const c_void,
         error: *mut c_char,
         len: usize,
     ) -> i32;
-    #[cfg(feature = "serve")]
     fn ink_draft_checkpoint_close(snapshot: *mut c_void);
 }
 
@@ -98,9 +94,7 @@ fn native_error(operation: &'static str, buffer: &[c_char; 512]) -> Box<dyn std:
 pub(in crate::gpu) struct Drafter {
     handle: NonNull<c_void>,
     stream: Arc<Stream>,
-    #[cfg(feature = "serve")]
     identity: Arc<()>,
-    #[cfg(feature = "serve")]
     aligned: Option<Weak<()>>,
     #[cfg(feature = "serve")]
     _weight_owner: Option<Arc<std::sync::Mutex<Self>>>,
@@ -162,9 +156,7 @@ impl Drafter {
         Ok(Self {
             handle,
             stream,
-            #[cfg(feature = "serve")]
             identity: Arc::new(()),
-            #[cfg(feature = "serve")]
             aligned: None,
             #[cfg(feature = "serve")]
             _weight_owner: None,
@@ -202,6 +194,27 @@ impl Drafter {
             return Err(native_error("reset", &error));
         }
         Ok(())
+    }
+
+    /// Resets a tagged sliding-window drafter (DFlash2) to an empty history at `pos`.
+    /// Returns `Ok(false)` when the active drafter (DSpark) requires contiguous full history.
+    pub(in crate::gpu) fn seek_empty(&mut self, pos: usize) -> Result<bool> {
+        self.invalidate_checkpoint();
+        let pos = i32::try_from(pos)?;
+        driver::bind_stream_device(&self.stream)?;
+        let mut error = [0; 512];
+        match unsafe {
+            ink_draft_seek_empty(self.handle.as_ptr(), pos, error.as_mut_ptr(), error.len())
+        } {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(native_error("seek empty", &error)),
+        }
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::gpu) fn supports_seek_empty(&self) -> bool {
+        unsafe { ink_draft_supports_seek_empty(self.handle.as_ptr()) != 0 }
     }
 
     /// Commits a contiguous prefix of the current device tap lease, starting at row zero.
@@ -264,7 +277,6 @@ impl Drafter {
     }
 }
 
-#[cfg(feature = "serve")]
 pub(in crate::gpu) struct Checkpoint {
     handle: NonNull<c_void>,
     producer: Arc<()>,
@@ -272,7 +284,6 @@ pub(in crate::gpu) struct Checkpoint {
     pos: usize,
 }
 
-#[cfg(feature = "serve")]
 impl Drop for Checkpoint {
     fn drop(&mut self) {
         // The snapshot has no device allocations and does not borrow the producer.
@@ -282,15 +293,9 @@ impl Drop for Checkpoint {
 
 impl Drafter {
     fn invalidate_checkpoint(&mut self) {
-        #[cfg(feature = "serve")]
-        {
-            self.aligned = None;
-        }
+        self.aligned = None;
     }
-}
 
-#[cfg(feature = "serve")]
-impl Drafter {
     pub(super) fn checkpoint_bytes(&self, pos: usize) -> Option<u64> {
         let bytes =
             unsafe { ink_draft_checkpoint_bytes(self.handle.as_ptr(), pos.try_into().ok()?) };

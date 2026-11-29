@@ -246,7 +246,6 @@ fn snapshot(path: &Path) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::device::Device;
     use crate::gpu::{Engine, Guidance, Profile, SessionKind, reload};
     #[test]
     #[ignore = "requires a real backend, INK_TEST_MODEL and INK_TEST_IMSA"]
@@ -264,8 +263,6 @@ mod tests {
         assert!(!tool_prefix_imsa(&engine));
         Ok(())
     }
-
-    use super::*;
 
     #[test]
     fn approved_files_do_not_follow_a_replaced_source() {

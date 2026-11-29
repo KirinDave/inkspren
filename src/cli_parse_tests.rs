@@ -45,7 +45,7 @@ fn run_defaults_keep_every_omission_meaningful() {
     assert_eq!(command, "run");
     assert_eq!(o.model, "auto");
     assert_eq!(o.prompt, "Write a haiku about the ocean.");
-    assert_eq!(o.n, 2048);
+    assert_eq!(o.n, 16384);
     assert!(!o.n_set);
     assert_eq!(o.ctx, None);
     assert!(!o.raw && !o.quiet && !o.hide_thinking);
@@ -115,7 +115,7 @@ fn greedy_and_prompt_file_follow_layer_then_position() {
     assert_eq!(source.map(std::io::Error::kind), Some(std::io::ErrorKind::NotFound));
 }
 
-#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "serve", target_os = "linux"))]
 #[test]
 fn serve_settings_and_their_command_scope() {
     let (command, o) = options(&[
@@ -146,7 +146,7 @@ fn serve_settings_and_their_command_scope() {
     assert_eq!(validate("run", &parsed), Ok(()));
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", any(feature = "rocm", feature = "cuda")))]
+#[cfg(all(target_os = "linux", any(feature = "rocm", feature = "cuda")))]
 #[test]
 fn private_chat_and_native_cache_settings() {
     assert!(options(&["chat", "--local-slots"]).1.local_slots);
@@ -170,7 +170,7 @@ fn private_chat_and_native_cache_settings() {
     assert_eq!(usage_error(&["run", "--kv8", "--kv-disk"]), UsageError::Kv8AndKvDisk);
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+#[cfg(all(target_os = "linux", feature = "rocm"))]
 #[test]
 fn rocm_cache_settings() {
     assert_eq!(options(&["run", "--kv4", "sparse"]).1.kv4, Some(gpu::Kv4Selection::Sparse));
@@ -233,7 +233,7 @@ fn exactness_requests_fail_before_anything_runs() {
     assert_eq!(startup::unsupported("local_slots", Backend::Metal, "true"), Some(UsageError::GpuChatMode { flag: "local-slots".into() }));
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+#[cfg(all(target_os = "linux", feature = "rocm"))]
 #[test]
 fn multistream_args_need_an_adapter_or_base() {
     use multistream_args::MultistreamArgs;
@@ -264,7 +264,7 @@ fn policy_args_need_exactly_one_mode() {
     assert_eq!(args(false, None).validate(), Err(UsageError::PolicyMode));
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+#[cfg(all(target_os = "linux", feature = "cartridge"))]
 #[test]
 fn cartridge_warnings_follow_the_action_and_the_origin() {
     use startup::{Fallback, IgnoredSetting};
@@ -284,7 +284,7 @@ fn cartridge_warnings_follow_the_action_and_the_origin() {
     let _ = IgnoredSetting { setting: "", origin: Origin::Cli, backend: Backend::Rocm, fallback: Fallback::MetalDevice };
 }
 
-#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "serve", target_os = "linux"))]
 #[test]
 fn cli_patch_repeats_append_to_the_configured_list_in_order() {
     let configured = Some(r#"{"patches": ["loopcd", "off"]}"#);
@@ -306,7 +306,7 @@ fn cli_patch_repeats_append_to_the_configured_list_in_order() {
     assert_eq!(options(&["run", "--patch", "a", "--no-patch"]).1.patches, ["a"], "--no-patch is carried separately");
 }
 
-#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "serve", target_os = "linux"))]
 #[test]
 fn cli_tool_prefix_files_replace_the_configured_authorization_set() {
     let dir = tempfile::tempdir().unwrap();
@@ -337,7 +337,7 @@ fn cli_tool_prefix_files_replace_the_configured_authorization_set() {
     let _ = dir;
 }
 
-#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "serve", target_os = "linux"))]
 fn options_config(args: &[&str], config: Option<&str>) -> (String, Opts) {
     let parsed = layers(args, &[], config);
     let command = parsed.command.as_str().to_string();

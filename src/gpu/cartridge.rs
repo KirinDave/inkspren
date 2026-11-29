@@ -3,14 +3,15 @@ use super::{
     cache::Encoding,
     driver,
     model::{EXT, HD, NCH, NKV, N_SLOT},
-    reload, Engine, Profile, SessionKind,
+    reload, Engine, Profile, Sampler, Session, SessionKind, Stats,
 };
-use crate::{guidance::Guidance, Result, Tokenizer};
-use std::fs::Metadata;
+use crate::{
+    cli::{cli_runtime::InferenceSession, DrafterChoice},
+    guidance::Guidance,
+    Result, Tokenizer,
+};
 use std::ops::Range;
 
-pub const HEAD_WIDTH: usize = HD;
-pub const KV_HEADS: usize = NKV;
 pub const SLIDING_ROWS: usize = EXT;
 pub const CONV_WORDS: usize = N_SLOT * NCH * 3;
 
@@ -32,8 +33,15 @@ pub struct Native {
 }
 
 impl Native {
-    pub fn open(path: &str, cap: Option<usize>, guidance: Guidance) -> Result<Self> {
-        let engine = Engine::load_encoded(
+    pub fn open(
+        path: &str,
+        registered_iq3: bool,
+        cap: Option<usize>,
+        guidance: Guidance,
+        drafter: DrafterChoice,
+    ) -> Result<Self> {
+        #[allow(unused_mut)]
+        let mut engine = Engine::load_encoded(
             path,
             cap,
             driver::device_ordinal()?,
@@ -52,15 +60,16 @@ impl Native {
         if engine.model.uses_packed_iq() && !engine.device.uses_native_iq3_prefill() {
             return Err("IQ3 cartridge path requires native experts".into());
         }
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        engine.configure_cartridge_drafter(std::path::Path::new(path), registered_iq3, drafter)?;
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let _ = (registered_iq3, drafter);
         Ok(Self {
             engine,
             position: 0,
         })
     }
 
-    pub fn opened_model(&self) -> Result<Metadata> {
-        self.engine.model.g.opened_metadata().map_err(Into::into)
-    }
     pub fn tokenizer(&self) -> Tokenizer {
         Tokenizer::load(&self.engine.model.g)
     }
@@ -128,20 +137,38 @@ impl Native {
         self.engine.next_token(end)
     }
 
-    pub fn advance(&mut self, selected: u32) -> Result<u32> {
-        if selected as usize >= self.vocab() {
+    /// Runs greedy decoding from the already-predicted `first` token, using the active
+    /// speculative drafter when attached. Leaves `eos` (or the final capped token)
+    /// uncommitted at `self.position` so retained follow-ups can replay it, and returns
+    /// whether `eos` was reached.
+    pub fn generate_greedy(
+        &mut self,
+        first: u32,
+        max: usize,
+        eos: u32,
+        mut on_token: impl FnMut(u32),
+    ) -> Result<bool> {
+        if first as usize >= self.vocab() {
             return Err("invalid selected token ID".into());
         }
-        let end = self
-            .position
-            .checked_add(1)
-            .ok_or("cartridge position overflow")?;
-        self.prepare(end)?;
-        self.engine.set_tokens(self.position, &[selected])?;
-        self.engine
-            .step_inner(self.position, selected, true, true, true)?;
-        self.position = end;
-        self.engine.next_token(end)
+        let cap = max.min(self.limit().saturating_sub(self.position));
+        if cap == 0 {
+            return Ok(false);
+        }
+        let mut sampler = Sampler::new(0.0, 1, 1.0, self.engine.model.softcap, 0);
+        let mut session = Session {
+            engine: &mut self.engine,
+            eos,
+            pos: self.position,
+            pending: None,
+            stats: Stats::default(),
+        };
+        session.generate(Some(first), cap, &mut sampler, |token| {
+            on_token(token);
+            true
+        })?;
+        self.position = session.pos;
+        Ok(session.pending == Some(eos))
     }
 
     pub fn logits(&self) -> Result<Vec<f32>> {
@@ -265,6 +292,15 @@ impl Native {
             return Err(err);
         }
         self.position = end;
+        // IKV1 stores only target KV/conv state (a future IKV2 optional trailing section can
+        // carry DFlash2's <=2047-row SWA ring for warm token-1 drafting). DFlash2's tagged SWA
+        // ring can seek directly to `end` with empty history so question prefill and decode
+        // keep drafting live; DSpark's global layer cannot and falls back to target-only decode.
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if self.engine.draft.is_some() && !self.engine.seek_draft_empty(end)? {
+            self.engine
+                .bypass_drafting("mounted cartridge without paired drafter history", false)?;
+        }
         Ok(())
     }
 

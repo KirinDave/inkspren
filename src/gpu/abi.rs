@@ -180,7 +180,7 @@ pub(super) struct AttnArgs {
     pub(super) idx0: u32,
     pub(super) lastbias: f32,
 }
-#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub(super) struct SharedAttentionArgs {
@@ -327,7 +327,7 @@ pub(super) struct ArgPack([u8; 1024]);
 // The ABI is an array of initialized bytes, aligned like the C++ ArgPack.
 unsafe impl crate::gpu::driver::DeviceRepr for ArgPack {}
 // ArgPack contains only bytes, so zero is a valid initialized value.
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 unsafe impl rocmrc::ValidAsZeroBits for ArgPack {}
 
 #[repr(C)]
@@ -354,11 +354,11 @@ arguments!(EmbedBatchArgs:24, AttnPostArgs:24, AttnPostParArgs:28, CombineChunkA
            FullAttentionArgs:916, SlidingAttentionArgs:920,
            HotArgs<MoeArgs>:144, HotArgs<MoeBatchArgs>:160);
 
-#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
 arguments!(SharedAttentionArgs:152);
 
 impl ArgPack {
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn with_prefix<T: Argument>(arg: &T, prefix: [u32; 3]) -> Self {
         assert!(size_of::<T>() <= 1008);
         let mut pack = Self::new(std::slice::from_ref(arg));
@@ -368,7 +368,7 @@ impl ArgPack {
         pack
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn with_verify<T: Argument>(arg: &T, meta: [u32; 2], ring: bool, prefix: [u32; 3]) -> Self {
         assert!(size_of::<T>() <= 984);
         let mut pack = Self::with_prefix(arg, prefix);

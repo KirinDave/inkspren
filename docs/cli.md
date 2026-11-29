@@ -1,6 +1,6 @@
 # The inkspren command line
 
-`inkspren` parses its entire command line from a single typed schema (`startup::Cli` in [src/startup.rs](../src/startup.rs)), derived with Figue. That schema defines the help flag, the active `Command` subcommand, two per-invocation list flags (`--patch` and `--tool-prefix-file`), and a shared `Settings` root. Nothing gets rewritten or massaged before parsing: the same schema drives argument parsing, `--help` output, and this reference.
+`inkspren` parses its entire command line from a single typed schema (`startup::Cli` in [src/startup.rs](../src/startup.rs)), derived with Figue. That schema defines the help flag, the active `Command` subcommand, two repeatable per-invocation list flags (`--patch` and `--tool-prefix-file`), and a shared `Settings` root (which also holds their configured base lists `patches` and `tool_prefix_files`). Nothing gets rewritten or massaged before parsing: the same schema drives argument parsing, `--help` output, and this reference.
 
 ## Commands
 
@@ -30,7 +30,10 @@ Every shared setting can be provided as a CLI flag, an `INKSPREN__<FIELD>` envir
 3. **Config file**, either `--cfg FILE` or `$XDG_CONFIG_HOME/inkspren/config.jsonc` when present. Passing a missing path to `--cfg` is an error; the default XDG file is optional.
 4. **Built-in defaults**, listed in the table below.
 
-Both the environment and config-file layers are strict: unknown `INKSPREN__*` variables and unknown JSONC keys cause an error instead of being ignored. The two per-invocation lists (`--patch` and `--tool-prefix-file`) are flags only and aren't read from the environment or config files.
+Both the environment and config-file layers are strict: unknown `INKSPREN__*` variables and unknown JSONC keys cause an error instead of being ignored. The two list settings compose with their repeatable CLI flags differently by design:
+
+- **`patches` / `--patch`:** A JSONC `"patches": [...]` array (or comma-separated `INKSPREN__PATCHES`) applies *before* any `--patch` CLI repeats in order. Including `off` or `none` in either layer resets the merged list.
+- **`tool_prefix_files` / `--tool-prefix-file`:** A JSONC `"tool_prefix_files": [...]` array (or `INKSPREN__TOOL_PREFIX_FILES`) sets the configured authorization list for Linux `serve`; passing any `--tool-prefix-file` CLI repeat replaces that configured list completely instead of merging. On commands other than `serve`, configured `tool_prefix_files` are left unused, while passing `--tool-prefix-file` on the CLI is a usage error.
 
 Two pairs of settings interact by position when both appear in the same layer: `--greedy` vs. `--temp`, and `--file` vs. `--prompt`. Within the same layer, whichever one you write last wins; across different layers, the higher layer always wins.
 
@@ -38,7 +41,7 @@ Two pairs of settings interact by position when both appear in the same layer: `
 
 Omitted optional settings keep their per-command defaults:
 
-- `--max-tokens` defaults to `2048` for most commands, `128` for `bench`, and the request's own `max_tokens` for `serve`.
+- `--max-tokens` defaults to `16384` for `run`/`chat`, `4096` for `cartridge read`, `128` for `bench`, and the request's own `max_tokens` for `serve`.
 - `--temp` defaults to `0.7` for inference commands and `0.4` for the WebUI.
 - `--ctx` has no cap when omitted.
 - `--port` defaults to `8899` for the Messages server and `8765` for a WebUI.
@@ -54,21 +57,21 @@ Omitted optional settings keep their per-command defaults:
 | `--temp`, `--greedy`, `--top-p`, `--top-k`, `--seed` | f32, flag, f32, count, u64 | omitted, off, `0.95`, `64`, clock | Sampling; `serve` uses these as defaults for requests that omit them. |
 | `--hide-thinking`, `--raw`, `--quiet` | flags | off | Output rendering. |
 | `--reference` | text | none | `check`, `debug routes`, and `debug kvdump`. |
-| `--drafter` | `auto` / `dspark` / `dflash2` / `off` | `auto` | Speculative drafting; `dspark` and `dflash2` require the ROCm IQ3 backend (error elsewhere). |
-| `--kv8` | flag | off | Lossy 8-bit K/V cache on GPU `run`/`chat`/`serve` and Metal. |
+| `--drafter` | `auto` / `dspark` / `dflash2` / `off` | `auto` | Speculative drafting on `run`, `chat`, `serve`, and ROCm `cartridge read` (`auto` prefers `dflash2`, falling back to `dspark`); `dspark` and `dflash2` require the ROCm IQ3 backend (error elsewhere). |
+| `--kv8` | flag | off (auto-enabled on ROCm IQ3 Fast/Hidden) | Lossy 8-bit K/V cache on GPU `run`/`chat`/`serve` and Metal. |
 | `--kv-disk` | flag | off | Metal: keeps half of the exact cache on disk; ignored with a warning on Linux GPU backends. |
 | `--loopcd` | `hidden` / `off` | `hidden` on GPU `run`/`chat`/`serve` | GPU backends; ignored with a warning on Metal. |
 | `--profile` | `fast` / `reference` | `fast` | GPU backends; ignored with a warning on Metal. |
 | `--kv-v8-on-spill` | flag | off | GPU `run`/`chat`/`serve`; error on Metal. |
-| `--kv4` | `full` / `sparse` | none | ROCm native IQ3 `run`; error elsewhere. |
+| `--kv4` | `full` / `sparse` | none | ROCm native IQ3 `run` and `chat` (including `/new` checkpoints, `--local-slots`, and `--reuse-prefix-tokens`); error elsewhere. |
 | `--kv-exact` | flag | off | ROCm `run`/`chat`/`serve`; error on Metal, redundant warning on CUDA. |
 | `--local-slots`, `--reuse-prefix-tokens` | flag, count (multiple of 16) | off, none | GPU `chat`; error on Metal. |
 | `--port` | `0..65535` | omitted | `serve`, and Linux `multistream --webui` (setting `--port` implies `--webui`). |
 | `--adapter`, `--max-kv`, `--max-ticks`, `--silence-penalty` | path, count, count, f32 | none, `4096`, omitted (Metal `96`), `0` | `serve` and `multistream` on Metal, and `multistream` on Linux ROCm (`--silence-penalty` is WebUI-only); ignored with a warning by the Linux Messages server. |
-| `--tool-prefix-file` (repeatable) | path | none | Linux `serve` (flags only). |
+| `--tool-prefix-file` (repeatable), `tool_prefix_files` (JSONC/env) | path list | none | Linux `serve` (any CLI `--tool-prefix-file` replaces configured `tool_prefix_files`). |
 | `--parking-ram-mib`, `--parking-sessions`, `--parking-device-after`, `--parking-disk`, `--parking-disk-mib`, `--parking-disk-after` | MiB, count, s, path, MiB, s | `512`, `8`, `60`, none, `2048`, `900` | Linux `serve`. |
 | `--active-requests`, `--active-kv-mib`, `--active-device-kv-mib`, `--admitted-requests`, `--output-buffer-kib` | counts | `3`, `2048`, headroom, `8`, `64` | Linux `serve`. |
-| `--patch` (repeatable), `--no-patch` | text, flag | none, off | Runtime implants/patches (`--patch` is flags only). |
+| `--patch` (repeatable), `patches` (JSONC/env), `--no-patch` | text list, flag | none, off | Runtime implants/patches (configured `patches` apply before CLI `--patch` repeats in order). |
 | `--cfg` | path | none | Explicit JSONC config file. |
 
 ## Backend policy
@@ -83,7 +86,7 @@ When an option would change numerical exactness or request an unsupported semant
 | `--loopcd` | warn: uses native hidden guidance | used | used |
 | `--profile` | warn: uses native kernel selection | used | used |
 | `--kv-exact` | error (no pager; cache is already exact) | used | warn: CUDA never migrates KV |
-| `--kv4` | error | used (native IQ3 `run`) | error |
+| `--kv4` | error | used (native IQ3 `run` / `chat`) | error |
 | `--kv-v8-on-spill` | error | used | used |
 | `--local-slots`, `--reuse-prefix-tokens` | error: GPU chat mode | used (`chat`) | used (`chat`) |
 | `--drafter dspark` / `dflash2` | error | used (IQ3 build), else error | error |
@@ -114,15 +117,15 @@ If you have scripts written for the older `inkspren` CLI, here's what changed:
 - **Full flag names for shared settings:** `-n` is now `--max-tokens`, `-c` is `--ctx`, `-m` is `--model`, `-p` is `--prompt`, `-f` is `--file`, `-q` is `--quiet`, `--ref` is `--reference`, and `--ticks PATH` is `--tick-script PATH` (while `--max-ticks` is a tick count on both backends). Because Figue 4.0.5 can't attach short flags to fields on a configuration root, short flags only remain on subcommand-specific arguments (`policy -m` and `fork-exact -m`).
 - **No duplicate scalar flags:** Passing the same scalar flag twice is now an error instead of silently taking the last one. `--file` and `--prompt` follow layer priority first, then position within a layer.
 - **Unified `--port`:** Omitting `--port` defaults to `8899` for Messages and `8765` for a WebUI.
-- **Flags-only lists:** `--tool-prefix-file` and `--patch` are command-line flags only (no environment or config-file equivalents).
-- **Known Figue 4.0.5 quirks:** Help output still emits ANSI colors for section headers when piped (use `less -R` to view it; tests strip color codes), and root `--help` lists each shared setting twice—once as `--flag` and once as the dotted override `--cfg.flag`.
+- **Configured lists and repeatable flags:** JSONC/env use the plural keys `patches` and `tool_prefix_files` while CLI repeats use the singular `--patch` and `--tool-prefix-file`. Configured `patches` apply before `--patch` repeats; any `--tool-prefix-file` repeat replaces `tool_prefix_files`.
+- **Known Figue 4.0.5 quirks:** Help output still emits ANSI colors for section headers when piped (use `less -R` to view it; tests strip color codes); root `--help` lists each shared setting twice—once as `--flag` and once as the dotted override `--cfg.flag`; and the configuration-root plural twins (`--patches`, `--tool-prefix-files`) appear in help but require two or more repeats, while a single-element `INKSPREN__PATCHES=x` (with no comma) is parsed as a scalar error—use JSONC arrays or singular `--patch` / `--tool-prefix-file` CLI flags instead.
 
 ## Testing the CLI without a model
 
 You can run the CLI test suite offline without a model or GPU:
 
 ```sh
-nix develop --command cargo test --locked --features cartridge,rocm-iq3,serve
+nix develop --command cargo test --locked
 ```
 
 The integration tests execute the real binary with `INK_OFFLINE=1`, missing model paths, and empty GPU visibility to check help scopes, exit codes, layer precedence, and origin-tagged warnings. You can also spot-check help and error output directly:

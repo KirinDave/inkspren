@@ -1,7 +1,7 @@
 #[cfg(test)]
 use super::device::PREFIX_BUDGET;
-use super::device::{within_prefix_budget, PrefixState};
-use super::{InferenceSession, Result, Sampler, Session, Stats, BASE_PREFILL_WIDTH, N_SLOT};
+use super::device::within_prefix_budget;
+use super::{InferenceSession, Result, Sampler, Session, SessionSnapshot, Stats, BASE_PREFILL_WIDTH, N_SLOT};
 use crate::guidance::Guidance;
 use std::time::Instant;
 
@@ -92,7 +92,7 @@ fn split_prompt(tokens: &[u32], prefix_tokens: usize) -> Option<(&[u32], &[u32])
 pub(super) struct PrivateChat<'a> {
     pub(super) session: Session<'a>,
     prefix_tokens: usize,
-    slot: Slot<PrefixState>,
+    slot: Slot<SessionSnapshot>,
     outcome: PrefixOutcome,
 }
 
@@ -143,31 +143,24 @@ impl<'a> PrivateChat<'a> {
         // Reserve for the whole prompt before inspecting the layout. Neither a
         // lookup nor a restore may resize the working cache to a past layout.
         session.engine.reserve(tokens.len())?;
-        if !session.engine.dense_covers(tokens.len()) {
+        if !session.engine.can_snapshot_prefix(tokens.len()) {
             self.outcome = PrefixOutcome::ShapeMismatch;
             self.slot.clear();
             return session.prefill(tokens, greedy);
         }
         let layout = std::array::from_fn(|slot| session.engine.cache.slot(slot));
         self.outcome = self.slot.lookup(prefix, &layout, |state| {
-            session
-                .engine
-                .device
-                .prefix_state_fits(&session.engine.cache, state)
+            session.engine.snapshot_fits(state)
         });
         let first = if self.outcome == PrefixOutcome::Hit {
             let entry = self.slot.0.as_ref().expect("hit requires an entry");
             session
                 .engine
-                .device
-                .restore_prefix_state(&session.engine.cache, &entry.state)?;
+                .restore_session_snapshot(&entry.state, "restored target-only private prefix")?;
             Self::prefill_and_read(session, prefix.len(), suffix, greedy)?
         } else if !within_prefix_budget(
             prefix.len(),
-            session
-                .engine
-                .device
-                .prefix_state_bytes(&session.engine.cache, prefix.len()),
+            session.engine.estimated_snapshot_bytes(prefix.len()),
         ) {
             self.outcome = PrefixOutcome::OverBudget;
             self.slot.clear();
@@ -176,10 +169,7 @@ impl<'a> PrivateChat<'a> {
             self.slot
                 .replace(prefix, layout, session.engine.guidance(), patch_key, || {
                     session.prefill_range(0, prefix, false, None::<&fn() -> bool>)?;
-                    let state = session
-                        .engine
-                        .device
-                        .capture_prefix_state(&session.engine.cache, prefix.len())?;
+                    let state = session.engine.capture_session_snapshot(prefix.len())?;
                     let first = Self::prefill_and_read(session, prefix.len(), suffix, greedy)?;
                     // A failed suffix or final readback drops the staged state.
                     // Ctrl-C terminates the owner; there is no in-process CLI cancellation.

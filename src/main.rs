@@ -1,26 +1,14 @@
 mod assets;
 mod cartridge_cli;
 mod cli;
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    any(feature = "rocm", feature = "cuda")
-))]
+#[cfg(all(target_os = "linux", any(feature = "rocm", feature = "cuda")))]
 mod gpu;
 #[cfg(all(
     target_os = "linux",
-    target_arch = "x86_64",
     any(feature = "rocm", feature = "cuda"),
     feature = "serve"
 ))]
 mod serve;
-#[cfg(all(
-    feature = "vision",
-    target_os = "linux",
-    target_arch = "x86_64",
-    any(feature = "rocm", feature = "cuda")
-))]
-use inkspren::vision;
 #[cfg(any(test, target_os = "linux"))]
 use cli::context;
 #[cfg(any(
@@ -29,6 +17,12 @@ use cli::context;
 ))]
 use cli::effort_str;
 use cli::{cli_runtime, first_turn, softcap, Opts, Result, Tokenizer};
+#[cfg(all(
+    feature = "vision",
+    target_os = "linux",
+    any(feature = "rocm", feature = "cuda")
+))]
+use inkspren::vision;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 use inkspren::{engine, metal, session};
 use inkspren::{gguf, guidance, policy, renderer, sampler, traversal};

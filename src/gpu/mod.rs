@@ -8,11 +8,11 @@ pub mod cartridge;
 #[cfg(feature = "serve")]
 mod concurrent_state;
 mod decode_graph;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 mod draft_runtime;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 mod native_draft;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 mod spec_width;
 mod device;
 mod driver;
@@ -24,18 +24,18 @@ pub(crate) fn available_vram_bytes() -> Option<u64> {
 #[cfg(feature = "iq3")]
 mod expert_spill;
 pub(super) mod implant;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 mod iq3_bridge;
 #[cfg(feature = "iq3")]
 mod iq3_dispatch;
 mod local_chat;
-#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
 pub(crate) mod local_fork;
 mod local_slots;
 mod model;
-#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
 mod mixed_iq_witness;
-#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
 mod wht_migration_witness;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
@@ -56,7 +56,7 @@ mod paged_attention;
 mod paged_prefix;
 pub(crate) mod policy_head;
 mod prefill;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 mod prefill_graph;
 mod private_chat;
 mod prompt_prefix;
@@ -66,9 +66,9 @@ mod routed_mmvq;
 #[cfg(all(test, feature = "serve", feature = "iq3"))]
 mod routed_mmvq_compare;
 mod schedule;
-#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
 mod persona_speculation_witness;
-#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
 mod stock_loop_escape_witness;
 #[cfg(feature = "serve")]
 mod serve;
@@ -143,9 +143,9 @@ impl SessionKind {
 }
 
 struct Engine {
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     draft: Option<draft_runtime::DraftRuntime>,
-    #[cfg(all(feature = "rocm-iq3", feature = "serve"))]
+    #[cfg(all(all(feature = "rocm", feature = "iq3"), feature = "serve"))]
     draft_source: Option<draft_runtime::DraftSource>,
     model: RuntimeModel,
     device: Device,
@@ -326,9 +326,9 @@ impl Engine {
         );
         Ok(Self {
             model,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             draft: None,
-            #[cfg(all(feature = "rocm-iq3", feature = "serve"))]
+            #[cfg(all(all(feature = "rocm", feature = "iq3"), feature = "serve"))]
             draft_source: None,
             device,
             arena,
@@ -540,7 +540,7 @@ impl Engine {
 
     fn reset(&mut self) -> Result<()> {
         self.reset_target()?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.reset_drafting()?;
         Ok(())
     }
@@ -647,6 +647,7 @@ impl Engine {
             .reserve_tokens(occupied + 1, self.position_limit() + 1)
     }
 
+    #[allow(dead_code)]
     fn step(&mut self, pos: usize, token: u32, logits: bool, argmax: bool) -> Result<()> {
         self.step_inner(pos, token, logits, argmax, false)
     }
@@ -674,13 +675,13 @@ impl Engine {
         let end = pos.checked_add(1).ok_or("token position overflow")?;
         self.reserve_token_tape(end)?;
         self.prepare_range(pos, end)?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let tapped = _tap && self.device.draft_capacity().is_some();
         let arena = self
             .device
             .prefill_geometry(self.arena, self.prefill_width)
             .0;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let _tap = _tap && self.device.draft_capacity().is_some();
         let mut step = Step::new(
             &self.model,
@@ -690,7 +691,7 @@ impl Engine {
             self.prefill,
         );
         step.use_pager(self.pager.as_mut());
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if tapped {
             step.enable_draft_taps(1);
         }
@@ -740,7 +741,7 @@ impl Engine {
     }
 
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize, _text_only: bool) -> Result<bool> {
-        #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+        #[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
         if !mixed_iq_witness::wide_enabled() { return Ok(false); }
         let iq3 = self.model.uses_packed_iq();
         if !prefill::wide_prefill_eligible(self.prefill, new_ids)
@@ -787,7 +788,7 @@ impl Engine {
                 .device
                 .try_wide_prefill(arena(width), width, row_bytes)?
             {
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 if _text_only && self.pager.is_none() {
                     if let Err(error) = self.device.start_prefill_graphs(new_ids, pager_bytes, self.cache.encoding()) {
                         driver::before_cleanup(error.as_ref());
@@ -906,24 +907,24 @@ impl Engine {
         let end = pos
             .checked_add(tokens.len())
             .ok_or("token position overflow")?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.device.check_draft_frontier(pos)?;
         self.set_tokens(pos, tokens)?;
         let (arena, width) = self.device.prefill_geometry(self.arena, self.prefill_width);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let tap_capacity = self.device.draft_capacity();
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let step_width = tap_capacity.map_or(width, |cap| width.min(cap));
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let step_width = width;
         let checkpoint = cancelled
             .filter(|_| width > self.prefill_width)
             .map(|check| check as &dyn Fn() -> bool);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let mut cursor = pos;
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let cursor = pos;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         match self.try_prefill_wavefront(
             pos,
             tokens,
@@ -951,7 +952,7 @@ impl Engine {
             let stop = (start + step_width).min(end);
             let emit = emit_last && stop == end;
             let ids = &tokens[start - pos..stop - pos];
-            #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+            #[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
             mixed_iq_witness::chunk(start, stop, width);
             // A media row's residual replaces the embedding stage's write, so its chunk
             // runs the ordinary multi-row path where that write can be placed.
@@ -962,16 +963,16 @@ impl Engine {
             };
             if let Some(id) = single {
                 let readout = readout.as_mut().filter(|r| start >= r.first);
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 self.step_with_taps(start, id, emit || readout.is_some(), emit, false, tap_capacity.is_some())?;
-                #[cfg(not(feature = "rocm-iq3"))]
+                #[cfg(not(all(feature = "rocm", feature = "iq3")))]
                 self.step(start, id, emit || readout.is_some(), emit)?;
                 if let Some(readout) = readout {
                     readout.read(&self.device, arena, start)?;
                 }
             } else {
                 self.prepare_range(start, stop)?;
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 let tapped = self.device.draft_capacity().is_some();
                 let mut step = Step::new(
                     &self.model,
@@ -981,7 +982,7 @@ impl Engine {
                     self.prefill,
                 );
                 step.use_pager(self.pager.as_mut());
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 if tapped {
                     step.enable_draft_taps(ids.len());
                 }
@@ -995,7 +996,7 @@ impl Engine {
             if cancelled.is_some() && checkpoint.is_none() && !emit {
                 self.device.stream.synchronize()?;
             }
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             if self.device.draft_capacity().is_some() {
                 if cancelled.is_some_and(|check| check()) {
                     return Ok(false);
@@ -1006,7 +1007,7 @@ impl Engine {
         Ok(true)
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     #[allow(clippy::too_many_arguments)]
     fn try_prefill_wavefront(
         &mut self,
@@ -1176,7 +1177,7 @@ impl Session<'_> {
             return Ok(true);
         }
         let token = self.pending.expect("prefill or previous decode selected a token");
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.engine.draft.is_some() {
             match self.draft_group(token, remaining, sampler, on_token)? {
                 draft_runtime::Group::Progress { consumed, next } => {
@@ -1232,17 +1233,17 @@ impl Session<'_> {
         if !greedy {
             self.engine.set_tokens(self.pos, &[token])?;
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let tapped = self.engine.device.draft_capacity().is_some();
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.engine.device.check_draft_frontier(self.pos)?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.engine.step_with_taps(self.pos, token, true, greedy, true, tapped)?;
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         self.engine.step_inner(self.pos, token, true, greedy, true)?;
         self.pos += 1;
         self.pending = Some(self.choose(sampler)?);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.engine.device.draft_capacity().is_some() {
             self.engine.device.publish_draft(self.pos - 1, &[token])?;
         }
@@ -1383,13 +1384,13 @@ impl InferenceSession for Session<'_> {
         if max == 0 {
             return Ok(());
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let started = Instant::now();
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let before_graph = self.engine.device.whole_decode.replays;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let before_draft = self.engine.draft_counts();
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let before_pos = self.pos;
         self.engine.device.begin_hot_turn();
         let result = self.generate_turn(first, max, sampler, on_token);
@@ -1397,9 +1398,9 @@ impl InferenceSession for Session<'_> {
             .device
             .finish_hot_turn(result.is_ok() && self.pending == Some(self.eos));
         result?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let elapsed = started.elapsed();
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             let graph = self.engine.device.whole_decode.replays - before_graph;
             let draft = before_draft.zip(self.engine.draft_counts());
@@ -1583,7 +1584,221 @@ fn compare(expected: &[f32], actual: &[f32]) -> Result<Scores> {
     })
 }
 
-#[cfg(feature = "rocm-iq3")]
+pub(super) struct SessionSnapshot {
+    target: device::PrefixState,
+    wht: Option<cache::pager::wht::WhtSnapshot>,
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    draft: Option<(native_draft::Checkpoint, usize)>,
+}
+
+impl SessionSnapshot {
+    pub(super) fn bytes(&self) -> usize {
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let draft_bytes = self.draft.as_ref().map_or(0, |(_, b)| *b);
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let draft_bytes = 0usize;
+        self.target.bytes()
+            + self.wht.as_ref().map_or(0, |w| w.bytes())
+            + draft_bytes
+    }
+}
+
+impl Engine {
+    fn snapshot_dense_rows(&self, pos: usize) -> Option<usize> {
+        let [swa, full] = self.cache.capacities_now();
+        if pos.min(self::model::EXT) > swa {
+            return None;
+        }
+        match &self.pager {
+            None => (pos <= full).then_some(pos),
+            Some(pager) => {
+                let pool = pager.wht.as_ref()?;
+                if pool.recent.is_some() {
+                    Some(pos.min(full))
+                } else {
+                    Some(0)
+                }
+            }
+        }
+    }
+
+    pub(super) fn can_snapshot_prefix(&self, tokens: usize) -> bool {
+        self.dense_covers(tokens) || self.pager_policy.kv4.is_some()
+    }
+
+    pub(super) fn estimated_snapshot_bytes(&self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0;
+        }
+        let target_bytes = if self.pager_policy.kv4.is_some() {
+            let shape = self.device.prefix_shape_at(&self.cache, pos, 0);
+            let full_slots = (0..N_SLOT).filter(|&s| self.cache.is_full(s)).count();
+            let pages = pos.div_ceil(cache::pager::wht::PAGE_ROWS);
+            let wht_bytes = full_slots * pages * cache::pager::wht::Mode::Kv4.page_bytes();
+            let summary_bytes = if self.pager_policy.kv4 == Some(Kv4Selection::Sparse) {
+                full_slots * (pos / cache::pager::wht::PAGE_ROWS) * self::model::NKV * 416
+            } else {
+                0
+            };
+            self.device.prefix_state_bytes_at(&self.cache, shape) + wht_bytes + summary_bytes
+        } else {
+            self.device.prefix_state_bytes(&self.cache, pos)
+        };
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let draft_bytes = self.draft_checkpoint_bytes(pos).unwrap_or(0) as usize;
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let draft_bytes = 0usize;
+        target_bytes + draft_bytes
+    }
+
+    pub(super) fn snapshot_bytes(&self, pos: usize) -> Option<usize> {
+        if pos == 0 {
+            return Some(0);
+        }
+        let dense_rows = self.snapshot_dense_rows(pos)?;
+        let shape = self.device.prefix_shape_at(&self.cache, pos, dense_rows);
+        let target_bytes = self.device.prefix_state_bytes_at(&self.cache, shape);
+        let wht_bytes = self
+            .pager
+            .as_ref()
+            .and_then(|p| p.wht.as_ref())
+            .map_or(0, |w| w.snapshot_bytes());
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let draft_bytes = self.draft_checkpoint_bytes(pos).unwrap_or(0) as usize;
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let draft_bytes = 0usize;
+        Some(target_bytes + wht_bytes + draft_bytes)
+    }
+
+    pub(super) fn snapshot_fits(&self, snap: &SessionSnapshot) -> bool {
+        if snap.wht.is_some() {
+            snap.target.pos() <= self.position_limit()
+        } else if self.pager.is_none() {
+            self.device.prefix_state_fits(&self.cache, &snap.target)
+        } else {
+            snap.target.pos() <= self.position_limit()
+        }
+    }
+
+    pub(super) fn capture_session_snapshot(&mut self, pos: usize) -> Result<SessionSnapshot> {
+        let dense_rows = self
+            .snapshot_dense_rows(pos)
+            .ok_or("active cache layout does not support snapshots")?;
+        let shape = self.device.prefix_shape_at(&self.cache, pos, dense_rows);
+        let target = self.device.capture_prefix_at(&self.cache, shape)?;
+        let wht = match self.pager.as_ref().and_then(|p| p.wht.as_ref()) {
+            Some(pool) => Some(pool.capture_snapshot(&self.device)?),
+            None => None,
+        };
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let draft = if let Some(bytes) = self.draft_checkpoint_bytes(pos) {
+            Some((self.capture_draft_checkpoint(pos)?, bytes as usize))
+        } else {
+            None
+        };
+        Ok(SessionSnapshot {
+            target,
+            wht,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            draft,
+        })
+    }
+
+    pub(super) fn restore_session_snapshot(
+        &mut self,
+        snap: &SessionSnapshot,
+        bypass_reason: &str,
+    ) -> Result<()> {
+        let pos = snap.target.pos();
+        self.check_position(pos)?;
+        self.device.stream.synchronize()?;
+        if self.pager.is_some() {
+            self.pager = None;
+        }
+        self.reserve_token_tape(pos)?;
+        self.cache.reserve_swa(pos, &mut self.device)?;
+        if let Some(wht_snap) = &snap.wht {
+            use cache::pager::wht::{Pool, Selection};
+            let encoding = self.cache.encoding();
+            self.device.release_hot_pairs()?;
+            self.device.load_paged(encoding, false)?;
+            self.device.load_wht()?;
+            if wht_snap.has_recent {
+                #[cfg(feature = "rocm")]
+                {
+                    let recent_rows = cache::pager::wht::RECENT_ROWS;
+                    let [swa, full] = self.cache.capacities_now();
+                    if full != recent_rows {
+                        let target_swa = swa.max(pos.min(self::model::EXT));
+                        if !self.cache.resize(&mut self.device, [target_swa, recent_rows])? {
+                            return Err("GPU could not resize recent KV ring for snapshot restore".into());
+                        }
+                    }
+                }
+            }
+            let full_count = (0..N_SLOT).filter(|&s| self.cache.is_full(s)).count();
+            let mut pager = cache::pager::Pager::new(
+                &self.device,
+                0,
+                self.position_limit(),
+                self.prefill_width,
+                encoding,
+                |slot| self.cache.is_full(slot),
+                self.pager_policy.page_device_cap,
+            )?;
+            let mut pool = Pool::new(
+                wht_snap.mode,
+                self.position_limit(),
+                full_count,
+                self.pager_policy.page_device_cap,
+            )?;
+            if wht_snap.has_selection {
+                let top = (wht_snap.top != 0).then_some(wht_snap.top);
+                pool.selection = Some(Selection::new(
+                    &self.device,
+                    top,
+                    self.position_limit(),
+                    &[],
+                )?);
+            }
+            let overhead = pager.allocated_workspace().0;
+            #[cfg(feature = "rocm")]
+            if wht_snap.has_recent {
+                pool.enable_recent(&self.device, overhead + pool.allocation())?;
+            }
+            self.device.restore_prefix_state(&self.cache, &snap.target)?;
+            pool.restore_snapshot(&self.device, overhead, wht_snap)?;
+            pager.wht = Some(pool);
+            self.pager = Some(pager);
+        } else {
+            if !self.dense_covers(pos) {
+                let ok = self.cache.reserve_dense(
+                    pos,
+                    self.position_limit(),
+                    &mut self.device,
+                    self.pager_policy.contiguous_cap,
+                    Self::pager_workspace(self.prefill_width, self.cache.encoding()),
+                    false,
+                )?;
+                if !ok {
+                    return Err("GPU could not reserve dense KV cache for snapshot restore".into());
+                }
+            }
+            self.device.restore_prefix_state(&self.cache, &snap.target)?;
+        }
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        self.restore_draft_or_bypass(
+            pos,
+            snap.draft.as_ref().map(|(c, _)| c),
+            bypass_reason,
+        )?;
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let _ = bypass_reason;
+        Ok(())
+    }
+}
+
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 impl Engine {
     fn configure_sparse_migration(&mut self, cmd: &str, options: &Opts) {
         self.pager_policy.auto_sparse = matches!(cmd, "run" | "chat" | "serve")
@@ -1591,7 +1806,6 @@ impl Engine {
             && self.guidance() == Guidance::Hidden
             && !options.kv_exact && !options.kv8 && !options.kv_v8_on_spill
             && options.kv4.is_none()
-            && !options.local_slots && options.reuse_prefix_tokens.is_none()
             && self.model.uses_packed_iq()
             && !self.model.uses_mixed_iq()
             && self.device.uses_resident_native_iq3();
@@ -1633,7 +1847,7 @@ fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)>
         }
         engine.pager_policy.kv4 = options.kv4;
     }
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     {
         #[cfg(feature = "serve")]
         let exclusive = cmd != "serve" || options.concurrency.active_requests == 1;
@@ -1700,8 +1914,8 @@ fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<(
     if options.kv4.is_none() {
         return Ok(());
     }
-    if cmd != "run" || options.local_slots || options.reuse_prefix_tokens.is_some() {
-        return Err("--kv4 is available only for native GPU run without slots or prefix reuse".into());
+    if !matches!(cmd, "run" | "chat") {
+        return Err("--kv4 is available for native GPU run and chat".into());
     }
     if options.kv8 || options.kv_v8_on_spill {
         return Err("--kv4 is mutually exclusive with --kv8 and --kv-v8-on-spill".into());
@@ -1713,7 +1927,7 @@ fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<(
 }
 
 fn default_auto_sparse_kv8(cmd: &str, options: &Opts, profile: Profile) -> bool {
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     {
         matches!(cmd, "run" | "chat" | "serve")
             && profile == Profile::Fast
@@ -1722,10 +1936,8 @@ fn default_auto_sparse_kv8(cmd: &str, options: &Opts, profile: Profile) -> bool 
             && !options.kv8
             && !options.kv_v8_on_spill
             && options.kv4.is_none()
-            && !options.local_slots
-            && options.reuse_prefix_tokens.is_none()
     }
-    #[cfg(not(feature = "rocm-iq3"))]
+    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
     {
         let _ = (cmd, options, profile);
         false
@@ -1772,7 +1984,7 @@ fn ordinary_chat(
         engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
         let tk = Tokenizer::load(&engine.model.g);
         engine.attach_patches("chat", &options.patches, options.no_patch, options.quiet, Some(&tk))?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             engine.configure_decode(options, "chat", true)?;
             engine.configure_sparse_migration("chat", options);

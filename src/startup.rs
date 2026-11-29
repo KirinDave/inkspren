@@ -20,7 +20,6 @@ use inkspren::guidance::Guidance;
 
 /// The optional configuration file, relative to the XDG configuration home.
 pub(crate) const CONFIG_FILE: &str = "inkspren/config.jsonc";
-const ENV_PREFIX: &str = "INKSPREN";
 
 #[derive(Debug, Facet)]
 #[repr(u8)]
@@ -49,16 +48,15 @@ pub(crate) enum Command {
     /// --adapter, --webui), or a transcript runner on Metal (requires --adapter). Shared options:
     /// --adapter, --port, --max-kv, --max-ticks, --temp, --seed, --patch.
     #[cfg(any(
-        all(target_os = "linux", target_arch = "x86_64", feature = "rocm"),
+        all(target_os = "linux", feature = "rocm"),
         all(target_os = "macos", feature = "metal")
     ))]
     Multistream(#[facet(flatten)] MultistreamArgs),
     /// Run two local continuations from one shared FP16 prefix (see `inkspren fork-exact --help`).
     #[cfg(all(
         feature = "serve",
-        feature = "rocm-iq3",
-        target_os = "linux",
-        target_arch = "x86_64"
+        all(feature = "rocm", feature = "iq3"),
+        target_os = "linux"
     ))]
     ForkExact(#[facet(flatten)] crate::gpu::local_fork::ForkExactArgs),
     /// Work with pre-compiled IKV cartridges: inspect, pack, read, verify, check, task-bench,
@@ -123,15 +121,14 @@ impl Command {
             Self::Check => "check",
             Self::Policy(_) => "policy",
             #[cfg(any(
-                all(target_os = "linux", target_arch = "x86_64", feature = "rocm"),
+                all(target_os = "linux", feature = "rocm"),
                 all(target_os = "macos", feature = "metal")
             ))]
             Self::Multistream(_) => "multistream",
             #[cfg(all(
                 feature = "serve",
-                feature = "rocm-iq3",
-                target_os = "linux",
-                target_arch = "x86_64"
+                all(feature = "rocm", feature = "iq3"),
+                target_os = "linux"
             ))]
             Self::ForkExact(_) => "fork-exact",
             Self::Cartridge(args) => args.name(),
@@ -223,7 +220,7 @@ pub(crate) struct Settings {
     /// Read the prompt from a file instead of --prompt.
     #[facet(default)]
     pub(crate) file: Option<PathBuf>,
-    /// Maximum new tokens to generate (omitted uses each command's default: 2048, bench 128, serve: request).
+    /// Maximum new tokens to generate (omitted uses each command's default: 16384, bench 128, cartridge read 4096, serve: request).
     #[facet(default)]
     pub(crate) max_tokens: Option<usize>,
     /// Context limit in tokens (at least 64; omitted means no configured cap).
@@ -475,6 +472,7 @@ impl Parsed {
 
 /// The execution backend a setting reaches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub(crate) enum Backend {
     Metal,
     Rocm,
@@ -487,11 +485,11 @@ impl Backend {
         {
             Self::Metal
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        #[cfg(all(target_os = "linux", feature = "rocm"))]
         {
             Self::Rocm
         }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "rocm"), feature = "cuda"))]
+        #[cfg(all(target_os = "linux", not(feature = "rocm"), feature = "cuda"))]
         {
             Self::Cuda
         }
@@ -665,7 +663,7 @@ pub(crate) enum UsageError {
     ExactWithLossy,
     /// --loopcd hidden requires ROCm run, chat, or serve
     LoopcdCommand,
-    /// native drafters are available for run, chat, and serve
+    /// native drafters are available for run, chat, serve, and ROCm cartridge read
     DrafterCommand,
     /// --active-requests cannot exceed --admitted-requests
     ActiveExceedsAdmitted,
@@ -729,7 +727,7 @@ pub(crate) fn unsupported(setting: &str, backend: Backend, value: &str) -> Optio
         (Backend::Metal | Backend::Cuda, "kv4") => Some(UsageError::Kv4Backend),
         (Backend::Metal, "local_slots" | "reuse_prefix_tokens") => Some(UsageError::GpuChatMode { flag: UsageError::flag(setting) }),
         (_, "drafter") if value == "dspark" || value == "dflash2" => {
-            if backend == Backend::Rocm && cfg!(feature = "rocm-iq3") {
+            if backend == Backend::Rocm && cfg!(all(feature = "rocm", feature = "iq3")) {
                 None
             } else {
                 Some(UsageError::DrafterBackend { value: value.to_string() })

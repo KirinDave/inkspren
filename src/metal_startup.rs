@@ -1,4 +1,5 @@
 //! Typed Metal-only actions and options. The startup schema is testable without a Metal device.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use facet::Facet;
 use figue as args;

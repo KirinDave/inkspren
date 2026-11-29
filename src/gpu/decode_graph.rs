@@ -30,7 +30,7 @@ impl GraphBuilder {
         Ok(Self::from_graph(stream, driver::new_graph()?))
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn capture(stream: &Arc<Stream>, body: impl FnOnce() -> Result<()>) -> Result<Self> {
         stream.synchronize()?;
         let (recorded, graph) = driver::without_capture_waits(stream, || -> Result<_> {
@@ -48,7 +48,7 @@ impl GraphBuilder {
         Ok(builder)
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn finish_captured(stream: &Arc<Stream>, graph: RawGraph) -> Result<DecodeGraph> {
         if graph.is_null() {
             return Err("HIP capture returned no graph".into());

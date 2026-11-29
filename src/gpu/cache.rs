@@ -156,6 +156,7 @@ impl Geometry {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn has_prefix_room(&self, pos: usize) -> bool {
         let rows = Self::capacities(pos);
         // A wrapped SWA prefix needs its entire physical ring. For a prefix
@@ -182,7 +183,7 @@ impl Geometry {
         }
     }
 
-    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     pub(super) fn private_tail_geometry(&self, tail_rows: usize) -> Self {
         Self {
             encoding: self.encoding,
@@ -400,7 +401,7 @@ impl Geometry {
         Ok(())
     }
 
-    fn resize(&mut self, device: &mut Device, new: [usize; 2]) -> Result<bool> {
+    pub(super) fn resize(&mut self, device: &mut Device, new: [usize; 2]) -> Result<bool> {
         let stream = &device.stream;
         let words = self.encoding.vector_words();
         let (true, swa) = resize_plane(
@@ -505,7 +506,7 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     #[test]
     fn fork_tail_allocates_only_private_rows_and_preserves_visit_order() {
         let master = Geometry::for_layers(Encoding::Fp16, |i| i % 2 == 0);

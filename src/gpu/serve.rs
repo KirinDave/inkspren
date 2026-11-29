@@ -504,9 +504,9 @@ impl<'a> Serial<'a> {
             return Err(Failure::Cancelled);
         }
         let cap = self.options.concurrency.active_device_kv_mib.map(|mib| mib * 1024 * 1024);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let fixed = session.engine.draft.as_ref().map_or(0, |draft| draft.live_bytes(session.engine));
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let fixed = 0;
         session.engine.device.set_live_device_capacity(cap, fixed);
         let result = (|| {

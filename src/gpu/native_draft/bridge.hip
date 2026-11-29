@@ -175,6 +175,26 @@ extern "C" int ink_draft_reset(InkDraft *draft, char *error, size_t len) {
     return guard(error, len, [&] { draft->reset(); });
 }
 
+extern "C" int ink_draft_seek_empty(InkDraft *draft, int32_t pos, char *error, size_t len) {
+    int supported = 1;
+    const int rc = guard(error, len, [&] {
+        if (auto *d = std::get_if<DFlash2Drafter>(&draft->producer)) {
+            d->seek_empty(pos);
+            check(hipGetLastError());
+            supported = 0;
+        } else if (std::holds_alternative<DSparkDrafter>(draft->producer)) {
+            supported = 1;
+        } else {
+            throw std::runtime_error("native draft producer is closed");
+        }
+    });
+    return rc == 0 ? supported : rc;
+}
+
+extern "C" int ink_draft_supports_seek_empty(const InkDraft *draft) {
+    return std::holds_alternative<DFlash2Drafter>(draft->producer) ? 1 : 0;
+}
+
 extern "C" int ink_draft_commit(InkDraft *draft, const uint16_t *features,
                                 const int32_t *ids, int32_t pos, int32_t n,
                                 char *error, size_t len) {

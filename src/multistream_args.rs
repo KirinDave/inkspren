@@ -11,27 +11,27 @@ use facet::Facet;
 #[derive(Clone, Debug, Facet)]
 pub(crate) struct MultistreamArgs {
     /// Path to a JSONL tick script, one JSON object per line, or `-` for stdin (Linux).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
     pub(crate) tick_script: Option<PathBuf>,
     /// Run the base model without an adapter; cannot be combined with --adapter (Linux).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
     pub(crate) base: bool,
     /// Path to a JSON array declaring custom channels for --base (defaults to the 7-channel layout; Linux).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
     pub(crate) layout: Option<PathBuf>,
     /// Projection scheduling policy: adaptive (default) or strict per-row arithmetic (Linux).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
     pub(crate) scheduling: Option<crate::gpu::Scheduling>,
     /// GPU device index, defaulting to 0 (Linux).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
     pub(crate) device: Option<usize>,
     /// Start the 7-channel Multi-Stream HTTP+SSE WebUI on 127.0.0.1; implied by --port (Linux).
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     #[facet(args::named, default)]
     pub(crate) webui: bool,
     /// Text queued as the peer's reply at --interrupt-at ticks (Metal).
@@ -59,7 +59,7 @@ impl MultistreamArgs {
             return Err(UsageError::MaxTicksPositive);
         }
         let adapter_given = parsed.origin("adapter").is_some();
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(target_os = "linux")]
         {
             if self.base && adapter_given {
                 return Err(UsageError::BaseAndAdapter);
@@ -78,7 +78,7 @@ impl MultistreamArgs {
                 return Err(UsageError::AdapterRequired);
             }
         }
-        #[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", feature = "metal"))))]
+        #[cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "metal"))))]
         {
             let _ = self;
             if !adapter_given {

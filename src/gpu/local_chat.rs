@@ -1,6 +1,6 @@
-use super::device::{PrefixState, PREFIX_BUDGET};
+use super::device::PREFIX_BUDGET;
 use super::prompt_prefix::{boundary, strict_match};
-use super::{InferenceSession, Result, Sampler, Session, Stats};
+use super::{InferenceSession, Result, Sampler, Session, SessionSnapshot, Stats};
 use crate::guidance::Guidance;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -64,7 +64,7 @@ impl<S> Checkpoints<S> {
 
 pub(super) struct LocalChat<'a> {
     session: Session<'a>,
-    checkpoints: Checkpoints<PrefixState>,
+    checkpoints: Checkpoints<SessionSnapshot>,
 }
 
 impl<'a> LocalChat<'a> {
@@ -79,20 +79,16 @@ impl<'a> LocalChat<'a> {
         let started = Instant::now();
         let engine = &mut *self.session.engine;
         engine.reserve(tokens.len())?;
-        if !engine.dense_covers(tokens.len()) {
+        if !engine.can_snapshot_prefix(tokens.len()) {
             return self.session.prefill(tokens, greedy);
         }
         let guidance = engine.guidance();
         let hit = self.checkpoints.longest(tokens, guidance, |state| {
-            engine.device.prefix_state_fits(&engine.cache, state)
+            engine.snapshot_fits(state)
         });
         let restored = if let Some(index) = hit {
-            #[cfg(feature = "rocm-iq3")]
-            engine.bypass_drafting("restored target-only chat prefix", false)?;
             let image = &self.checkpoints.0[index];
-            engine
-                .device
-                .restore_prefix_state(&engine.cache, &image.state)?;
+            engine.restore_session_snapshot(&image.state, "restored target-only chat prefix")?;
             image.tokens.len()
         } else {
             0
@@ -100,13 +96,13 @@ impl<'a> LocalChat<'a> {
         let mut start = restored;
         let end = self.checkpoints.capture_boundary(hit.is_some(), |budget| {
             boundary(tokens.len(), engine.prefill_width, budget as u64, |pos| {
-                engine.device.prefix_state_bytes(&engine.cache, pos)
+                engine.estimated_snapshot_bytes(pos)
             })
         });
         let mut candidate = None;
         if end > start {
             engine.prefill_with_lease(start, &tokens[start..end], false, None::<&fn() -> bool>)?;
-            let state = engine.device.capture_prefix_state(&engine.cache, end)?;
+            let state = engine.capture_session_snapshot(end)?;
             let key = &tokens[..end];
             candidate = Some(Checkpoint {
                 tokens: key.into(),

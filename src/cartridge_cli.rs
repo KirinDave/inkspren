@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use inkspren::ikv;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal;
-#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+#[cfg(all(target_os = "linux", feature = "cartridge"))]
 mod native;
 
 #[derive(Debug, Facet)]
@@ -34,6 +34,7 @@ enum Action {
     /// Check Metal round-trip and multi-cartridge stitching parity (Metal).
     Check,
     /// Run the long-context cartridge task benchmark (Metal).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     TaskBench(BenchArgs),
     /// Launch the interactive cartridge harness (Metal).
     Harness(HarnessArgs),
@@ -155,14 +156,21 @@ pub(crate) struct CartridgeSettings {
     pub(crate) file: Option<PathBuf>,
     pub(crate) system: Option<String>,
     pub(crate) temp: Option<f32>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) top_p: Option<f32>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) effort: Option<String>,
     pub(crate) loopcd: Option<Guidance>,
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "cartridge")),
+        allow(dead_code)
+    )]
+    pub(crate) drafter: Option<crate::cli::DrafterChoice>,
 }
 
 impl CartridgeSettings {
     #[cfg(any(
-        all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"),
+        all(target_os = "linux", feature = "cartridge"),
         all(target_os = "macos", feature = "metal")
     ))]
     fn question(&self) -> crate::Result<String> {
@@ -193,7 +201,6 @@ impl CartridgeArgs {
         let metal = cfg!(all(target_os = "macos", feature = "metal"));
         let native = cfg!(all(
             target_os = "linux",
-            target_arch = "x86_64",
             feature = "cartridge"
         ));
         let used = match &self.command {
@@ -202,6 +209,7 @@ impl CartridgeArgs {
                 "model",
                 "ctx",
                 "loopcd",
+                "drafter",
                 "max_tokens",
                 "prompt",
                 "file",
@@ -239,7 +247,6 @@ impl CartridgeArgs {
     pub(crate) fn validate(&self, settings: &CartridgeSettings) -> Result<(), String> {
         let native = cfg!(all(
             target_os = "linux",
-            target_arch = "x86_64",
             feature = "cartridge"
         ));
         let metal = cfg!(all(target_os = "macos", feature = "metal"));
@@ -249,8 +256,8 @@ impl CartridgeArgs {
                 Action::Pack(_) | Action::Read(_) | Action::Verify(_)
             );
         if needs_native {
-            if settings.model.as_deref().is_none_or(str::is_empty) {
-                return Err("ROCm cartridge commands require --model PATH".into());
+            if settings.model.as_deref() == Some("") {
+                return Err("--model cannot be empty".into());
             }
             if settings.loopcd == Some(Guidance::Off) {
                 return Err("ROCm cartridge commands require --loopcd hidden".into());
@@ -293,13 +300,11 @@ impl CartridgeArgs {
                     if let Some(lines) = &args.lines {
                         #[cfg(all(
                             target_os = "linux",
-                            target_arch = "x86_64",
                             feature = "cartridge"
                         ))]
                         native::parse_lines(lines).map_err(|error| error.to_string())?;
                         #[cfg(not(all(
                             target_os = "linux",
-                            target_arch = "x86_64",
                             feature = "cartridge"
                         )))]
                         let _ = lines;
@@ -379,11 +384,11 @@ pub(crate) fn run(args: CartridgeArgs, settings: CartridgeSettings) -> crate::Re
     let action = args.name();
     match (args.command, settings) {
         (Action::Inspect { paths }, _) => inspect(paths),
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+        #[cfg(all(target_os = "linux", feature = "cartridge"))]
         (Action::Pack(args), settings) => native::pack_command(args, settings),
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+        #[cfg(all(target_os = "linux", feature = "cartridge"))]
         (Action::Read(args), settings) => native::read_command(args, settings),
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+        #[cfg(all(target_os = "linux", feature = "cartridge"))]
         (Action::Verify(args), settings) => native::verify_command(args, settings),
         #[cfg(all(target_os = "macos", feature = "metal"))]
         (Action::Pack(args), settings) => metal::pack(args, settings),
@@ -402,7 +407,6 @@ pub(crate) fn run(args: CartridgeArgs, settings: CartridgeSettings) -> crate::Re
 #[cfg(all(
     test,
     target_os = "linux",
-    target_arch = "x86_64",
     feature = "cartridge"
 ))]
 mod tests {

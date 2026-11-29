@@ -154,11 +154,8 @@ impl Engine {
         exclusive: bool,
     ) -> Result<()> {
         let valid_command = matches!(command, "run" | "chat" | "serve");
-        let blocked = if !valid_command
-            || opts.local_slots
-            || opts.reuse_prefix_tokens.is_some()
-        {
-            Some("drafting requires run, chat, or serve without local slot reuse")
+        let blocked = if !valid_command {
+            Some("drafting requires run, chat, or serve")
         } else if !self.prefill.is_fast() || self.guidance() != Guidance::Hidden {
             Some("drafting requires the Fast GPU profile and Hidden guidance")
         } else if self.model.uses_mixed_iq() || !self.device.uses_native_iq3_prefill() {
@@ -243,6 +240,75 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(feature = "cartridge")]
+    pub(super) fn configure_cartridge_drafter(
+        &mut self,
+        model: &Path,
+        registered_iq3: bool,
+        choice: DrafterChoice,
+    ) -> Result<()> {
+        let blocked = if !self.prefill.is_fast() || self.guidance() != Guidance::Hidden {
+            Some("drafting requires the Fast GPU profile and Hidden guidance")
+        } else if self.model.uses_mixed_iq() || !self.device.uses_native_iq3_prefill() {
+            Some("drafting requires native IQ3; use --model iq3")
+        } else {
+            None
+        };
+        self.device.whole_decode.enabled = blocked.is_none();
+        let blocked = blocked.or_else(|| {
+            (!self.device.can_verify_native())
+                .then_some("drafting needs native IQ3 experts, a resident output head and the standard arena")
+        });
+        if choice == DrafterChoice::Off {
+            return Ok(());
+        }
+        if let Some(reason) = blocked {
+            if choice.explicit() {
+                return Err(format!(
+                    "requested native drafter is unavailable: {reason}; use --drafter off for ordinary decode"
+                )
+                .into());
+            }
+            let fallback = if self.device.can_capture_whole_decode() {
+                "whole B1 where eligible"
+            } else {
+                "ordinary decode"
+            };
+            eprintln!("[inkspren] drafter auto: {fallback} ({reason})");
+            return Ok(());
+        }
+        let candidates: &[DraftKind] = match choice {
+            DrafterChoice::Auto => &[DraftKind::DFlash2, DraftKind::DSpark],
+            DrafterChoice::DFlash2 => &[DraftKind::DFlash2],
+            DrafterChoice::DSpark => &[DraftKind::DSpark],
+            DrafterChoice::Off => unreachable!(),
+        };
+        let mut last_error = None;
+        for &kind in candidates {
+            match DraftRuntime::open(self, kind, model, registered_iq3) {
+                Ok(runtime) => {
+                    self.draft = Some(runtime);
+                    return Ok(());
+                }
+                Err(error) if !choice.explicit() => {
+                    super::reload::drain(&self.device.stream)?;
+                    self.device.release_verify()?;
+                    last_error = Some(error);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot open requested drafter: {error}; use --drafter off for ordinary decode"
+                    )
+                    .into());
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            eprintln!("[inkspren] drafter auto: whole B1 ({error})");
+        }
+        Ok(())
+    }
+
     pub(super) fn reset_drafting(&mut self) -> Result<()> {
         let Some(mut runtime) = self.draft.take() else {
             return Ok(());
@@ -262,7 +328,6 @@ impl Engine {
         reset
     }
 
-    #[cfg(feature = "serve")]
     pub(super) fn draft_checkpoint_bytes(&self, pos: usize) -> Option<u64> {
         self.device.draft_capacity()?;
         self.draft
@@ -273,7 +338,6 @@ impl Engine {
             .checkpoint_bytes(pos)
     }
 
-    #[cfg(feature = "serve")]
     pub(super) fn capture_draft_checkpoint(
         &mut self,
         pos: usize,
@@ -288,7 +352,6 @@ impl Engine {
             .save_checkpoint(pos)
     }
 
-    #[cfg(feature = "serve")]
     pub(super) fn resume_draft_checkpoint(
         &mut self,
         pos: usize,
@@ -317,6 +380,55 @@ impl Engine {
         })();
         self.draft = Some(runtime);
         result
+    }
+
+    #[cfg(feature = "serve")]
+    pub(super) fn draft_supports_seek_empty(&self) -> bool {
+        self.draft
+            .as_ref()
+            .is_some_and(|runtime| runtime.producer.lock().unwrap().supports_seek_empty())
+    }
+
+    pub(super) fn seek_draft_empty(&mut self, pos: usize) -> Result<bool> {
+        let Some(mut runtime) = self.draft.take() else {
+            return Ok(false);
+        };
+        runtime.detector = Detector::Ready;
+        runtime.spec_width.reset_acceptance();
+        let result = (|| {
+            let supported = runtime.producer.lock().unwrap().seek_empty(pos)?;
+            if !supported {
+                return Ok(false);
+            }
+            if self.device.draft_capacity().is_some() {
+                self.device.align_draft_taps(pos)?;
+            } else {
+                runtime.bind(self, pos)?;
+            }
+            Ok(true)
+        })();
+        self.draft = Some(runtime);
+        result
+    }
+
+    pub(super) fn restore_draft_or_bypass(
+        &mut self,
+        pos: usize,
+        checkpoint: Option<&super::native_draft::Checkpoint>,
+        bypass_reason: &str,
+    ) -> Result<()> {
+        if self.draft.is_none() {
+            return Ok(());
+        }
+        if let Some(ckpt) = checkpoint {
+            if self.resume_draft_checkpoint(pos, ckpt)?.is_some() {
+                return Ok(());
+            }
+        }
+        if self.seek_draft_empty(pos)? {
+            return Ok(());
+        }
+        self.bypass_drafting(bypass_reason, false)
     }
 
     pub(super) fn bypass_drafting(&mut self, reason: &str, release: bool) -> Result<()> {

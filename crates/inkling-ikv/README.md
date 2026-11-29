@@ -13,6 +13,7 @@ What each action needs:
 - `inspect` reads cartridge metadata without loading a model or touching a GPU.
 - `pack` and `read` require either Metal on macOS or a Linux x86-64 build with `--features cartridge` (for ROCm; add `rocm-iq3` for native IQ3 models).
 - On ROCm, mounting an existing cartridge requires `--import-known-cartridge` to confirm that you built it with the same model weights, guidance mode, and cache layout. If you want to compare against fresh text prefill instead, pass `read --source notes.txt --raw-source`.
+- On ROCm native IQ3 builds, `cartridge read` keeps **DFlash2** speculative drafting active after mounting `IKV1` cartridges (`--drafter auto`, default; pass `--drafter off` to disable). DFlash2 seeks its tagged 2048-token sliding-window ring to the mounted end position and populates from the question and generated tokens while the target verifies against the full mounted KV cache. (A future `IKV2` format can store an optional trailing DFlash2 ring section for warm token-1 drafting; **DSpark** cannot skip its global attention history and falls back to target-only decoding on mounted cartridges.)
 - `verify` is the ROCm round-trip diagnostic.
 - `check`, `task-bench`, `harness`, and `tui` require Metal.
 

@@ -65,7 +65,6 @@ fn run_policy(args: PolicyArgs) -> Result<()> {
 
 #[cfg(all(
     target_os = "linux",
-    target_arch = "x86_64",
     any(feature = "rocm", feature = "cuda")
 ))]
 fn native(stdin: impl BufRead, stdout: impl Write, policy: &Policy, model: &str) -> Result<()> {
@@ -84,7 +83,6 @@ fn native(stdin: impl BufRead, stdout: impl Write, policy: &Policy, model: &str)
 
 #[cfg(not(all(
     target_os = "linux",
-    target_arch = "x86_64",
     any(feature = "rocm", feature = "cuda")
 )))]
 fn native(

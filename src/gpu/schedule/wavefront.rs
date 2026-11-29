@@ -19,7 +19,7 @@ use crate::gguf::{T_Q5_K, T_Q6_K, T_Q8_0};
 use crate::gpu::cache::DedicatedBuffer;
 use crate::gpu::driver::DevicePtr;
 use crate::gpu::iq3_dispatch::ExpertRows;
-use crate::gpu::model::{E, EXT, HD, LOOP_END, LOOP_START, NCH, NKV, N_PHYS, RuntimeExperts};
+use crate::gpu::model::{E, EXT, HD, LOOP_END, LOOP_START, NCH, NKV, N_PHYS};
 use crate::gpu::arena::N_VEC;
 use crate::traversal::Visit as TVisit;
 use arrayvec::ArrayVec;
@@ -425,9 +425,10 @@ impl Step<'_> {
                         &pinned,
                     );
                     self.router_topk(&moe_base, t_tot)?;
-                    let RuntimeExperts::Iq3(experts) = &self.model.layers[ip].experts else {
-                        unreachable!("wavefront prefill requires IQ3 experts");
-                    };
+                    let experts = self.model.layers[ip]
+                        .experts
+                        .iq3()
+                        .expect("wavefront prefill requires IQ3 experts");
                     let oldest = (t_tot - 1) * stride;
                     self.device.iq3_experts(
                         self.model,

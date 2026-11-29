@@ -110,6 +110,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
         self.entries.iter().any(|entry| predicate(&entry.image.metadata))
     }
 
+    #[cfg(test)]
     pub(super) fn claim(&mut self, key: K, key_bytes: u64) -> Claim<K, M, R> {
         let destination = key.clone();
         self.claim_by(key, key_bytes, |key, _| (*key == destination).then_some(()))
@@ -375,7 +376,7 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
     }
 
     /// Attach optional RAM metadata without evicting another target checkpoint.
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn attach<E>(
         &mut self,
         parking: &Parking<K, M, R>,

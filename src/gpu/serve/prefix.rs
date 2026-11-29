@@ -66,7 +66,7 @@ pub(super) struct Metadata {
     ttl: Option<Ttl>,
     anchor: bool,
     tool_start: Option<usize>,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     draft: Option<(super::super::native_draft::Checkpoint, u64)>,
 }
 
@@ -233,7 +233,7 @@ pub(super) fn prefill(
     if cancelled() {
         return Ok(());
     }
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     if !images.is_empty() {
         session.engine.bypass_drafting("image input", false)?;
     }
@@ -250,7 +250,7 @@ pub(super) fn prefill(
     if cancelled() {
         return Ok(());
     }
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     let (outcome, reused, bytes, restored_page_rows) = if reused == 0 {
         session.engine.reset_drafting()?;
         (outcome, reused, bytes, restored_page_rows)
@@ -319,7 +319,7 @@ pub(super) fn prefill(
                     ttl: plan.ttl,
                     anchor: plan.anchor,
                     tool_start: None,
-                    #[cfg(feature = "rocm-iq3")]
+                    #[cfg(all(feature = "rocm", feature = "iq3"))]
                     draft: None,
                 };
                 Ok(Some((metadata, state)))
@@ -327,7 +327,7 @@ pub(super) fn prefill(
                 captured = end;
                 captured_bytes = payload;
                 bytes = token_bytes + payload;
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 if !cancelled() {
                     if let Some(charged) =
                         capture_draft(session.engine, claim, cache, end, request_id)?
@@ -361,7 +361,7 @@ pub(super) fn prefill(
     Ok(())
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 fn capture_draft(
     engine: &mut Engine,
     claim: &mut RequestClaim,
@@ -398,7 +398,7 @@ fn capture_draft(
     Ok(saved.then_some(bytes))
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 fn resume_draft(
     engine: &mut Engine,
     pos: usize,
@@ -428,8 +428,16 @@ fn resume_draft(
             }
         }
     }
-    // The target can be restored without taps, but a new producer cannot.
-    // Leave the draft owner attached; the caller resets both and prefills cold.
+    if engine.seek_draft_empty(pos)? {
+        eprintln!(
+            "[inkspren] Messages draft resume: request={request_id} mode=seek-empty rows={pos} image_bytes=0 imported_image_bytes=0 elapsed_ms={:.3}",
+            started.elapsed().as_secs_f64() * 1000.
+        );
+        return Ok(true);
+    }
+    // The target can be restored without taps, but a drafter that needs contiguous
+    // full history (DSpark) cannot. Leave the draft owner attached; the caller resets
+    // both and prefills cold.
     Ok(false)
 }
 
@@ -458,8 +466,11 @@ fn read_snapshot(
     snapshot: &Residence<Checkpoint>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(Readout, Restored)> {
-    #[cfg(feature = "rocm-iq3")]
-    if session.engine.device.draft_capacity().is_some() && meta.draft.is_none() {
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
+    if session.engine.device.draft_capacity().is_some()
+        && meta.draft.is_none()
+        && !session.engine.draft_supports_seek_empty()
+    {
         return Ok((Some((Outcome::Miss, 0, 0, 0)), Restored::Incompatible));
     }
     let (source, outcome, bytes) = match snapshot {
@@ -542,7 +553,7 @@ pub(super) fn prepare_claim(
     if cancelled() {
         return Ok(None);
     }
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     if reused != 0 {
         let paired = claim.as_ref().and_then(|claim| claim.checkpoint())
             .and_then(|(meta, _)| meta.draft.as_ref());
@@ -553,7 +564,7 @@ pub(super) fn prepare_claim(
             restored_bytes = 0;
         }
     }
-    #[cfg(not(feature = "rocm-iq3"))]
+    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
     let _ = request_id;
     session.engine.reserve(tokens.len())?;
     let capture = claim.filter(|_| {
@@ -608,13 +619,13 @@ pub(super) fn capture_claim(
                 ttl: capture.ttl,
                 anchor: capture.anchor,
                 tool_start: capture.tool_start,
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 draft: None,
             },
             state,
         )))
     })?;
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     if captured && !cancelled() {
         let with_draft = session.engine.device.draft_capacity().is_some();
         let draft = capture_draft(session.engine, claim, parking, end, request_id)?;
@@ -622,7 +633,7 @@ pub(super) fn capture_claim(
             return Ok(false);
         }
     }
-    #[cfg(not(feature = "rocm-iq3"))]
+    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
     let _ = request_id;
     Ok(captured)
 }

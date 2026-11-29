@@ -10,7 +10,7 @@ On macOS, build with `cargo build --release --locked`. On Linux, build inside th
 nix develop --command cargo build --release --locked
 ```
 
-Default features enable everything available for your platform (Metal on macOS; ROCm, IQ3/IQ2/Q4 support, the Messages HTTP server with vision, and cartridges on Linux). If you only want a single backend or subset of features, pass `--no-default-features --features <list>` (for example, `--no-default-features --features metal`, `--no-default-features --features rocm-iq3`, or `--no-default-features --features cuda,serve`). The IQ3 quant ROCm path is by far the most optimized and complete at present in this runtime, due to that being the best configuration for my GPU, a Radeon 9070XT, and not having a personal Mac to iterate further on the Metal runtime to build on top of waht .
+Default features enable everything available for your platform (Metal on macOS; ROCm, IQ3/IQ2/Q4 support, the Messages HTTP server with vision, and cartridges on Linux). If you only want a single backend or subset of features, pass `--no-default-features --features <list>` (for example, `--no-default-features --features metal`, `--no-default-features --features rocm-iq3`, or `--no-default-features --features cuda,serve`). The IQ3 quant ROCm path is by far the most optimized and complete at present in this runtime, due to that being the best configuration for my GPU, a Radeon 9070XT, and not having a personal Mac to iterate on the Metal runtime to build on top of her work further.
 
 Once it builds, you can start an interactive conversation (omitting `--model` selects a checkpoint automatically based on your free VRAM):
 
@@ -38,7 +38,7 @@ Every shared option for `run`, `chat`, `serve`, `bench`, and `check` comes from 
 3. **A JSONC config file**, either passed explicitly via `--cfg FILE` or loaded automatically from `$XDG_CONFIG_HOME/inkspren/config.jsonc` when that file exists.
 4. **Built-in defaults**, which `inkspren help` lists.
 
-If you pass `--cfg` with a path that doesn't exist, `inkspren` exits with an error; the default XDG config file is optional. Unknown `INKSPREN__*` environment variables and unknown keys in your config file are also errors rather than being silently ignored. Higher layers replace lower layers as a whole rather than merging lists, so passing `--patch` on the command line replaces a list set elsewhere instead of appending to it.
+If you pass `--cfg` with a path that doesn't exist, `inkspren` exits with an error; the default XDG config file is optional. Unknown `INKSPREN__*` environment variables and unknown keys in your config file are also errors rather than being silently ignored. Higher layers replace lower layers as a whole for scalar settings and for `tool_prefix_files` (passing `--tool-prefix-file` replaces any configured `tool_prefix_files` list rather than merging). For patches, configured `patches` apply first and any `--patch` command-line repeats append in order (`off` or `none` anywhere resets the list).
 
 Here's an example config file:
 
@@ -54,8 +54,8 @@ Here's an example config file:
 
 A couple of subtle details about option handling:
 
-- **Optional values stay optional.** If you omit `--max-tokens` or `--temp`, each command uses its own default (`2048` new tokens for most commands, `128` for `bench`, and temperature `0.7` for inference). If you explicitly pass `0`, `inkspren` respects that `0`.
-- **Flags-only lists.** Repeatable lists (`--patch` and `--tool-prefix-file`) can only be passed as command-line flags, not through environment variables or config files.
+- **Optional values stay optional.** If you omit `--max-tokens` or `--temp`, each command uses its own default (`16384` new tokens for `run`/`chat`, `4096` for `cartridge read`, `128` for `bench`, and temperature `0.7` for inference). If you explicitly pass `0`, `inkspren` respects that `0`.
+- **List settings and repeatable flags.** Base lists can be set in JSONC (`"patches": [...]`, `"tool_prefix_files": [...]`) or via comma-separated environment variables (`INKSPREN__PATCHES`, `INKSPREN__TOOL_PREFIX_FILES`), and per-invocation repeats can be passed with `--patch` and `--tool-prefix-file`. Configured `patches` apply before `--patch` repeats in order; any `--tool-prefix-file` repeat replaces `tool_prefix_files` completely.
 - **Backend compatibility.** If you set an option that the current backend doesn't use, `inkspren` prints a single warning to stderr explaining the fallback it chose. If an option would silently change numerical exactness on that backend, `inkspren` refuses it with an error instead.
 - **Server sampling defaults.** `serve` uses your configured sampling settings as defaults for requests that omit `temperature`, `top_p`, or `top_k`, while any values in an individual HTTP request override those defaults for that request.
 
@@ -65,7 +65,7 @@ On Linux, `run`, `chat`, and `serve` enable LoopCD-Hidden guidance by default (I
 
 ### Model formats and execution profiles
 
-For 3-bit `IQ3` weights, build with `--features rocm-iq3`. The default native backend handles everything itself and doesn't require a GGML installation; see [docs/iq3.md](docs/iq3.md) for setup and comparison flags. That same `rocm-iq3` build also runs the pinned Unsloth `Inkling-2-Mini-UD-IQ2_XXS.gguf` checkpoint for standard Fast/Hidden FP16-cache inference through the native backend. Mixed IQ weights don't support the GGML expert bridge, multistream mode, or 4-bit KV caching (`--kv4`). CUDA can compile this code path, though CUDA execution is dramatically less tested and optimized and lacking in many of the features of the ROCm path.
+For 3-bit `IQ3` weights, build with `--features rocm-iq3` (included in default Linux builds). The default native backend handles everything itself and doesn't require a GGML installation; see [docs/iq3.md](docs/iq3.md) for the native IQ3 fast path, setup, and override flags. That same `rocm-iq3` build also runs the pinned Unsloth `Inkling-2-Mini-UD-IQ2_XXS.gguf` checkpoint for standard Fast/Hidden FP16-cache inference through the native backend. Mixed IQ weights don't support the GGML expert bridge, multistream mode, or 4-bit KV caching (`--kv4`). CUDA can compile this code path, though CUDA execution is dramatically less tested and optimized and lacking in many of the features of the ROCm path.
 
 ROCm inference uses the `fast` execution profile for both sampled and greedy generation:
 
@@ -87,32 +87,34 @@ You can always override automatic selection with `--model iq3`, `--model iq2`, o
 
 Speculative drafting lets a small draft model propose candidate tokens that the main target model verifies in batches:
 
-- `--drafter auto` (the default) picks the packed DSpark drafter whenever your setup is compatible.
+- `--drafter auto` (the default) picks the DFlash2 drafter whenever your setup is compatible (falling back to DSpark if only DSpark is cached).
 - `--drafter dspark` and `--drafter dflash2` require a compatible native IQ3 target model, a GPU-resident output head, and the Fast/Hidden profile. If your configuration can't run an explicitly requested drafter, `inkspren` reports why.
-- Drafting applies to single-stream `run`, `chat`, and `serve`, not `multistream` ticks.
+- Drafting applies to single-stream `run`, `chat` (including `/new` prefix checkpoints, `--local-slots`, and `--reuse-prefix-tokens`), `cartridge read`, and `serve`, not `multistream` ticks.
 - Draft tokens are only proposals: the target model's sampler and any installed patches still decide every output token.
 - `--drafter off` skips loading draft assets, while still allowing compatible whole-step scalar decoding.
-- The drafter keeps a bounded history without capping the target model's own context length. If you restore a target-only saved prefix, generation continues without a drafter because that checkpoint doesn't include committed draft features.
+- The drafter keeps a bounded history without capping the target model's own context length. Checkpoints in `serve`, `chat` `/new`, `--local-slots`, and `--reuse-prefix-tokens` save and restore paired drafter state alongside the target KV cache so speculative decoding stays warm across prefix reuse and slot switches. When resuming a target-only snapshot without paired drafter state—such as a mounted `IKV1` `.ikv` cartridge or a checkpoint whose draft image was omitted—**DFlash2** seeks its tagged 2048-token sliding-window ring to the resumed position and stays live (populating from the question and generated tokens while the target verifies against the full KV cache; a future `IKV2` cartridge format can store an optional trailing DFlash2 ring section for warm token-1 drafting). **DSpark** requires contiguous history for its global attention layer and falls back to target-only decoding on target-only resumes.
 
 ### KV cache compression and paging
 
-By default, ROCm keeps the KV cache in exact FP16. Depending on your memory budget and accuracy requirements, you have several ways to shrink or page it:
+On native ROCm IQ3 Fast/Hidden sessions (`run`, `chat`, and `serve`), `inkspren` defaults to **dense 8-bit KV (`KV8`)** from token zero—cutting KV VRAM in half while running faster than FP16 at long context—and can automatically migrate older full-attention pages to sparse 4-bit KV (`KV4`) under VRAM pressure. Other backends/profiles default to exact FP16. Depending on your memory budget and accuracy requirements, you can override this behavior:
 
-- **Compress values on spill (`--kv-v8-on-spill`):** When VRAM fills up and the next page would otherwise spill to RAM, the pager can compress older, sealed GPU value pages to lossy 8-bit integers (`int8`). Dense KV, keys, sliding-window attention (SWA), and recent or active pages stay in their original format. If compression doesn't free enough room safely, pages spill as usual. Private `/reuse` chat stays dense.
+- **Exact FP16 end-to-end (`--kv-exact`):** Forces exact FP16 storage from token zero with no KV8 quantization and no automatic sparse KV4 migration, even when paging to RAM or disk.
+
+- **Compress values on spill (`--kv-v8-on-spill`):** Starts in FP16; when VRAM fills up and the next page would otherwise spill to RAM, the pager compresses older, sealed GPU value pages to lossy 8-bit integers (`int8`). Dense KV, keys, sliding-window attention (SWA), and recent or active pages stay in their original format. If compression doesn't free enough room safely, pages spill as usual.
 
   ```sh
   inkspren run --model /path/to/model.gguf --kv-v8-on-spill --file prompt.txt
   ```
 
-- **8-bit KV from token zero (`--kv8`):** Stores both keys and values as lossy 8-bit numbers from the very first token, across both sliding-window and full-attention layers (including spilled pages). Model weights and other buffers are unaffected. You can't combine `--kv8` with `--kv-v8-on-spill`.
+- **Explicit 8-bit KV without sparse migration (`--kv8`):** Stores both keys and values as lossy 8-bit numbers from the very first token across sliding-window and full-attention layers (including spilled pages) while keeping auto-sparse KV4 migration disabled. Model weights and other buffers are unaffected. You can't combine `--kv8` with `--kv-v8-on-spill` or `--kv4`.
 
   ```sh
   inkspren run --model /path/to/model.gguf --kv8 --file prompt.txt
   ```
 
-- **Automatic growing KV migration (ROCm IQ3):** Resident native IQ3 `run`, standard `chat`, and the Messages server start with FP16 KV. In Fast/Hidden sessions, memory pressure can migrate older full-attention pages to sparse Walsh-Hadamard Transform (WHT) 4-bit KV (`KV4`) without disturbing patches or adapters. Recent full-attention pages and sliding-window pages remain FP16, while cold pages move to RAM or a private temporary file. The Messages server won't publish migrated state as an exact checkpoint. If you want to guarantee exact FP16 storage even when paging to RAM or disk, pass `--kv-exact`. Explicit KV flags, local chat slots, and private prefix reuse keep their own policies.
+- **Automatic growing KV migration (ROCm IQ3 default):** Resident native IQ3 `run`, `chat` (including `--local-slots` and `--reuse-prefix-tokens`), and `serve` start in dense `KV8` under Fast/Hidden. Under memory pressure, older full-attention pages migrate automatically to sparse Walsh-Hadamard Transform (WHT) 4-bit KV (`KV4`) without disturbing patches or adapters; recent full-attention pages and sliding-window pages remain `KV8`, while cold pages move to RAM or a private temporary file. The Messages server won't publish migrated state as an exact checkpoint. Pass `--kv-exact` if you want guaranteed FP16 end-to-end.
 
-- **4-bit KV from token zero (`--kv4 full` or `--kv4 sparse`):** Opt-in on native ROCm IQ3 `run` with the `fast` profile (exits with an error on other backends). Both modes store lossy 4-bit keys and values for full-attention layers from the first token while keeping sliding-window attention in FP16. `full` scans every page; `sparse` uses 2-bit Walsh-Hadamard summaries (`WHT2`) to select up to 24 older pages per KV head and query group, while always reading recent pages. Both modes grow automatically with your input (pass `--ctx` if you want an explicit cap), and long prompts use wider prefill batches when VRAM allows. Under memory pressure, older sealed pages spill to RAM and then to a private temporary file in the cache directory; `full` streams every backed page, while `sparse` fetches only the selected pages and relies on summaries for the rest. You can't combine `--kv4` with `--kv8`, `--kv-v8-on-spill`, checkpoints, local slots, [pre-compiled KV cartridges](crates/inkling-ikv/README.md), or exact forks.
+- **4-bit KV from token zero (`--kv4 full` or `--kv4 sparse`):** Opt-in on native ROCm IQ3 `run` and `chat` (including `/new` checkpoints, `--local-slots`, and `--reuse-prefix-tokens`) with the `fast` profile (exits with an error on other backends). Both modes store lossy 4-bit keys and values for full-attention layers from the first token while keeping sliding-window attention in FP16. `full` scans every page; `sparse` uses 2-bit Walsh-Hadamard summaries (`WHT2`) to select up to 24 older pages per KV head and query group, while always reading recent pages. Both modes grow automatically with your input (pass `--ctx` if you want an explicit cap), and long prompts use wider prefill batches when VRAM allows. Under memory pressure, older sealed pages spill to RAM and then to a private temporary file in the cache directory; `full` streams every backed page, while `sparse` fetches only the selected pages and relies on summaries for the rest. You can't combine `--kv4` with `--kv8`, `--kv-v8-on-spill`, [pre-compiled KV cartridges](crates/inkling-ikv/README.md), or `fork-exact`.
 
   ```sh
   inkspren run --model /path/to/model.gguf --kv4 full --file prompt.txt
@@ -138,7 +140,7 @@ If you want multiple named chats in one process, pass `--local-slots`:
 
 ### Local exact fork
 
-When built with `--features serve,rocm-iq3`, you can run two local continuations from a single shared FP16 prefix:
+Included in default Linux builds (requires `serve` + `rocm-iq3`), `fork-exact` runs two local continuations from a single shared FP16 prefix:
 
 ```sh
 inkspren fork-exact --model /path/to/iq3.gguf --plan fork.json
@@ -163,10 +165,10 @@ Inputs are raw UTF-8 with no chat template or automatic separator, and each bran
 
 ### Messages API
 
-To run the local Anthropic-style Messages HTTP server, build with `--features serve` (this enables the native CPU vision projector by default on Linux x86-64; add `rocm-iq3` if you're serving an IQ3 model):
+The local Anthropic-style Messages HTTP server (including the native CPU vision projector on Linux x86-64) is included in default Linux builds (`serve` feature):
 
 ```sh
-nix develop --command cargo build --release --locked --features serve
+nix develop --command cargo build --release --locked
 ./target/release/inkspren serve --model /path/to/model.gguf
 ```
 
@@ -205,7 +207,7 @@ You can guide checkpoint placement with `cache_control`:
 #### Server memory, disk parking, concurrency, and tool-prefix snapshots
 
 - **Checkpoint parking:** By default, the server keeps up to 8 checkpoints in a shared 512 MiB host RAM budget. Adjust those with `--parking-sessions` and `--parking-ram-mib` (setting `0` disables reuse). Pass `--parking-disk DIR` on a filesystem that supports `O_TMPFILE` to spill anonymous temporary checkpoints to disk under RAM pressure or after `--parking-disk-after` seconds without a completed turn (default `900`), capped by `--parking-disk-mib` (default `2048` MiB). Stopping the server discards all checkpoints. Checkpoints preserve packed 8-bit value pages when present; if restoring them fails, the server prefills again. In serial mode, `--parking-device-after` frees idle GPU KV memory after 60 seconds by default (`0` keeps it allocated). The concurrent worker releases per-request GPU state as soon as each request finishes, while keeping model weights loaded.
-- **Concurrency:** By default, the server interleaves up to 3 live requests on one model (`--active-requests 1` switches back to serial execution). Peers join at prompt-chunk or decode-window boundaries; when multiple requests are active, prefill uses smaller chunks, and each decode turn advances at most one native width-4 (`W4`) speculative decode window or one scalar token for one request. Requests never share history. In the Messages API, `max_tokens` is an output ceiling rather than a memory reservation; `--max-tokens` sets an optional server-side output cap, and `--ctx` limits actual context use.
+- **Concurrency:** By default, the server interleaves up to 3 live requests on one model (`--active-requests 1` switches back to serial execution). Peers join at prompt-chunk or decode-window boundaries; when multiple requests are active, prefill uses smaller chunks, and each decode turn advances at most one native adaptive (`W2..W8`) speculative decode window or one scalar token for one request. Requests never share history. In the Messages API, `max_tokens` is an output ceiling rather than a memory reservation; `--max-tokens` sets an optional server-side output cap, and `--ctx` limits actual context use.
 - **Active request budgets:** `--active-kv-mib` caps the combined memory reservation for overlapping requests (default `2048` MiB), including each native draft context when drafting is enabled. Active requests are charged for their actual prompt and growing state rather than their output ceiling, and a single lone request is allowed to grow past the overlap budget. You can also set `--active-device-kv-mib` to cap live GPU state (otherwise it uses available VRAM). Active request histories spill independently of the completed checkpoint store. `--admitted-requests` caps active plus queued requests (default `8`), and `--output-buffer-kib` caps buffered output text per response (default `64` KiB).
 - **Idle tool-prefix preparation:** On the concurrent resident native Fast IQ3 server with dense FP16 KV and no patches, you can pass `--tool-prefix-file FILE` (up to 8 times, each file up to 256 KiB of UTF-8) to register specific file snapshots. After a successful request returns matching content, the server prepares exact tool-result checkpoints while idle. It never opens paths named inside incoming Messages requests—it only reads those registered snapshots once at startup, so restart the server if you want to change them. Reuse requires the exact same framed prompt up through a cut inside the returned content, and any remaining suffix is still prefilled from the request. Sending `Cache-Control: private` or `no-store` skips both preparation and reuse.
 

@@ -252,5 +252,7 @@ pub(in crate::gpu) fn new_context(ordinal: usize) -> Result<Arc<Context>, Error>
 #[cfg(test)]
 use cudarc::driver::CudaEvent as Event;
 
-#[cfg(not(feature = "iq3"))]
+#[allow(dead_code)]
+pub(in crate::gpu) const Q4_FEATURE_ERROR: &str = "Q4_K_M requires a build with --features cuda-q4";
+#[allow(dead_code)]
 pub(in crate::gpu) const IQ3_FEATURE_ERROR: &str = "IQ3 requires a build with --features cuda-iq3";

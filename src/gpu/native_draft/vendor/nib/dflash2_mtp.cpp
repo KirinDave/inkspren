@@ -229,11 +229,15 @@ inline float df2_h_bf2f(uint16_t h) {
 // A draft anchored at frontier `pos` attends to committed positions
 // [pos - (WINDOW - 1), pos). Anything older has slid out of every query row's
 // window, so it can never be selected and is not part of the live state.
-static int df2_live_rows(int pos) {
-    return pos <= 0 ? 0 : std::min(pos, DFlash2Drafter::WINDOW - 1);
+static int df2_live_first(int pos, int valid_from) {
+    const int clamped_from = std::max(0, std::min(valid_from, pos));
+    const int window_first = pos <= 0 ? 0 : pos - std::min(pos, DFlash2Drafter::WINDOW - 1);
+    return std::max(clamped_from, window_first);
 }
 
-static int df2_live_first(int pos) { return pos - df2_live_rows(pos); }
+static int df2_live_rows(int pos, int valid_from) {
+    return pos <= 0 ? 0 : pos - df2_live_first(pos, valid_from);
+}
 
 // Checkpoint image layout, per layer and in chronological order: `rows` absolute
 // position tags, then the K rows they name, then the V rows. The window is at
@@ -579,6 +583,7 @@ void DFlash2Drafter::fork_context(const DFlash2Drafter &owner) {
 
 void DFlash2Drafter::reset() {
     length_ = 0;
+    valid_from_ = 0;
     for (int l = 0; l < N_LAYERS; ++l) {
         if (layers_[l].ctx_pos != nullptr) {
             const auto status = hipMemsetAsync(layers_[l].ctx_pos, 0xff, (size_t)WINDOW * 4, stream_);
@@ -587,16 +592,23 @@ void DFlash2Drafter::reset() {
     }
 }
 
+void DFlash2Drafter::seek_empty(int pos) {
+    if (pos < 0) throw std::runtime_error("DFlash2Drafter: negative seek_empty position");
+    reset();
+    length_ = pos;
+    valid_from_ = pos;
+}
+
 size_t DFlash2Drafter::checkpoint_bytes(int pos) const {
     if (pos <= 0 || length_ != pos) return 0;
-    return sizeof(Checkpoint) + df2_image_bytes(df2_live_rows(pos));
+    return sizeof(Checkpoint) + df2_image_bytes(df2_live_rows(pos, valid_from_));
 }
 
 bool DFlash2Drafter::save_checkpoint(Checkpoint & out) const {
     const int pos = length_;
-    const int rows = df2_live_rows(pos);
+    const int first = df2_live_first(pos, valid_from_);
+    const int rows = pos - first;
     if (checkpoint_bytes(pos) == 0 || layers_[0].k_ctx == nullptr) return false;
-    const int first = df2_live_first(pos);
     const size_t row_bytes = df2_image_row_bytes();
     out.layers_blob.resize(df2_image_bytes(rows));
 
@@ -625,15 +637,16 @@ bool DFlash2Drafter::save_checkpoint(Checkpoint & out) const {
         if (!df2_image_tags_match(out.layers_blob.data(), l, rows, first)) return false;
     }
     out.length = pos;
+    out.valid_from = first;
     return true;
 }
 
 bool DFlash2Drafter::restore_checkpoint(const Checkpoint & ckpt) {
     const int pos = ckpt.length;
-    if (pos <= 0 || layers_[0].k_ctx == nullptr) return false;
-    const int rows = df2_live_rows(pos);
+    if (pos <= 0 || ckpt.valid_from < 0 || ckpt.valid_from > pos || layers_[0].k_ctx == nullptr) return false;
+    const int first = df2_live_first(pos, ckpt.valid_from);
+    const int rows = pos - first;
     if (ckpt.layers_blob.size() != df2_image_bytes(rows)) return false;
-    const int first = df2_live_first(pos);
     const size_t row_bytes = df2_image_row_bytes();
     for (int l = 0; l < N_LAYERS; ++l) {
         if (!df2_image_tags_match(ckpt.layers_blob.data(), l, rows, first)) return false;
@@ -664,6 +677,7 @@ bool DFlash2Drafter::restore_checkpoint(const Checkpoint & ckpt) {
     }
     if (hipStreamSynchronize(stream_) != hipSuccess) return false;
     length_ = pos;
+    valid_from_ = first;
     return true;
 }
 

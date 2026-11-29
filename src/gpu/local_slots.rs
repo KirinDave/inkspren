@@ -1,5 +1,4 @@
-use super::device::PrefixState;
-use super::{InferenceSession, Result, Session, Stats};
+use super::{InferenceSession, Result, Session, SessionSnapshot, Stats};
 use crate::sampler::{Sampler, SamplerRng};
 use smol_str::SmolStr;
 use std::collections::BTreeMap;
@@ -98,7 +97,7 @@ impl<S> Slots<S> {
 
 pub(super) struct LocalSlots<'a> {
     session: Session<'a>,
-    slots: Slots<PrefixState>,
+    slots: Slots<SessionSnapshot>,
 }
 
 impl<'a> LocalSlots<'a> {
@@ -111,19 +110,13 @@ impl<'a> LocalSlots<'a> {
 
     fn select(&mut self, name: &str) -> Result<()> {
         let s = &mut self.session;
-        let bytes = s.engine.dense_covers(s.pos).then(|| {
-            if s.pos == 0 {
-                0
-            } else {
-                s.engine.device.prefix_state_bytes(&s.engine.cache, s.pos)
-            }
-        });
+        let bytes = s.engine.snapshot_bytes(s.pos);
         let outcome = self.slots.switch(name, bytes, |incoming| {
             let engine = &mut *s.engine;
             let state = (s.pos != 0)
-                .then(|| engine.device.capture_prefix_state(&engine.cache, s.pos))
+                .then(|| engine.capture_session_snapshot(s.pos))
                 .transpose()?;
-            let bytes = state.as_ref().map_or(0, PrefixState::bytes);
+            let bytes = state.as_ref().map_or(0, SessionSnapshot::bytes);
             let outgoing = Parked {
                 state,
                 position: s.pos,
@@ -134,9 +127,7 @@ impl<'a> LocalSlots<'a> {
             if let Some((incoming, checkpoint)) =
                 incoming.and_then(|slot| Some((slot, slot.state.as_ref()?)))
             {
-                engine
-                    .device
-                    .restore_prefix_state(&engine.cache, checkpoint)?;
+                engine.restore_session_snapshot(checkpoint, "restored target-only slot")?;
                 s.pos = incoming.position;
                 s.pending = incoming.pending;
                 s.stats = incoming.stats;

@@ -193,6 +193,31 @@ impl Cold {
         2 * FETCH_PAGES * (self.backing.page_bytes + size_of::<u64>())
     }
 
+    pub(super) fn read_page(&self, place: Location) -> Result<Vec<u16>> {
+        let mut out = vec![0u16; self.backing.page_bytes / size_of::<u16>()];
+        self.backing.read(place, &mut out)?;
+        Ok(out)
+    }
+
+    pub(super) fn spill_host(
+        &mut self,
+        stream: &Arc<Stream>,
+        words: &[u16],
+        admit_stages: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<Location> {
+        self.backing.reserve()?;
+        if self.stages.is_none() {
+            admit_stages(self.stage_bytes())?;
+            let page_words = self.backing.page_bytes / size_of::<u16>();
+            self.stages = Some([Stage::new(stream, page_words)?, Stage::new(stream, page_words)?]);
+        }
+        let place = self.backing.append(words)?;
+        if matches!(place, Location::File(_)) {
+            self.traffic.disk_written += self.backing.page_bytes as u64;
+        }
+        Ok(place)
+    }
+
     pub(super) fn spill(
         &mut self,
         stream: &Arc<Stream>,

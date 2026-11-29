@@ -31,6 +31,9 @@ InkDraft *ink_draft_fork_context(const InkDraft *, char *error, size_t error_len
 size_t ink_draft_context_bytes(const InkDraft *);
 void ink_draft_close(InkDraft *);
 int ink_draft_reset(InkDraft *, char *error, size_t error_len);
+/* Seek DFlash2's tagged SWA ring to `pos` with empty history (0 = ok, 1 = unsupported, -1 = error). */
+int ink_draft_seek_empty(InkDraft *, int32_t pos, char *error, size_t error_len);
+int ink_draft_supports_seek_empty(const InkDraft *);
 int ink_draft_commit(InkDraft *, const uint16_t *features, const int32_t *ids,
                      int32_t pos, int32_t n, char *error, size_t error_len);
 /* Borrowed device [7]; consume on stream before another draft, reset, or close. */

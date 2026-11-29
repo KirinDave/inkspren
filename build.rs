@@ -196,9 +196,7 @@ fn compile_cuda(
 }
 
 fn main() {
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
-        || env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64")
-    {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }
     let rocm = env::var_os("CARGO_FEATURE_ROCM").is_some();
@@ -217,16 +215,22 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=INK_CUDA_ARCHS");
 
-    let iq3 = env::var_os("CARGO_FEATURE_IQ3").is_some()
-        || env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some()
-        || env::var_os("CARGO_FEATURE_CUDA_IQ3").is_some();
+    let q4 = env::var_os("CARGO_FEATURE_Q4").is_some();
+    let iq3 = env::var_os("CARGO_FEATURE_IQ3").is_some();
+    assert!(
+        q4 || iq3,
+        "enable at least one weight format feature (`q4` and/or `iq3`, e.g. `rocm-q4`, `rocm-iq3`, or `rocm,q4,iq3`) with `rocm` or `cuda`"
+    );
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
 
     let mut jobs = Vec::new();
     for &(module, stem, defines) in KERNELS {
         if (module.starts_with("prefill_graph_") || module.starts_with("kv8_prefill_graph_"))
-            && !(rocm && env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some())
+            && !(rocm && iq3)
         {
+            continue;
+        }
+        if module == "routed_q4" && !q4 {
             continue;
         }
         let source = format!("src/gpu/kernels/{stem}.hip");
@@ -281,7 +285,7 @@ fn main() {
     });
 
     if rocm {
-        if env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some() {
+        if iq3 {
             draft_build::compile(&compiler, &out);
         }
         if let Some(path) = env::var_os("ROCM_PATH") {

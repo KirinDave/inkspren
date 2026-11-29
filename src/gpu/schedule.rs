@@ -45,11 +45,11 @@ mod loopcd;
 mod multistream;
 mod packed_dense;
 mod tail;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 mod whole_decode;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(super) mod verify_graph;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(super) mod wavefront;
 
 use packed_dense::Projection;
@@ -80,15 +80,15 @@ pub(super) struct Step<'a> {
     reuse_experts: bool,
     generation: bool,
     recording: Option<(GraphBuilder, DecodeBindings)>,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     whole_meta: Option<[u32; 2]>,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     draft_rows: usize,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     verifier_prefix: [u32; 3],
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     verify_live: Option<verify_graph::LiveInputs>,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     verify_patch_eager: bool,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
@@ -96,19 +96,19 @@ pub(super) struct Step<'a> {
     ms_rows: Option<&'a [inkspren::multistream_tick::Row]>,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     ms_visit: Option<Visit>,
-    #[cfg(all(test, any(feature = "rocm", feature = "cuda-iq3")))]
+    #[cfg(all(test, any(feature = "rocm", all(feature = "cuda", feature = "iq3"))))]
     pub(super) prefix_trace: Option<super::multistream::prefix_trace::PrefixTrace>,
-    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     shared_history: Option<&'a super::concurrent_state::sharing::Master>,
 }
 
 impl<'a> Step<'a> {
     fn is_verify_live(&self) -> bool {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             self.verify_live.is_some()
         }
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         {
             false
         }
@@ -135,15 +135,15 @@ impl<'a> Step<'a> {
             reuse_experts: false,
             generation: false,
             recording: None,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             whole_meta: None,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             draft_rows: 0,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             verifier_prefix: [0; 3],
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             verify_live: None,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             verify_patch_eager: false,
             prefill,
             ms_strict_width: None,
@@ -151,14 +151,14 @@ impl<'a> Step<'a> {
             ms_rows: None,
             #[cfg(any(feature = "rocm", feature = "cuda"))]
             ms_visit: None,
-            #[cfg(all(test, any(feature = "rocm", feature = "cuda-iq3")))]
+            #[cfg(all(test, any(feature = "rocm", all(feature = "cuda", feature = "iq3"))))]
             prefix_trace: None,
-            #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+            #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
             shared_history: None,
         }
     }
 
-    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     pub(super) fn use_shared_history(
         &mut self,
         master: &'a super::concurrent_state::sharing::Master,
@@ -195,7 +195,7 @@ impl<'a> Step<'a> {
             return self.wht_attention(slot, args, pos, rows, act);
         }
         let pager = self.pager.as_deref_mut().expect("paged full attention");
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let journal = self.verifier_prefix;
         let issue = |device: &mut Device,
                      name: KernelId,
@@ -208,7 +208,7 @@ impl<'a> Step<'a> {
                 shared_mem_bytes: 0,
             };
             let pack = ArgPack::new(std::slice::from_ref(args));
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             let (name, pack) = if name == KernelId::PagedKvPrepare && journal != [0; 3] {
                 (KernelId::PagedKvPreparePrefix, ArgPack::with_prefix(args, journal))
             } else {
@@ -349,9 +349,9 @@ impl<'a> Step<'a> {
         let overhead = pager.allocated_workspace().0;
         let pool = pager.wht.as_mut().unwrap();
         let end = pos + rows;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let journal = self.verifier_prefix;
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let journal = [0; 3];
         let independent = journal != [0; 3] && pool.mode == super::cache::pager::wht::Mode::Kv4;
         let hybrid = pool.recent.is_some();
@@ -402,7 +402,7 @@ impl<'a> Step<'a> {
         };
         let packed = |a| ArgPack::new(&[a]);
         let prepare = (KernelId::PagedKvPrepare, ArgPack::new(&[base]));
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let prepare = if journal == [0; 3] { prepare } else {
             (KernelId::PagedKvPreparePrefix, ArgPack::with_prefix(&base, journal))
         };
@@ -650,7 +650,7 @@ impl<'a> Step<'a> {
         // Recorded graphs launch without rebinding; one bind covers the whole step.
         self.device.stream.context().bind_to_thread()?;
         self.generation = generation;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if logits
             && generation
             && (argmax || self.device.implants.has_verify_transaction())
@@ -667,7 +667,7 @@ impl<'a> Step<'a> {
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let (cur, mut blocks) =
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 self.draft_enter(visit, cur)?;
                 self.loopcd_before(visit, 1, blocks, cur)?;
                 let (out, moe) =
@@ -680,7 +680,7 @@ impl<'a> Step<'a> {
             self.output(pos, cur, &mut blocks, argmax)?;
         } else {
             debug_assert!(!argmax);
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             self.draft_head(cur, &mut blocks)?;
         }
         Ok(())
@@ -712,22 +712,22 @@ impl<'a> Step<'a> {
     ) -> Result<()> {
         let positions = start..start + count;
         let first_readout = readout.as_ref().map(|readout| readout.first);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let captured = if images.is_empty() && first_readout.is_none() && self.verify_live.is_none() {
             self.try_prefill_graph(positions.clone(), cancel)?
         } else {
             None
         };
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let captured = None;
         let (cur, mut blocks) = match captured {
             Some(result) => result,
             None => self.prefill_trunk(positions.clone(), first_readout, cancel, images)?,
         };
         let last = positions.end - 1;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.draft_head(cur, &mut blocks)?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if let Some(live) = self.verify_live {
             blocks.push(cur);
             return self.verify_output(live, positions, &blocks);
@@ -757,7 +757,7 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     fn try_prefill_graph(
         &mut self,
         positions: Range<usize>,
@@ -801,7 +801,7 @@ impl<'a> Step<'a> {
         }
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     fn cut_prefill_graph(&mut self) -> Result<()> {
         if self.device.prefill_graph_active() {
             let stream = self.device.stream.clone();
@@ -811,7 +811,7 @@ impl<'a> Step<'a> {
     }
 
     fn prefill_checkpoint(&self, cancel: Option<&dyn Fn() -> bool>) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.device.prefill_graph_active() {
             // Recording and plan checks have no outstanding launches for this chunk.
             return super::prefill::check_cancelled(cancel);
@@ -829,15 +829,15 @@ impl<'a> Step<'a> {
         let group_ffn_prep = self.prefill.is_fast();
         let last = positions.end - 1;
         self.reuse_experts = true;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let batched_embed = images.is_empty() && self.verify_live.is_none() && positions.len() > 1;
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let batched_embed = images.is_empty() && positions.len() > 1;
         if batched_embed {
             self.arena_index = 0;
             self.embed_batch(positions.len())?;
             self.prefill_checkpoint(cancel)?;
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             self.cut_prefill_graph()?;
         } else {
             for (tile, pos) in positions.clone().enumerate() {
@@ -847,18 +847,18 @@ impl<'a> Step<'a> {
                     // reaches the embedding table.
                     self.media_residual(image, row)?;
                 } else {
-                    #[cfg(feature = "rocm-iq3")]
+                    #[cfg(all(feature = "rocm", feature = "iq3"))]
                     if let Some(live) = self.verify_live {
                         self.verify_embed(tile, live)?;
                     } else {
                         self.embed(pos, tile)?;
                     }
-                    #[cfg(not(feature = "rocm-iq3"))]
+                    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
                     self.embed(pos, tile)?;
                 }
                 if (tile + 1).is_multiple_of(super::prefill::FAST_PREFILL_WIDTH) || pos == last {
                     self.prefill_checkpoint(cancel)?;
-                    #[cfg(feature = "rocm-iq3")]
+                    #[cfg(all(feature = "rocm", feature = "iq3"))]
                     self.cut_prefill_graph()?;
                 }
             }
@@ -867,7 +867,7 @@ impl<'a> Step<'a> {
         let grouped = self.prefill.batches_experts();
         let mut routed = Vec::with_capacity(if grouped && !group_ffn_prep { positions.len() } else { 0 });
         crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 self.draft_enter(visit, cur)?;
                 self.loopcd_before(visit, positions.len(), blocks, cur)?;
                 if group_ffn_prep {
@@ -884,7 +884,7 @@ impl<'a> Step<'a> {
                     )?;
                     self.loopcd_after(visit, positions.len(), blocks, out)?;
                     self.prefill_checkpoint(cancel)?;
-                    #[cfg(feature = "rocm-iq3")]
+                    #[cfg(all(feature = "rocm", feature = "iq3"))]
                     if self.visit.is_multiple_of(4) && self.visit < N_SLOT {
                         self.cut_prefill_graph()?;
                     }
@@ -948,7 +948,7 @@ impl<'a> Step<'a> {
             ..Default::default()
         };
         self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if let Some(live) = self.verify_live {
             return self.whole_argmax(am, live.meta_at(pos), act);
         }
@@ -970,11 +970,11 @@ impl<'a> Step<'a> {
     ) -> Result<usize> {
         self.bind_attention(visit.layer)?;
         let xin = self.attention_prep(cur, blocks, msg, positions.len())?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let first_readout = if self.draft_rows != 0 { Some(positions.start) } else { first_readout };
         let query_start = self.final_tail_start(visit, &positions, first_readout);
         let tokens = positions.end - query_start;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let first_readout = if self.draft_rows != 0 { Some(positions.start) } else { first_readout };
         let post_rows = self
             .native_final_post_rows(visit, &positions, first_readout)
@@ -1036,7 +1036,7 @@ impl<'a> Step<'a> {
                 ..Default::default()
             };
             self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             if let Some(meta) = self.whole_meta {
                 return self.whole_argmax(am, meta, act);
             }
@@ -1072,7 +1072,7 @@ impl<'a> Step<'a> {
         let ar = self.ar;
         let fout = ar.rows(row..row + 1).start as u32 + ar.fout;
         self.mix_head(row..row + 1, states)?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.draft_rows == 1 {
             self.draft_tap(3, fout)?;
         }
@@ -1083,7 +1083,7 @@ impl<'a> Step<'a> {
         let model = self.model;
         let ar = self.ar;
         self.device.project_policy(fout as usize)?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if model.output.ty == crate::gguf::T_Q5_K {
             let head = &model.output;
             return self.go_in(
@@ -1133,7 +1133,7 @@ impl<'a> Step<'a> {
         threads: u32,
         act: Range<usize>,
     ) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.verifier_prefix != [0; 3] {
             return self.go_packed(
                 names[1],
@@ -1381,7 +1381,7 @@ impl<'a> Step<'a> {
         tokens: usize,
         site: controller::Site,
     ) -> Result<()> {
-        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+        #[cfg(any(feature = "rocm", all(test, all(feature = "cuda", feature = "iq3"))))]
         if self.ms_rows.is_some() && self.device.has_imsa() {
             return self.ms_controllers(jobs, first, tokens);
         }
@@ -1485,9 +1485,9 @@ impl<'a> Step<'a> {
         // No route-dependent copies in this region. A staged set aliases the
         // next cold bind, so only a stable per-layer allocation can be recorded.
         let recordable = self.generation && self.device.can_record_decode(self.weight);
-        #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+        #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
         let recordable = recordable && self.shared_history.is_none();
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let recordable = recordable && self.whole_meta.is_none();
         let hit = recordable && self.device.decode_graphs().unwrap()[visit.slot].is_some();
         if hit {
@@ -1542,18 +1542,18 @@ impl<'a> Step<'a> {
     }
 
     /// This step runs inside a patch-transaction verify trial.
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     fn patch_trial(&self) -> bool {
         self.verify_patch_eager || self.verify_live.is_some_and(|live| live.patch_transaction)
     }
 
-    #[cfg(not(feature = "rocm-iq3"))]
+    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
     fn patch_trial(&self) -> bool {
         false
     }
 
     fn pre_attn_out_rows(&mut self, visit: Visit, base_off: u32, stride: u32, width: u32) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.patch_trial() {
             return self.device.scale_verify_heads(visit.layer, visit.slot, base_off, stride, width);
         }
@@ -1968,7 +1968,7 @@ impl<'a> Step<'a> {
         if !self.sliding && self.pager.is_some() {
             return self.paged_attention(visit.slot, self.attention_args(pos, visit), 1, 1);
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if let Some(meta) = self.whole_meta {
             return self.whole_attention(visit, meta);
         }
@@ -2034,7 +2034,7 @@ impl<'a> Step<'a> {
 
     fn attention(&mut self, pos: usize, visit: Visit) -> Result<u32> {
         let aa = self.attention_args(pos, visit);
-        #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+        #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
         if let Some(master) = self.shared_history {
             let args = master.attention_args(aa, visit.slot);
             let act_range = self.act_range();
@@ -2147,9 +2147,9 @@ impl<'a> Step<'a> {
             self.pre_attn_out_rows(visit, base_off, arena_stride, tokens as u32)?;
         }
         let (mid, so) = self.attention_output_layout(visit, cur, blocks, va, pinned);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let no_prefix = self.verifier_prefix == [0; 3];
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let no_prefix = true;
         let par_post = self.prefill.is_fast() && tokens >= 16 && no_prefix;
         let raw = Seg {
@@ -2228,7 +2228,7 @@ impl<'a> Step<'a> {
             (remaining - 1) as u32 * arena_stride,
             arena_stride,
         );
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.verify_live.is_some() {
             return self.verify_prepare_full(&args, arenas);
         }
@@ -2268,7 +2268,7 @@ impl<'a> Step<'a> {
             nsplit: [0; super::prefill::ATTENTION_PREFILL_WIDTH],
         };
         let swa = self.model.layers[visit.layer].swa;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.verify_live.is_some() {
             self.verify_attention(positions, visit, arenas.clone(), &args, swa, kv_prepared)?;
             return self.verify_combine(&args, tokens, arenas, swa);
@@ -2366,9 +2366,9 @@ impl<'a> Step<'a> {
             let max_splits = *combine.nsplit[..tokens].iter().max().unwrap() as usize;
             (tokens, max_splits, NKV)
         };
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let par_kv = rocm_tensor && self.verifier_prefix == [0; 3];
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let par_kv = rocm_tensor;
         if swa {
             debug_assert!(!kv_prepared && tokens <= args.attn.cap as usize);
@@ -2800,9 +2800,10 @@ impl<'a> Step<'a> {
         count: usize,
         post_rows: usize,
     ) -> Result<()> {
-        let RuntimeExperts::Iq3(experts) = &self.model.layers[self.weight].experts else {
-            unreachable!("IQ3 dispatch requires IQ3 operands")
-        };
+        let experts = self.model.layers[self.weight]
+            .experts
+            .iq3()
+            .expect("IQ3 dispatch requires IQ3 operands");
         let stride = self.ar.stride as usize;
         let first_arena = if count == 1 {
             self.arena_index
@@ -2811,15 +2812,15 @@ impl<'a> Step<'a> {
         };
         let oldest = first_arena * stride;
         let first = *routed.at(0);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let trial = self.patch_trial();
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let trial = false;
         // A grouped persona MoE down needs the unbundled post so its delta lands
         // on the reduced row before the post convolution reads it.
         let wsp_active = self.device.moe_hook_active(self.weight, slot, self.generation)
             || (trial && self.device.has_persona_moe(self.weight));
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let wsp_active = if trial && self.device.implants.trial_writers_active(self.weight, slot) {
             // A firing trial writer needs the unbundled post-MoE path so its staging
             // runs; sensor-only visits keep the established grouped post arithmetic.
@@ -2856,7 +2857,7 @@ impl<'a> Step<'a> {
             trial,
             post_rows,
         )?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if trial {
             self.device.stage_verify_sensors(
                 self.weight, slot, oldest + first.sel_off as usize, -(stride as i32), count,
@@ -2876,7 +2877,7 @@ impl<'a> Step<'a> {
             token_count: post_rows as u32,
             sum_off: self.ar.part,
         };
-        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+        #[cfg(any(feature = "rocm", all(test, all(feature = "cuda", feature = "iq3"))))]
         if self.ms_rows.is_some() {
             return self.post_expert_rows(&args);
         }
@@ -2893,7 +2894,7 @@ impl<'a> Step<'a> {
         Ok(())
     }
     fn post_expert_rows(&mut self, args: &MoeBatchArgs) -> Result<()> {
-        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+        #[cfg(any(feature = "rocm", all(test, all(feature = "cuda", feature = "iq3"))))]
         if let Some(rows) = self.ms_rows {
             for (i, row) in rows.iter().enumerate() {
                 self.arena_index = rows.len() - i - 1;
@@ -2907,9 +2908,9 @@ impl<'a> Step<'a> {
         }
         self.arena_index = 0;
         let arenas = self.act_rows(args.token_count as usize).0;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let no_prefix = self.verifier_prefix == [0; 3];
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let no_prefix = true;
         if self.prefill.is_fast() && args.token_count >= 16 && no_prefix {
             self.go_in(

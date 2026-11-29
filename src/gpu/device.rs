@@ -5,7 +5,7 @@ use super::cache::{
 };
 use super::decode_graph::{DecodeGraph, GraphBuilder};
 use super::embedding::EmbeddingStage;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 use super::iq3_bridge::{Bridge, BridgeApi};
 use super::model::{
     RuntimeModel, E, EMBED_SET, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, N_SLOT,
@@ -29,11 +29,13 @@ use std::{path::PathBuf, sync::Arc};
 
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 pub(super) mod multistream;
+#[cfg(feature = "q4")]
 mod q4_integer;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(super) mod whole_decode;
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(super) mod draft_taps;
+#[cfg(feature = "q4")]
 use q4_integer::{q4_integer_enabled, q4_integer_words, Q4Integer};
 
 const GIB: usize = 1 << 30;
@@ -57,9 +59,9 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             KernelId::Argmax2,
             KernelId::SampleCands1,
             KernelId::SampleCands2,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             KernelId::WholeArgmax2,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             KernelId::DraftTap,
             KernelId::RingXfer,
         ],
@@ -72,7 +74,7 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             KernelId::MvFfnCtrl,
             KernelId::MvQ8Proj,
             KernelId::MvQkProj,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             KernelId::VerifyQ5Head,
             KernelId::MoePostChunk,
             KernelId::MoePostPar,
@@ -90,11 +92,11 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
         &[
             KernelId::Attn,
             KernelId::AttnCombine,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             KernelId::WholeAttn,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             KernelId::WholeAttnCombine,
-            #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+            #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
             KernelId::AttnShared,
         ],
     ),
@@ -332,9 +334,9 @@ enum WeightStorage {
 #[cfg(feature = "iq3")]
 enum Iq3Backend {
     Native(NativeExperts),
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     Reference(Bridge),
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     Hybrid {
         reference: Bridge,
         native: NativeExperts,
@@ -344,10 +346,10 @@ enum Iq3Backend {
 #[cfg(feature = "iq3")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Iq3Mode {
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     Ggml,
     Native,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     Hybrid,
 }
 
@@ -364,9 +366,9 @@ impl Iq3Mode {
     fn uses_native(self, _generation: bool, _rows: usize) -> bool {
         match self {
             Self::Native => true,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             Self::Hybrid => _generation && _rows == 1,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             Self::Ggml => false,
         }
     }
@@ -375,9 +377,9 @@ impl Iq3Mode {
         match value.and_then(std::ffi::OsStr::to_str) {
             None if value.is_none() => Ok(Self::Native),
             Some("native") => Ok(Self::Native),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             Some("hybrid") => Ok(Self::Hybrid),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             Some("ggml") => Ok(Self::Ggml),
             #[cfg(feature = "cuda")]
             Some("hybrid" | "ggml") => Err("INK_IQ3_EXPERTS=ggml or hybrid requires the ROCm-only GGML expert bridge; CUDA supports native IQ3".into()),
@@ -386,7 +388,7 @@ impl Iq3Mode {
     }
 }
 
-#[cfg(all(test, feature = "rocm-iq3"))]
+#[cfg(all(test, all(feature = "rocm", feature = "iq3")))]
 #[test]
 fn iq3_fast_defaults_only_apply_to_native_fast() {
     use std::ffi::OsStr;
@@ -410,9 +412,9 @@ impl Iq3Backend {
     fn mode(&self) -> Iq3Mode {
         match self {
             Self::Native(_) => Iq3Mode::Native,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             Self::Reference(_) => Iq3Mode::Ggml,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             Self::Hybrid { .. } => Iq3Mode::Hybrid,
         }
     }
@@ -420,9 +422,9 @@ impl Iq3Backend {
     fn native(&mut self) -> Option<&mut NativeExperts> {
         match self {
             Self::Native(native) => Some(native),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             Self::Hybrid { native, .. } => Some(native),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             Self::Reference(_) => None,
         }
     }
@@ -446,7 +448,7 @@ fn load_iq3(
     stream: &Arc<Stream>,
     prefill: PrefillPolicy,
     mode: Iq3Mode,
-    #[cfg(feature = "rocm-iq3")] api: Option<BridgeApi>,
+    #[cfg(all(feature = "rocm", feature = "iq3"))] api: Option<BridgeApi>,
     headroom: impl FnOnce() -> Result<usize>,
 ) -> Result<WeightStorage> {
     let width = prefill.width();
@@ -456,9 +458,9 @@ fn load_iq3(
             width,
             mode.fast_defaults(prefill),
         )?),
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         Iq3Mode::Ggml => Iq3Backend::Reference(Bridge::new(stream, width, api.unwrap())?),
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         Iq3Mode::Hybrid => Iq3Backend::Hybrid {
             reference: Bridge::new(stream, width, api.unwrap())?,
             native: NativeExperts::new(stream, 1, false)?,
@@ -469,7 +471,7 @@ fn load_iq3(
             model,
             headroom()?.saturating_sub(native.future_workspace_bytes()),
         )?,
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         _ => None,
     };
     let mut host = Vec::new();
@@ -532,13 +534,14 @@ pub(super) struct DecodeBindings {
 }
 
 struct WideScratch {
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     graph: Option<super::prefill_graph::Cache>,
     arena: Arena,
     width: usize,
     act: DedicatedBuffer<f32>,
     embedding: EmbeddingStage,
     routes: Box<[f32]>,
+    #[cfg(feature = "q4")]
     q4_scratch: Option<DedicatedBuffer<u32>>,
     #[cfg(feature = "iq3")]
     experts: Option<super::native_experts::WideExpertScratch>,
@@ -547,9 +550,9 @@ struct WideScratch {
 pub(super) struct Device {
     // Drop graph handles before the functions, stream, or captured allocations.
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) whole_decode: whole_decode::WholeDecode,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) draft_taps: Option<draft_taps::DraftTaps>,
     wide: Option<WideScratch>,
     pub(super) implants: super::implant::GpuPatchStack,
@@ -565,6 +568,7 @@ pub(super) struct Device {
     pb: Buffer<u8>,
     pub act: Buffer<f32>,
     pub(super) policy_head: Option<Box<super::policy_head::Head>>,
+    #[cfg(feature = "q4")]
     q4_integer: Option<Q4Integer>,
     pub(super) swa: DenseKv,
     pub(super) full: DenseKv,
@@ -582,11 +586,11 @@ pub(super) struct Device {
 #[cfg(feature = "serve")]
 pub(super) struct SequenceBuffers {
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) whole: whole_decode::WholeDecode,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) taps: Option<draft_taps::DraftTaps>,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     detector: Option<super::implant::signal_bus::SignalState>,
     swa: DenseKv,
     full: DenseKv,
@@ -606,7 +610,7 @@ impl SequenceBuffers {
         let bytes = (self.swa.buffer().len() + self.full.buffer().len()) * size_of::<u16>()
             + self.cs.len() * size_of::<f32>()
             + self.toks.len() * size_of::<i32>();
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let bytes = bytes + self.detector.as_ref().map_or(0, |state| state.bytes());
         bytes
     }
@@ -657,11 +661,11 @@ impl Device {
                 .decode_graphs
                 .as_ref()
                 .map(|_| Box::new(std::array::from_fn(|_| None))),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             whole: whole_decode::WholeDecode::default(),
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             taps: None,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             detector: self.implants.new_signal_state(&self.stream)?,
             swa: DenseKv::allocate(&self.stream, kv[0])?.ok_or("allocate sequence SWA KV")?,
             full: DenseKv::allocate(&self.stream, kv[1])?.ok_or("allocate sequence full KV")?,
@@ -673,7 +677,7 @@ impl Device {
     pub(super) fn enter_sequence_mode(&mut self) -> Result<()> {
         self.stream.synchronize()?;
         self.release_hot_pairs()?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             self.clear_whole_decode()?;
             if self.draft_taps.is_some() {
@@ -704,13 +708,13 @@ impl Device {
         self.cs.num_bytes() + tokens * size_of::<i32>() + self.sequence_detector_bytes()
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn sequence_cs_bytes(&self) -> usize {
         self.cs.num_bytes()
     }
 
     pub(super) fn sequence_detector_bytes(&self) -> usize {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.implants.has_signal_state() {
             return super::implant::signal_bus::SignalState::BASE_BYTES
                 + self.implants.has_writers() as usize
@@ -721,7 +725,7 @@ impl Device {
 
     pub(super) fn swap_sequence(&mut self, buffers: &mut SequenceBuffers) {
         std::mem::swap(&mut self.decode_graphs, &mut buffers.decode_graphs);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             std::mem::swap(&mut self.whole_decode, &mut buffers.whole);
             std::mem::swap(&mut self.draft_taps, &mut buffers.taps);
@@ -759,7 +763,7 @@ impl Device {
         if model.uses_mixed_iq() && iq3_mode != Iq3Mode::Native {
             return Err("mixed IQ requires native experts".into());
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let iq3_api = (model.uses_packed_iq() && iq3_mode != Iq3Mode::Native)
             .then(|| {
                 let path = std::env::var_os("INK_IQ3_BRIDGE").ok_or(
@@ -846,6 +850,7 @@ impl Device {
                 functions.bind(id, module.load_function(id.name())?);
             }
         }
+        #[cfg(feature = "q4")]
         let q4_integer = q4_integer_enabled(
             model.uses_packed_iq(),
             prefill,
@@ -897,7 +902,7 @@ impl Device {
                         &stream,
                         prefill,
                         iq3_mode,
-                        #[cfg(feature = "rocm-iq3")]
+                        #[cfg(all(feature = "rocm", feature = "iq3"))]
                         iq3_api,
                         headroom,
                     )?,
@@ -914,15 +919,16 @@ impl Device {
             Ok(Self {
                 decode_graphs: (prefill_width == 256)
                     .then(|| Box::new(std::array::from_fn(|_| None))),
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 whole_decode: whole_decode::WholeDecode::default(),
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 draft_taps: None,
                 implants,
                 pb: stream.clone_htod(&model.pb)?,
                 act: stream.alloc_zeros(act)?,
                 policy_head: None,
                 wide: None,
+                #[cfg(feature = "q4")]
                 q4_integer,
                 swa: DenseKv::allocate(&stream, kv[0])?
                     .ok_or("initial SWA KV allocation failed")?,
@@ -997,7 +1003,7 @@ impl Device {
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
             return match backend.as_ref() {
                 Iq3Backend::Native(native) => self.packed_dense() && native.supports_wide_prefill(),
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 _ => false,
             };
         }
@@ -1005,7 +1011,14 @@ impl Device {
     }
 
     pub(super) fn q4_integer_prefill(&self) -> bool {
-        self.q4_integer.is_some()
+        #[cfg(feature = "q4")]
+        {
+            self.q4_integer.is_some()
+        }
+        #[cfg(not(feature = "q4"))]
+        {
+            false
+        }
     }
 
     pub(super) fn wide_prefill_bytes(
@@ -1013,19 +1026,18 @@ impl Device {
         width: usize,
         row_bytes: usize,
         _iq3: bool,
-        q4_integer: bool,
+        _q4_integer: bool,
     ) -> usize {
         let bytes = arena.allocation_words() * size_of::<f32>() + width * row_bytes;
         #[cfg(feature = "iq3")]
         if _iq3 {
             return bytes + super::native_experts::WideExpertScratch::bytes(width);
         }
+        #[cfg(feature = "q4")]
+        if _q4_integer {
+            return bytes + q4_integer_words(width) * 4;
+        }
         bytes
-            + if q4_integer {
-                q4_integer_words(width) * 4
-            } else {
-                0
-            }
     }
 
     pub(super) fn try_wide_prefill(
@@ -1061,11 +1073,12 @@ impl Device {
         } else {
             None
         };
+        #[cfg(feature = "q4")]
         let q4_scratch = if self.q4_integer.is_some() {
             let Some(scratch) = DedicatedBuffer::allocate_words(
                 &self.stream,
                 q4_integer_words(width),
-                            )?
+            )?
             else {
                 return Ok(false);
             };
@@ -1084,13 +1097,14 @@ impl Device {
         }
         let embedding = EmbeddingStage::dedicated(&self.stream, tile_bytes, row_bytes, tile)?;
         self.wide = Some(WideScratch {
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             graph: None,
             arena,
             width,
             act,
             embedding,
             routes: vec![0.; width * TOPK].into_boxed_slice(),
+            #[cfg(feature = "q4")]
             q4_scratch,
             #[cfg(feature = "iq3")]
             experts,
@@ -1121,10 +1135,11 @@ impl Device {
         if fence.is_err() {
             fence_for_drop(&self.stream);
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         drop(wide.graph);
         let act = wide.act.retire();
         let embed = wide.embedding.retire();
+        #[cfg(feature = "q4")]
         let q4 = wide.q4_scratch.map(DedicatedBuffer::retire).transpose();
         #[cfg(feature = "iq3")]
         let experts = wide
@@ -1136,6 +1151,7 @@ impl Device {
         act?;
         #[cfg(feature = "iq3")]
         experts?;
+        #[cfg(feature = "q4")]
         q4?;
         embed
     }
@@ -1151,7 +1167,7 @@ impl Device {
         Ok(())
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn policy_armed(&self) -> bool {
         self.policy_head.as_deref().is_some_and(super::policy_head::Head::armed)
     }
@@ -1327,6 +1343,7 @@ impl Device {
         Ok((wanted & hot_mask != 0).then(|| cache.hot.as_ref().unwrap().args(index, &self.stream)))
     }
 
+    #[cfg(feature = "q4")]
     pub(super) fn q4_integer_gu(
         &mut self,
         layer: usize,
@@ -1349,6 +1366,16 @@ impl Device {
         };
         gu.submit(&self.stream, self.weights.get(layer), act, args, scratch)?;
         Ok(true)
+    }
+
+    #[cfg(not(feature = "q4"))]
+    pub(super) fn q4_integer_gu(
+        &mut self,
+        _layer: usize,
+        _batch: super::abi::MoeBatchArgs,
+        _hot: Option<[u32; 8]>,
+    ) -> Result<bool> {
+        Ok(false)
     }
 
     pub(super) fn reserve_tokens(&mut self, required: usize, limit: usize) -> Result<()> {
@@ -1560,9 +1587,9 @@ impl Device {
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
             let native = match backend.as_ref() {
                 Iq3Backend::Native(native) => Some(native),
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 Iq3Backend::Hybrid { native, .. } => Some(native),
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 Iq3Backend::Reference(_) => None,
             };
             if let Some(native) = native {
@@ -1592,9 +1619,9 @@ impl Device {
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
             match backend.as_ref() {
                 Iq3Backend::Native(native) => native.check()?,
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 Iq3Backend::Hybrid { native, .. } => native.check()?,
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 Iq3Backend::Reference(_) => {}
             }
         }
@@ -1605,17 +1632,17 @@ impl Device {
         self.functions.get(KernelId::MvQkWmma).is_some()
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn prefill_graph_mut(&mut self) -> Option<&mut super::prefill_graph::Cache> {
         self.wide.as_mut()?.graph.as_mut()
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn prefill_graph_active(&self) -> bool {
         self.wide.as_ref().and_then(|wide| wide.graph.as_ref()).is_some_and(|cache| cache.active())
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn start_prefill_graphs(&mut self, rows: usize, pager_bytes: usize, encoding: Encoding) -> Result<()> {
         let width = self.wide.as_ref().unwrap().width;
         // Tiny requests and small fallback leases stay on the established eager path.
@@ -1644,7 +1671,7 @@ impl Device {
         false
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn uses_resident_native_iq3(&self) -> bool {
         matches!(&self.weights, WeightStorage::Iq3 { backend, spill: None, .. }
             if matches!(backend.as_ref(), Iq3Backend::Native(_)))
@@ -1659,7 +1686,7 @@ impl Device {
         model: &RuntimeModel,
         plan: inkspren::implant::PatchPlan,
     ) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.clear_whole_decode()?;
         self.implants.set_plan(&self.stream, Some(model), plan)?;
         self.implants
@@ -1674,7 +1701,7 @@ impl Device {
         path: String,
         raw: inkspren::multistream_imsa::Adapter,
     ) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.clear_whole_decode()?;
         self.implants
             .attach_imsa_raw(&self.stream, model, &mut self.pb, path, raw)
@@ -1797,7 +1824,7 @@ impl Device {
         key: &str,
         value: f32,
     ) -> Result<bool> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.clear_whole_decode()?;
         self.implants.set_param(
             &self.stream,
@@ -1962,7 +1989,7 @@ impl Device {
         trial: bool,
         post_rows: usize,
     ) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if let Some(graph) = self.prefill_graph_mut().filter(|g| g.active()) {
             assert!(!generation && post.is_none());
             let command = super::prefill_graph::Command::Experts { layer, slot, rows, post_rows };
@@ -2023,7 +2050,7 @@ impl Device {
                 )
             };
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             let bridge = match backend.as_mut() {
                 Iq3Backend::Reference(bridge)
@@ -2068,36 +2095,36 @@ impl Device {
         (ids, resident, stage, self.embedding.tile().len())
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn stage_verify_sensors(&mut self, layer: usize, slot: usize, routes: usize, stride: i32, width: usize) -> Result<()> {
         let WeightStorage::Iq3 { backend, .. } = &mut self.weights else { unreachable!() };
         let native = backend.native().unwrap();
         self.implants.stage_verify_sensors(&self.stream, &self.act, native.activations(), layer, slot, routes as u32, stride, width as u32)
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn finish_verify_trial(&mut self, width: usize) -> Result<()> {
         let receipt = &mut self.whole_decode.verify.as_mut().unwrap().receipt;
         self.implants.finish_verify_trial(&self.stream, receipt, width as u32)
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn publish_verify_trial(&mut self, keep: usize) -> Result<()> {
         self.implants.publish_verify_trial(&self.stream, keep as u32)
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn scale_verify_heads(&mut self, layer: usize, slot: usize, base: u32, stride: u32, rows: u32) -> Result<()> {
         self.implants.scale_verify_heads(&self.stream, &mut self.act, layer, slot, base, stride, rows)
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn speculation_cs(&mut self) -> &mut Buffer<f32> {
         &mut self.cs
     }
 
     // Journal (prefix) and partial-commit kernels for the dense W4 verifier.
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn load_speculation(&mut self, encoding: Encoding) -> Result<()> {
         let (swa, full) = if encoding.is_kv8() {
             (
@@ -2124,7 +2151,7 @@ impl Device {
         Ok(())
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn load_verify_graph(&mut self, model: &RuntimeModel, width: usize, encoding: Encoding) -> Result<()> {
         assert_eq!(model.tok_embd.ty, crate::gguf::T_Q4_K);
         assert_eq!(width, super::schedule::verify_graph::WIDTH);
@@ -2168,7 +2195,7 @@ impl Device {
 
     // Pointer into the resident IQ3 output head at `w`; the drafter owns the
     // lifetime by keeping the weights resident.
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn resident_draft_head(&self, w: super::model::QW) -> Result<*const u8> {
         let WeightStorage::Iq3 { sets, .. } = &self.weights else {
             return Err("draft head requires the resident IQ3 backend".into());
@@ -2256,7 +2283,7 @@ impl Device {
         ] {
             self.functions.bind(id, module.load_function(id.name())?);
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.functions.bind(KernelId::PagedKvPreparePrefix,
             module.load_function(KernelId::PagedKvPreparePrefix.name())?);
         let id = KernelId::PagedKvCommitRecent;
@@ -2407,15 +2434,15 @@ impl Device {
     }
 
     fn has_decode_graphs(&self) -> bool {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.wide.as_ref().and_then(|wide| wide.graph.as_ref()).is_some_and(|graph| graph.has_variants()) {
             return true;
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.whole_decode.graphs.iter().any(Option::is_some) {
             return true;
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self
             .whole_decode
             .verify
@@ -2431,11 +2458,11 @@ impl Device {
 
     // Called after the stream fence, before captured KV or token storage is replaced.
     pub(super) fn invalidate_decode_graphs(&mut self) {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if let Some(cache) = self.prefill_graph_mut() {
             cache.invalidate();
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             self.whole_decode.graphs = std::array::from_fn(|_| None);
             if let Some(v) = &mut self.whole_decode.verify {
@@ -2545,7 +2572,7 @@ impl Device {
         act_range: std::ops::Range<usize>,
         override_kv: Option<&mut Buffer<u16>>,
     ) -> Result<()> {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let indirect = if let Some(graph) = self.prefill_graph_mut().filter(|g| g.active()) {
             debug_assert!(override_kv.is_none());
             let params = super::prefill_graph::indirect(name).then_some(args);
@@ -2556,16 +2583,16 @@ impl Device {
         } else {
             None
         };
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let graph;
         let (embedding, act) = match &mut self.wide {
             Some(wide) => {
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 { graph = wide.graph.as_ref(); }
                 (&wide.embedding, wide.act.buffer_mut())
             }
             None => {
-                #[cfg(feature = "rocm-iq3")]
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
                 { graph = None; }
                 (&self.embedding, &mut self.act)
             }
@@ -2583,7 +2610,7 @@ impl Device {
             self.full.buffer_mut()
         };
         let mut act = act.slice_mut(act_range);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if let Some(index) = indirect {
             let graph = graph.unwrap();
             let params = graph.slab.slice(index..index + 1);
@@ -2664,7 +2691,7 @@ pub(super) struct PrefixState {
 }
 
 impl PrefixState {
-    #[cfg(all(test, feature = "rocm-iq3"))]
+    #[cfg(all(test, all(feature = "rocm", feature = "iq3")))]
     pub(super) fn exact_words(&self, other: &Self) -> bool {
         self.shape.pos == other.shape.pos && self.shape.dense_rows == other.shape.dense_rows
             && self.shape.layout.encoding == other.shape.layout.encoding && self.shape.cs == other.shape.cs
@@ -2676,6 +2703,10 @@ impl PrefixState {
     #[cfg(all(test, feature = "serve", feature = "iq3"))]
     pub(super) fn test_kv_words(&self) -> [&[u16]; 2] {
         [&self.swa, &self.full]
+    }
+
+    pub(super) fn pos(&self) -> usize {
+        self.shape.pos
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -2707,7 +2738,7 @@ impl Device {
         self.prefix_state_bytes_at(cache, self.prefix_shape(cache, pos))
     }
 
-    fn prefix_state_bytes_at(&self, cache: &Geometry, shape: PrefixShape) -> usize {
+    pub(super) fn prefix_state_bytes_at(&self, cache: &Geometry, shape: PrefixShape) -> usize {
         let [swa, full] = cache.prefix_planes(shape.pos, shape.dense_rows);
         state_buffer_bytes(swa.words(), full.words(), shape.cs, shape.pos)
     }
@@ -2717,10 +2748,19 @@ impl Device {
     }
 
     pub(super) fn prefix_shape(&self, cache: &Geometry, pos: usize) -> PrefixShape {
+        self.prefix_shape_at(cache, pos, pos)
+    }
+
+    pub(super) fn prefix_shape_at(
+        &self,
+        cache: &Geometry,
+        pos: usize,
+        dense_rows: usize,
+    ) -> PrefixShape {
         PrefixShape {
             layout: cache.prefix_layout(),
             pos,
-            dense_rows: pos,
+            dense_rows,
             cs: self.cs.len(),
         }
     }
@@ -2735,6 +2775,7 @@ impl Device {
             && self.toks.len() >= shape.pos
     }
 
+    #[cfg(test)]
     pub(super) fn capture_prefix_state(&self, cache: &Geometry, pos: usize) -> Result<PrefixState> {
         assert!(cache.has_prefix_room(pos));
         self.capture_prefix_at(cache, self.prefix_shape(cache, pos))
@@ -2780,7 +2821,7 @@ impl Device {
 
 #[cfg(feature = "serve")]
 mod parked_prefix;
-#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+#[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
 mod shared_history;
 
 // The K and V heads are strided by allocated capacity. Copy only live rows,
@@ -2854,7 +2895,7 @@ mod expert_mode_tests {
         Ok(())
     }
 
-    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     #[test]
     #[ignore = "requires gfx1201, INK_TEST_IQ3_MODEL and INK_TEST_IQ3_WEIGHT_BUDGET_BYTES"]
     fn staged_iq3_records_only_resident_expert_banks() -> super::Result<()> {
@@ -2944,12 +2985,12 @@ mod expert_mode_tests {
             let selection = Iq3Mode::parse(Some(OsStr::new(mode)));
             #[cfg(feature = "cuda")]
             assert!(selection.unwrap_err().to_string().contains("ROCm-only"));
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             assert!(selection.is_ok());
         }
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     #[test]
     fn hybrid_never_uses_native_for_prompt_rows() {
         for rows in [1, 2, 16, 256] {

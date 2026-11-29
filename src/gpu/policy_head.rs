@@ -165,7 +165,7 @@ impl Head {
         self.group.take().is_none()
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn armed(&self) -> bool {
         self.group.is_some()
     }

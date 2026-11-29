@@ -5,6 +5,9 @@ use std::sync::Arc;
 #[cfg(all(feature = "rocm", feature = "cuda"))]
 compile_error!("enable either `rocm` or `cuda`, not both");
 
+#[cfg(not(any(feature = "q4", feature = "iq3")))]
+compile_error!("enable at least one weight format feature (`q4` and/or `iq3`, e.g. `rocm-q4`, `rocm-iq3`, or `rocm,q4,iq3`) with `rocm` or `cuda`");
+
 #[cfg(feature = "rocm")]
 #[path = "rocm.rs"]
 mod imp;

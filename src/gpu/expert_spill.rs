@@ -1,6 +1,6 @@
 use super::iq3_dispatch::{stack_span, ExpertRows};
 use super::model::{
-    Iq3Experts, RuntimeExperts, RuntimeModel, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
+    Iq3Experts, RuntimeModel, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS, TOPK,
 };
 use super::native_experts::ExpertAddress;
 use super::Result;
@@ -70,9 +70,10 @@ impl Placement {
 
         let mut banks = Vec::with_capacity(N_PHYS);
         for (index, layer) in model.layers.iter().enumerate() {
-            let RuntimeExperts::Iq3(ref experts) = layer.experts else {
-                unreachable!("IQ3 placement requires IQ3 weights");
-            };
+            let experts = layer
+                .experts
+                .iq3()
+                .expect("IQ3 placement requires IQ3 weights");
             banks.push(Bank::bind(experts, model.weights[index].size())?);
         }
         let sizes: [usize; N_PHYS] = std::array::from_fn(|i| banks[i].size);
@@ -311,9 +312,7 @@ mod tests {
             .sum();
         assert!(Placement::plan(&model, full)?.is_none());
         for (layer, bound) in model.layers.iter().enumerate() {
-            let RuntimeExperts::Iq3(ref weights) = bound.experts else {
-                unreachable!()
-            };
+            let weights = bound.experts.iq3().unwrap();
             let set = &model.weights[layer];
             let bank = Bank::bind(weights, set.size())?;
             for (suffix, stack) in ["gate_up", "down"].into_iter().zip(bank.stacks) {

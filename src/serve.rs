@@ -288,6 +288,7 @@ impl Completion {
 }
 
 impl Job {
+    #[cfg(test)]
     pub(crate) fn cancelled(&self) -> bool {
         self.output.cancelled()
     }

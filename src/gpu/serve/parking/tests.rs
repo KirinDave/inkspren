@@ -657,7 +657,7 @@ fn optional_older_anchor_does_not_take_an_unavailable_slot_or_displace_a_claim()
     }
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 #[test]
 fn companion_uses_slack_and_shares_target_claim_lifetime() {
     let mut p = cache(24, 2, None);

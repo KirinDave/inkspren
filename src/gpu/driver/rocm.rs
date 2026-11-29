@@ -249,17 +249,17 @@ pub(in crate::gpu) fn available_vram_bytes() -> Option<u64> {
     Some(sysfs_free.map_or(hip_free, |sysfs| hip_free.min(sysfs)) as u64)
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(in crate::gpu) fn raw_stream_ptr(stream: &Stream) -> *mut c_void {
     stream.hip_stream().cast()
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(in crate::gpu) fn raw_event_ptr(event: &Event) -> *mut c_void {
     event.hip_event().cast()
 }
 
-#[cfg(any(test, feature = "rocm-iq3"))]
+#[cfg(any(test, all(feature = "rocm", feature = "iq3")))]
 pub(in crate::gpu) fn event_is_complete(event: &Event) -> std::result::Result<bool, Error> {
     event.is_complete()
 }
@@ -271,7 +271,7 @@ pub(in crate::gpu) type RawGraphNode = sys::hipGraphNode_t;
 /// Capture only the owning stream. rocmrc otherwise inserts redundant waits
 /// on events recorded before this capture. Existing buffer events keep their
 /// normal lifetimes; no allocations or other streams participate in capture.
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(in crate::gpu) fn without_capture_waits<R>(stream: &Stream, f: impl FnOnce() -> R) -> R {
     struct Restore<'a>(&'a Context);
     impl Drop for Restore<'_> {
@@ -289,17 +289,17 @@ pub(in crate::gpu) fn without_capture_waits<R>(stream: &Stream, f: impl FnOnce()
     f()
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(in crate::gpu) fn begin_graph_capture(stream: &Stream) -> Result<(), Error> {
     stream.begin_capture(sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal)
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(in crate::gpu) fn end_graph_capture(stream: &Stream) -> Result<RawGraph, Error> {
     unsafe { result::stream::end_capture(stream.hip_stream()) }
 }
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(in crate::gpu) fn graph_nodes(graph: RawGraph) -> Result<usize, Error> {
     let mut nodes = 0;
     unsafe { sys::hipGraphGetNodes(graph, std::ptr::null_mut(), &mut nodes).result()? };
@@ -358,7 +358,7 @@ pub(in crate::gpu) unsafe fn destroy_graph_exec(exec: RawGraphExec) -> Result<()
     unsafe { result::graph::exec_destroy(exec) }
 }
 
-#[cfg(any(test, feature = "rocm-iq3"))]
+#[cfg(any(test, all(feature = "rocm", feature = "iq3")))]
 pub(in crate::gpu) use rocmrc::HipEvent as Event;
 
 pub(in crate::gpu) fn new_context(ordinal: usize) -> Result<Arc<Context>, Error> {
@@ -366,5 +366,7 @@ pub(in crate::gpu) fn new_context(ordinal: usize) -> Result<Arc<Context>, Error>
     Ok(ctx)
 }
 
-#[cfg(not(feature = "iq3"))]
-pub(in crate::gpu) const IQ3_FEATURE_ERROR: &str = "IQ3 requires a build with --features rocm-iq3";
+#[allow(dead_code)]
+pub(in crate::gpu) const Q4_FEATURE_ERROR: &str = "Q4_K_M requires a build with --features rocm-q4 (or default features)";
+#[allow(dead_code)]
+pub(in crate::gpu) const IQ3_FEATURE_ERROR: &str = "IQ3 requires a build with --features rocm-iq3 (or default features)";

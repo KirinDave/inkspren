@@ -195,7 +195,7 @@ impl Active {
             Phase::Setup => {
                 let plan = engine
                     .with_live(&mut self.live, tk.eos, |session| {
-                        #[cfg(feature = "rocm-iq3")]
+                        #[cfg(all(feature = "rocm", feature = "iq3"))]
                         if !images.is_empty() {
                             session.engine.bypass_drafting("image input", false)?;
                         }
@@ -570,7 +570,7 @@ impl Scheduler<'_> {
                             step = Err(Failure::Capacity("live KV budget exhausted while growing a sparse request"));
                         }
                     }
-                    #[cfg(feature = "rocm-iq3")]
+                    #[cfg(all(feature = "rocm", feature = "iq3"))]
                     let (drafter, windows, kept, delta) = {
                         let updated = request.live.draft_counts().or(request.drafted);
                         let delta = updated.map_or(0, |(_, w, _)| w - request.drafted.map_or(0, |(_, w, _)| w));
@@ -578,7 +578,7 @@ impl Scheduler<'_> {
                         let (drafter, windows, kept) = updated.unwrap_or(("off", 0, 0));
                         (drafter, windows, kept, delta)
                     };
-                    #[cfg(not(feature = "rocm-iq3"))]
+                    #[cfg(not(all(feature = "rocm", feature = "iq3")))]
                     let (drafter, windows, kept, delta) = ("off", 0, 0, 0);
                     if self.trace {
                         let (device, host) = request.live.bytes();

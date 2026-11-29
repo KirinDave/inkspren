@@ -5,14 +5,14 @@ use super::model::{NCH, N_SLOT};
 use super::{Engine, Geometry, Session, Stats};
 use crate::Result;
 
-#[cfg(feature = "rocm-iq3")]
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(super) mod sharing;
 
 pub(super) struct Live {
     cache: Geometry,
     pub(super) pager: Option<Pager>,
     buffers: SequenceBuffers,
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     draft: Option<super::draft_runtime::DraftRuntime>,
     draft_charge: usize,
     pub pos: usize,
@@ -22,9 +22,9 @@ pub(super) struct Live {
 
 impl Live {
     pub(super) fn whole_b1_replays(&self) -> u64 {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         return self.buffers.whole.replays;
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         0
     }
 
@@ -32,13 +32,13 @@ impl Live {
         self.buffers.graph_count()
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn draft_counts(&self) -> Option<(&'static str, u64, u64)> {
         self.draft.as_ref().map(super::draft_runtime::DraftRuntime::counts)
     }
 
     pub(super) fn draft_bytes(&self) -> usize {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if self.draft.is_none() {
             return 0;
         }
@@ -67,7 +67,7 @@ impl Live {
 
 impl Engine {
     pub(super) fn draft_charge(&self) -> usize {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if let Some(source) = &self.draft_source {
             return source.charge();
         }
@@ -75,7 +75,7 @@ impl Engine {
     }
 
     fn live_geometry(&self, extent: usize) -> Geometry {
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         if !self.pager_policy.auto_sparse && self.draft_charge() != 0 {
             return self.cache.private_tail_geometry(extent);
         }
@@ -105,21 +105,21 @@ impl Engine {
         let draft_charge = self.draft_charge();
         let cache = self.live_geometry(extent);
         let mut buffers = self.device.new_sequence(cache.allocation(), extent + 1)?;
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             buffers.whole.enabled = self.device.whole_decode.enabled;
         }
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         let draft = if draft_charge != 0 {
             Some(self.draft_source.as_ref().unwrap().attach(self, &cache, &mut buffers)?)
         } else { None };
-        #[cfg(not(feature = "rocm-iq3"))]
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let _ = &mut buffers;
         Ok(Live {
             cache,
             pager: None,
             buffers,
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             draft,
             draft_charge,
             pos: 0,
@@ -152,7 +152,7 @@ impl Engine {
 
     fn swap_live(&mut self, live: &mut Live) {
         self.device.swap_sequence(&mut live.buffers);
-        #[cfg(feature = "rocm-iq3")]
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
         std::mem::swap(&mut self.draft, &mut live.draft);
         std::mem::swap(&mut self.pager, &mut live.pager);
         std::mem::swap(&mut self.cache, &mut live.cache);

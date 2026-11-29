@@ -39,5 +39,5 @@ pub mod persona;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub mod session;
 
-#[cfg(all(feature = "vision", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "vision", target_os = "linux"))]
 pub mod vision;

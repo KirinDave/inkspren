@@ -784,7 +784,7 @@ impl Pool {
         }
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(in crate::gpu) fn begin_trial(
         &mut self,
         device: &Device,
@@ -806,7 +806,7 @@ impl Pool {
         Ok(())
     }
 
-    #[cfg(feature = "rocm-iq3")]
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(in crate::gpu) fn finish_trial(&mut self, keep: usize) {
         let trial = self.trial.take().expect("active packed trial");
         assert!(keep <= trial.end - trial.pos);
@@ -966,7 +966,191 @@ impl Pool {
     }
 }
 
-#[cfg(all(test, feature = "rocm-iq3"))]
+pub(in crate::gpu) struct VisitSnapshot {
+    pub(in crate::gpu) slot: usize,
+    pub(in crate::gpu) rows: usize,
+    pub(in crate::gpu) pages: Vec<Vec<u16>>,
+    pub(in crate::gpu) summaries: Option<Vec<u32>>,
+}
+
+pub(in crate::gpu) struct WhtSnapshot {
+    pub(in crate::gpu) mode: Mode,
+    pub(in crate::gpu) has_recent: bool,
+    pub(in crate::gpu) has_selection: bool,
+    pub(in crate::gpu) top: usize,
+    pub(in crate::gpu) visits: Vec<VisitSnapshot>,
+}
+
+impl WhtSnapshot {
+    pub(in crate::gpu) fn bytes(&self) -> usize {
+        self.visits
+            .iter()
+            .map(|v| {
+                v.pages.iter().map(|p| p.len() * size_of::<u16>()).sum::<usize>()
+                    + v.summaries.as_ref().map_or(0, |s| s.len() * size_of::<u32>())
+            })
+            .sum()
+    }
+}
+
+impl Pool {
+    pub(in crate::gpu) fn snapshot_bytes(&self) -> usize {
+        let page_bytes = self.mode.page_bytes();
+        self.visits
+            .iter()
+            .enumerate()
+            .map(|(slot, v)| {
+                let pages = v.pages.len() * page_bytes;
+                let summaries = if self.selection.as_ref().is_some_and(|s| s.summaries[slot].is_some()) {
+                    summary_prefix(v.rows).len() * size_of::<u32>()
+                } else {
+                    0
+                };
+                pages + summaries
+            })
+            .sum()
+    }
+
+    pub(in crate::gpu) fn capture_snapshot(&self, device: &Device) -> Result<WhtSnapshot> {
+        let mut visits = Vec::new();
+        for (slot, visit) in self.visits.iter().enumerate() {
+            if visit.rows == 0 && visit.pages.is_empty() {
+                continue;
+            }
+            let mut pages = Vec::with_capacity(visit.pages.len());
+            for page in &visit.pages {
+                let words = match page {
+                    Page::Device(owner) => device.stream.clone_dtoh(owner.buffer())?,
+                    Page::Backed(loc) => self.cold.read_page(*loc)?,
+                };
+                pages.push(words);
+            }
+            let summaries = if let Some(sel) = &self.selection {
+                if let Some(buf) = &sel.summaries[slot] {
+                    let prefix = summary_prefix(visit.rows);
+                    if prefix.is_empty() {
+                        Some(Vec::new())
+                    } else {
+                        Some(device.stream.clone_dtoh(&buf.buffer().slice(prefix))?)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            visits.push(VisitSnapshot {
+                slot,
+                rows: visit.rows,
+                pages,
+                summaries,
+            });
+        }
+        device.stream.synchronize()?;
+        let (has_selection, top) = self
+            .selection
+            .as_ref()
+            .map_or((false, 0), |s| (true, s.top));
+        Ok(WhtSnapshot {
+            mode: self.mode,
+            has_recent: self.recent.is_some(),
+            has_selection,
+            top,
+            visits,
+        })
+    }
+
+    pub(in crate::gpu) fn restore_snapshot(
+        &mut self,
+        device: &Device,
+        overhead: usize,
+        snap: &WhtSnapshot,
+    ) -> Result<()> {
+        assert_eq!(self.mode, snap.mode);
+        let page_words = self.mode.page_bytes() / size_of::<u16>();
+        for vs in &snap.visits {
+            if vs.rows == 0 && vs.pages.is_empty() {
+                continue;
+            }
+            let slot = vs.slot;
+            let count = vs.pages.len();
+            let occupied = overhead + self.allocation();
+            if let Some(sel) = &mut self.selection {
+                sel.grow(device, occupied, slot, 0, vs.rows)?;
+                if let (Some(words), Some(buf)) = (&vs.summaries, &mut sel.summaries[slot]) {
+                    if !words.is_empty() {
+                        device
+                            .stream
+                            .memcpy_htod(words, &mut buf.buffer_mut().slice_mut(..words.len()))?;
+                    }
+                }
+            }
+            let fetch_len = self.fetch_growth(vs.rows)?;
+            if fetch_len != 0 {
+                device.check_required_kv(
+                    overhead + self.allocation(),
+                    fetch_len * size_of::<u32>(),
+                )?;
+                self.fetch = Some(device.stream.alloc_zeros(fetch_len)?);
+            }
+            self.reserve_decode_partial(device, overhead, vs.rows)?;
+            let table_len = if count != 0 { table_capacity(count)? } else { 0 };
+            if table_len != 0 {
+                device.check_required_kv(
+                    overhead + self.allocation(),
+                    table_len * size_of::<u64>(),
+                )?;
+                self.visits[slot].table = Some(device.stream.alloc_zeros(table_len)?);
+            }
+            // Keep sealed pages resident on device if VRAM permits; otherwise spill
+            // oldest prefix pages to cold backing while keeping any live recent suffix resident.
+            let pinned_suffix = if self.recent.is_some() {
+                0
+            } else {
+                count.saturating_sub(far_pages(vs.rows))
+            };
+            let free = device
+                .pager_headroom(
+                    overhead + self.allocation(),
+                    self.cold.staging_pending_bytes(),
+                )?
+                .available();
+            let can_fit = self.payload_room(free);
+            let spill_count = count
+                .saturating_sub(can_fit)
+                .min(count.saturating_sub(pinned_suffix));
+            for (index, words) in vs.pages.iter().enumerate() {
+                assert_eq!(words.len(), page_words);
+                let charge = overhead + self.allocation();
+                let page = if index < spill_count {
+                    let loc = self.cold.spill_host(&device.stream, words, |bytes| {
+                        device.check_required_kv(charge, bytes)
+                    })?;
+                    self.visits[slot].first_device = index + 1;
+                    Page::Backed(loc)
+                } else {
+                    let mut owner = DevicePage::allocate_words(&device.stream, page_words)?
+                        .ok_or("GPU could not allocate WHT page while restoring snapshot")?;
+                    device.stream.memcpy_htod(words, owner.buffer_mut())?;
+                    device.publish_page_encoding(
+                        owner.buffer(),
+                        self.visits[slot].table.as_mut().unwrap(),
+                        index,
+                        false,
+                    )?;
+                    self.pages += 1;
+                    Page::Device(owner)
+                };
+                self.visits[slot].pages.push(page);
+            }
+            self.visits[slot].rows = vs.rows;
+        }
+        device.stream.synchronize()?;
+        Ok(())
+    }
+}
+
+#[cfg(all(test, all(feature = "rocm", feature = "iq3")))]
 #[test]
 fn trial_never_turns_rejected_suffix_into_an_eviction_source() {
     let pos = EXT + 3 * PAGE_ROWS - 2;

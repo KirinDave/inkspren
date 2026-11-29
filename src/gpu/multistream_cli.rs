@@ -587,10 +587,6 @@ fn summary(driver: &Driver) {
 mod tests {
     use super::*;
 
-    fn lines<'a>(args: &'a [&'a str]) -> impl Iterator<Item = String> + 'a {
-        args.iter().map(|arg| String::from(*arg))
-    }
-
     fn parse(script: &str, vocab: Option<u32>) -> Result<TickLine> {
         parse_line(script, "line 1", vocab, 3)
     }

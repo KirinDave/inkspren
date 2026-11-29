@@ -52,7 +52,7 @@ fn code(output: &Output) -> i32 {
     output.status.code().unwrap_or(-1)
 }
 
-#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(feature = "serve", target_os = "linux"))]
 #[test]
 fn configured_lists_singleton_repeats_and_both_through_the_executable() {
     let arrays = r#"{"patches": ["loopcd", "policy:p.json"], "tool_prefix_files": ["b.txt", "a.txt"]}"#;

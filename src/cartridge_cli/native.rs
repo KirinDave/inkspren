@@ -1,3 +1,4 @@
+use crate::cli::DrafterChoice;
 use crate::gpu::cartridge::{Family, Native, Planes, CONV_WORDS, SLIDING_ROWS};
 use inkspren::ikv::slice::{resolve_line_range, SliceSpec};
 use inkspren::ikv::{self, MountedIkv, ReadState, StateResult, IKV_FLAG_PREFIX_CONDITIONED};
@@ -50,14 +51,19 @@ pub(super) fn parse_lines(value: &str) -> StateResult<SliceSpec> {
 
 fn with_engine(
     settings: &CartridgeSettings,
+    drafter: DrafterChoice,
     action: impl FnOnce(&mut Native, &Tokenizer) -> StateResult<()>,
 ) -> StateResult<()> {
     let load = Instant::now();
-    let model = settings
-        .model
-        .as_deref()
-        .ok_or("ROCm cartridge commands require --model PATH")?;
-    let mut engine = Native::open(model, settings.ctx, Guidance::Hidden)?;
+    let (model, registered_iq3) =
+        crate::cli::resolve_model_path(settings.model.as_deref().unwrap_or("auto"))?;
+    let mut engine = Native::open(
+        &model,
+        registered_iq3,
+        settings.ctx,
+        Guidance::Hidden,
+        drafter,
+    )?;
     if engine.guidance() != Guidance::Hidden {
         return Err("native effective guidance is not Hidden".into());
     }
@@ -74,7 +80,9 @@ fn with_engine(
 }
 
 pub(super) fn pack_command(args: PackArgs, settings: CartridgeSettings) -> StateResult<()> {
-    with_engine(&settings, |engine, tk| pack(engine, tk, &args))
+    with_engine(&settings, DrafterChoice::Off, |engine, tk| {
+        pack(engine, tk, &args)
+    })
 }
 
 pub(super) fn read_command(args: ReadArgs, settings: CartridgeSettings) -> StateResult<()> {
@@ -83,7 +91,8 @@ pub(super) fn read_command(args: ReadArgs, settings: CartridgeSettings) -> State
         return Err("read requires a nonempty prompt".into());
     }
     let lines = args.lines.as_deref().map(parse_lines).transpose()?;
-    with_engine(&settings, |engine, tk| {
+    let drafter = settings.drafter.unwrap_or(DrafterChoice::Auto);
+    with_engine(&settings, drafter, |engine, tk| {
         read(
             engine,
             tk,
@@ -98,7 +107,7 @@ pub(super) fn read_command(args: ReadArgs, settings: CartridgeSettings) -> State
 
 pub(super) fn verify_command(args: VerifyArgs, settings: CartridgeSettings) -> StateResult<()> {
     let question = settings.question()?;
-    with_engine(&settings, |engine, tk| {
+    with_engine(&settings, DrafterChoice::Off, |engine, tk| {
         verify::run(engine, tk, &args, &question)
     })
 }
@@ -331,7 +340,7 @@ fn read(
         }
     }
     let sources_json = sources.iter().map(|s|json!({"name":s.name,"content_hash":format!("{:016x}",s.hash),"framed_tokens":s.ids.len()})).collect::<Vec<_>>();
-    let max = max_tokens.unwrap_or(256);
+    let max = max_tokens.unwrap_or(4096);
     let mut ended = generate(
         engine,
         tk,
@@ -381,7 +390,7 @@ fn generate(
     mut fields: serde_json::Value,
 ) -> StateResult<bool> {
     let before = engine.position();
-    let mut token = engine.prefill(&q)?;
+    let token = engine.prefill(&q)?;
     let prefill_ms = ms(t);
     let dec = Instant::now();
     let mut out = std::io::stdout().lock();
@@ -389,26 +398,22 @@ fn generate(
     let mut selected = Vec::new();
     let cap = max.min(engine.limit().saturating_sub(engine.position()));
     let mut first_visible = None;
-    for i in 0..cap {
-        selected.push(token);
-        if token == tk.eos {
-            break;
-        }
+    let eos = engine.generate_greedy(token, cap, tk.eos, |tok| {
+        selected.push(tok);
         if first_visible.is_none()
             && !renderer.thinking
-            && !tk.is_special(token)
-            && std::str::from_utf8(&tk.decode_bytes(token)).is_ok_and(|s| !s.trim().is_empty())
+            && !tk.is_special(tok)
+            && std::str::from_utf8(&tk.decode_bytes(tok)).is_ok_and(|s| !s.trim().is_empty())
         {
             first_visible = Some(ms(t));
         }
-        renderer.push(tk, token, &mut out);
-        if i + 1 != cap {
-            token = engine.advance(token)?;
-        }
+        renderer.push(tk, tok, &mut out);
+    })?;
+    if eos {
+        selected.push(tk.eos);
     }
     renderer.end(&mut out);
     writeln!(out)?;
-    let eos = selected.last() == Some(&tk.eos);
     let [full_cache_bytes, sliding_cache_bytes] = engine.cache_bytes();
     let measured = json!({"raw_question_tokens":q.len(),"prefill_ms":prefill_ms,"first_visible_ms":first_visible,
         "decode_ms":ms(dec),"e2e_ms":ms(t),"selected_ids":selected,"eos":eos,"cap":cap,

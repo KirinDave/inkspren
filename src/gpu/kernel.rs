@@ -159,6 +159,7 @@ kernels! {
 
 impl KernelId {
     /// Paged-attention launches, which the scheduler's conformance tests count by shape.
+    #[cfg(test)]
     pub(super) const fn paged(self) -> bool {
         matches!(
             self,

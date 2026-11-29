@@ -52,7 +52,7 @@ impl Device {
                 graph.invalidate();
             }
             self.whole_decode.graphs[2..].fill_with(|| None);
-            #[cfg(feature = "rocm-iq3")]
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
             if let Some(v) = &mut self.whole_decode.verify {
                 v.clear_graphs();
             }
@@ -86,10 +86,6 @@ impl Device {
             return Err("drafter needs the matching accepted history before target reuse".into());
         }
         Ok(())
-    }
-
-    pub(in crate::gpu) fn draft_taps_address(&self, rows: usize) -> [u32; 2] {
-        self.draft_taps_address_at(0, rows)
     }
 
     pub(in crate::gpu) fn draft_taps_address_at(&self, row_offset: usize, rows: usize) -> [u32; 2] {
