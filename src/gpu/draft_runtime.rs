@@ -1,7 +1,7 @@
 use super::model::EXT;
 use super::native_draft::Drafter;
-use super::schedule::verify_graph::{accepted, CaptureUnavailable, Verify, WIDTH};
-use super::{Engine, Guidance, Opts, Result, Session};
+use super::schedule::verify_graph::{CaptureUnavailable, Verify, WIDTH};
+use super::{Engine, Guidance, Opts, Result, Sampler, Session};
 use crate::assets::{self, DraftKind};
 use crate::cli::{cli_runtime::InferenceSession, DrafterChoice};
 use std::path::Path;
@@ -88,8 +88,6 @@ impl Engine {
             || opts.reuse_prefix_tokens.is_some()
         {
             Some("drafting requires an exclusive run/chat or serve --active-requests 1 session")
-        } else if !(opts.temp <= 0.) {
-            Some("drafting requires --temp 0; requested sampling is unchanged")
         } else if !self.prefill.is_fast() || self.guidance() != Guidance::Hidden {
             Some("drafting requires the Fast GPU profile and Hidden guidance")
         } else if opts.kv4.is_some() || opts.kv8 || opts.kv_v8_on_spill {
@@ -110,6 +108,10 @@ impl Engine {
             )
         });
         if opts.drafter == DrafterChoice::Off || !valid_command {
+            return Ok(());
+        }
+        if opts.drafter == DrafterChoice::Auto && opts.temp > 0.0 {
+            eprintln!("[inkling] drafter auto: ordinary sampled decode; choose dspark or dflash2 to opt in");
             return Ok(());
         }
         if let Some(reason) = blocked {
@@ -275,6 +277,7 @@ impl Session<'_> {
         &mut self,
         root: u32,
         remaining: usize,
+        sampler: &mut Sampler,
         on_token: &mut impl FnMut(u32) -> bool,
     ) -> Result<Group> {
         let e = &self.engine;
@@ -304,9 +307,8 @@ impl Session<'_> {
                     .cast_mut(),
             )
             .ok_or("native drafter returned a null proposal")?;
-            let receipt = runtime
-                .verify
-                .check(self.engine, pos, root, self.eos, rows)?;
+            let sampled = !sampler.greedy();
+            let receipt = runtime.verify.check(self.engine, pos, root, self.eos, rows, sampled)?;
             let valid = receipt[7] as usize;
             assert!((1..=WIDTH).contains(&valid));
             runtime.windows += 1;
@@ -316,26 +318,35 @@ impl Session<'_> {
             }
             let mut ids = [root; WIDTH];
             ids[1..valid].copy_from_slice(&receipt[..valid - 1]);
-            let guesses = &receipt[8..8 + valid];
-            let (count, next) = accepted(&ids[..valid], guesses);
-            let mut keep = 0;
-            while keep < count && self.offer_token(ids[keep], remaining - keep, on_token) {
-                keep += 1;
-            }
-            runtime.verify.commit(self.engine, pos, keep)?;
+            let attempted = walk(
+                self,
+                &ids[..valid],
+                |session, id, row| session.offer_token(id, remaining - row, on_token),
+                |session, row| {
+                    if sampled {
+                        Verify::sample_row(session.engine, row, sampler)
+                    } else {
+                        Ok(receipt[8 + row])
+                    }
+                },
+            );
+            let Walk { keep, next } = match attempted {
+                Ok(walk) => walk,
+                Err(error) => {
+                    runtime.verify.commit(self.engine, pos, 0)?;
+                    return Err(error);
+                }
+            };
+            runtime.verify.commit_selected(self.engine, pos, keep, sampled.then_some(next).flatten())?;
             if keep > 0 {
                 self.engine.device.publish_draft(pos, &ids[..keep])?;
                 self.pos = pos + keep;
                 runtime.accepted += keep as u64;
             }
-            if keep < count {
-                Ok(Group::Stopped)
-            } else {
-                Ok(Group::Progress {
-                    consumed: keep,
-                    next,
-                })
-            }
+            Ok(match next {
+                None => Group::Stopped,
+                Some(next) => Group::Progress { consumed: keep, next },
+            })
         })();
         self.engine.draft = Some(runtime);
         if let Err(error) = &result {
@@ -347,3 +358,32 @@ impl Session<'_> {
         result
     }
 }
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct Walk {
+    pub keep: usize,
+    pub next: Option<u32>,
+}
+
+/// Follow the target's selection from each consumed row. A callback stop leaves
+/// that token pending and does not draw from its distribution.
+pub(in crate::gpu) fn walk<S>(
+    state: &mut S,
+    ids: &[u32],
+    mut consume: impl FnMut(&mut S, u32, usize) -> bool,
+    mut predict: impl FnMut(&mut S, usize) -> Result<u32>,
+) -> Result<Walk> {
+    for (row, &id) in ids.iter().enumerate() {
+        if !consume(state, id, row) {
+            return Ok(Walk { keep: row, next: None });
+        }
+        let next = predict(state, row)?;
+        if ids.get(row + 1) != Some(&next) {
+            return Ok(Walk { keep: row + 1, next: Some(next) });
+        }
+    }
+    unreachable!("a verifier window always contains a root")
+}
+
+#[cfg(test)]
+mod sampled_tests;

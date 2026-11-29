@@ -2,9 +2,17 @@ use super::{Device, RuntimeModel, WeightStorage};
 use crate::gpu::{decode_graph::DecodeGraph, Result};
 
 #[cfg(feature = "rocm-iq3")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::gpu) struct VerifyKey {
+    pub journal: [u32; 3],
+    pub tapped: bool,
+    pub sampled: bool,
+}
+
+#[cfg(feature = "rocm-iq3")]
 pub(in crate::gpu) struct VerifyBuffers {
     // Drop the executable before it can lose any of its operands.
-    pub graph: Option<([u32; 3], bool, DecodeGraph)>,
+    pub graph: Option<(VerifyKey, DecodeGraph)>,
     pub table: crate::gpu::driver::Buffer<u8>,
     pub proposals: crate::gpu::driver::Buffer<u32>,
     pub metadata: crate::gpu::driver::Buffer<u32>,

@@ -812,8 +812,8 @@ impl Session<'_> {
         let mut emitted = 0;
         while emitted < max {
             #[cfg(feature = "rocm-iq3")]
-            if sampler.greedy() && self.engine.draft.is_some() {
-                match self.draft_group(token, max - emitted, &mut on_token)? {
+            if self.engine.draft.is_some() {
+                match self.draft_group(token, max - emitted, sampler, &mut on_token)? {
                     draft_runtime::Group::Progress { consumed, next } => {
                         emitted += consumed;
                         token = next;
@@ -1030,7 +1030,7 @@ impl InferenceSession for Session<'_> {
         {
             let graph = self.engine.device.whole_decode.replays - before_graph;
             let draft = before_draft.zip(self.engine.draft_counts());
-            if graph != 0 || draft.is_some() {
+            if self.engine.device.whole_decode.enabled || graph != 0 || draft.is_some() {
                 let (mode, windows, accepted) = draft.map_or(("off", 0, 0), |((_, w0, a0), (mode, w1, a1))| (mode, w1-w0, a1-a0));
                 eprintln!("[inkling] decode: drafter={mode} W4_windows={windows} W4_kept={accepted} whole_B1={graph} committed={} retained_input_end={before_pos} pending={} decode_ms={:.3}", self.pos-before_pos, self.pending.map_or(0, |id| id), elapsed.as_secs_f64()*1000.);
             }

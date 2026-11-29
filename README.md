@@ -71,9 +71,11 @@ artifacts are checked against pinned digests and cached on first use.
 `INK_ASSET_CACHE` overrides the cache directory; set `INK_OFFLINE=1` to refuse
 cache misses without downloading.
 
-`--drafter auto` chooses packed DSpark when compatible. `--drafter dspark` and
+`--drafter auto` chooses packed DSpark for compatible greedy requests; sampled
+drafting is opt-in. `--drafter dspark` and
 `--drafter dflash2` require a compatible resident IQ3 target, Fast/Hidden, dense
-FP16 KV, greedy decoding (`--temp 0`), and no active patches. For Messages this
+FP16 KV and no active patches. Sampled decoding uses the ordinary target sampler
+for each consumed row; a draft token is only an offer. For Messages this
 requires `--active-requests 1`. The explicit options report unavailable
 configurations; `--drafter off` prevents draft asset resolution, but still
 resolves the target and permits compatible whole-step scalar decode. Ordinary

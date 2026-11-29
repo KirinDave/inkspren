@@ -848,7 +848,6 @@ impl<'a> Step<'a> {
     }
 
     fn project_head(&mut self, row: usize, states: &[usize]) -> Result<()> {
-        let model = self.model;
         let ar = self.ar;
         let fout = ar.rows(row..row + 1).start as u32 + ar.fout;
         self.mix_head(row..row + 1, states)?;
@@ -856,6 +855,12 @@ impl<'a> Step<'a> {
         if self.draft_rows == 1 {
             self.draft_tap(3, fout)?;
         }
+        self.project_mixed_head(fout)
+    }
+
+    fn project_mixed_head(&mut self, fout: u32) -> Result<()> {
+        let model = self.model;
+        let ar = self.ar;
         self.device.project_policy(fout as usize)?;
         self.mv_in(
             &[Self::seg(&model.output, fout, ar.logits)],

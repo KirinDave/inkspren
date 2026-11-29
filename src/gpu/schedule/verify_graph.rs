@@ -9,9 +9,10 @@ use super::{
     SPLIT_TARGET, Visit,
 };
 use crate::gpu::{
+    device::whole_decode::VerifyKey,
     driver::{self, DevicePtr, DevicePtrMut, LaunchConfig, Stream},
     model::{EMBED_SET, EXT, HD},
-    Engine,
+    Engine, Sampler,
 };
 use rocmrc::hip::{result::HipError, sys};
 use std::{ops::Range, ptr::NonNull, time::Instant};
@@ -46,19 +47,6 @@ fn words(address: u64) -> [u32; 2] {
 
 fn pointer_words(ptr: u64) -> [u32; 2] {
     words(ptr)
-}
-
-/// Donor acceptance arithmetic: compare each draft follower against the
-/// prediction made one row earlier. Returns the number of inputs (including
-/// the root) whose continuations matched, and the pending correction.
-pub(in crate::gpu) fn accepted(inputs: &[u32], predictions: &[u32]) -> (usize, u32) {
-    assert_eq!(inputs.len(), predictions.len());
-    for (i, (&draft, &guess)) in inputs[1..].iter().zip(predictions).enumerate() {
-        if draft != guess {
-            return (i + 1, guess);
-        }
-    }
-    (inputs.len(), predictions[inputs.len() - 1])
 }
 
 #[derive(Clone, Copy)]
@@ -158,7 +146,7 @@ impl Step<'_> {
         rows: NonNull<i32>,
         root: u32,
         eos: u32,
-        prefix: [u32; 3],
+        key: VerifyKey,
     ) -> Result<()> {
         let stream = self.device.stream.clone();
         stream.context().bind_to_thread()?;
@@ -174,15 +162,10 @@ impl Step<'_> {
             };
             self.verify_live = Some(live);
             let receipt = words(driver::address(verify.receipt.device_ptr(&stream).0));
-            // All four grouped rows are valid. At shorter tails use the whole B1 graph.
-            let tapped = self.draft_rows != 0;
-            let rebuild = !verify
-                .graph
-                .as_ref()
-                .is_some_and(|(p, t, _)| *p == prefix && *t == tapped);
+            let rebuild = !verify.graph.as_ref().is_some_and(|(old, _)| *old == key);
             (receipt, rebuild)
         };
-        self.verifier_prefix = prefix;
+        self.verifier_prefix = key.journal;
         // The producer and this copy are sequential on the target stream. The captured
         // graph only sees the stable proposal buffer, never the producer's allocation.
         self.go(
@@ -199,12 +182,10 @@ impl Step<'_> {
             (1, 1, 1),
             1,
         )?;
-        // All four grouped rows are valid. At shorter tails use the whole B1 graph.
-        let tapped = self.draft_rows != 0;
         if rebuild {
             let started = Instant::now();
             let captured = GraphBuilder::capture(&stream, || {
-                self.prefill_body(0, WIDTH, false, None, None, true)
+                self.prefill_body(0, WIDTH, false, None, None, !key.sampled)
             })
             .and_then(|builder| {
                 let nodes = builder.node_count();
@@ -215,11 +196,11 @@ impl Step<'_> {
             match captured {
                 Ok((nodes, graph)) => {
                     let verify = self.device.whole_decode.verify.as_mut().unwrap();
-                    verify.graph = Some((prefix, tapped, graph));
+                    verify.graph = Some((key, graph));
                     verify.builds += 1;
                     eprintln!(
-                        "[inkling] whole W4 HIP graph: taps={tapped} nodes={nodes} build_ms={:.3}",
-                        started.elapsed().as_secs_f64() * 1000.
+                        "[inkling] whole W4 HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3}",
+                        key.tapped, key.sampled, started.elapsed().as_secs_f64() * 1000.
                     );
                 }
                 Err(error) => {
@@ -231,8 +212,11 @@ impl Step<'_> {
         }
         {
             let verify = self.device.whole_decode.verify.as_mut().unwrap();
-            verify.graph.as_ref().unwrap().2.launch()?;
+            verify.graph.as_ref().unwrap().1.launch()?;
             verify.replays += 1;
+        }
+        if key.sampled {
+            return Ok(());
         }
         self.go(
             KernelId::VerifyCollect,
@@ -405,10 +389,11 @@ impl Verify {
         root: u32,
         eos: u32,
         rows: NonNull<i32>,
+        sampled: bool,
     ) -> Result<[u32; 12]> {
         guards(e, pos)?;
         self.undo.save(e, pos, WIDTH)?;
-        match self.trial(e, pos, root, eos, rows) {
+        match self.trial(e, pos, root, eos, rows, sampled) {
             Ok(receipt) => Ok(receipt),
             Err(error) => {
                 // Pre-submit rollback: the target state returns to `pos`
@@ -417,6 +402,26 @@ impl Verify {
                 Err(error)
             }
         }
+    }
+
+    // The tapped trunk left the exact f32 head inputs in reverse chronological
+    // arena rows. Use the normal output projection, pinned readback and sampler.
+    pub(in crate::gpu) fn sample_row(e: &mut Engine, row: usize, sampler: &mut Sampler) -> Result<u32> {
+        let ar = e.arena;
+        let row = WIDTH - 1 - row;
+        let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
+        step.weight = super::OUTPUT_SET;
+        step.device.bind(step.model, step.weight)?;
+        step.project_mixed_head(ar.rows(row..row + 1).start as u32 + ar.fout)?;
+        e.sample(sampler)
+    }
+
+    pub(in crate::gpu) fn commit_selected(&mut self, e: &mut Engine, pos: usize, keep: usize, correction: Option<u32>) -> Result<()> {
+        self.commit(e, pos, keep)?;
+        if let Some(id) = correction {
+            e.set_tokens(pos + keep, &[id])?;
+        }
+        Ok(())
     }
 
     pub(in crate::gpu) fn commit(&mut self, e: &mut Engine, pos: usize, keep: usize) -> Result<()> {
@@ -435,6 +440,7 @@ impl Verify {
         root: u32,
         eos: u32,
         rows: NonNull<i32>,
+        sampled: bool,
     ) -> Result<[u32; 12]> {
         let stream = e.device.stream.clone();
         let (ptr, _write) = self.undo.row0.as_mut().unwrap().device_ptr_mut(&stream);
@@ -445,11 +451,14 @@ impl Verify {
         if tapped {
             step.enable_draft_taps(WIDTH);
         }
-        step.verify_graph(pos, rows, root, eos, [lo, hi, 0])?;
-        let receipt = stream
-            .clone_dtoh(&e.device.whole_decode.verify.as_ref().unwrap().receipt)?;
+        assert!(!sampled || tapped);
+        step.verify_graph(pos, rows, root, eos, VerifyKey { journal: [lo, hi, 0], tapped, sampled })?;
+        let receipt = &e.device.whole_decode.verify.as_ref().unwrap().receipt;
+        let words = if sampled { 8 } else { 12 };
+        let mut result = [0; 12];
+        result[..words].copy_from_slice(&stream.clone_dtoh(&receipt.slice(..words))?);
         e.device.check_experts()?;
-        Ok(receipt.try_into().unwrap())
+        Ok(result)
     }
 }
 

@@ -495,9 +495,6 @@ pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
         if !matches!(command, "run" | "chat" | "serve") {
             return Err("native drafters are available for run, chat, and serve".into());
         }
-        if !(options.temp <= 0.0) {
-            return Err("native drafters require --temp 0; use --drafter off to keep sampling".into());
-        }
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         if command == "serve" && options.concurrency.active_requests != 1 {
             return Err("native drafters require --active-requests 1; use --drafter off to retain concurrent serve".into());
