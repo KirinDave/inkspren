@@ -21,6 +21,18 @@ pub(in crate::gpu) const INVALID_VALUE_STATUS: RawStatus = sys::hipError_t::hipE
 pub(in crate::gpu) const ILLEGAL_ADDRESS_STATUS: RawStatus =
     sys::hipError_t::hipErrorIllegalAddress;
 
+#[cfg(feature = "serve")]
+pub(in crate::gpu) fn context_lost(error: &Error) -> bool {
+    matches!(
+        error.0,
+        RawStatus::hipErrorIllegalAddress
+            | RawStatus::hipErrorLaunchTimeOut
+            | RawStatus::hipErrorContextIsDestroyed
+            | RawStatus::hipErrorAssert
+            | RawStatus::hipErrorLaunchFailure
+    )
+}
+
 pub(in crate::gpu) fn check_before_alloc(ctx: &Context) -> Result<(), Error> {
     ctx.check_err()?;
     unsafe { sys::hipPeekAtLastError().result() }

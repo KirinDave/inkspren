@@ -123,10 +123,56 @@ pub(super) fn checkpoint(
     stream: &crate::gpu::driver::Stream,
     cancel: Option<&dyn Fn() -> bool>,
 ) -> crate::Result<()> {
+    checkpoint_after(|| stream.synchronize(), cancel)
+}
+
+fn checkpoint_after(
+    fence: impl FnOnce() -> Result<(), super::driver::Error>,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> crate::Result<()> {
     if cancel.is_some() {
-        stream.synchronize()?;
+        super::driver::guard_cleanup(fence())?;
     }
     check_cancelled(cancel)
+}
+
+#[cfg(all(test, feature = "serve"))]
+#[test]
+fn segment_fence_poison_precedes_cancellation() {
+    use super::driver;
+    use crate::serve::{run_worker, QueueLimits, Sampling};
+    use std::{cell::Cell, process::Command};
+
+    const CHILD: &str = "INK_TEST_SEGMENT_FENCE";
+    if std::env::var_os(CHILD).is_some() {
+        run_worker(
+            0,
+            QueueLimits::new(1, 4096).unwrap(),
+            Sampling::default(),
+            |_worker| {
+                let _ = checkpoint_after(
+                    || Err(driver::Error(driver::ILLEGAL_ADDRESS_STATUS)),
+                    Some(&|| panic!("client cancellation hid a failed segment fence")),
+                );
+                panic!("worker survived context loss");
+            },
+        ).unwrap();
+        return;
+    }
+    let fenced = Cell::new(false);
+    let result = checkpoint_after(|| { fenced.set(true); Ok(()) }, Some(&|| {
+        assert!(fenced.get());
+        true
+    }));
+    assert!(result.unwrap_err().is::<Cancelled>());
+    let path = module_path!().split_once("::").unwrap().1;
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args(["--nocapture", "--exact", &format!("{path}::segment_fence_poison_precedes_cancellation")])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(70), "{child:?}");
+    assert!(String::from_utf8_lossy(&child.stderr).contains("fatal Messages worker failure"));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

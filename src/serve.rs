@@ -370,20 +370,46 @@ impl Worker {
     }
 }
 
+/// Exit without dropping GPU owners: a poisoned context may hang in teardown.
+/// The managed unit restarts this exit status, not ordinary startup errors.
+pub(crate) fn worker_failed(error: impl std::fmt::Display) -> ! {
+    eprintln!("[inkling] fatal Messages worker failure: {error}");
+    // SAFETY: _exit terminates every thread without running Rust or driver cleanup.
+    unsafe { libc::_exit(70) }
+}
+
+thread_local! {
+    static DRIVING_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn driving_worker() -> bool {
+    DRIVING_WORKER.get()
+}
+
 pub(crate) fn run_worker(
     port: u16,
     limits: QueueLimits,
     sampling: Sampling,
     drive: impl FnOnce(Worker) -> crate::Result<()>,
 ) -> crate::Result<()> {
+    // Binding is startup, not a worker failure (for example, a configured port in use).
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    listener.set_nonblocking(true)?;
     let (sender, worker, wake) = channel(limits);
     let (shutdown, stopped) = oneshot::channel::<()>();
-    let http = spawn_http(port, limits, sender, wake, stopped, sampling)?;
+    let http = spawn_http(listener, limits, sender, wake, stopped, sampling)?;
+    let previous = DRIVING_WORKER.replace(true);
     let result = drive(worker);
+    DRIVING_WORKER.set(previous);
+    if let Err(error) = result {
+        worker_failed(error);
+    }
     let _ = shutdown.send(());
-    let http_result = http.join().map_err(|_| "Messages HTTP thread panicked")?;
-    result?;
-    Ok(http_result?)
+    match http.join() {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => worker_failed(error),
+        Err(_) => worker_failed("Messages HTTP thread panicked"),
+    }
 }
 
 /// The queue halves of one worker: the router side and the inference side.
@@ -402,7 +428,7 @@ fn channel(limits: QueueLimits) -> (mpsc::Sender<Job>, Worker, Arc<Wake>) {
 
 /// The loopback listener thread of `run_worker`.
 fn spawn_http(
-    port: u16,
+    listener: std::net::TcpListener,
     limits: QueueLimits,
     sender: mpsc::Sender<Job>,
     wake: Arc<Wake>,
@@ -418,8 +444,7 @@ fn spawn_http(
                     .enable_all()
                     .build()?;
                 runtime.block_on(async move {
-                    let listener =
-                        tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+                    let listener = tokio::net::TcpListener::from_std(listener)?;
                     let addr = listener.local_addr()?;
                     let app = router_with_limits(sender, limits, wake, sampling);
                     eprintln!("[inkling] Messages ready at http://{addr}/v1/messages");
@@ -562,13 +587,16 @@ fn router_with_limits(
         })
 }
 
-async fn models() -> Json<Value> {
-    Json(json!({
+async fn models(State(app): State<App>) -> Result<Json<Value>, ApiError> {
+    if app.jobs.is_closed() {
+        return Err(ApiError::unavailable());
+    }
+    Ok(Json(json!({
         "data": [{"id": MODEL, "type": "model", "display_name": "Inkling 2 Mini"}],
         "first_id": MODEL,
         "last_id": MODEL,
         "has_more": false,
-    }))
+    })))
 }
 
 /// Dropped after the response's receivers; the worker can then observe cancellation.
@@ -657,6 +685,9 @@ async fn native_loopback_only(req: HttpRequest, next: Next) -> Result<Response, 
 }
 
 async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, ApiError> {
+    if app.jobs.is_closed() {
+        return Err(ApiError::unavailable());
+    }
     if req.headers().contains_key("anthropic-beta") {
         return Err(ApiError::invalid(
             "anthropic-beta options are not supported",
@@ -1638,6 +1669,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopped_worker_cannot_serve_readiness_or_messages() {
+        let (sender, worker) = mpsc::channel(1);
+        let app = router(sender);
+        drop(worker);
+        let models = HttpRequest::builder()
+            .uri("/v1/models")
+            .header(HOST, "127.0.0.1:8899")
+            .body(Body::empty())
+            .unwrap();
+        for request in [models, post_request(valid_body())] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_error(response, StatusCode::SERVICE_UNAVAILABLE, "api_error").await;
+        }
+    }
+
+    #[tokio::test]
     async fn models_lists_only_the_served_model_without_admitting_inference() {
         let (sender, mut worker) = mpsc::channel(1);
         let app = router(sender);
@@ -2308,7 +2355,7 @@ mod tests {
         let error = assert_error(response, StatusCode::BAD_REQUEST, "invalid_request_error").await;
         assert_eq!(error["error"]["message"], "context cannot fit request");
 
-        let answer = tokio::spawn(app.oneshot(stream_request()));
+        let answer = tokio::spawn(app.clone().oneshot(stream_request()));
         let job = within(worker.recv()).await.unwrap();
         job.execute(&mut |_, output, _| {
             assert!(output.start(56));
@@ -2328,6 +2375,12 @@ mod tests {
             json!({"type": "api_error", "message": "inference failed"})
         );
         assert!(within(body.next()).await.is_none());
+        drop(body);
+
+        let answer = tokio::spawn(app.oneshot(post_request(valid_body())));
+        let job = within(worker.recv()).await.unwrap();
+        job.execute(&mut |_, _, _| Ok(reply("next request")));
+        assert_eq!(within(answer).await.unwrap().unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]

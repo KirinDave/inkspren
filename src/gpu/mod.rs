@@ -759,6 +759,7 @@ impl Engine {
                 #[cfg(feature = "rocm-iq3")]
                 if _text_only && self.pager.is_none() && !self.cache.encoding().is_kv8() {
                     if let Err(error) = self.device.start_prefill_graphs(new_ids, pager_bytes) {
+                        driver::before_cleanup(error.as_ref());
                         self.device.finish_wide_prefill(self.arena, false)?;
                         return Err(error);
                     }
@@ -814,6 +815,9 @@ impl Engine {
             return self.prefill_range(pos, tokens, emit_last, cancelled, None);
         }
         let result = self.prefill_range(pos, tokens, emit_last, cancelled, None);
+        if let Err(error) = &result {
+            driver::before_cleanup(error.as_ref());
+        }
         let cleanup = self
             .device
             .finish_wide_prefill(self.arena, emit_last && matches!(result, Ok(true)));

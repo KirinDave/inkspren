@@ -683,7 +683,8 @@ impl Scheduler<'_> {
             }
             match tool_prefix::Pack::new(self.engine, plan) {
                 Ok(pack) => self.packing = Some(pack),
-                Err(_) => {
+                Err(error) => {
+                    quantum::fail_if_context_lost(error.as_ref());
                     self.engine.device.stream.synchronize()?;
                     eprintln!("[tool-prefix] event=skipped kind=exact reason=allocation rows={extent}");
                     return Ok(true);
@@ -697,7 +698,8 @@ impl Scheduler<'_> {
         match advanced {
             Ok(true) => self.packing = Some(pack),
             Ok(false) => {},
-            Err(_) => {
+            Err(error) => {
+                quantum::fail_if_context_lost(error.as_ref());
                 self.engine.device.stream.synchronize()?;
                 self.engine.device.reset()?;
                 eprintln!("[tool-prefix] event=skipped kind=exact reason=preparation");

@@ -22,7 +22,7 @@ use super::{
     prefill::iq3_switch,
 };
 use crate::gpu::driver::{
-    Buffer, Context, DevicePtr, Function, HostPrefix, LaunchConfig, PushKernelArg, ReadBack,
+    self, Buffer, Context, DevicePtr, Function, HostPrefix, LaunchConfig, PushKernelArg, ReadBack,
     Stream, read_back,
 };
 use std::{path::PathBuf, sync::Arc};
@@ -1078,7 +1078,8 @@ impl Device {
         } else {
             Ok(())
         };
-        let fence = self.stream.synchronize();
+        let copy = driver::guard_cleanup(copy);
+        let fence = driver::guard_cleanup(self.stream.synchronize());
         if fence.is_err() {
             fence_for_drop(&self.stream);
         }

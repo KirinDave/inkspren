@@ -209,6 +209,13 @@ fn print_usage(command: &str) {
     }
 }
 
+fn parse_value<T: std::str::FromStr>(option: &str, value: &str) -> T {
+    value.parse().unwrap_or_else(|_| {
+        eprintln!("invalid value for {option}: {value}");
+        std::process::exit(2);
+    })
+}
+
 pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opts) {
     let cmd = args.next().unwrap_or_else(|| "help".into());
     let mut guidance = None;
@@ -260,7 +267,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
             "-m" | "--model" => o.model = v(),
             "-p" | "--prompt" => o.prompt = v(),
             "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
-            "-n" => { o.n = v().parse().unwrap(); o.n_set = true; }
+            "-n" => { o.n = parse_value(&a, &v()); o.n_set = true; }
             "-c" | "--ctx" => {
                 o.ctx = Some(v().parse::<usize>().ok().filter(|&n| n >= 64).unwrap_or_else(|| {
                     eprintln!("--ctx must be an integer of at least 64 tokens");
@@ -392,13 +399,13 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
             "--effort" => o.effort = v(),
             "--system" => o.system = v(),
             "--temp" => {
-                o.temp = v().parse().unwrap();
+                o.temp = parse_value(&a, &v());
                 #[cfg(all(target_os = "macos", feature = "metal"))]
                 if let Some(release) = &mut o.release { release.temp_set = true; }
             }
-            "--top-p" => o.top_p = v().parse().unwrap(),
-            "--top-k" => o.top_k = v().parse().unwrap(),
-            "--seed" => o.seed = v().parse().unwrap(),
+            "--top-p" => o.top_p = parse_value(&a, &v()),
+            "--top-k" => o.top_k = parse_value(&a, &v()),
+            "--seed" => o.seed = parse_value(&a, &v()),
             "--greedy" => {
                 o.temp = 0.0;
                 #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -407,7 +414,7 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
             "--hide-thinking" => o.hide_thinking = true,
             "--ref" => o.reference = v(),
             "-q" => o.quiet = true,
-            "--stop" => o.stop = v().parse().unwrap(),
+            "--stop" => o.stop = parse_value(&a, &v()),
             "-h" | "--help" => {
                 print_usage(&cmd);
                 std::process::exit(0);

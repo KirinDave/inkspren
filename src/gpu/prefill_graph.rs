@@ -40,7 +40,9 @@ impl Capture {
 
     fn end(&mut self) -> std::result::Result<RawGraph, driver::Error> {
         self.active = false;
-        let result = unsafe { result::stream::end_capture(self.stream.hip_stream()) };
+        let result = driver::guard_cleanup(unsafe {
+            result::stream::end_capture(self.stream.hip_stream())
+        });
         if self.restore_tracking {
             unsafe { self.stream.context().enable_event_tracking() };
         }
@@ -55,7 +57,7 @@ impl Drop for Capture {
                 Ok(graph) if !graph.is_null() => self
                     .stream
                     .context()
-                    .record_err(unsafe { driver::destroy_graph(graph) }),
+                    .record_err(driver::guard_cleanup(unsafe { driver::destroy_graph(graph) })),
                 Ok(_) => {}
                 Err(err) => self.stream.context().record_err::<()>(Err(err)),
             }

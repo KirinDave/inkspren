@@ -378,6 +378,7 @@ fn capture_draft(
                 Ok(true)
             }
             Err(error) => {
+                super::quantum::fail_if_context_lost(error.as_ref());
                 super::super::reload::drain(&engine.device.stream)?;
                 eprintln!(
                     "[inkling] Messages draft capture skipped: request={request_id} error={error}"
@@ -414,6 +415,7 @@ fn resume_draft(
             }
             Ok(None) => {}
             Err(error) => {
+                super::quantum::fail_if_context_lost(error.as_ref());
                 super::super::reload::drain(&engine.device.stream)?;
                 eprintln!(
                     "[inkling] Messages draft restore skipped: request={request_id} error={error}"
@@ -538,7 +540,8 @@ pub(super) fn prepare_claim(
             let resumed = if let Some((state, _)) = paired {
                 match session.engine.resume_draft_checkpoint(reused, state) {
                     Ok(state) => state.is_some(),
-                    Err(_) => {
+                    Err(error) => {
+                        super::quantum::fail_if_context_lost(error.as_ref());
                         super::super::reload::drain(&session.engine.device.stream)?;
                         false
                     }

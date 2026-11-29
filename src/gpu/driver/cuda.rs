@@ -41,6 +41,18 @@ pub(in crate::gpu) const INVALID_VALUE_STATUS: RawStatus = sys::CUresult::CUDA_E
 pub(in crate::gpu) const ILLEGAL_ADDRESS_STATUS: RawStatus =
     sys::CUresult::CUDA_ERROR_ILLEGAL_ADDRESS;
 
+#[cfg(feature = "serve")]
+pub(in crate::gpu) fn context_lost(error: &Error) -> bool {
+    matches!(
+        error.0,
+        RawStatus::CUDA_ERROR_ILLEGAL_ADDRESS
+            | RawStatus::CUDA_ERROR_LAUNCH_TIMEOUT
+            | RawStatus::CUDA_ERROR_CONTEXT_IS_DESTROYED
+            | RawStatus::CUDA_ERROR_ASSERT
+            | RawStatus::CUDA_ERROR_LAUNCH_FAILED
+    )
+}
+
 pub(in crate::gpu) fn check_before_alloc(ctx: &Context) -> Result<(), Error> {
     ctx.check_err()?;
     Ok(())

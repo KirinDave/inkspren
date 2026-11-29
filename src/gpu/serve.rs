@@ -488,7 +488,7 @@ impl<'a> Serial<'a> {
         output: &mut Output,
         request_id: &str,
     ) -> Outcome {
-        let internal = |err: Box<dyn std::error::Error>| Failure::Internal(err.to_string());
+        let internal = quantum::internal;
         let (session, cache, device_idle) = state;
         let vision::Prompt { tokens, bounds, images } = self.vision.borrow_mut().prompt(
             &self.options.model, self.protocol, self.tk, &request, self.effort,

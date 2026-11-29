@@ -118,7 +118,7 @@ impl GraphBuilder {
     ) -> Result<DecodeGraph> {
         self.inner.route = route;
         self.inner.next_vec = next_vec;
-        self.inner.exec = unsafe { driver::instantiate_graph(self.inner.graph)? };
+        self.inner.exec = driver::guard_cleanup(unsafe { driver::instantiate_graph(self.inner.graph) })?;
         Ok(self.inner)
     }
 }
@@ -134,15 +134,15 @@ impl DecodeGraph {
 impl Drop for DecodeGraph {
     fn drop(&mut self) {
         let ctx = self.stream.context();
-        if let Err(err) = ctx.bind_to_thread() {
+        if let Err(err) = driver::guard_cleanup(ctx.bind_to_thread()) {
             ctx.record_err::<()>(Err(err));
             return;
         }
         if !self.exec.is_null() {
-            ctx.record_err(unsafe { driver::destroy_graph_exec(self.exec) });
+            ctx.record_err(driver::guard_cleanup(unsafe { driver::destroy_graph_exec(self.exec) }));
         }
         if !self.graph.is_null() {
-            ctx.record_err(unsafe { driver::destroy_graph(self.graph) });
+            ctx.record_err(driver::guard_cleanup(unsafe { driver::destroy_graph(self.graph) }));
         }
     }
 }

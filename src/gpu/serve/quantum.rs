@@ -2,7 +2,14 @@ use super::super::{Sampler, Session};
 use crate::serve::Failure;
 use std::{ops::Range, time::Instant};
 
+pub(super) fn fail_if_context_lost(error: &(dyn std::error::Error + 'static)) {
+    if let Some(error) = super::super::driver::lost_context(error) {
+        crate::serve::worker_failed(error);
+    }
+}
+
 pub(super) fn internal(error: Box<dyn std::error::Error>) -> Failure {
+    fail_if_context_lost(error.as_ref());
     Failure::Internal(error.to_string())
 }
 
@@ -44,6 +51,9 @@ pub(super) fn prefill(
     } else {
         engine.prefill_range_media(rows.start, &full[rows], emit, Some(&cancelled), None, images)
     };
+    if let Err(error) = &result {
+        fail_if_context_lost(error.as_ref());
+    }
     if width > engine.prefill_width
         && (end == boundary || !matches!(result, Ok(true)) || cancelled())
     {
@@ -92,6 +102,31 @@ pub(super) fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poisoned_driver_error_exits_worker_but_out_of_memory_stays_local() {
+        use super::super::super::driver;
+        use std::process::Command;
+
+        const CHILD: &str = "INK_TEST_FATAL_WORKER";
+        if std::env::var_os(CHILD).is_some() {
+            let _ = internal(Box::new(driver::Error(driver::ILLEGAL_ADDRESS_STATUS)));
+            panic!("poisoned worker survived");
+        }
+        assert!(matches!(
+            internal(Box::new(driver::Error(driver::OOM_STATUS))),
+            Failure::Internal(_)
+        ));
+        let path = module_path!().split_once("::").unwrap().1;
+        let test = format!("{path}::poisoned_driver_error_exits_worker_but_out_of_memory_stays_local");
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args(["--nocapture", "--exact", &test])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(70), "{child:?}");
+        assert!(String::from_utf8_lossy(&child.stderr).contains("fatal Messages worker failure"));
+    }
 
     #[test]
     fn chunking_preserves_unaligned_restore_capture_and_tail() {
