@@ -95,6 +95,10 @@ struct GpuAttnActuator {
 #[cfg_attr(not(feature = "iq3"), allow(dead_code))]
 struct SparseKernels {
     sensor_fn: Function,
+    #[cfg(feature = "rocm-iq3")]
+    probe_w4_fn: Function,
+    #[cfg(feature = "rocm-iq3")]
+    publish_w4_fn: Function,
     attn_fn: Function,
     amp_fn: Function,
     sub_fn: Function,
@@ -119,6 +123,10 @@ impl SparseKernels {
         )?;
         Ok(Self {
             sensor_fn: module.load_function("k_implant_sparse_sensor")?,
+            #[cfg(feature = "rocm-iq3")]
+            probe_w4_fn: module.load_function("k_implant_sparse_probe_w4")?,
+            #[cfg(feature = "rocm-iq3")]
+            publish_w4_fn: module.load_function("k_implant_sparse_publish_w4")?,
             attn_fn: module.load_function("k_implant_attn_scale")?,
             amp_fn: module.load_function("k_wsp_sparse_amp")?,
             sub_fn: module.load_function("k_wsp_sparse_sub")?,
@@ -809,6 +817,55 @@ impl GpuPatchStack {
                         shared_mem_bytes: 0,
                     })?;
             }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::gpu) fn probe_stock_loop(
+        &self, stream: &Arc<Stream>, arena: &Buffer<f32>, act: &Buffer<f32>,
+        receipt: &mut Buffer<u32>, slot: usize, routes: u32, stride: i32,
+    ) -> Result<()> {
+        let sensor = &self.sensors[0];
+        if sensor.slot != slot {
+            return Ok(());
+        }
+        let k = self.kernels.as_ref().unwrap();
+        let li = sensor.layer_idx;
+        let (_, gt) = self.attn_actuators[0].gate.unwrap();
+        let mut trial = receipt.slice_mut(super::schedule::verify_graph::DETECTOR..);
+        unsafe {
+            stream.launch_builder(&k.probe_w4_fn)
+                .arg(arena).arg(act).arg(&k.experts[li]).arg(&k.channels[li]).arg(&k.coeffs[li])
+                .arg(&self.bus.values).arg(&self.bus.sensor_triggers).arg(&mut trial)
+                .arg(&routes).arg(&stride).arg(&sensor.signal_slot).arg(&sensor.trigger_slot)
+                .arg(&sensor.tau).arg(&sensor.decay).arg(&gt)
+                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (64, 1, 1), shared_mem_bytes: 0 })?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) fn stock_loop_active(&self, stream: &Arc<Stream>) -> Result<bool> {
+        let (slot, gt) = self.attn_actuators[0].gate.unwrap();
+        let slot = slot as usize;
+        let value = stream.clone_dtoh(&self.bus.values.slice(slot..slot + 1))?[0];
+        Ok(!matches!(value.partial_cmp(&gt), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)))
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) fn publish_stock_loop(
+        &mut self, stream: &Arc<Stream>, receipt: &Buffer<u32>, keep: u32,
+    ) -> Result<()> {
+        let sensor = &self.sensors[0];
+        let k = self.kernels.as_ref().unwrap();
+        let trial = receipt.slice(super::schedule::verify_graph::DETECTOR..);
+        unsafe {
+            stream.launch_builder(&k.publish_w4_fn)
+                .arg(&trial).arg(&mut self.bus.values).arg(&mut self.bus.sensor_triggers)
+                .arg(&sensor.signal_slot).arg(&sensor.trigger_slot).arg(&keep)
+                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1, 1, 1), shared_mem_bytes: 0 })?;
         }
         Ok(())
     }

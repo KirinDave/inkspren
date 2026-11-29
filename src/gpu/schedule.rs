@@ -2395,6 +2395,10 @@ impl<'a> Step<'a> {
             self.generation,
             post_rows,
         )?;
+        #[cfg(feature = "rocm-iq3")]
+        if self.verify_live.is_some_and(|live| live.stock_loop) {
+            self.device.probe_verify_loop(slot, oldest + first.sel_off as usize, -(stride as i32))?;
+        }
         if post.is_some() {
             return Ok(());
         }

@@ -17,6 +17,8 @@ use rocmrc::hip::{result::HipError, sys};
 use std::{ops::Range, ptr::NonNull, time::Instant};
 
 pub(in crate::gpu) const WIDTH: usize = 4;
+pub(in crate::gpu) const DETECTOR: usize = 8 + WIDTH;
+pub(in crate::gpu) const RECEIPT_WORDS: usize = DETECTOR + 1 + 3 * WIDTH;
 
 // A pre-launch capture or instantiate failure: nothing of the trial executed,
 // the snapshot is restored and the stream is drained, so the controller may
@@ -54,6 +56,7 @@ pub(super) struct LiveInputs {
     proposals: u64,
     table: u64,
     head: VerifyHead,
+    pub(super) stock_loop: bool,
 }
 
 impl LiveInputs {
@@ -224,6 +227,7 @@ pub(in crate::gpu) struct VerifyKey {
     journal: [u32; 3],
     tapped: bool,
     head: VerifyHead,
+    stock_loop: bool,
 }
 
 impl Step<'_> {
@@ -309,6 +313,7 @@ impl Step<'_> {
                 proposals: driver::address(verify.proposals.device_ptr(&stream).0),
                 table: driver::address(verify.table.device_ptr(&stream).0),
                 head: key.head,
+                stock_loop: key.stock_loop,
             };
             self.verify_live = Some(live);
             let receipt = words(driver::address(verify.receipt.device_ptr(&stream).0));
@@ -521,12 +526,25 @@ pub(in crate::gpu) struct Verify {
 }
 
 pub(in crate::gpu) struct Checked {
-    pub receipt: [u32; 12],
+    pub receipt: [u32; DETECTOR],
+    pub safe_rows: usize,
+    #[cfg(test)]
+    pub active: bool,
     head: VerifyHead,
 }
 
 impl Checked {
+    pub(in crate::gpu) fn crossing_offer(&self, keep: usize, next: Option<u32>) -> Option<u32> {
+        let offered = self.receipt[7] as usize;
+        if keep == self.safe_rows && (1..offered).contains(&keep) {
+            next.filter(|&id| id == self.receipt[keep - 1])
+        } else {
+            None
+        }
+    }
+
     pub(in crate::gpu) fn predict(&self, e: &mut Engine, row: usize, sampler: &mut Sampler) -> Result<u32> {
+        assert!(row < self.safe_rows);
         match self.head {
             VerifyHead::Greedy | VerifyHead::GreedyBatch(_) => Ok(self.receipt[8 + row]),
             VerifyHead::SampledBatch(logits) => e.sample_at(sampler, logits.at(row)),
@@ -560,13 +578,13 @@ impl Verify {
 
     #[cfg(feature = "serve")]
     pub(in crate::gpu) fn for_sequence(e: &Engine, cache: &super::super::Geometry) -> Result<Self> {
-        Ok(Self { undo: Undo::new(&e.device.stream, cache, e.device.sequence_fixed_bytes(0) / size_of::<f32>())? })
+        Ok(Self { undo: Undo::new(&e.device.stream, cache, e.device.sequence_cs_bytes() / size_of::<f32>())? })
     }
 
     #[cfg(feature = "serve")]
     pub(in crate::gpu) fn sequence_bytes(e: &Engine) -> usize {
         let [swa, full] = e.cache.prefix_planes(0, 0);
-        let cs = e.device.sequence_fixed_bytes(0);
+        let cs = e.device.sequence_cs_bytes();
         (swa.heads + full.heads) * WIDTH * HD * size_of::<u16>() + cs + cs / 3
             + (WIDTH + 1) * size_of::<i32>()
     }
@@ -595,6 +613,9 @@ impl Verify {
 
     pub(in crate::gpu) fn commit_selected(&mut self, e: &mut Engine, pos: usize, keep: usize, correction: Option<u32>) -> Result<()> {
         self.commit(e, pos, keep)?;
+        if keep != 0 && e.device.implants.has_stock_loop_escape() {
+            e.device.publish_verify_loop(keep)?;
+        }
         if let Some(id) = correction {
             e.set_tokens(pos + keep, &[id])?;
         }
@@ -624,24 +645,37 @@ impl Verify {
         let [lo, hi] = pointer_words(ptr as u64);
         let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
         let tapped = e.device.draft_capacity().is_some();
+        let stock_loop = e.device.implants.has_stock_loop_escape();
         let mut step = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill);
         if tapped {
             step.enable_draft_taps(WIDTH);
         }
         assert!(!sampled || tapped);
         let head = VerifyHead::new(sampled, step.verify_head_scratch());
-        step.verify_graph(pos, rows, root, eos, VerifyKey { journal: [lo, hi, 0], tapped, head })?;
+        step.verify_graph(pos, rows, root, eos, VerifyKey { journal: [lo, hi, 0], tapped, head, stock_loop })?;
         let receipt = &e.device.whole_decode.verify.as_ref().unwrap().receipt;
-        let words = if sampled { 8 } else { 12 };
-        let mut result = [0; 12];
-        result[..words].copy_from_slice(&stream.clone_dtoh(&receipt.slice(..words))?);
+        let words = if stock_loop { DETECTOR + 1 } else if sampled { 8 } else { DETECTOR };
+        let result = stream.clone_dtoh(&receipt.slice(..words))?;
         e.device.check_experts()?;
-        Ok(Checked { receipt: result, head })
+        let mut checks = [0; DETECTOR];
+        let predicted_words = DETECTOR.min(words);
+        checks[..predicted_words].copy_from_slice(&result[..predicted_words]);
+        let gate = if stock_loop { result[DETECTOR] } else { WIDTH as u32 };
+        let active = gate == u32::MAX;
+        let safe_rows = if active { 0 } else { gate as usize };
+        assert!(safe_rows <= WIDTH);
+        Ok(Checked {
+            receipt: checks,
+            head,
+            safe_rows,
+            #[cfg(test)]
+            active,
+        })
     }
 }
 
 fn guards(e: &Engine, pos: usize) -> Result<()> {
-    if !e.device.can_capture_whole_decode() || !e.prefill.is_fast() || !e.device.patch_plan().is_empty() {
+    if !e.device.can_capture_whole_decode() || !e.prefill.is_fast() {
         return Err("W4 verify needs the fast native whole-capture device".into());
     }
     if !e.dense_covers(pos + WIDTH) {
@@ -946,4 +980,26 @@ fn sampled_w4_head_matches_scalar_bits_and_continuation() -> Result<()> {
     e.device.release_verify()?;
     e.device.remove_draft_taps()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod stock_cut_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_reached_crossing_offer_requires_scalar() {
+        for safe_rows in 1..WIDTH {
+            let mut receipt = [0; DETECTOR];
+            receipt[..3].copy_from_slice(&[11, 12, 13]);
+            receipt[7] = WIDTH as u32;
+            let mut checked = Checked { head: VerifyHead::Greedy, receipt, safe_rows, active: false };
+            let cut = Some(checked.receipt[safe_rows - 1]);
+            assert_eq!(checked.crossing_offer(safe_rows, cut), cut);
+            assert_eq!(checked.crossing_offer(safe_rows - 1, cut), None);
+            assert_eq!(checked.crossing_offer(safe_rows, Some(14)), None);
+            assert_eq!(checked.crossing_offer(safe_rows, None), None);
+            checked.receipt[7] = safe_rows as u32;
+            assert_eq!(checked.crossing_offer(safe_rows, cut), None);
+        }
+    }
 }

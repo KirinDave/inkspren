@@ -76,6 +76,40 @@ extern "C" __global__ __launch_bounds__(128) void k_wsp_sparse_sub(
     arena[idx] -= a * dir[col];
 }
 
+static __device__ __forceinline__ float sparse_excitation(
+    const float *routes, const float *act_tok, const uint32_t *experts,
+    const uint32_t *channels, const float *coeffs, float tau, float *partial
+) {
+    const uint32_t j = threadIdx.x;
+    const uint32_t exp_j = experts[j];
+    const uint32_t ch_j = channels[j];
+
+    float val = 0.0f;
+    #pragma unroll
+    for (uint32_t k = 0; k < 8u; ++k) {
+        const float r_id = routes[k];
+        if (r_id >= 0.0f && r_id < 128.0f && uint32_t(r_id) == exp_j) {
+            val = coeffs[j] * act_tok[k * 1152u + ch_j] * routes[8u + k];
+        }
+    }
+
+    partial[j] = val;
+    __syncthreads();
+    for (uint32_t s = 32u; s > 0u; s >>= 1u) {
+        if (j < s) {
+            partial[j] += partial[j + s];
+        }
+        __syncthreads();
+    }
+
+    const float score = partial[0];
+    return isfinite(score) ? fmaxf(0.0f, score - tau) : 0.0f;
+}
+
+static __device__ __forceinline__ float sensor_ema(float previous, float exc, float decay) {
+    return decay * previous + (1.0f - decay) * exc;
+}
+
 extern "C" __global__ __launch_bounds__(64) void k_implant_sparse_sensor(
     const float *arena,
     const float *act_buf,
@@ -91,39 +125,64 @@ extern "C" __global__ __launch_bounds__(64) void k_implant_sparse_sensor(
     float tau,
     float decay
 ) {
-    const uint32_t j = threadIdx.x;
-    const float *routes = arena + size_t(routes_off);
-    const float *act_tok = act_buf + size_t(act_off);
-    const uint32_t exp_j = experts[j];
-    const uint32_t ch_j = channels[j];
-
-    float val = 0.0f;
-    #pragma unroll
-    for (uint32_t k = 0; k < 8u; ++k) {
-        const float r_id = routes[k];
-        if (r_id >= 0.0f && r_id < 128.0f && uint32_t(r_id) == exp_j) {
-            val = coeffs[j] * act_tok[k * 1152u + ch_j] * routes[8u + k];
-        }
-    }
-
     __shared__ float partial[64];
-    partial[j] = val;
-    __syncthreads();
-    for (uint32_t s = 32u; s > 0u; s >>= 1u) {
-        if (j < s) {
-            partial[j] += partial[j + s];
-        }
-        __syncthreads();
-    }
-
-    if (j == 0u) {
-        const float s_t = partial[0];
-        const float exc = isfinite(s_t) ? fmaxf(0.0f, s_t - tau) : 0.0f;
-        signal_values[signal_slot] = decay * signal_values[signal_slot] + (1.0f - decay) * exc;
+    const float exc = sparse_excitation(
+        arena + size_t(routes_off), act_buf + size_t(act_off), experts, channels, coeffs, tau, partial);
+    if (threadIdx.x == 0u) {
+        signal_values[signal_slot] = sensor_ema(signal_values[signal_slot], exc, decay);
         if (exc > 0.0f) {
             atomicAdd(sensor_triggers + trigger_slot, 1u);
         }
     }
+}
+
+// Receipt layout: safe rows, then (EMA bits, trigger count, excitation bits) per evaluated row.
+// Once the gate crosses, the current head as well as every following head may be wrong.
+extern "C" __global__ __launch_bounds__(64) void k_implant_sparse_probe_w4(
+    const float *arena, const float *act_buf, const uint32_t *experts,
+    const uint32_t *channels, const float *coeffs,
+    const float *signal_values, const uint32_t *sensor_triggers, uint32_t *trial,
+    uint32_t routes_off, int32_t stride, uint32_t signal_slot, uint32_t trigger_slot,
+    float tau, float decay, float gate_gt
+) {
+    __shared__ float partial[64];
+    __shared__ uint32_t safe;
+    float ema = signal_values[signal_slot];
+    uint32_t triggers = sensor_triggers[trigger_slot];
+    if (threadIdx.x == 0u) {
+        safe = 0u;
+        trial[0] = 0u;
+    }
+    __syncthreads();
+    if (!(ema <= gate_gt)) {
+        if (threadIdx.x == 0u) trial[0] = UINT32_MAX;
+        return;
+    }
+    #pragma unroll
+    for (uint32_t row = 0; row < 4u; ++row) {
+        const int64_t routes = int64_t(routes_off) + int64_t(row) * int64_t(stride);
+        const float exc = sparse_excitation(
+            arena + routes, act_buf + size_t(row) * 8u * 1152u,
+            experts, channels, coeffs, tau, partial);
+        if (threadIdx.x == 0u) {
+            ema = sensor_ema(ema, exc, decay);
+            triggers += uint32_t(exc > 0.0f);
+            trial[1u + 3u * row] = __float_as_uint(ema);
+            trial[2u + 3u * row] = triggers;
+            trial[3u + 3u * row] = __float_as_uint(exc);
+            if (ema <= gate_gt) trial[0] = ++safe;
+        }
+        __syncthreads();
+        if (safe != row + 1u) break;
+    }
+}
+
+extern "C" __global__ void k_implant_sparse_publish_w4(
+    const uint32_t *trial, float *signal_values, uint32_t *sensor_triggers,
+    uint32_t signal_slot, uint32_t trigger_slot, uint32_t keep
+) {
+    signal_values[signal_slot] = __uint_as_float(trial[3u * keep - 2u]);
+    sensor_triggers[trigger_slot] = trial[3u * keep - 1u];
 }
 
 extern "C" __global__ __launch_bounds__(128) void k_implant_attn_scale(

@@ -18,7 +18,7 @@ pub(in crate::gpu) struct VerifyBuffers {
 
 #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
 impl VerifyBuffers {
-    pub(in crate::gpu) const DEVICE_BYTES: usize = (4 + 8 * 4 + 8 + 4) * size_of::<u32>();
+    pub(in crate::gpu) const DEVICE_BYTES: usize = (4 + 8 * 4 + crate::gpu::schedule::verify_graph::RECEIPT_WORDS) * size_of::<u32>();
 
     pub(in crate::gpu) fn for_sequence(&self, stream: &std::sync::Arc<crate::gpu::driver::Stream>) -> Result<Self> {
         Ok(Self {
@@ -26,7 +26,7 @@ impl VerifyBuffers {
             table: self.table.clone(),
             proposals: stream.alloc_zeros(4)?,
             metadata: stream.alloc_zeros(8 * 4)?,
-            receipt: stream.alloc_zeros(8 + 4)?,
+            receipt: stream.alloc_zeros(crate::gpu::schedule::verify_graph::RECEIPT_WORDS)?,
             builds: 0,
             replays: 0,
         })

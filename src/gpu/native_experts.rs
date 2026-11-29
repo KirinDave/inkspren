@@ -244,6 +244,11 @@ pub(super) struct NativeExperts {
 }
 
 impl NativeExperts {
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn activations(&self) -> &Buffer<f32> {
+        &self.act
+    }
+
     pub fn new(stream: &Arc<Stream>, capacity: usize, fast_defaults: bool) -> Result<Self> {
         let ctx = stream.context();
         let module = crate::gpu::driver::load_module(

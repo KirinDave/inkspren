@@ -11,6 +11,13 @@ use std::sync::{Arc, Mutex};
 // A bound on optional draft state, not the target context limit.
 const DRAFT_CONTEXT: usize = 24_576;
 
+#[derive(Clone, Copy)]
+enum Detector {
+    Ready,
+    CheckLive,
+    Scalar { pos: usize, id: u32 },
+}
+
 pub(super) struct DraftRuntime {
     // Its journal is bound into the target graph. Remove the tap binding and retire
     // that graph before dropping the verifier or releasing the producer.
@@ -19,6 +26,7 @@ pub(super) struct DraftRuntime {
     context: usize,
     windows: u64,
     accepted: u64,
+    detector: Detector,
     mode: &'static str,
 }
 
@@ -62,6 +70,7 @@ impl DraftRuntime {
             context,
             windows: 0,
             accepted: 0,
+            detector: Detector::Ready,
             mode,
         };
         if let Err(error) = result.bind(e, 0) {
@@ -116,6 +125,7 @@ impl DraftSource {
             context: self.context,
             windows: 0,
             accepted: 0,
+            detector: Detector::Ready,
             mode: self.mode,
         };
         let stream = &e.device.stream;
@@ -151,9 +161,9 @@ impl Engine {
         self.device.whole_decode.enabled = blocked.is_none() && !self.device.has_imsa()
             && (self.device.patch_plan().is_empty() || self.device.implants.has_stock_loop_escape());
         let blocked = blocked.or_else(|| {
-            (!self.device.patch_plan().is_empty() || self.device.has_imsa()).then_some(
-                "active patch or IMSA is not verified for speculative decode; use --no-patch only if desired",
-            )
+            (self.device.has_imsa()
+                || (!self.device.patch_plan().is_empty() && !self.device.implants.has_stock_loop_escape()))
+                .then_some("only stock loop-escape is verified for speculative decode; use --no-patch only if desired")
         }).or_else(|| {
             (!self.device.can_capture_whole_decode()).then_some(
                 "drafting requires wholly resident native IQ3 weights and the standard arena",
@@ -221,9 +231,10 @@ impl Engine {
     }
 
     pub(super) fn reset_drafting(&mut self) -> Result<()> {
-        let Some(runtime) = self.draft.take() else {
+        let Some(mut runtime) = self.draft.take() else {
             return Ok(());
         };
+        runtime.detector = Detector::Ready;
         let reset = (|| {
             if self.device.draft_capacity().is_some() {
                 self.device.align_draft_taps(0)?;
@@ -269,9 +280,10 @@ impl Engine {
         pos: usize,
         checkpoint: &super::native_draft::Checkpoint,
     ) -> Result<Option<bool>> {
-        let Some(runtime) = self.draft.take() else {
+        let Some(mut runtime) = self.draft.take() else {
             return Ok(None);
         };
+        runtime.detector = Detector::Ready;
         let result = (|| {
             let Some(live) = runtime
                 .producer
@@ -351,6 +363,11 @@ impl Session<'_> {
         let e = &self.engine;
         let pos = self.pos;
         let end = pos + WIDTH;
+        let detector = e.draft.as_ref().map(|d| d.detector);
+        if matches!(detector, Some(Detector::Scalar { pos: cut, id }) if (cut, id) == (pos, root)) {
+            self.engine.draft.as_mut().unwrap().detector = Detector::CheckLive;
+            return Ok(Group::Scalar);
+        }
         if root == self.eos
             || remaining <= WIDTH
             || self.ctx_left() < WIDTH
@@ -365,6 +382,14 @@ impl Session<'_> {
         }
         let mut runtime = self.engine.draft.take().expect("bound taps own a drafter");
         let result: Result<Group> = (|| {
+            let device = &self.engine.device;
+            if matches!(runtime.detector, Detector::CheckLive)
+                && device.implants.has_stock_loop_escape()
+                && device.implants.stock_loop_active(&device.stream)?
+            {
+                return Ok(Group::Scalar);
+            }
+            runtime.detector = Detector::Ready;
             self.engine.device.check_draft_frontier(pos)?;
             let rows = NonNull::new(
                 runtime
@@ -378,11 +403,15 @@ impl Session<'_> {
             let sampled = !sampler.greedy();
             let checked = runtime.verify.check(self.engine, pos, root, self.eos, rows, sampled)?;
             let receipt = &checked.receipt;
-            let valid = receipt[7] as usize;
-            assert!((1..=WIDTH).contains(&valid));
+            let offered = receipt[7] as usize;
+            assert!((1..=WIDTH).contains(&offered));
+            let valid = offered.min(checked.safe_rows);
             runtime.windows += 1;
-            if valid == 1 {
+            if valid == 0 || offered == 1 {
                 runtime.verify.commit(self.engine, pos, 0)?;
+                if valid == 0 {
+                    runtime.detector = Detector::CheckLive;
+                }
                 return Ok(Group::Scalar);
             }
             let mut ids = [root; WIDTH];
@@ -401,6 +430,9 @@ impl Session<'_> {
                 }
             };
             runtime.verify.commit_selected(self.engine, pos, keep, sampled.then_some(next).flatten())?;
+            if let Some(id) = checked.crossing_offer(keep, next) {
+                runtime.detector = Detector::Scalar { pos: pos + keep, id };
+            }
             if keep > 0 {
                 self.engine.device.publish_draft(pos, &ids[..keep])?;
                 self.pos = pos + keep;

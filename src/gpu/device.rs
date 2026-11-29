@@ -668,6 +668,11 @@ impl Device {
         self.cs.num_bytes() + tokens * size_of::<i32>() + self.sequence_detector_bytes()
     }
 
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn sequence_cs_bytes(&self) -> usize {
+        self.cs.num_bytes()
+    }
+
     pub(super) fn sequence_detector_bytes(&self) -> usize {
         #[cfg(feature = "rocm-iq3")]
         if self.implants.has_stock_loop_escape() {
@@ -1903,6 +1908,20 @@ impl Device {
     }
 
     #[cfg(feature = "rocm-iq3")]
+    pub(super) fn probe_verify_loop(&mut self, slot: usize, routes: usize, stride: i32) -> Result<()> {
+        let WeightStorage::Iq3 { backend, .. } = &mut self.weights else { unreachable!() };
+        let native = backend.native().unwrap();
+        let receipt = &mut self.whole_decode.verify.as_mut().unwrap().receipt;
+        self.implants.probe_stock_loop(&self.stream, &self.act, native.activations(), receipt, slot, routes as u32, stride)
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn publish_verify_loop(&mut self, keep: usize) -> Result<()> {
+        let receipt = &self.whole_decode.verify.as_ref().unwrap().receipt;
+        self.implants.publish_stock_loop(&self.stream, receipt, keep as u32)
+    }
+
+    #[cfg(feature = "rocm-iq3")]
     pub(super) fn speculation_cs(&mut self) -> &mut Buffer<f32> {
         &mut self.cs
     }
@@ -1948,7 +1967,7 @@ impl Device {
         self.whole_decode.verify = Some(whole_decode::VerifyBuffers {
             graph: None, table: Arc::new(self.stream.clone_htod(table)?),
             proposals: self.stream.alloc_zeros(width)?, metadata: self.stream.alloc_zeros(8 * width)?,
-            receipt: self.stream.alloc_zeros(8 + width)?,
+            receipt: self.stream.alloc_zeros(super::schedule::verify_graph::RECEIPT_WORDS)?,
             builds: 0, replays: 0,
         });
         self.stream.synchronize()?;
