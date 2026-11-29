@@ -56,7 +56,7 @@ does not extend a list set in the environment).
 ```
 
 `--max-tokens` and `--temp` stay optional: omitted means the command's own default (`2048` new tokens,
-`128` for `bench`; temperature `1.0`), while an explicit `0` is kept. A setting a backend has no use
+`128` for `bench`; temperature `0.7`), while an explicit `0` is kept. A setting a backend has no use
 for warns once on stderr with the fallback that applies; a request that would change exactness is an
 error there instead. The repeatable lists (`--patch`,
 `--tool-prefix-file`) are flags only. `serve` uses the configured sampling

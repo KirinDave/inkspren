@@ -384,7 +384,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         reference: c.reference.clone(),
         quiet: c.quiet,
         system: c.system.clone(),
-        temp: parsed.temperature(if webui && backend_is_metal() { 0.4 } else { 1.0 }),
+        temp: parsed.temperature(if webui && backend_is_metal() { 0.4 } else { 0.7 }),
         top_p: c.top_p,
         top_k: c.top_k,
         seed: c.seed,

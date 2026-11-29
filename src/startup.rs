@@ -229,7 +229,7 @@ pub(crate) struct Settings {
     /// system prompt
     #[facet(default)]
     pub(crate) system: String,
-    /// temperature; omitted means 1.0, 0 means greedy
+    /// temperature; omitted means 0.7, 0 means greedy
     #[facet(default)]
     pub(crate) temp: Option<f32>,
     /// same as --temp 0

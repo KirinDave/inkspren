@@ -50,7 +50,7 @@ Two settings interact by position when both are set in the same layer: `--greedy
 ## Shared settings
 
 Omitted optionals keep their meaning: `--max-tokens` omitted is the command's default
-(2048; `bench` 128; `serve`: the request's), `--temp` omitted is 1.0 (the WebUI 0.4),
+(2048; `bench` 128; `serve`: the request's), `--temp` omitted is 0.7 (the WebUI 0.4),
 `--ctx` omitted is no cap, `--port` omitted is 8899 for Messages and 8765 for a WebUI.
 An explicit `0` is kept.
 
