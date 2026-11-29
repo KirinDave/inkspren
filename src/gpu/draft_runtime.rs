@@ -143,17 +143,18 @@ impl Engine {
             Some("drafting requires the Fast GPU profile and Hidden guidance")
         } else if opts.kv4.is_some() || opts.kv8 || opts.kv_v8_on_spill {
             Some("drafting requires dense FP16 KV; explicit KV modes are unchanged")
-        } else if !self.device.patch_plan().is_empty() || self.device.has_imsa() {
-            Some(
-                "active patch or IMSA is not verified for speculative decode; use --no-patch only if desired",
-            )
         } else if self.model.uses_mixed_iq() || !self.device.uses_native_iq3_prefill() {
             Some("drafting requires native IQ3; use --model iq3")
         } else {
             None
         };
-        self.device.whole_decode.enabled = blocked.is_none();
+        self.device.whole_decode.enabled = blocked.is_none() && !self.device.has_imsa()
+            && (self.device.patch_plan().is_empty() || self.device.implants.has_stock_loop_escape());
         let blocked = blocked.or_else(|| {
+            (!self.device.patch_plan().is_empty() || self.device.has_imsa()).then_some(
+                "active patch or IMSA is not verified for speculative decode; use --no-patch only if desired",
+            )
+        }).or_else(|| {
             (!self.device.can_capture_whole_decode()).then_some(
                 "drafting requires wholly resident native IQ3 weights and the standard arena",
             )
@@ -165,7 +166,12 @@ impl Engine {
             if opts.drafter.explicit() {
                 return Err(format!("requested native drafter is unavailable: {reason}; use --drafter off for ordinary decode").into());
             }
-            eprintln!("[inkling] drafter auto: ordinary decode ({reason})");
+            let fallback = if self.device.can_capture_whole_decode() {
+                "whole B1 where eligible"
+            } else {
+                "ordinary decode"
+            };
+            eprintln!("[inkling] drafter auto: {fallback} ({reason})");
             return Ok(());
         }
         if self.position_limit() <= WIDTH {

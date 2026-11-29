@@ -67,6 +67,7 @@ impl Device {
             && self.policy_head.is_none()
             && !self.implants.has_persona()
             && !self.implants.has_imsa()
+            && (self.patch_plan().is_empty() || self.implants.has_stock_loop_escape())
             && matches!(&self.weights,
                 WeightStorage::Iq3 { backend, spill: None, .. } if backend.mode().uses_native(true, 1))
     }

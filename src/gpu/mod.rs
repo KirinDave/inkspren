@@ -56,6 +56,8 @@ mod routed_mmvq;
 #[cfg(all(test, feature = "serve", feature = "iq3"))]
 mod routed_mmvq_compare;
 mod schedule;
+#[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
+mod stock_loop_escape_witness;
 #[cfg(feature = "serve")]
 mod serve;
 #[cfg(all(test, feature = "serve", feature = "iq3"))]

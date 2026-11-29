@@ -560,7 +560,7 @@ impl Verify {
 }
 
 fn guards(e: &Engine, pos: usize) -> Result<()> {
-    if !e.device.can_capture_whole_decode() || !e.prefill.is_fast() {
+    if !e.device.can_capture_whole_decode() || !e.prefill.is_fast() || !e.device.patch_plan().is_empty() {
         return Err("W4 verify needs the fast native whole-capture device".into());
     }
     if !e.dense_covers(pos + WIDTH) {

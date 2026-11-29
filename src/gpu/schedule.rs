@@ -582,7 +582,9 @@ impl<'a> Step<'a> {
         self.device.stream.context().bind_to_thread()?;
         self.generation = generation;
         #[cfg(feature = "rocm-iq3")]
-        if logits && argmax && generation && self.can_capture_whole() {
+        if logits && generation && (argmax || self.device.implants.has_stock_loop_escape())
+            && self.can_capture_whole()
+        {
             return self.decode_whole(pos, token, argmax);
         }
         self.device.stage_embedding(self.model, &[token])?;

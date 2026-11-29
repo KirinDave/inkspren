@@ -560,6 +560,8 @@ pub(super) struct SequenceBuffers {
     pub(super) whole: whole_decode::WholeDecode,
     #[cfg(feature = "rocm-iq3")]
     pub(super) taps: Option<draft_taps::DraftTaps>,
+    #[cfg(feature = "rocm-iq3")]
+    detector: Option<super::implant::signal_bus::SignalState>,
     swa: DenseKv,
     full: DenseKv,
     cs: Buffer<f32>,
@@ -575,9 +577,12 @@ impl SequenceBuffers {
     }
 
     pub(super) fn bytes(&self) -> usize {
-        (self.swa.buffer().len() + self.full.buffer().len()) * size_of::<u16>()
+        let bytes = (self.swa.buffer().len() + self.full.buffer().len()) * size_of::<u16>()
             + self.cs.len() * size_of::<f32>()
-            + self.toks.len() * size_of::<i32>()
+            + self.toks.len() * size_of::<i32>();
+        #[cfg(feature = "rocm-iq3")]
+        let bytes = bytes + self.detector.as_ref().map_or(0, |_| super::implant::signal_bus::SignalState::BYTES);
+        bytes
     }
 }
 
@@ -622,6 +627,8 @@ impl Device {
             whole: whole_decode::WholeDecode::default(),
             #[cfg(feature = "rocm-iq3")]
             taps: None,
+            #[cfg(feature = "rocm-iq3")]
+            detector: self.implants.new_loop_escape_state(&self.stream)?,
             swa: DenseKv::allocate(&self.stream, kv[0])?.ok_or("allocate sequence SWA KV")?,
             full: DenseKv::allocate(&self.stream, kv[1])?.ok_or("allocate sequence full KV")?,
             cs: self.stream.alloc_zeros(self.cs.len())?,
@@ -638,7 +645,7 @@ impl Device {
             if self.draft_taps.is_some() {
                 return Err("drafter taps are unsupported with swapped sequences".into());
             }
-            self.whole_decode.enabled = false;
+            self.whole_decode.enabled &= self.implants.has_stock_loop_escape();
         }
         Ok(())
     }
@@ -656,7 +663,15 @@ impl Device {
     }
 
     pub(super) fn sequence_fixed_bytes(&self, tokens: usize) -> usize {
-        self.cs.num_bytes() + tokens * size_of::<i32>()
+        self.cs.num_bytes() + tokens * size_of::<i32>() + self.sequence_detector_bytes()
+    }
+
+    pub(super) fn sequence_detector_bytes(&self) -> usize {
+        #[cfg(feature = "rocm-iq3")]
+        if self.implants.has_stock_loop_escape() {
+            return super::implant::signal_bus::SignalState::BYTES;
+        }
+        0
     }
 
     pub(super) fn swap_sequence(&mut self, buffers: &mut SequenceBuffers) {
@@ -665,6 +680,9 @@ impl Device {
         {
             std::mem::swap(&mut self.whole_decode, &mut buffers.whole);
             std::mem::swap(&mut self.draft_taps, &mut buffers.taps);
+            if let Some(state) = buffers.detector.as_mut() {
+                self.implants.swap_loop_escape_state(state);
+            }
         }
         std::mem::swap(&mut self.swa, &mut buffers.swa);
         std::mem::swap(&mut self.full, &mut buffers.full);

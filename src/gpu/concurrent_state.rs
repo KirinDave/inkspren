@@ -21,6 +21,13 @@ pub(super) struct Live {
 }
 
 impl Live {
+    pub(super) fn whole_b1_replays(&self) -> u64 {
+        #[cfg(feature = "rocm-iq3")]
+        return self.buffers.whole.replays;
+        #[cfg(not(feature = "rocm-iq3"))]
+        0
+    }
+
     pub(super) fn graph_count(&self) -> usize {
         self.buffers.graph_count()
     }
@@ -71,6 +78,7 @@ impl Engine {
         self.cache.sequence_charge(extent, self.position_limit())
             + N_SLOT * NCH * 3 * size_of::<f32>()
             + Self::pager_workspace(self.prefill_width, self.cache.encoding())
+            + self.device.sequence_detector_bytes()
             + draft_bytes
     }
 
@@ -89,6 +97,10 @@ impl Engine {
         let draft_charge = self.draft_charge(extent);
         let cache = self.live_geometry(extent);
         let mut buffers = self.device.new_sequence(cache.allocation(), extent + 1)?;
+        #[cfg(feature = "rocm-iq3")]
+        {
+            buffers.whole.enabled = self.device.whole_decode.enabled;
+        }
         #[cfg(feature = "rocm-iq3")]
         let draft = if draft_charge != 0 {
             Some(self.draft_source.as_ref().unwrap().attach(self, &cache, &mut buffers)?)

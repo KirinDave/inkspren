@@ -336,8 +336,9 @@ impl Active {
         let pos = live.pos;
         let stats = live.stats;
         let (drafter, windows, kept) = self.drafted.unwrap_or(("off", 0, 0));
+        let whole_b1 = live.whole_b1_replays();
         drop(live);
-        eprintln!("[concurrency] event=retire request={} active={active} outcome={outcome} pos={pos} total_charge_bytes={charged} token_digest={token_digest:016x} drafter={drafter} W4_windows={windows} W4_kept={kept} gen_tokens={} decode_us={} request_us={}", completion.request_id(), stats.gen_tokens, stats.gen_time.as_micros(), waiting.queued_at.elapsed().as_micros());
+        eprintln!("[concurrency] event=retire request={} active={active} outcome={outcome} pos={pos} total_charge_bytes={charged} token_digest={token_digest:016x} drafter={drafter} W4_windows={windows} W4_kept={kept} whole_B1={whole_b1} gen_tokens={} decode_us={} request_us={}", completion.request_id(), stats.gen_tokens, stats.gen_time.as_micros(), waiting.queued_at.elapsed().as_micros());
         let done = result.is_ok();
         completion.finish(output, result);
         if done {

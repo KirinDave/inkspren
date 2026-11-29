@@ -22,7 +22,34 @@ pub(crate) struct SignalBus {
     pub(crate) actuator_fires: Buffer<u32>,
 }
 
+#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+pub(in crate::gpu) struct SignalState {
+    values: Buffer<f32>,
+    sensor_triggers: Buffer<u32>,
+    actuator_fires: Buffer<u32>,
+}
+
+#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+impl SignalState {
+    pub(crate) const BYTES: usize = MAX_SLOTS * (size_of::<f32>() + 2 * size_of::<u32>());
+
+    pub(crate) fn new(stream: &Arc<Stream>) -> Result<Self> {
+        Ok(Self {
+            values: stream.alloc_zeros(MAX_SLOTS)?,
+            sensor_triggers: stream.alloc_zeros(MAX_SLOTS)?,
+            actuator_fires: stream.alloc_zeros(MAX_SLOTS)?,
+        })
+    }
+}
+
 impl SignalBus {
+    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    pub(crate) fn swap_state(&mut self, state: &mut SignalState) {
+        std::mem::swap(&mut self.values, &mut state.values);
+        std::mem::swap(&mut self.sensor_triggers, &mut state.sensor_triggers);
+        std::mem::swap(&mut self.actuator_fires, &mut state.actuator_fires);
+    }
+
     pub fn new(stream: &Arc<Stream>) -> Result<Self> {
         Ok(Self {
             signal_slots: BTreeMap::new(),

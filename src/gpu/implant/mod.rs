@@ -18,6 +18,30 @@ use super::Result;
 use inkling::implant::{FireTrace, HookMask, HookSite, PatchPlan, PatchSpec, VisitFilter};
 use std::sync::Arc;
 
+#[cfg(feature = "rocm-iq3")]
+fn stock_loop_escape(plan: &PatchPlan) -> bool {
+    use inkling::implant::{presets::loop_escape_bundle, OnIncompatible, PatchBundle};
+    use std::sync::LazyLock;
+    static STOCK: LazyLock<PatchBundle> =
+        LazyLock::new(|| loop_escape_bundle(OnIncompatible::Skip));
+    matches!(plan.active.as_slice(), [bundle] if bundle.name == STOCK.name && bundle.patches == STOCK.patches)
+}
+
+#[cfg(all(test, feature = "rocm-iq3"))]
+#[test]
+fn whole_capture_admits_only_the_exact_stock_loop_escape() {
+    use inkling::implant::{presets, OnIncompatible};
+    let stock = presets::loop_escape_bundle(OnIncompatible::Error);
+    let mut plan = PatchPlan::default();
+    assert!(!stock_loop_escape(&plan));
+    plan.active.push(stock.clone());
+    assert!(stock_loop_escape(&plan));
+    plan.set_param("loop-escape", "thresh", 0.5).unwrap();
+    assert!(!stock_loop_escape(&plan));
+    plan.active = vec![stock, presets::loop_escape_static_bundle(OnIncompatible::Error)];
+    assert!(!stock_loop_escape(&plan));
+}
+
 const MAX_AMP_TOKENS: usize = 4096;
 
 fn build_head_scales(heads: &[(u8, u8)], scale: f32) -> ([f32; NL * NH], [bool; NL]) {
@@ -168,6 +192,21 @@ impl GpuPatchStack {
 
     pub fn plan(&self) -> &PatchPlan {
         &self.plan
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) fn has_stock_loop_escape(&self) -> bool {
+        stock_loop_escape(&self.plan)
+    }
+
+    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    pub(in crate::gpu) fn new_loop_escape_state(&self, stream: &Arc<Stream>) -> Result<Option<signal_bus::SignalState>> {
+        self.has_stock_loop_escape().then(|| signal_bus::SignalState::new(stream)).transpose()
+    }
+
+    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    pub(in crate::gpu) fn swap_loop_escape_state(&mut self, state: &mut signal_bus::SignalState) {
+        self.bus.swap_state(state);
     }
 
     pub fn cache_key(&self) -> u64 {
