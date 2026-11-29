@@ -170,8 +170,25 @@ impl Pack {
                 return Err("tool prefix preparation requires dense placement".into());
             }
             let start = session.pos;
-            let end = (start + session.engine.prefill_width).min(cut);
-            session.prefill_range(start, &self.plan.tokens[start..end], false, Some(&|| false))?;
+            let engine = &mut session.engine;
+            let wide = engine.try_wide_prefill(cut, cut - start, true)?;
+            let (_, width) = engine.device.prefill_geometry(engine.arena, engine.prefill_width);
+            let end = (start + width).min(cut);
+            let result = engine.prefill_range(
+                start,
+                &self.plan.tokens[start..end],
+                false,
+                Some(&|| false),
+                None,
+            );
+            if let Err(error) = &result {
+                super::quantum::fail_if_context_lost(error.as_ref());
+            }
+            // Wide scratch is shared; retire it before yielding to foreground admission.
+            if wide {
+                engine.device.finish_wide_prefill(engine.arena, false)?;
+            }
+            result?;
             session.pos = end;
             Ok(())
         })?;
