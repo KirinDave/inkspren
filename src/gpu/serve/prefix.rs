@@ -818,7 +818,7 @@ mod tests {
             let (ids, bounds) = encode_request(&protocol, &tk, request, "none")
                 .map_err(|_| "prompt encoding failed")?;
             let rendered = super::super::vision::Vision::default().prompt(
-                "/nonexistent-target-should-not-be-opened", &protocol, &tk, request, "none",
+                &protocol, &tk, request, "none",
             ).map_err(|_| "text-only prompt unexpectedly needed a projector")?;
             assert_eq!(rendered.tokens, ids);
             assert_eq!(rendered.bounds.turns, bounds.turns);

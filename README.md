@@ -172,10 +172,10 @@ both responses, selected IDs and EOS flags. No state survives the process.
 
 ### Messages API
 
-For image input, build the native ROCm server with the pinned CPU projector backend:
+For image input, build the native ROCm server with the native CPU projector:
 
 ```sh
-nix develop .#iq3-vision --command cargo build --release --locked --features rocm-iq3,vision --bin inkling
+nix develop .#iq3 --command cargo build --release --locked --features rocm-iq3,vision --bin inkling
 ```
 
 User content and tool-result content can interleave text with Base64 PNG or JPEG

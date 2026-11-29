@@ -168,10 +168,19 @@ struct PagerPolicy {
 /// absolute prompt index of the first row.
 pub(super) struct ImageRows {
     pub start: usize,
-    pub values: Vec<f32>,
+    values: std::sync::Arc<Vec<f32>>,
+    uploaded: std::cell::OnceCell<(usize, driver::Buffer<f32>)>,
 }
 
 impl ImageRows {
+    fn new(start: usize, values: std::sync::Arc<Vec<f32>>) -> Self {
+        Self { start, values, uploaded: std::cell::OnceCell::new() }
+    }
+
+    fn bytes(&self) -> usize {
+        size_of_val(self.values.as_slice())
+    }
+
     fn rows(&self) -> usize {
         self.values.len() / E
     }
@@ -181,10 +190,15 @@ impl ImageRows {
         self.start < stop && start < self.start + self.rows()
     }
 
-    /// The projected floats of prompt row `pos`, if this entry holds that row.
+    fn row(&self, pos: usize) -> Option<usize> {
+        let row = pos.checked_sub(self.start)?;
+        (row < self.rows()).then_some(row)
+    }
+
+    #[cfg(test)]
     fn at(&self, pos: usize) -> Option<&[f32]> {
-        let at = pos.checked_sub(self.start)?.checked_mul(E)?;
-        self.values.get(at..at.checked_add(E)?)
+        let at = self.row(pos)? * E;
+        Some(&self.values[at..at + E])
     }
 }
 
@@ -194,7 +208,7 @@ mod media_rows {
 
     fn rows(start: usize, count: usize) -> ImageRows {
         let values = (0..count * E).map(|value| value as f32).collect();
-        ImageRows { start, values }
+        ImageRows::new(start, std::sync::Arc::new(values))
     }
 
     #[test]

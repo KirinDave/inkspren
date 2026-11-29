@@ -46,7 +46,7 @@ impl Waiting {
             return None;
         }
         let mut prepare = || {
-            let prompt = vision.prompt(&opts.model, protocol, tk, &request, effort)?;
+            let prompt = vision.prompt(protocol, tk, &request, effort)?;
             check_budget(
                 prompt.tokens.len(),
                 request.max_tokens,
@@ -62,7 +62,8 @@ impl Waiting {
                 return None;
             }
         };
-        let charge = engine.sequence_charge(tokens.len(), engine.draft_charge(tokens.len()));
+        let charge = engine.sequence_charge(tokens.len(), engine.draft_charge(tokens.len()))
+            + images.iter().map(crate::gpu::ImageRows::bytes).sum::<usize>();
         // Idle tool packing rebuilds from token IDs alone. Image rows use the
         // regular checkpoint path, which binds their actual payload identity.
         let tool_lookup = images.is_empty() && !files.is_empty() && request.prefix_access != PrefixAccess::Cold;
@@ -260,6 +261,7 @@ impl Active {
                     return Err(Failure::Cancelled);
                 }
                 self.phase = if self.live.pos == tokens.len() {
+                    images.clear();
                     Phase::Decode
                 } else {
                     Phase::Prefill { capture: None }
@@ -356,7 +358,7 @@ impl Active {
         let (drafter, windows, kept) = self.drafted.unwrap_or(("off", 0, 0));
         let whole_b1 = live.whole_b1_replays();
         drop(live);
-        eprintln!("[concurrency] event=retire request={} active={active} outcome={outcome} pos={pos} total_charge_bytes={charged} token_digest={token_digest:016x} drafter={drafter} W4_windows={windows} W4_kept={kept} whole_B1={whole_b1} gen_tokens={} decode_us={} request_us={}", completion.request_id(), stats.gen_tokens, stats.gen_time.as_micros(), waiting.queued_at.elapsed().as_micros());
+        eprintln!("[concurrency] event=retire request={} active={active} outcome={outcome} pos={pos} total_charge_bytes={charged} token_digest={token_digest:016x} drafter={drafter} W4_windows={windows} W4_kept={kept} whole_B1={whole_b1} gen_tokens={} prefill_us={} decode_us={} request_us={}", completion.request_id(), stats.gen_tokens, stats.prompt_time.as_micros(), stats.gen_time.as_micros(), waiting.queued_at.elapsed().as_micros());
         let done = result.is_ok();
         completion.finish(output, result);
         if done {

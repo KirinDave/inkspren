@@ -69,85 +69,6 @@ const KERNELS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-// The vision projector links llama.cpp's mtmd from a pinned installation: the
-// packaging sets INK_MTMD_ROOT to a prefix holding include/ and lib/.
-fn build_vision() {
-    if env::var_os("CARGO_FEATURE_VISION").is_none()
-        || env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
-        || env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64")
-    {
-        return;
-    }
-    println!("cargo:rerun-if-changed=src/vision/bridge.cpp");
-    println!("cargo:rerun-if-env-changed=INK_MTMD_ROOT");
-    println!("cargo:rerun-if-env-changed=CXX");
-
-    let root = env::var_os("INK_MTMD_ROOT").unwrap_or_else(|| {
-        panic!(
-            "feature `vision` needs INK_MTMD_ROOT pointing at the installed llama.cpp mtmd \
-             prefix (a directory holding include/ and lib/)"
-        )
-    });
-    let include = PathBuf::from(&root).join("include");
-    let lib = PathBuf::from(&root).join("lib");
-    for header in ["llama.h", "mtmd.h", "mtmd-helper.h"] {
-        assert!(
-            include.join(header).is_file(),
-            "INK_MTMD_ROOT has no include/{header}: {}",
-            include.display()
-        );
-    }
-
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
-    let object = out.join("vision_bridge.o");
-    let compiler = env::var_os("CXX").unwrap_or_else(|| "c++".into());
-    let status = Command::new(&compiler)
-        .args(["-std=c++17", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror", "-c"])
-        .arg("src/vision/bridge.cpp")
-        .arg("-o")
-        .arg(&object)
-        .arg(format!("-I{}", include.display()))
-        .status()
-        .unwrap_or_else(|error| {
-            panic!("could not run C++ compiler {compiler:?} for the vision shim: {error}")
-        });
-    assert!(status.success(), "vision shim failed to compile");
-
-    let archive = out.join("libink_vision_bridge.a");
-    let _ = std::fs::remove_file(&archive);
-    let status = Command::new(env::var_os("AR").unwrap_or_else(|| "ar".into()))
-        .arg("crs")
-        .arg(&archive)
-        .arg(&object)
-        .status()
-        .unwrap_or_else(|error| panic!("could not run `ar` for the vision shim: {error}"));
-    assert!(status.success(), "could not archive the vision shim");
-
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=ink_vision_bridge");
-    println!("cargo:rustc-link-search=native={}", lib.display());
-    // Link the shared objects by file: a libllama elsewhere in the environment
-    // must never win by library name.
-    for name in [
-        "libmtmd.so",
-        "libllama.so",
-        "libggml.so",
-        "libggml-base.so",
-        "libggml-cpu.so",
-    ] {
-        let path = lib.join(name);
-        assert!(
-            path.exists(),
-            "INK_MTMD_ROOT has no lib/{name}: {}",
-            lib.display()
-        );
-        println!("cargo:rustc-link-arg={}", path.display());
-    }
-    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
-    // The shim uses std::string and catches exceptions from the library.
-    println!("cargo:rustc-link-arg=-lstdc++");
-}
-
 fn cuda_gencode_args(nvcc: &OsString) -> Vec<String> {
     if let Ok(raw) = env::var("INK_CUDA_ARCHS") {
         return raw
@@ -270,7 +191,6 @@ fn compile_cuda(
 }
 
 fn main() {
-    build_vision();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
         || env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64")
     {

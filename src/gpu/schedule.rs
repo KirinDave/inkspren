@@ -60,9 +60,8 @@ fn split_work(nkeys: usize) -> (usize, usize) {
     (kps, nkeys.div_ceil(kps))
 }
 
-/// The projected floats the caller supplied for prompt row `pos`, if any.
-fn image_row(images: &[ImageRows], pos: usize) -> Option<&[f32]> {
-    images.iter().find_map(|rows| rows.at(pos))
+fn image_row(images: &[ImageRows], pos: usize) -> Option<(&ImageRows, usize)> {
+    images.iter().find_map(|rows| rows.row(pos).map(|row| (rows, row)))
 }
 
 pub(super) struct Step<'a> {
@@ -552,8 +551,8 @@ impl<'a> Step<'a> {
     }
 
     // The Inkling2 embedding graph applies token RMSNorm only to looked-up tokens.
-    fn media_residual(&mut self, values: &[f32]) -> Result<()> {
-        self.device.stage_media_row(self.ar, self.arena_index, values)
+    fn media_residual(&mut self, image: &ImageRows, row: usize) -> Result<()> {
+        self.device.stage_media_row(self.ar, self.arena_index, image, row)
     }
 
     fn embed(&mut self, pos: usize, tile_row: usize) -> Result<()> {
@@ -755,10 +754,10 @@ impl<'a> Step<'a> {
         self.reuse_experts = true;
         for (tile, pos) in positions.clone().enumerate() {
             self.arena_index = last - pos;
-            if let Some(values) = image_row(images, pos) {
+            if let Some((image, row)) = image_row(images, pos) {
                 // The projector row stands in for the lookup, so a placeholder id never
                 // reaches the embedding table.
-                self.media_residual(values)?;
+                self.media_residual(image, row)?;
             } else {
                 #[cfg(feature = "rocm-iq3")]
                 if let Some(live) = self.verify_live {

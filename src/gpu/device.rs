@@ -1405,15 +1405,27 @@ impl Device {
         &mut self,
         arena: Arena,
         row: usize,
-        values: &[f32],
+        image: &super::ImageRows,
+        image_row: usize,
     ) -> Result<()> {
+        if image.uploaded.get().is_none() {
+            let started = std::time::Instant::now();
+            let source = &image.values[image_row * E..];
+            let values = self.stream.clone_htod(source)?;
+            assert!(image.uploaded.set((image_row, values)).is_ok());
+            if std::env::var_os("INK_CONCURRENCY_TRACE").is_some() {
+                eprintln!("[inkling] vision upload_bytes={} enqueue_us={}", size_of_val(source), started.elapsed().as_micros());
+            }
+        }
+        let (first, values) = image.uploaded.get().unwrap();
         let start = arena.rows(row..row + 1).start + Arena::vec(0) as usize;
         let act = match &mut self.wide {
             Some(wide) => wide.act.buffer_mut(),
             None => &mut self.act,
         };
         let stream = self.stream.clone();
-        stream.memcpy_htod(values, &mut act.slice_mut(start..start + values.len()))?;
+        let src = (image_row - first) * E;
+        stream.memcpy_dtod(&values.slice(src..src + E), &mut act.slice_mut(start..start + E))?;
         Ok(())
     }
 
