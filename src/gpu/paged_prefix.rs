@@ -52,6 +52,12 @@ fn tail_range(visit: usize, rows: usize, encoding: Encoding) -> Range<usize> {
 }
 
 impl Engine {
+    pub(super) fn can_capture_checkpoint(&self) -> bool {
+        // The exact checkpoint format has no representation for WHT summaries or the recent ring.
+        !self.device.implants.prefill_mutates_signal_state()
+            && self.pager.as_ref().is_none_or(|pager| pager.wht.is_none())
+    }
+
     pub(super) fn checkpoint_size(&self, pos: usize) -> usize {
         // Every full visit saves the same logical rows regardless of placement.
         self.device.prefix_state_bytes(&self.cache, pos)
@@ -62,6 +68,9 @@ impl Engine {
         pos: usize,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Option<(CheckpointShape, Checkpoint)>> {
+        if !self.can_capture_checkpoint() {
+            return Ok(None);
+        }
         let mut shape = self.device.prefix_shape(&self.cache, pos);
         if let Some(pager) = &self.pager {
             shape.dense_rows = pager.resident_rows;
@@ -105,7 +114,8 @@ impl Engine {
     pub(super) fn checkpoint_compatible(&self, checkpoint: &CheckpointShape) -> bool {
         let policy = self.pager_policy;
         let shape = &checkpoint.dense;
-        shape.encoding() == self.cache.encoding()
+        !self.device.implants.prefill_mutates_signal_state()
+            && shape.encoding() == self.cache.encoding()
             && (!policy.contiguous_only || shape.pos == shape.dense_rows)
             && policy
                 .contiguous_cap

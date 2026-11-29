@@ -29,6 +29,10 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn image_bytes(&self) -> usize {
+        self.images.iter().map(crate::gpu::ImageRows::bytes).sum()
+    }
+
     fn start(
         job: Job,
         engine: &Engine,
@@ -432,18 +436,14 @@ impl Scheduler<'_> {
             .iter()
             .map(|request| request.live.bytes().0)
             .sum();
-        let capacity = if self.engine.draft_charge() != 0
-            && !self.budget.fits_empty(waiting.charge)
-        {
-            Capacity::TooLarge
-        } else { match self.budget.check(waiting.charge) {
+        let capacity = match self.budget.check(waiting.charge) {
             Capacity::Available => match self.device_cap {
                 Some(cap) if device_minimum > cap => Capacity::TooLarge,
                 Some(cap) if device_minimum > cap.saturating_sub(device_used) => Capacity::Wait,
                 _ => Capacity::Available,
             },
             other => other,
-        }};
+        };
         match capacity {
             Capacity::Available => {
                 if let Some(incumbent) = self
@@ -499,8 +499,11 @@ impl Scheduler<'_> {
         // The grouped verifier only uses already reserved rows; at most the next
         // scalar forward can allocate more state.
         let extent = live.pos + 1;
-        let (device, host) = live.bytes();
-        let charge = self.engine.sequence_charge(extent, live.draft_bytes()).max(device + host);
+        let charge = if live.is_sparse() {
+            live.total_bytes() + request.waiting.image_bytes()
+        } else {
+            self.engine.sequence_charge(extent, live.draft_bytes()).max(live.total_bytes())
+        };
         if !self.budget.resize(request.waiting.charge, charge) {
             return Err(Failure::Capacity(
                 "live KV budget exhausted while growing an overlapping request",
@@ -543,7 +546,11 @@ impl Scheduler<'_> {
                     self.engine
                         .device
                         .set_live_device_capacity(self.device_cap, other_device + request.live.draft_bytes());
-                    let step = self.grow_charge(&mut request).and_then(|()| {
+                    self.engine.device.set_live_packed_capacity(
+                        self.budget.limit_with_others(request.waiting.charge),
+                        request.live.draft_bytes() + request.waiting.image_bytes(),
+                    );
+                    let mut step = self.grow_charge(&mut request).and_then(|()| {
                         request.step(
                             self.engine,
                             &mut self.cache,
@@ -554,6 +561,15 @@ impl Scheduler<'_> {
                         )
                     });
                     self.engine.device.set_live_device_capacity(None, 0);
+                    self.engine.device.set_live_packed_capacity(None, 0);
+                    if step.is_ok() && request.live.is_sparse() {
+                        let charge = request.live.total_bytes() + request.waiting.image_bytes();
+                        if self.budget.resize(request.waiting.charge, charge) {
+                            request.waiting.charge = charge;
+                        } else {
+                            step = Err(Failure::Capacity("live KV budget exhausted while growing a sparse request"));
+                        }
+                    }
                     #[cfg(feature = "rocm-iq3")]
                     let (drafter, windows, kept, delta) = {
                         let updated = request.live.draft_counts().or(request.drafted);
@@ -598,6 +614,12 @@ impl Scheduler<'_> {
                             (encoding, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
                             |pager| {
                                 let (gpu, ram, disk, rows) = pager.serving_memory();
+                                if let Some(pool) = &pager.wht {
+                                    let bytes = pool.mode.page_bytes();
+                                    let traffic = &pool.cold.traffic;
+                                    return ("kv4", pager.resident_rows, gpu / bytes, ram / bytes, disk / bytes,
+                                        gpu, ram, disk, rows, traffic.h2d, traffic.d2h, rows / super::super::cache::pager::wht::PAGE_ROWS);
+                                }
                                 let packed = pager.total_packed_pages();
                                 (
                                     if packed > 0 { "v8" } else { encoding },

@@ -439,6 +439,9 @@ impl Engine {
         self.device.load_wht()?;
         let full = |slot| self.cache.is_full(slot);
         let visits = (0..N_SLOT).filter(|&slot| full(slot));
+        let overhead = cache::pager::Pager::base_workspace_bytes(self.prefill_width, encoding);
+        self.device.check_required_kv(0, overhead)?;
+        self.device.check_live_packed_growth(0, 0, overhead)?;
         let mut pager = cache::pager::Pager::new(&self.device, 0, self.position_limit(),
             self.prefill_width, encoding, full, self.pager_policy.page_device_cap)?;
         let mut pool = Pool::new(Mode::Kv4, self.position_limit(), visits.clone().count(),
@@ -454,6 +457,11 @@ impl Engine {
                               [shape.0 as usize, shape.1 as usize, shape.2 as usize], pos, true)?;
         }
         let first = far_pages(pos) * PAGE_ROWS;
+        let recent_bytes = (0..N_SLOT).filter(|&slot| full(slot)).count()
+            * RECENT_ROWS * encoding.row_words() * size_of::<u16>();
+        self.device.check_live_packed_growth(
+            overhead + pool.allocation(), pool.serving_backing_bytes(), recent_bytes,
+        )?;
         let recent = self.cache.recent_candidate(&self.device, first, pos, RECENT_ROWS,
                                                  overhead + pool.allocation())?;
         self.device.stream.synchronize()?;
@@ -1422,18 +1430,15 @@ fn compare(expected: &[f32], actual: &[f32]) -> Result<Scores> {
 #[cfg(feature = "rocm-iq3")]
 impl Engine {
     fn configure_sparse_migration(&mut self, cmd: &str, options: &Opts) {
-        self.pager_policy.auto_sparse = matches!(cmd, "run" | "chat")
+        self.pager_policy.auto_sparse = matches!(cmd, "run" | "chat" | "serve")
             && self.prefill.is_fast()
             && self.guidance() == Guidance::Hidden
-            && options.ctx != Some(65_536)
             && !options.kv_exact && !options.kv8 && !options.kv_v8_on_spill
             && options.kv4.is_none()
             && !options.local_slots && options.reuse_prefix_tokens.is_none()
             && self.model.uses_packed_iq()
             && !self.model.uses_mixed_iq()
-            && self.device.uses_resident_native_iq3()
-            && self.device.patch_plan().is_empty()
-            && !self.device.has_imsa();
+            && self.device.uses_resident_native_iq3();
     }
 }
 

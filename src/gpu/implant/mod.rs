@@ -208,13 +208,24 @@ impl GpuPatchStack {
     }
 
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
-    pub(in crate::gpu) fn new_loop_escape_state(&self, stream: &Arc<Stream>) -> Result<Option<signal_bus::SignalState>> {
-        self.has_stock_loop_escape().then(|| signal_bus::SignalState::new(stream)).transpose()
+    pub(in crate::gpu) fn new_signal_state(&self, stream: &Arc<Stream>) -> Result<Option<signal_bus::SignalState>> {
+        self.has_signal_state().then(|| signal_bus::SignalState::new(stream)).transpose()
     }
 
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
-    pub(in crate::gpu) fn swap_loop_escape_state(&mut self, state: &mut signal_bus::SignalState) {
+    pub(in crate::gpu) fn swap_signal_state(&mut self, state: &mut signal_bus::SignalState) {
         self.bus.swap_state(state);
+    }
+
+    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    pub(in crate::gpu) fn has_signal_state(&self) -> bool {
+        !self.sensors.is_empty() || !self.writers.is_empty() || !self.attn_actuators.is_empty()
+            || self.policy_signal_slot.is_some()
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::gpu) fn prefill_mutates_signal_state(&self) -> bool {
+        self.attn_actuators.iter().any(|act| act.visits.matches(0, false))
     }
 
     pub fn cache_key(&self) -> u64 {

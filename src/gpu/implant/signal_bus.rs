@@ -44,7 +44,7 @@ impl SignalState {
 
 impl SignalBus {
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
-    pub(crate) fn swap_state(&mut self, state: &mut SignalState) {
+    pub(in crate::gpu) fn swap_state(&mut self, state: &mut SignalState) {
         std::mem::swap(&mut self.values, &mut state.values);
         std::mem::swap(&mut self.sensor_triggers, &mut state.sensor_triggers);
         std::mem::swap(&mut self.actuator_fires, &mut state.actuator_fires);

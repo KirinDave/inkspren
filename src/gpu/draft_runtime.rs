@@ -31,6 +31,13 @@ impl DraftRuntime {
         (self.mode, self.windows, self.accepted)
     }
 
+    #[cfg(feature = "serve")]
+    pub(super) fn live_bytes(&self, e: &Engine) -> usize {
+        self.producer.lock().unwrap().context_bytes() + Verify::sequence_bytes(e)
+            + super::device::whole_decode::VerifyBuffers::DEVICE_BYTES
+            + self.tap_rows * super::device::draft_taps::TAP_ROW_WORDS * size_of::<u16>()
+    }
+
     fn tap_rows(e: &Engine) -> usize {
         e.position_limit().min(super::prefill::MAX_IQ3_WIDE).max(WIDTH)
     }

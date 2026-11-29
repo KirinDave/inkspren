@@ -554,6 +554,8 @@ pub(super) struct Device {
     #[cfg(feature = "serve")]
     live_device_capacity: Option<(usize, usize)>,
     #[cfg(feature = "serve")]
+    live_packed_capacity: Option<(usize, usize)>,
+    #[cfg(feature = "serve")]
     serve_graphs_enabled: bool,
 }
 
@@ -632,7 +634,7 @@ impl Device {
             #[cfg(feature = "rocm-iq3")]
             taps: None,
             #[cfg(feature = "rocm-iq3")]
-            detector: self.implants.new_loop_escape_state(&self.stream)?,
+            detector: self.implants.new_signal_state(&self.stream)?,
             swa: DenseKv::allocate(&self.stream, kv[0])?.ok_or("allocate sequence SWA KV")?,
             full: DenseKv::allocate(&self.stream, kv[1])?.ok_or("allocate sequence full KV")?,
             cs: self.stream.alloc_zeros(self.cs.len())?,
@@ -666,6 +668,10 @@ impl Device {
         self.live_device_capacity = cap.map(|cap| (cap, others));
     }
 
+    pub(super) fn set_live_packed_capacity(&mut self, cap: Option<usize>, fixed: usize) {
+        self.live_packed_capacity = cap.map(|cap| (cap, fixed));
+    }
+
     pub(super) fn sequence_fixed_bytes(&self, tokens: usize) -> usize {
         self.cs.num_bytes() + tokens * size_of::<i32>() + self.sequence_detector_bytes()
     }
@@ -677,7 +683,7 @@ impl Device {
 
     pub(super) fn sequence_detector_bytes(&self) -> usize {
         #[cfg(feature = "rocm-iq3")]
-        if self.implants.has_stock_loop_escape() {
+        if self.implants.has_signal_state() {
             return super::implant::signal_bus::SignalState::BYTES;
         }
         0
@@ -690,7 +696,7 @@ impl Device {
             std::mem::swap(&mut self.whole_decode, &mut buffers.whole);
             std::mem::swap(&mut self.draft_taps, &mut buffers.taps);
             if let Some(state) = buffers.detector.as_mut() {
-                self.implants.swap_loop_escape_state(state);
+                self.implants.swap_signal_state(state);
             }
         }
         std::mem::swap(&mut self.swa, &mut buffers.swa);
@@ -897,6 +903,8 @@ impl Device {
                 selection: Selection::new(&stream, model.n_vocab)?,
                 #[cfg(feature = "serve")]
                 live_device_capacity: None,
+                #[cfg(feature = "serve")]
+                live_packed_capacity: None,
                 #[cfg(feature = "serve")]
                 serve_graphs_enabled: true,
                 stream: Arc::clone(&stream),
@@ -1360,6 +1368,20 @@ impl Device {
         Ok(physical)
     }
 
+    #[cfg(feature = "rocm")]
+    pub(super) fn check_live_packed_growth(&self, _device: usize, _backing: usize, _additional: usize) -> Result<()> {
+        #[cfg(feature = "serve")]
+        if let Some((cap, fixed)) = self.live_packed_capacity {
+            let owned = fixed + self.sequence_fixed_bytes(self.toks.len())
+                + self.swa.buffer().num_bytes() + self.full.buffer().num_bytes()
+                + _device + _backing;
+            if _additional > cap.saturating_sub(owned) {
+                return Err(format!("live KV budget: packed growth needs {_additional} bytes with {owned} of {cap} bytes already owned").into());
+            }
+        }
+        Ok(())
+    }
+
     fn remaining_device_budget(&self, _pager_bytes: usize) -> Option<usize> {
         #[cfg(feature = "serve")]
         if let Some((cap, others)) = self.live_device_capacity {
@@ -1368,6 +1390,7 @@ impl Device {
                 + self.full.buffer().num_bytes()
                 + self.cs.num_bytes()
                 + self.toks.num_bytes()
+                + self.sequence_detector_bytes()
                 + _pager_bytes;
             return Some(cap.saturating_sub(committed));
         }

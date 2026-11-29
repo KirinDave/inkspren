@@ -530,7 +530,9 @@ impl Pool {
     pub(in crate::gpu) fn enable_recent(&mut self, device: &Device, overhead: usize) -> Result<()> {
         let words = super::super::super::paged_attention::MAX_QUERIES * PARTIAL_WORDS;
         let bytes = self.mode.page_bytes();
-        device.check_required_kv(overhead, words * size_of::<f32>() + bytes + self.cold.staging_pending_bytes())?;
+        let base = words * size_of::<f32>() + bytes;
+        device.check_required_kv(overhead, base + self.cold.staging_pending_bytes())?;
+        device.check_live_packed_growth(overhead, 0, base)?;
         let scratch = DevicePage::allocate_words(&device.stream, bytes / size_of::<u16>())?
             .ok_or("GPU could not allocate WHT conversion page")?;
         self.recent = Some(Recent { states: device.stream.alloc_zeros(words)?, scratch });
@@ -554,7 +556,21 @@ impl Pool {
         assert!(previous <= end);
         if previous == end { return Ok(()); }
         let occupied = overhead + self.allocation();
-        self.selection.as_mut().expect("recent mode needs selection").grow(device, occupied, slot, previous, end)?;
+        #[cfg(feature = "rocm")]
+        let selection = self.selection.as_ref().expect("recent mode needs selection");
+        #[cfg(feature = "rocm")]
+        device.check_live_packed_growth(
+            occupied,
+            self.backing_bytes().into_iter().sum::<u64>() as usize + self.cold.workspace()[1],
+            ((end - previous) / PAGE_ROWS) * self.mode.page_bytes()
+                + 2 * self.cold.staging_pending_bytes()
+                + selection.scratch_growth_bytes(end)
+                + selection.summary_growth(slot, end) * size_of::<u32>()
+                + self.page_growth(slot, end)?.1 * size_of::<u64>()
+                + self.fetch_growth(end)? * size_of::<u32>()
+                + self.next_partial_bytes(end),
+        )?;
+        self.selection.as_mut().unwrap().grow(device, occupied, slot, previous, end)?;
         let words = count.div_ceil(32);
         if words != 0 && self.fetch.as_ref().is_none_or(|f| f.len() < words) {
             let len = table_capacity(words)?;
@@ -631,6 +647,23 @@ impl Pool {
             })?);
         }
         Ok(())
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::gpu) fn serving_memory(&self) -> (usize, usize, usize, usize) {
+        let [ram, disk] = self.backing_bytes();
+        let rows = self.visits.iter().map(|visit| visit.rows).sum();
+        (self.bytes(), ram as usize, disk as usize, rows)
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::gpu) fn host_workspace(&self) -> usize {
+        self.cold.workspace()[1]
+    }
+
+    #[cfg(feature = "rocm")]
+    pub(in crate::gpu) fn serving_backing_bytes(&self) -> usize {
+        self.backing_bytes().into_iter().sum::<u64>() as usize + self.cold.workspace()[1]
     }
 
     pub fn backing_bytes(&self) -> [u64; 2] {

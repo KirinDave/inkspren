@@ -503,6 +503,12 @@ impl<'a> Serial<'a> {
         if !output.start(tokens.len()) {
             return Err(Failure::Cancelled);
         }
+        let cap = self.options.concurrency.active_device_kv_mib.map(|mib| mib * 1024 * 1024);
+        #[cfg(feature = "rocm-iq3")]
+        let fixed = session.engine.draft.as_ref().map_or(0, |draft| draft.live_bytes(session.engine));
+        #[cfg(not(feature = "rocm-iq3"))]
+        let fixed = 0;
+        session.engine.device.set_live_device_capacity(cap, fixed);
         let result = (|| {
             // Always reset before reuse, including after an interrupted prefill or decode.
             session.reset_messages().map_err(internal)?;
@@ -571,6 +577,7 @@ impl<'a> Serial<'a> {
             }
             Ok(reply)
         })();
+        session.engine.device.set_live_device_capacity(None, 0);
         // Even an interrupted engine request held the workspace until this point.
         device_idle.finish(self.origin.elapsed());
         result

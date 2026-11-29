@@ -201,7 +201,12 @@ impl Pager {
     }
 
     pub const fn device_workspace_bytes(width: usize, encoding: super::Encoding) -> usize {
-        (width + 2 * TILE_ROWS) * encoding.row_words() * size_of::<u16>()
+        Self::base_workspace_bytes(width, encoding)
+            + 2 * TILE_ROWS * encoding.row_words() * size_of::<u16>()
+    }
+
+    pub const fn base_workspace_bytes(width: usize, encoding: super::Encoding) -> usize {
+        width * encoding.row_words() * size_of::<u16>()
             + Self::fold_words() * size_of::<f32>()
             + size_of::<u64>()
     }
@@ -246,6 +251,9 @@ impl Pager {
 
     #[cfg(feature = "serve")]
     pub(in crate::gpu) fn serving_memory(&self) -> (usize, usize, usize, usize) {
+        if let Some(pool) = &self.wht {
+            return pool.serving_memory();
+        }
         let mut ram = 0;
         let mut disk = 0;
         let mut rows = 0;
@@ -255,6 +263,13 @@ impl Pager {
             rows += visit.rows;
         }
         (self.device_payload(), ram, disk, rows)
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::gpu) fn serving_host_bytes(&self) -> usize {
+        let (_, ram, disk, _) = self.serving_memory();
+        ram + disk + self.allocated_workspace().1
+            + self.wht.as_ref().map_or(0, wht::Pool::host_workspace)
     }
 
     #[cfg(feature = "serve")]

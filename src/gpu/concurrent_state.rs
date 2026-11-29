@@ -45,11 +45,20 @@ impl Live {
         self.draft_charge
     }
 
+    pub(super) fn is_sparse(&self) -> bool {
+        self.pager.as_ref().is_some_and(|pager| pager.wht.is_some())
+    }
+
+    pub(super) fn total_bytes(&self) -> usize {
+        let (device, host) = self.bytes();
+        device + host
+    }
+
     pub(super) fn bytes(&self) -> (usize, usize) {
         let (device, host) = self.pager.as_ref().map_or((0, 0), |pager| {
             (
                 pager.allocated_device_bytes(),
-                pager.allocated_workspace().1 + pager.serving_memory().1,
+                pager.serving_host_bytes(),
             )
         });
         (self.buffers.bytes() + device + self.draft_bytes(), host)
@@ -67,7 +76,7 @@ impl Engine {
 
     fn live_geometry(&self, extent: usize) -> Geometry {
         #[cfg(feature = "rocm-iq3")]
-        if self.draft_charge() != 0 {
+        if !self.pager_policy.auto_sparse && self.draft_charge() != 0 {
             return self.cache.private_tail_geometry(extent);
         }
         self.cache.initial_sequence(extent)
@@ -197,6 +206,10 @@ impl ActiveBudget {
         self.bytes += charge;
     }
 
+    pub(super) fn limit_with_others(&self, charge: usize) -> Option<usize> {
+        (self.active > 1).then(|| self.max_bytes.saturating_sub(self.bytes - charge))
+    }
+
     pub(super) fn resize(&mut self, old: usize, next: usize) -> bool {
         let others = self.bytes - old;
         if next > old && self.active > 1 && next > self.max_bytes.saturating_sub(others) {
@@ -229,6 +242,18 @@ mod tests {
         assert_eq!(budget.check(1), Capacity::Wait);
         assert!(budget.resize(101, 90));
         assert_eq!(budget.check(10), Capacity::Available);
+    }
+
+    #[test]
+    fn packed_growth_limit_excludes_the_incumbents_original_reservation() {
+        let mut budget = ActiveBudget::new(3, 100);
+        budget.acquire(70);
+        assert_eq!(budget.limit_with_others(70), None);
+        budget.acquire(20);
+        assert_eq!(budget.limit_with_others(70), Some(80));
+        assert!(budget.resize(70, 35));
+        assert_eq!(budget.limit_with_others(35), Some(80));
+        assert_eq!(budget.check(45), Capacity::Available);
     }
 
     #[test]

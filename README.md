@@ -92,12 +92,13 @@ inkling run -m /path/to/model.gguf --kv8 -f prompt.txt
 
 ### ROCm growing KV
 
-Resident native IQ3 `run` and ordinary `chat` start with FP16 KV. For
-Fast/Hidden sessions without active drafting or patches, a dense growth
-failure can move older Full-attention pages to sparse WHT KV4. Recent Full and
-sliding-window KV stay FP16; cold pages use RAM or a private backing file.
+Resident native IQ3 `run`, ordinary `chat`, and Messages on ROCm start
+with FP16 KV. In Fast/Hidden sessions, dense growth pressure can move older
+Full-attention pages to sparse WHT KV4 without changing patches or adapters.
+Recent Full and sliding-window KV stay FP16; cold pages use RAM or a private
+backing file. Messages does not publish migrated state as an exact checkpoint.
 Use `--kv-exact` to keep FP16 storage even when paging. Explicit KV formats,
-slots, private prefix reuse, and Messages serving retain their existing policies.
+local slots, and private prefix reuse retain their existing policies.
 
 ### ROCm and CUDA KV4 from the first token (opt-in)
 

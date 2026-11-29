@@ -286,7 +286,7 @@ pub(super) fn prefill(
         .and_then(|claim| claim.source_revision())
         .filter(|_| reused != 0)
         .unwrap_or(0);
-    if let Some(claim) = claim.as_mut() {
+    if let Some(claim) = claim.as_mut().filter(|_| session.engine.can_capture_checkpoint()) {
         let plan = plan_capture(
             tokens.len(),
             bounds,
@@ -304,7 +304,8 @@ pub(super) fn prefill(
             let saved_images = image_prefix(&bounds.images, end);
             let token_bytes = (size_of_val(&tokens[..end]) + size_of_val(saved_images)) as u64;
             let payload = session.engine.checkpoint_size(end) as u64;
-            if claim.capture(cache, token_bytes, payload, || -> Result<_> {
+            if session.engine.can_capture_checkpoint()
+                && claim.capture(cache, token_bytes, payload, || -> Result<_> {
                 let Some((shape, state)) = session.engine.capture_checkpoint(end, &cancelled)?
                 else {
                     return Ok(None);
@@ -555,7 +556,9 @@ pub(super) fn prepare_claim(
     #[cfg(not(feature = "rocm-iq3"))]
     let _ = request_id;
     session.engine.reserve(tokens.len())?;
-    let capture = claim.filter(|_| !tool_request && tool_reused == 0).and_then(|claim| {
+    let capture = claim.filter(|_| {
+        !tool_request && tool_reused == 0 && session.engine.can_capture_checkpoint()
+    }).and_then(|claim| {
         let plan = plan_capture(
             tokens.len(),
             bounds,
@@ -584,6 +587,9 @@ pub(super) fn capture_claim(
     request_id: &str,
     cancelled: &impl Fn() -> bool,
 ) -> Result<bool> {
+    if !session.engine.can_capture_checkpoint() {
+        return Ok(false);
+    }
     let end = capture.at;
     let saved_images = image_prefix(images, end);
     let token_bytes = (size_of_val(&tokens[..end]) + size_of_val(saved_images)) as u64;
