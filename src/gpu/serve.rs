@@ -432,7 +432,7 @@ impl<'a> Serial<'a> {
         }
         let result = (|| {
             // Always reset before reuse, including after an interrupted prefill or decode.
-            session.reset().map_err(internal)?;
+            session.reset_messages().map_err(internal)?;
             let mut parked = prefix::turn(
                 cache,
                 request.prefix_access,

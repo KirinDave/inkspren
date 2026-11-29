@@ -11,6 +11,9 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(feature = "serve")]
+use std::sync::Weak;
+
 #[repr(C)]
 struct Config {
     kind: u32,
@@ -45,6 +48,24 @@ unsafe extern "C" {
         len: usize,
     ) -> i32;
     fn ink_draft_bytes(draft: *mut c_void, bytes: &mut [usize; 2]);
+    #[cfg(feature = "serve")]
+    fn ink_draft_checkpoint_bytes(draft: *const c_void, pos: i32) -> usize;
+    #[cfg(feature = "serve")]
+    fn ink_draft_checkpoint_save(
+        draft: *mut c_void,
+        pos: i32,
+        error: *mut c_char,
+        len: usize,
+    ) -> *mut c_void;
+    #[cfg(feature = "serve")]
+    fn ink_draft_checkpoint_restore(
+        draft: *mut c_void,
+        snapshot: *const c_void,
+        error: *mut c_char,
+        len: usize,
+    ) -> i32;
+    #[cfg(feature = "serve")]
+    fn ink_draft_checkpoint_close(snapshot: *mut c_void);
 }
 
 #[derive(Debug)]
@@ -73,6 +94,10 @@ fn native_error(operation: &'static str, buffer: &[c_char; 512]) -> Box<dyn std:
 pub(in crate::gpu) struct Drafter {
     handle: NonNull<c_void>,
     stream: Arc<Stream>,
+    #[cfg(feature = "serve")]
+    identity: Arc<()>,
+    #[cfg(feature = "serve")]
+    aligned: Option<Weak<()>>,
 }
 
 // Ownership can move, but all submissions go through an exclusive mutable reference and bind the
@@ -129,7 +154,14 @@ impl Drafter {
         let handle =
             NonNull::new(unsafe { ink_draft_open(&config, error.as_mut_ptr(), error.len()) })
                 .ok_or_else(|| native_error("open", &error))?;
-        Ok(Self { handle, stream })
+        Ok(Self {
+            handle,
+            stream,
+            #[cfg(feature = "serve")]
+            identity: Arc::new(()),
+            #[cfg(feature = "serve")]
+            aligned: None,
+        })
     }
 
     pub(in crate::gpu) fn bytes(&self) -> [usize; 2] {
@@ -139,6 +171,7 @@ impl Drafter {
     }
 
     pub(in crate::gpu) fn reset(&mut self) -> Result<()> {
+        self.invalidate_checkpoint();
         driver::bind_stream_device(&self.stream)?;
         let mut error = [0; 512];
         if unsafe { ink_draft_reset(self.handle.as_ptr(), error.as_mut_ptr(), error.len()) } != 0 {
@@ -155,6 +188,7 @@ impl Drafter {
         ids: &[u32],
         buf: &Buffer<u16>,
     ) -> Result<()> {
+        self.invalidate_checkpoint();
         assert!(ptr::eq(stream, &*self.stream));
         assert!(!ids.is_empty() && ids.len() <= buf.len() / (4 * E));
         let end = pos
@@ -185,6 +219,7 @@ impl Drafter {
 
     /// Enqueues a full seven-ID proposal; this address is valid on the same stream until reuse.
     pub(in crate::gpu) fn propose_device(&mut self, root: u32, pos: usize) -> Result<*const i32> {
+        self.invalidate_checkpoint();
         driver::bind_stream_device(&self.stream)?;
         let mut error = [0; 512];
         let mut tokens = ptr::null();
@@ -202,6 +237,97 @@ impl Drafter {
             return Err(native_error("propose", &error));
         }
         Ok(tokens)
+    }
+}
+
+#[cfg(feature = "serve")]
+pub(in crate::gpu) struct Checkpoint {
+    handle: NonNull<c_void>,
+    producer: Arc<()>,
+    aligned: Arc<()>,
+    pos: usize,
+}
+
+#[cfg(feature = "serve")]
+impl Drop for Checkpoint {
+    fn drop(&mut self) {
+        // The snapshot has no device allocations and does not borrow the producer.
+        unsafe { ink_draft_checkpoint_close(self.handle.as_ptr()) };
+    }
+}
+
+impl Drafter {
+    fn invalidate_checkpoint(&mut self) {
+        #[cfg(feature = "serve")]
+        {
+            self.aligned = None;
+        }
+    }
+}
+
+#[cfg(feature = "serve")]
+impl Drafter {
+    pub(super) fn checkpoint_bytes(&self, pos: usize) -> Option<u64> {
+        let bytes =
+            unsafe { ink_draft_checkpoint_bytes(self.handle.as_ptr(), pos.try_into().ok()?) };
+        (bytes != 0).then_some((bytes + size_of::<Checkpoint>()) as u64)
+    }
+
+    pub(super) fn save_checkpoint(&mut self, pos: usize) -> Result<Checkpoint> {
+        driver::bind_stream_device(&self.stream)?;
+        let mut error = [0; 512];
+        let handle = NonNull::new(unsafe {
+            ink_draft_checkpoint_save(
+                self.handle.as_ptr(),
+                pos.try_into()?,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        })
+        .ok_or_else(|| native_error("save checkpoint", &error))?;
+        let aligned = Arc::new(());
+        self.aligned = Some(Arc::downgrade(&aligned));
+        Ok(Checkpoint {
+            handle,
+            producer: Arc::clone(&self.identity),
+            aligned,
+            pos,
+        })
+    }
+
+    /// `Some(true)` reuses the unmodified live state; `Some(false)` transfers the image.
+    pub(super) fn restore_checkpoint(
+        &mut self,
+        pos: usize,
+        image: &Checkpoint,
+    ) -> Result<Option<bool>> {
+        if pos != image.pos || !Arc::ptr_eq(&self.identity, &image.producer) {
+            return Ok(None);
+        }
+        if self
+            .aligned
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|state| Arc::ptr_eq(&state, &image.aligned))
+        {
+            return Ok(Some(true));
+        }
+        self.aligned = None;
+        driver::bind_stream_device(&self.stream)?;
+        let mut error = [0; 512];
+        if unsafe {
+            ink_draft_checkpoint_restore(
+                self.handle.as_ptr(),
+                image.handle.as_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        } != 0
+        {
+            return Err(native_error("restore checkpoint", &error));
+        }
+        self.aligned = Some(Arc::downgrade(&image.aligned));
+        Ok(Some(false))
     }
 }
 

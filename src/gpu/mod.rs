@@ -383,14 +383,18 @@ impl Engine {
         Ok(pager)
     }
 
-    fn reset(&mut self) -> Result<()> {
+    fn reset_target(&mut self) -> Result<()> {
         // Retire every asynchronous page reader before dropping its allocation owner.
         if self.pager.is_some() {
             self.device.stream.synchronize()?;
             self.pager = None;
         }
         self.device.reset_implants()?;
-        self.device.reset()?;
+        self.device.reset()
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.reset_target()?;
         #[cfg(feature = "rocm-iq3")]
         self.reset_drafting()?;
         Ok(())
@@ -949,12 +953,26 @@ impl Session<'_> {
     }
 }
 
-impl InferenceSession for Session<'_> {
-    fn reset(&mut self) -> Result<()> {
-        self.engine.reset()?;
+impl Session<'_> {
+    fn clear_turn(&mut self) {
         self.stats = Stats::default();
         self.pos = 0;
         self.pending = None;
+    }
+
+    #[cfg(feature = "serve")]
+    fn reset_messages(&mut self) -> Result<()> {
+        // Prefix lookup requires a clean target but may have the exact live producer.
+        self.engine.reset_target()?;
+        self.clear_turn();
+        Ok(())
+    }
+}
+
+impl InferenceSession for Session<'_> {
+    fn reset(&mut self) -> Result<()> {
+        self.engine.reset()?;
+        self.clear_turn();
         Ok(())
     }
     fn ctx_left(&self) -> usize {

@@ -370,6 +370,23 @@ impl<K: Eq + Clone, M, R: Payload> Claim<K, M, R> {
         Ok(true)
     }
 
+    /// Attach optional RAM metadata without evicting another target checkpoint.
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn attach<E>(
+        &mut self,
+        parking: &Parking<K, M, R>,
+        bytes: u64,
+        attach: impl FnOnce(&mut M) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let image = Rc::get_mut(self.candidate.as_mut().expect("captured target")).unwrap();
+        if bytes > parking.limits.ram_bytes - parking.ram_bytes() || !attach(&mut image.metadata)? {
+            return Ok(false);
+        }
+        image.metadata_bytes += bytes;
+        parking.usage.ram.set(parking.ram_bytes() + bytes);
+        Ok(true)
+    }
+
     pub(super) fn used(&mut self) {
         self.used = true;
     }

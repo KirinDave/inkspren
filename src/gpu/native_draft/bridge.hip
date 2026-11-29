@@ -201,3 +201,40 @@ extern "C" void ink_draft_bytes(const InkDraft *draft, size_t bytes[2]) {
     bytes[0] = draft->bytes();
     bytes[1] = draft->operand_bytes;
 }
+
+struct InkDraftCheckpoint {
+    DSparkDrafter::Checkpoint state;
+};
+
+extern "C" size_t ink_draft_checkpoint_bytes(const InkDraft *draft, int32_t pos) {
+    const auto *d = std::get_if<DSparkDrafter>(&draft->producer);
+    return d ? d->checkpoint_bytes(pos) : 0;
+}
+
+extern "C" InkDraftCheckpoint *ink_draft_checkpoint_save(InkDraft *draft, int32_t pos,
+                                                        char *error, size_t len) {
+    std::unique_ptr<InkDraftCheckpoint> ckpt;
+    const int rc = guard(error, len, [&] {
+        auto &d = std::get<DSparkDrafter>(draft->producer);
+        if (d.checkpoint_bytes(pos) == 0) throw std::runtime_error("DSpark checkpoint frontier mismatch");
+        ckpt = std::make_unique<InkDraftCheckpoint>();
+        if (!d.save_checkpoint(ckpt->state)) throw std::runtime_error("DSpark checkpoint download failed");
+    });
+    if (rc == 0) return ckpt.release();
+    // An earlier copy may still be using the image's buffers.
+    (void)hipStreamSynchronize(draft->stream);
+    return nullptr;
+}
+
+extern "C" int ink_draft_checkpoint_restore(InkDraft *draft, const InkDraftCheckpoint *ckpt,
+                                           char *error, size_t len) {
+    const int rc = guard(error, len, [&] {
+        auto &d = std::get<DSparkDrafter>(draft->producer);
+        if (!d.restore_checkpoint(ckpt->state)) throw std::runtime_error("DSpark checkpoint upload failed");
+        check(hipGetLastError());
+    });
+    if (rc != 0) (void)hipStreamSynchronize(draft->stream);
+    return rc;
+}
+
+extern "C" void ink_draft_checkpoint_close(InkDraftCheckpoint *ckpt) { delete ckpt; }

@@ -91,10 +91,13 @@ public:
         std::vector<uint8_t>  layers_blob;
         std::vector<uint16_t> f_rnn;
     };
+    size_t checkpoint_bytes(int pos) const;
     bool save_checkpoint(Checkpoint & out) const;
     bool restore_checkpoint(const Checkpoint & ckpt);
 
 private:
+    size_t checkpoint_blob_bytes() const;
+
     struct Layer {
         const uint16_t * in_norm = nullptr;
         const uint16_t * post_norm = nullptr;

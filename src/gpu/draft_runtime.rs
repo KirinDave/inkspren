@@ -1,9 +1,9 @@
 use super::model::EXT;
 use super::native_draft::Drafter;
-use super::schedule::verify_graph::{CaptureUnavailable, Verify, WIDTH, accepted};
+use super::schedule::verify_graph::{accepted, CaptureUnavailable, Verify, WIDTH};
 use super::{Engine, Guidance, Opts, Result, Session};
 use crate::assets::{self, DraftKind};
-use crate::cli::{DrafterChoice, cli_runtime::InferenceSession};
+use crate::cli::{cli_runtime::InferenceSession, DrafterChoice};
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
@@ -23,12 +23,12 @@ pub(super) struct DraftRuntime {
 }
 
 impl DraftRuntime {
-    fn bind(&self, e: &mut Engine) -> Result<()> {
+    fn bind(&self, e: &mut Engine, start: usize) -> Result<()> {
         let producer = Arc::downgrade(&self.producer);
         let rows = self.context.min(super::prefill::MAX_IQ3_WIDE).max(WIDTH);
         e.device.attach_draft_taps(
             rows,
-            0,
+            start,
             Box::new(move |stream, pos, ids, buf| {
                 producer
                     .upgrade()
@@ -62,7 +62,7 @@ impl DraftRuntime {
             accepted: 0,
             mode,
         };
-        if let Err(error) = result.bind(e) {
+        if let Err(error) = result.bind(e, 0) {
             e.device.release_verify()?;
             return Err(error);
         }
@@ -156,15 +156,70 @@ impl Engine {
         };
         let reset = (|| {
             if self.device.draft_capacity().is_some() {
-                self.device.restart_draft_taps()?;
+                self.device.align_draft_taps(0)?;
                 runtime.producer.lock().unwrap().reset()
             } else {
                 runtime.producer.lock().unwrap().reset()?;
-                runtime.bind(self)
+                runtime.bind(self, 0)
             }
         })();
         self.draft = Some(runtime);
         reset
+    }
+
+    #[cfg(feature = "serve")]
+    pub(super) fn draft_checkpoint_bytes(&self, pos: usize) -> Option<u64> {
+        self.device.draft_capacity()?;
+        self.draft
+            .as_ref()?
+            .producer
+            .lock()
+            .unwrap()
+            .checkpoint_bytes(pos)
+    }
+
+    #[cfg(feature = "serve")]
+    pub(super) fn capture_draft_checkpoint(
+        &mut self,
+        pos: usize,
+    ) -> Result<super::native_draft::Checkpoint> {
+        self.device.check_draft_frontier(pos)?;
+        self.draft
+            .as_ref()
+            .expect("eligible drafter")
+            .producer
+            .lock()
+            .unwrap()
+            .save_checkpoint(pos)
+    }
+
+    #[cfg(feature = "serve")]
+    pub(super) fn resume_draft_checkpoint(
+        &mut self,
+        pos: usize,
+        checkpoint: &super::native_draft::Checkpoint,
+    ) -> Result<Option<bool>> {
+        let Some(runtime) = self.draft.take() else {
+            return Ok(None);
+        };
+        let result = (|| {
+            let Some(live) = runtime
+                .producer
+                .lock()
+                .unwrap()
+                .restore_checkpoint(pos, checkpoint)?
+            else {
+                return Ok(None);
+            };
+            if self.device.draft_capacity().is_some() {
+                self.device.align_draft_taps(pos)?;
+            } else {
+                runtime.bind(self, pos)?;
+            }
+            Ok(Some(live))
+        })();
+        self.draft = Some(runtime);
+        result
     }
 
     pub(super) fn bypass_drafting(&mut self, reason: &str, release: bool) -> Result<()> {

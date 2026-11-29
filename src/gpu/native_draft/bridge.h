@@ -8,6 +8,7 @@ extern "C" {
 #endif
 
 typedef struct InkDraft InkDraft;
+typedef struct InkDraftCheckpoint InkDraftCheckpoint;
 
 enum { INK_DRAFT_DSPARK = 1, INK_DRAFT_DFLASH2 = 2, INK_DRAFT_PROPOSAL = 7 };
 
@@ -34,6 +35,11 @@ int ink_draft_commit(InkDraft *, const uint16_t *features, const int32_t *ids,
 int ink_draft_propose(InkDraft *, int32_t root, int32_t pos, const int32_t **tokens,
                       char *error, size_t error_len);
 void ink_draft_bytes(const InkDraft *, size_t bytes[2]);
+/* RAM-only DSpark image, compatible only with its creating producer. */
+size_t ink_draft_checkpoint_bytes(const InkDraft *, int32_t pos);
+InkDraftCheckpoint *ink_draft_checkpoint_save(InkDraft *, int32_t pos, char *error, size_t len);
+int ink_draft_checkpoint_restore(InkDraft *, const InkDraftCheckpoint *, char *error, size_t len);
+void ink_draft_checkpoint_close(InkDraftCheckpoint *);
 
 #ifdef __cplusplus
 }

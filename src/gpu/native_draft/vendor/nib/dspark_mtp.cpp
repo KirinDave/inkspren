@@ -519,9 +519,7 @@ void DSparkDrafter::set_context_rows(int rows) {
     }
 }
 
-bool DSparkDrafter::save_checkpoint(Checkpoint & out) const {
-    if (length_ <= 0 || ctx_ <= 0 || f_rnn_ == nullptr) return false;
-
+size_t DSparkDrafter::checkpoint_blob_bytes() const {
     size_t total_bytes = 0;
     for (int l = 0; l < 3; ++l) {
         const Layer & L = layers_[l];
@@ -533,6 +531,18 @@ bool DSparkDrafter::save_checkpoint(Checkpoint & out) const {
             total_bytes += 2 * slots * N_KV + 2 * slots * N_HEAD_KV * 4 * 2;
         }
     }
+    return total_bytes;
+}
+
+size_t DSparkDrafter::checkpoint_bytes(int pos) const {
+    if (pos <= 0 || length_ != pos) return 0;
+    return sizeof(Checkpoint) + checkpoint_blob_bytes() + N_EMBD * sizeof(uint16_t)
+        + short_extra_.size() * sizeof(int32_t);
+}
+
+bool DSparkDrafter::save_checkpoint(Checkpoint & out) const {
+    if (checkpoint_bytes(length_) == 0) return false;
+    const auto total_bytes = checkpoint_blob_bytes();
     out.layers_blob.resize(total_bytes);
     out.f_rnn.resize((size_t)N_EMBD);
 
@@ -573,27 +583,17 @@ bool DSparkDrafter::save_checkpoint(Checkpoint & out) const {
 
 bool DSparkDrafter::restore_checkpoint(const Checkpoint & ckpt) {
     if (ckpt.length <= 0 || ckpt.ctx != ctx_ || f_rnn_ == nullptr) return false;
-    if (ckpt.short_E < 0 || ckpt.short_E > short_E_ ||
+    if (ckpt.short_E < 0 || ckpt.short_E > MAX_CTX_ROWS ||
         (int)ckpt.short_extra.size() != ckpt.short_E ||
-        (int)short_extra_.size() < ckpt.short_E ||
-        !std::equal(ckpt.short_extra.begin(), ckpt.short_extra.end(), short_extra_.begin())) {
+        ckpt.layers_blob.size() != checkpoint_blob_bytes() || ckpt.f_rnn.size() != (size_t)N_EMBD) {
         return false;
     }
 
-    size_t total_bytes = 0;
-    for (int l = 0; l < 3; ++l) {
-        const Layer & L = layers_[l];
-        if (L.local) {
-            const size_t slots = (size_t)WINDOW + BLOCK;
-            total_bytes += 2 * slots * N_KV * 2 + (size_t)WINDOW * 4;
-        } else {
-            const size_t slots = (size_t)ctx_;
-            total_bytes += 2 * slots * N_KV + 2 * slots * N_HEAD_KV * 4 * 2;
-        }
-    }
-    if (ckpt.layers_blob.size() != total_bytes || ckpt.f_rnn.size() != (size_t)N_EMBD) {
-        return false;
-    }
+    // This image may belong to a different request. Rebuild the mutable part of
+    // the packed shortlist in saved chronological order, not from the current tape.
+    reset();
+    note_tokens(ckpt.short_extra.data(), ckpt.short_E);
+    if (short_E_ != ckpt.short_E) return false;
 
     size_t off = 0;
     for (int l = 0; l < 3; ++l) {
@@ -621,7 +621,6 @@ bool DSparkDrafter::restore_checkpoint(const Checkpoint & ckpt) {
         }
     }
     if (hipMemcpyAsync(f_rnn_, ckpt.f_rnn.data(), (size_t)N_EMBD * 2, hipMemcpyHostToDevice, stream_) != hipSuccess) return false;
-    set_context_rows(ckpt.short_E);
     if (hipStreamSynchronize(stream_) != hipSuccess) return false;
     length_ = ckpt.length;
     return true;

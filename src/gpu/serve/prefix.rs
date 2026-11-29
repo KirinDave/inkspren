@@ -52,6 +52,8 @@ pub(super) struct Metadata {
     shape: CheckpointShape,
     ttl: Option<Ttl>,
     anchor: bool,
+    #[cfg(feature = "rocm-iq3")]
+    draft: Option<(super::super::native_draft::Checkpoint, u64)>,
 }
 
 impl Payload for Checkpoint {
@@ -217,10 +219,6 @@ pub(super) fn prefill(
     }) else {
         return Ok(());
     };
-    #[cfg(feature = "rocm-iq3")]
-    if reused != 0 {
-        session.engine.bypass_drafting("restored target-only Messages prefix", false)?;
-    }
     let restored_bytes = bytes - size_of_val(&tokens[..reused]) as u64;
     let restore = if reused == 0 {
         Duration::ZERO
@@ -229,6 +227,16 @@ pub(super) fn prefill(
     };
     if cancelled() {
         return Ok(());
+    }
+    #[cfg(feature = "rocm-iq3")]
+    if reused == 0 {
+        session.engine.reset_drafting()?;
+    } else {
+        let paired = claim
+            .as_ref()
+            .and_then(|claim| claim.checkpoint())
+            .and_then(|(meta, _)| meta.draft.as_ref());
+        resume_draft(session.engine, reused, paired, request_id)?;
     }
     let reserve_started = Instant::now();
     session.engine.reserve(tokens.len())?;
@@ -277,12 +285,23 @@ pub(super) fn prefill(
                     shape,
                     ttl: plan.ttl,
                     anchor: plan.anchor,
+                    #[cfg(feature = "rocm-iq3")]
+                    draft: None,
                 };
                 Ok(Some((metadata, state)))
             })? {
                 captured = end;
                 captured_bytes = payload;
                 bytes = token_bytes + payload;
+                #[cfg(feature = "rocm-iq3")]
+                if !cancelled() {
+                    if let Some(charged) =
+                        capture_draft(session.engine, claim, cache, end, request_id)?
+                    {
+                        captured_bytes += charged;
+                        bytes += charged;
+                    }
+                }
             }
             if cancelled() {
                 return Ok(());
@@ -305,6 +324,72 @@ pub(super) fn prefill(
     eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} request={request_id} restored_page_rows={restored_page_rows} snapshot_page_rows={snapshot_page_rows} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} source_revision={source_revision} restored={reused} restored_bytes={restored_bytes} captured={captured} captured_bytes={captured_bytes} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
         outcome.label(), tokens.len(), tokens.len() - reused,
         capture.as_secs_f64() * 1000., restore.as_secs_f64() * 1000., started.elapsed().as_secs_f64() * 1000.);
+    Ok(())
+}
+
+#[cfg(feature = "rocm-iq3")]
+fn capture_draft(
+    engine: &mut Engine,
+    claim: &mut RequestClaim,
+    cache: &Cache,
+    pos: usize,
+    request_id: &str,
+) -> Result<Option<u64>> {
+    let Some(bytes) = engine.draft_checkpoint_bytes(pos) else {
+        return Ok(None);
+    };
+    let started = Instant::now();
+    let saved = claim.attach(cache, bytes, |meta| -> Result<bool> {
+        match engine.capture_draft_checkpoint(pos) {
+            Ok(state) => {
+                meta.draft = Some((state, bytes));
+                Ok(true)
+            }
+            Err(error) => {
+                super::super::reload::drain(&engine.device.stream)?;
+                eprintln!(
+                    "[inkling] Messages draft capture skipped: request={request_id} error={error}"
+                );
+                Ok(false)
+            }
+        }
+    })?;
+    eprintln!(
+        "[inkling] Messages draft capture: request={request_id} rows={} bytes={} elapsed_ms={:.3}",
+        if saved { pos } else { 0 },
+        if saved { bytes } else { 0 },
+        started.elapsed().as_secs_f64() * 1000.
+    );
+    Ok(saved.then_some(bytes))
+}
+
+#[cfg(feature = "rocm-iq3")]
+fn resume_draft(
+    engine: &mut Engine,
+    pos: usize,
+    paired: Option<&(super::super::native_draft::Checkpoint, u64)>,
+    request_id: &str,
+) -> Result<()> {
+    let started = Instant::now();
+    if let Some((state, bytes)) = paired {
+        match engine.resume_draft_checkpoint(pos, state) {
+            Ok(Some(live)) => {
+                let mode = if live { "live" } else { "restore" };
+                let copied = if live { 0 } else { *bytes };
+                eprintln!("[inkling] Messages draft resume: request={request_id} mode={mode} rows={pos} image_bytes={bytes} imported_image_bytes={copied} elapsed_ms={:.3}",
+                    started.elapsed().as_secs_f64() * 1000.);
+                return Ok(());
+            }
+            Ok(None) => {}
+            Err(error) => {
+                super::super::reload::drain(&engine.device.stream)?;
+                eprintln!(
+                    "[inkling] Messages draft restore skipped: request={request_id} error={error}"
+                );
+            }
+        }
+    }
+    engine.bypass_drafting("restored target-only Messages prefix", false)?;
     Ok(())
 }
 
@@ -446,6 +531,8 @@ pub(super) fn capture_claim(
                 shape,
                 ttl: capture.ttl,
                 anchor: capture.anchor,
+                #[cfg(feature = "rocm-iq3")]
+                draft: None,
             },
             state,
         )))

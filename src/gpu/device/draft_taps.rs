@@ -1,12 +1,17 @@
 use super::Device;
-use crate::gpu::{driver::{Buffer, DevicePtr, Stream}, model::E, Result};
+use crate::gpu::{
+    driver::{Buffer, DevicePtr, Stream},
+    model::E,
+    Result,
+};
 use std::sync::Arc;
 
 pub(in crate::gpu) const TAP_ROW_WORDS: usize = 4 * E;
 
 /// Implementations enqueue the complete read on the producer's stream before
 /// returning. The lease is reused there by the next chunk or B1 step.
-pub(in crate::gpu) type Consume = dyn FnMut(&Arc<Stream>, usize, &[u32], &Buffer<u16>) -> Result<()> + Send;
+pub(in crate::gpu) type Consume =
+    dyn FnMut(&Arc<Stream>, usize, &[u32], &Buffer<u16>) -> Result<()> + Send;
 
 pub(in crate::gpu) struct DraftTaps {
     rows: Buffer<u16>,
@@ -24,11 +29,17 @@ impl Device {
         start: usize,
         consume: Box<Consume>,
     ) -> Result<()> {
-        let words = capacity.checked_mul(TAP_ROW_WORDS).filter(|&n| n > 0)
+        let words = capacity
+            .checked_mul(TAP_ROW_WORDS)
+            .filter(|&n| n > 0)
             .ok_or("invalid drafter feature capacity")?;
         let rows = self.stream.alloc_zeros(words)?;
         self.remove_draft_taps()?;
-        self.draft_taps = Some(DraftTaps { rows, next: start, consume });
+        self.draft_taps = Some(DraftTaps {
+            rows,
+            next: start,
+            consume,
+        });
         Ok(())
     }
 
@@ -52,16 +63,18 @@ impl Device {
     // consumer reads them there before `next` advances. Captured graphs bake
     // the unchanged lease address, so no graph is invalidated here.
     #[allow(dead_code)]
-    pub(in crate::gpu) fn restart_draft_taps(&mut self) -> Result<()> {
+    pub(in crate::gpu) fn align_draft_taps(&mut self, pos: usize) -> Result<()> {
         if let Some(tap) = &mut self.draft_taps {
             self.stream.synchronize()?;
-            tap.next = 0;
+            tap.next = pos;
         }
         Ok(())
     }
 
     pub(in crate::gpu) fn draft_capacity(&self) -> Option<usize> {
-        self.draft_taps.as_ref().map(|t| t.rows.len() / TAP_ROW_WORDS)
+        self.draft_taps
+            .as_ref()
+            .map(|t| t.rows.len() / TAP_ROW_WORDS)
     }
 
     pub(in crate::gpu) fn check_draft_frontier(&self, start: usize) -> Result<()> {
