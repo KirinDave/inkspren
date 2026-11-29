@@ -16,7 +16,7 @@ mod imp;
 pub(in crate::gpu) use imp::*;
 
 #[cfg(feature = "serve")]
-pub(super) fn lost_context<'a>(mut error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Error> {
+fn lost_context<'a>(mut error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Error> {
     loop {
         let lost = error.downcast_ref::<Error>().filter(|err| context_lost(err));
         if lost.is_some() {
@@ -26,13 +26,33 @@ pub(super) fn lost_context<'a>(mut error: &'a (dyn std::error::Error + 'static))
     }
 }
 
+#[cfg(feature = "serve")]
+pub(super) struct Diagnostic<'a>(pub &'a (dyn std::error::Error + 'static));
+
+#[cfg(feature = "serve")]
+impl std::fmt::Display for Diagnostic<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(error) = self.0.downcast_ref::<Error>() {
+            // Vendor error formatting can query an unavailable or poisoned driver.
+            write!(f, "{BACKEND_NAME} driver status {:?}", error.0)
+        } else {
+            std::fmt::Display::fmt(self.0, f)
+        }
+    }
+}
+
+#[cfg(feature = "serve")]
+pub(super) fn fail_if_context_lost(error: &(dyn std::error::Error + 'static)) {
+    if let Some(error) = lost_context(error) {
+        crate::serve::worker_failed(Diagnostic(error));
+    }
+}
+
 // Shared with non-server callers; only a serving worker owns the fail-stop policy.
 pub(super) fn before_cleanup(_error: &(dyn std::error::Error + 'static)) {
     #[cfg(feature = "serve")]
     if crate::serve::driving_worker() {
-        if let Some(error) = lost_context(_error) {
-            crate::serve::worker_failed(error);
-        }
+        fail_if_context_lost(_error);
     }
 }
 

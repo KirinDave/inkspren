@@ -2,15 +2,12 @@ use super::super::{Sampler, Session};
 use crate::serve::Failure;
 use std::{ops::Range, time::Instant};
 
-pub(super) fn fail_if_context_lost(error: &(dyn std::error::Error + 'static)) {
-    if let Some(error) = super::super::driver::lost_context(error) {
-        crate::serve::worker_failed(error);
-    }
-}
+use super::super::driver::Diagnostic;
+pub(in crate::gpu) use super::super::driver::fail_if_context_lost;
 
 pub(super) fn internal(error: Box<dyn std::error::Error>) -> Failure {
     fail_if_context_lost(error.as_ref());
-    Failure::Internal(error.to_string())
+    Failure::Internal(Diagnostic(error.as_ref()).to_string())
 }
 
 pub(super) fn next_prompt_rows(
