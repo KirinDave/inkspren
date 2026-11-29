@@ -1,8 +1,10 @@
 //! Typed commands for building, inspecting, and using IKV cartridges.
+use eyre::{bail, WrapErr};
 use facet::Facet;
 use figue as args;
 use inkspren_core::guidance::Guidance;
-use inkspren_core::{ikv, DrafterChoice, Result as CoreResult};
+use inkspren_core::{ikv, DrafterChoice};
+use jane_eyre::Result as CliResult;
 use std::path::PathBuf;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal;
@@ -172,10 +174,10 @@ impl CartridgeSettings {
         all(target_os = "linux", feature = "cartridge"),
         all(target_os = "macos", feature = "metal")
     ))]
-    fn question(&self) -> CoreResult<String> {
+    fn question(&self) -> CliResult<String> {
         if let Some(path) = &self.file {
             return std::fs::read_to_string(path)
-                .map_err(|error| format!("read prompt file {}: {error}", path.display()).into());
+                .wrap_err_with(|| format!("failed to read prompt file `{}`", path.display()));
         }
         Ok(self.prompt.clone().unwrap_or_default())
     }
@@ -362,7 +364,7 @@ impl CartridgeArgs {
     }
 }
 
-fn inspect(paths: Vec<String>) -> CoreResult<()> {
+fn inspect(paths: Vec<String>) -> CliResult<()> {
     let mut failed = false;
     for (index, path) in paths.iter().enumerate() {
         if index != 0 {
@@ -379,7 +381,7 @@ fn inspect(paths: Vec<String>) -> CoreResult<()> {
     Ok(())
 }
 
-pub(crate) fn run(args: CartridgeArgs, settings: CartridgeSettings) -> CoreResult<()> {
+pub(crate) fn run(args: CartridgeArgs, settings: CartridgeSettings) -> CliResult<()> {
     let action = args.name();
     match (args.command, settings) {
         (Action::Inspect { paths }, _) => inspect(paths),
@@ -390,16 +392,16 @@ pub(crate) fn run(args: CartridgeArgs, settings: CartridgeSettings) -> CoreResul
         #[cfg(all(target_os = "linux", feature = "cartridge"))]
         (Action::Verify(args), settings) => native::verify_command(args, settings),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        (Action::Pack(args), settings) => metal::pack(args, settings),
+        (Action::Pack(args), settings) => metal::pack(args, settings).map_err(crate::cli::enrich_core_error),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        (Action::Read(args), settings) => metal::read(args, settings),
+        (Action::Read(args), settings) => metal::read(args, settings).map_err(crate::cli::enrich_core_error),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        (Action::Check, settings) => metal::check(settings),
+        (Action::Check, settings) => metal::check(settings).map_err(crate::cli::enrich_core_error),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        (Action::TaskBench(args), settings) => metal::task_bench(args, settings),
+        (Action::TaskBench(args), settings) => metal::task_bench(args, settings).map_err(crate::cli::enrich_core_error),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        (Action::Harness(args) | Action::Tui(args), settings) => metal::harness(args, settings),
-        _ => Err(format!("cartridge {action} is unavailable on this backend; see cartridge --help for backend requirements").into()),
+        (Action::Harness(args) | Action::Tui(args), settings) => metal::harness(args, settings).map_err(crate::cli::enrich_core_error),
+        _ => bail!("cartridge {action} is unavailable on this backend; see cartridge --help for backend requirements"),
     }
 }
 

@@ -6,8 +6,9 @@ use super::{
     reload, Engine, Profile, Sampler, Session, SessionKind, Stats,
 };
 use inkspren_core::{
-    guidance::Guidance, runtime::InferenceSession, DrafterChoice, Result, Tokenizer,
+    guidance::Guidance, runtime::InferenceSession, DrafterChoice, Tokenizer,
 };
+use crate::{CartridgeGpuError, Result};
 use std::ops::Range;
 
 pub const SLIDING_ROWS: usize = EXT;
@@ -50,13 +51,10 @@ impl Native {
             Encoding::Fp16,
         )?;
         if engine.guidance() != guidance || !engine.prefill.is_fast() {
-            return Err(
-                "native cartridge engine did not select the requested guidance and Fast prefill"
-                    .into(),
-            );
+            return Err(CartridgeGpuError::GuidanceOrProfileMismatch.into());
         }
         if engine.model.uses_packed_iq() && !engine.device.uses_native_iq3_prefill() {
-            return Err("IQ3 cartridge path requires native experts".into());
+            return Err(CartridgeGpuError::RequiresNativeExperts.into());
         }
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         engine.configure_cartridge_drafter(std::path::Path::new(path), registered_iq3, drafter)?;
@@ -111,10 +109,12 @@ impl Native {
             )?;
         }
         if !self.engine.dense_covers(end) {
-            return Err(format!(
-                "cartridge dense FP16 cache cannot cover {end} requested rows (SWA/Full {:?})",
-                self.engine.cache.capacities_now()
-            )
+            let [swa_cap, full_cap] = self.engine.cache.capacities_now();
+            return Err(CartridgeGpuError::DenseCacheInsufficient {
+                requested: end,
+                swa_cap,
+                full_cap,
+            }
             .into());
         }
         self.engine.reserve_token_tape(end)
@@ -122,12 +122,12 @@ impl Native {
 
     pub fn prefill(&mut self, ids: &[u32]) -> Result<u32> {
         if ids.is_empty() || ids.iter().any(|&t| t as usize >= self.vocab()) {
-            return Err("empty or invalid cartridge prefill IDs".into());
+            return Err(CartridgeGpuError::InvalidPrefillIds.into());
         }
         let end = self
             .position
             .checked_add(ids.len())
-            .ok_or("cartridge position overflow")?;
+            .ok_or(CartridgeGpuError::PositionOverflow)?;
         self.prepare(end)?;
         self.engine
             .prefill_with_lease(self.position, ids, true, None::<&fn() -> bool>)?;
@@ -147,7 +147,7 @@ impl Native {
         mut on_token: impl FnMut(u32),
     ) -> Result<bool> {
         if first as usize >= self.vocab() {
-            return Err("invalid selected token ID".into());
+            return Err(CartridgeGpuError::InvalidSelectedToken.into());
         }
         let cap = max.min(self.limit().saturating_sub(self.position));
         if cap == 0 {
@@ -178,7 +178,7 @@ impl Native {
             || rows.end > self.position
             || (family == Family::Sliding && rows.start < self.position.saturating_sub(EXT))
         {
-            return Err("cartridge read outside live rows".into());
+            return Err(CartridgeGpuError::ReadOutsideLiveRows.into());
         }
         let heads = self
             .slot_map()
@@ -241,12 +241,12 @@ impl Native {
         mut full: impl FnMut(Range<usize>) -> Result<Planes>,
     ) -> Result<()> {
         if ids.is_empty() || ids.iter().any(|&t| t as usize >= self.vocab()) {
-            return Err("empty or invalid cartridge mounted IDs".into());
+            return Err(CartridgeGpuError::InvalidMountedIds.into());
         }
         let start = self.position;
         let end = start
             .checked_add(ids.len())
-            .ok_or("cartridge position overflow")?;
+            .ok_or(CartridgeGpuError::PositionOverflow)?;
         self.prepare(end)?;
         let local_tail = ids.len().saturating_sub(EXT);
         let result = (|| -> Result<()> {
@@ -258,7 +258,7 @@ impl Native {
             }
             if let Some((from, state, conv)) = tail {
                 if from != local_tail {
-                    return Err("cartridge EOF tail does not match the mounted range".into());
+                    return Err(CartridgeGpuError::EofTailMismatch.into());
                 }
                 self.write(Family::Sliding, start + from..end, &state)?;
                 self.engine.device.cartridge_set_conv(&conv)?;
@@ -307,7 +307,7 @@ impl Native {
         let row_words = rows.len() * HD;
         if values.keys.len() != heads.len() * row_words || values.values.len() != values.keys.len()
         {
-            return Err("bad cartridge KV geometry".into());
+            return Err(CartridgeGpuError::InvalidKvGeometry.into());
         }
         let dev = &mut self.engine.device;
         let dst = match family {

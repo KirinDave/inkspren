@@ -1,11 +1,11 @@
 use super::{
-    super::{cache::Encoding, concurrent_state::Live, Engine, Result},
+    super::{concurrent_state::Live, Engine, Result},
     prefix,
 };
 use inkspren_serve::{cache_control::Ttl, prefix::PrefixAccess, tools::Turn, Request};
 use std::{
     fs::OpenOptions,
-    io::{self, Read},
+    io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -33,16 +33,14 @@ impl Body {
 pub(super) struct ApprovedFiles(Vec<String>);
 
 impl ApprovedFiles {
-    pub(super) fn load(paths: &[PathBuf]) -> io::Result<Self> {
+    pub(super) fn load(paths: &[PathBuf]) -> Result<Self> {
         if paths.len() > MAX_FILES {
-            return Err(io::Error::other(
-                "too many --tool-prefix-file arguments (maximum 8)",
-            ));
+            return Err(crate::ServeGpuError::TooManyToolPrefixFiles { max: MAX_FILES }.into());
         }
         paths
             .iter()
             .map(|path| snapshot(path))
-            .collect::<io::Result<_>>()
+            .collect::<Result<_>>()
             .map(Self)
     }
 
@@ -92,13 +90,9 @@ pub(super) struct Plan {
 }
 
 pub(super) fn supported(engine: &Engine) -> bool {
-    engine.prefill.is_fast()
+    engine.can_capture_checkpoint()
+        && engine.pager_policy.kv4.is_none()
         && engine.prefill_width <= 256
-        && engine.device.uses_native_iq3_prefill()
-        && !engine.model.uses_mixed_iq()
-        && engine.device.weight_report().2 == 0
-        && engine.cache.encoding() == Encoding::Fp16
-        && engine.device.patch_plan().is_empty()
         && !tool_prefix_imsa(engine)
 }
 
@@ -167,7 +161,7 @@ impl Pack {
                 session.engine.reserve(extent)?;
             }
             if session.engine.pager.is_some() {
-                return Err("tool prefix preparation requires dense placement".into());
+                return Err(crate::ServeGpuError::ToolPrefixRequiresDensePlacement.into());
             }
             let start = session.pos;
             let engine = &mut session.engine;
@@ -182,7 +176,7 @@ impl Pack {
                 None,
             );
             if let Err(error) = &result {
-                super::quantum::fail_if_context_lost(error.as_ref());
+                super::quantum::fail_if_context_lost(&error);
             }
             // Wide scratch is shared; retire it before yielding to foreground admission.
             if wide {
@@ -210,7 +204,7 @@ fn cuts(body: Body, cache_boundary: usize, width: usize) -> Option<Vec<usize>> {
     Some(cuts)
 }
 
-fn snapshot(path: &Path) -> io::Result<String> {
+fn snapshot(path: &Path) -> Result<String> {
     // Only explicit operator arguments reach open. Never follow a final symlink
     // or block on a FIFO while checking file type.
     let file = OpenOptions::new()
@@ -219,9 +213,11 @@ fn snapshot(path: &Path) -> io::Result<String> {
         .open(path)?;
     let before = file.metadata()?;
     if !before.is_file() || before.len() > MAX_SOURCE_BYTES as u64 {
-        return Err(io::Error::other(
-            "tool prefix source must be a regular file of at most 256 KiB",
-        ));
+        return Err(crate::ServeGpuError::ToolPrefixSourceInvalid {
+            path: path.display().to_string().into(),
+            max_bytes: MAX_SOURCE_BYTES,
+        }
+        .into());
     }
     let mut text = String::new();
     (&file)
@@ -238,7 +234,10 @@ fn snapshot(path: &Path) -> io::Result<String> {
         )
     };
     if text.len() as u64 != before.len() || generation(&before) != generation(&after) {
-        return Err(io::Error::other("tool prefix source changed while reading"));
+        return Err(crate::ServeGpuError::ToolPrefixSourceChanged {
+            path: path.display().to_string().into(),
+        }
+        .into());
     }
     Ok(text)
 }
@@ -249,7 +248,7 @@ mod tests {
     use crate::{Engine, Guidance, Profile, SessionKind, reload};
     #[test]
     #[ignore = "requires a real backend, INK_TEST_MODEL and INK_TEST_IMSA"]
-    fn adapter_changes_eligibility() -> inkspren_core::Result<()> {
+    fn adapter_changes_eligibility() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let path = std::env::var("INK_TEST_MODEL")?;
         let adapter = std::env::var("INK_TEST_IMSA")?;
         let mut engine = Engine::load_encoded(&path, 256, 0, SessionKind::Command,

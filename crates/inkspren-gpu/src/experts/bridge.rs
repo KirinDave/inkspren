@@ -73,7 +73,10 @@ impl BridgeApi {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
         let path = path
             .canonicalize()
-            .map_err(|error| format!("open IQ3 expert bridge {}: {error}", path.display()))?;
+            .map_err(|error| crate::ModelError::BridgeLoadFailed {
+                path: path.display().to_string().into(),
+                detail: error.to_string().into(),
+            })?;
         let filename = CString::new(path.as_os_str().as_bytes())?;
         let library = Library(
             NonNull::new(unsafe {
@@ -84,23 +87,19 @@ impl BridgeApi {
                     libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
                 )
             })
-            .ok_or_else(|| {
-                format!(
-                    "open IQ3 expert bridge {}: {}",
-                    path.display(),
-                    loader_error()
-                )
+            .ok_or_else(|| crate::ModelError::BridgeLoadFailed {
+                path: path.display().to_string().into(),
+                detail: loader_error().into(),
             })?,
         );
         macro_rules! symbol {
             ($ty:ty, $name:expr) => {{
                 let ptr = unsafe { libc::dlsym(library.0.as_ptr(), $name.as_ptr()) };
                 if ptr.is_null() {
-                    return Err(format!(
-                        "IQ3 expert bridge {}: {}",
-                        path.display(),
-                        loader_error()
-                    )
+                    return Err(crate::ModelError::BridgeLoadFailed {
+                        path: path.display().to_string().into(),
+                        detail: loader_error().into(),
+                    }
                     .into());
                 }
                 // The companion uses the corresponding exported C ABI. Its
@@ -110,7 +109,10 @@ impl BridgeApi {
         }
         let abi = symbol!(unsafe extern "C" fn() -> u32, c"erisinky_iq3_abi");
         if unsafe { abi() } != 1 {
-            return Err(format!("IQ3 expert bridge {}: unsupported ABI", path.display()).into());
+            return Err(crate::ModelError::BridgeUnsupportedAbi {
+                path: path.display().to_string().into(),
+            }
+            .into());
         }
         Ok(Self {
             open: symbol!(OpenFn, c"erisinky_iq3_open"),
@@ -133,19 +135,26 @@ fn loader_error() -> String {
     }
 }
 
-fn check(api: &BridgeApi, status: i32, op: &str) -> Result<()> {
+fn check(api: &BridgeApi, status: i32, op: &'static str) -> Result<()> {
     if status == 0 {
         return Ok(());
     }
     // HIP and the bridge return process-lifetime NUL-terminated error strings.
-    let message = unsafe { CStr::from_ptr((api.error)(status)) }.to_string_lossy();
-    Err(format!("IQ3 expert bridge {op}: {message} ({status})").into())
+    let message = unsafe { CStr::from_ptr((api.error)(status)) }
+        .to_string_lossy()
+        .into_owned();
+    Err(crate::ModelError::BridgeOperationFailed {
+        op,
+        status,
+        message: message.into(),
+    }
+    .into())
 }
 
 fn scale_pointer(scale: ExpertScale, base: *const u8, len: usize) -> Result<*const f32> {
     let off = scale.pb_offset() as usize;
     if !off.is_multiple_of(size_of::<f32>()) || off + NEXP * size_of::<f32>() > len {
-        return Err("invalid IQ3 expert scale table".into());
+        return Err(crate::ModelError::BridgeInvalidScaleTable.into());
     }
     Ok(base.wrapping_add(off).cast())
 }
@@ -189,7 +198,7 @@ impl Bridge {
         )?;
         Ok(Self {
             api,
-            raw: NonNull::new(raw).ok_or("IQ3 bridge open returned no handle")?,
+            raw: NonNull::new(raw).ok_or(crate::ModelError::BridgeNullHandle)?,
             stream: Arc::clone(stream),
             capacity,
             events,
@@ -224,7 +233,7 @@ impl Bridge {
             .into_iter()
             .all(|owner| Arc::ptr_eq(owner, stream))
         {
-            return Err("IQ3 expert bridge buffers must belong to its native stream".into());
+            return Err(crate::ModelError::BridgeStreamMismatch.into());
         }
         rows.validate(arena.len(), self.capacity)?;
         let (gu, down, scales) = match *experts {
@@ -235,17 +244,19 @@ impl Bridge {
                 down_scale,
             } => (gu.matrix(), down.matrix(), Some((gu_scale, down_scale))),
             Iq3Experts::Unscaled { gu, down } => (gu.matrix(), down.matrix(), None),
-            Iq3Experts::Mixed { .. } => return Err("mixed IQ requires native experts".into()),
+            Iq3Experts::Mixed { .. } => {
+                return Err(crate::ModelError::MixedIqRequiresNativeExperts.into())
+            }
         };
         if !matches!(gu.ty, T_IQ2_XXS | T_IQ2_XS | T_IQ2_S | T_IQ3_XXS)
             || !matches!(down.ty, T_NVFP4 | T_IQ4_NL)
         {
-            return Err("unsupported IQ3 expert stack format".into());
+            return Err(crate::ModelError::BridgeUnsupportedStackFormat.into());
         }
         let gu_span = stack_span(gu, E, weights.len())?;
         let down_span = stack_span(down, FF, weights.len())?;
         if gu_span.start < down_span.end && down_span.start < gu_span.end {
-            return Err("overlapping IQ3 expert stacks".into());
+            return Err(crate::ModelError::BridgeOverlappingStacks.into());
         }
         let (w, _weights_read) = weights.device_ptr(stream);
         let (pb_ptr, _pb_read) = pb.device_ptr(stream);
@@ -313,7 +324,7 @@ impl Bridge {
                             || (i == 0 && overlaps(out, E))
                     })
             {
-                return Err("invalid IQ3 fused post operands".into());
+                return Err(crate::ModelError::BridgeInvalidFusedPost.into());
             }
             let (h, access) = cs.device_ptr_mut(stream);
             desc.post = PostDesc {

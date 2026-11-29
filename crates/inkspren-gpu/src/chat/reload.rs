@@ -77,14 +77,16 @@ pub(crate) fn drain(stream: &Stream) -> Result<()> {
 }
 
 pub(crate) fn after_failure(
-    error: Box<dyn std::error::Error>,
+    error: crate::GpuError,
     stream: &Stream,
-) -> Box<dyn std::error::Error> {
+) -> crate::GpuError {
     match drain(stream) {
         Ok(()) => error,
-        Err(cleanup) => {
-            format!("reload failed: {error}; stream retirement failed: {cleanup}").into()
+        Err(cleanup) => crate::ScheduleError::ReloadFailed {
+            source: error,
+            cleanup,
         }
+        .into(),
     }
 }
 

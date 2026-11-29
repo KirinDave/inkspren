@@ -67,24 +67,7 @@ const LAYERS: usize = 23;
 /// never an `n_pos * n_pos` matrix, and never shared across heads.
 const ATTN_K_BLOCK: usize = 128;
 
-/// A checked encode failure.
-#[derive(Debug)]
-pub(super) struct Error(String);
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("vision encoder: ")?;
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Error {}
-
-pub(super) type Result<T> = std::result::Result<T, Box<Error>>;
-
-fn fail<T>(message: impl Into<String>) -> Result<T> {
-    Err(Box::new(Error(message.into())))
-}
+use super::{Result, VisionErrorKind};
 
 /// Project one preprocessed image to its residual rows.
 ///
@@ -183,84 +166,106 @@ fn validate(
     width: usize,
     height: usize,
 ) -> Result<(usize, usize)> {
-    if width == 0 || height == 0 {
-        return fail(format!(
-            "image is {width}x{height}, both sides must be positive"
-        ));
-    }
-    if width % PATCH != 0 || height % PATCH != 0 {
-        return fail(format!(
-            "image is {width}x{height}, both sides must be multiples of patch side {PATCH}"
-        ));
+    if width == 0 || height == 0 || width % PATCH != 0 || height % PATCH != 0 {
+        return Err(VisionErrorKind::InvalidEncoderDimensions {
+            width,
+            height,
+            patch: PATCH,
+        }
+        .into());
     }
     let (grid_w, grid_h) = (width / PATCH, height / PATCH);
     let n_merged = grid_w.div_ceil(MERGE) * grid_h.div_ceil(MERGE);
     if n_merged > MAX_IMAGE_POSITIONS {
-        return fail(format!(
-            "image is {width}x{height} ({n_merged} image positions), over the hard bound of {MAX_IMAGE_POSITIONS}"
-        ));
+        return Err(VisionErrorKind::PositionBudgetExceeded {
+            rows: n_merged,
+            limit: MAX_IMAGE_POSITIONS,
+        }
+        .into());
     }
-    if pixels.len() != width * height * 3 {
-        return fail(format!(
-            "pixel buffer holds {} floats, {width}x{height} interleaved RGB needs {}",
-            pixels.len(),
-            width * height * 3
-        ));
+    let expected_pixels = width * height * 3;
+    if pixels.len() != expected_pixels {
+        return Err(VisionErrorKind::PixelBufferLengthMismatch {
+            got: pixels.len(),
+            expected: expected_pixels,
+            width,
+            height,
+        }
+        .into());
     }
     let norm = |n: &Norm, name: &str| -> Result<()> {
-        if n.weight.len() != WIDTH || n.bias.len() != WIDTH {
-            return fail(format!(
-                "{name} holds {} weights and {} biases, expected {WIDTH} of each",
-                n.weight.len(),
-                n.bias.len()
-            ));
+        if n.weight.len() != WIDTH {
+            return Err(VisionErrorKind::InvalidWeightLength {
+                tensor: format!("{name}.weight").into(),
+                got: n.weight.len(),
+                expected: WIDTH,
+            }
+            .into());
+        }
+        if n.bias.len() != WIDTH {
+            return Err(VisionErrorKind::InvalidWeightLength {
+                tensor: format!("{name}.bias").into(),
+                got: n.bias.len(),
+                expected: WIDTH,
+            }
+            .into());
         }
         Ok(())
     };
     let lin = |l: &Linear, rows: usize, cols: usize, name: &str| -> Result<()> {
         if l.weight.len() != rows * cols {
-            return fail(format!(
-                "{name} holds {} weights, expected {rows}x{cols}",
-                l.weight.len()
-            ));
+            return Err(VisionErrorKind::InvalidWeightLength {
+                tensor: format!("{name}.weight").into(),
+                got: l.weight.len(),
+                expected: rows * cols,
+            }
+            .into());
         }
         if let Some(bias) = &l.bias {
             if bias.len() != rows {
-                return fail(format!(
-                    "{name} holds {} biases, expected {rows}",
-                    bias.len()
-                ));
+                return Err(VisionErrorKind::InvalidWeightLength {
+                    tensor: format!("{name}.bias").into(),
+                    got: bias.len(),
+                    expected: rows,
+                }
+                .into());
             }
         }
         Ok(())
     };
     if weights.patch.len() != WIDTH * PATCH_VALUES {
-        return fail(format!(
-            "patch embedding holds {} weights, expected {WIDTH}x{PATCH_VALUES}",
-            weights.patch.len()
-        ));
+        return Err(VisionErrorKind::InvalidWeightLength {
+            tensor: "v.patch_embd.weight".into(),
+            got: weights.patch.len(),
+            expected: WIDTH * PATCH_VALUES,
+        }
+        .into());
     }
     if weights.positions.len() != POS_GRID * POS_GRID * WIDTH {
-        return fail(format!(
-            "position table holds {} weights, expected {} rows of {WIDTH}",
-            weights.positions.len(),
-            POS_GRID * POS_GRID
-        ));
+        return Err(VisionErrorKind::InvalidWeightLength {
+            tensor: "v.position_embd.weight".into(),
+            got: weights.positions.len(),
+            expected: POS_GRID * POS_GRID * WIDTH,
+        }
+        .into());
     }
     if weights.cls.len() != WIDTH {
-        return fail(format!(
-            "class row holds {} values, expected {WIDTH}",
-            weights.cls.len()
-        ));
+        return Err(VisionErrorKind::InvalidWeightLength {
+            tensor: "v.class_embd".into(),
+            got: weights.cls.len(),
+            expected: WIDTH,
+        }
+        .into());
     }
     norm(&weights.pre, "pre_ln")?;
     lin(&weights.mm1, FFN, MERGE_VALUES * WIDTH, "mm.1")?;
     lin(&weights.mm2, LATENT_WIDTH, FFN, "mm.2")?;
     if weights.blocks.len() != LAYERS {
-        return fail(format!(
-            "tower holds {} blocks, expected {LAYERS}",
-            weights.blocks.len()
-        ));
+        return Err(VisionErrorKind::InvalidBlockCount {
+            got: weights.blocks.len(),
+            expected: LAYERS,
+        }
+        .into());
     }
     for (l, block) in weights.blocks.iter().enumerate() {
         norm(&block.ln1, &format!("blk.{l}.ln1"))?;
@@ -269,12 +274,21 @@ fn validate(
         lin(&block.attn_out, WIDTH, WIDTH, &format!("blk.{l}.attn_out"))?;
         lin(&block.up, FFN, WIDTH, &format!("blk.{l}.ffn_up"))?;
         lin(&block.down, WIDTH, FFN, &format!("blk.{l}.ffn_down"))?;
-        if block.ls1.len() != WIDTH || block.ls2.len() != WIDTH {
-            return fail(format!(
-                "blk.{l} layer scales hold {} and {} values, expected {WIDTH} of each",
-                block.ls1.len(),
-                block.ls2.len()
-            ));
+        if block.ls1.len() != WIDTH {
+            return Err(VisionErrorKind::InvalidWeightLength {
+                tensor: format!("blk.{l}.ls1.weight").into(),
+                got: block.ls1.len(),
+                expected: WIDTH,
+            }
+            .into());
+        }
+        if block.ls2.len() != WIDTH {
+            return Err(VisionErrorKind::InvalidWeightLength {
+                tensor: format!("blk.{l}.ls2.weight").into(),
+                got: block.ls2.len(),
+                expected: WIDTH,
+            }
+            .into());
         }
     }
     Ok((grid_w, grid_h))

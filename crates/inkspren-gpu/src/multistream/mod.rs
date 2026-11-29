@@ -69,17 +69,25 @@ impl Multistream {
         no_patch: bool,
     ) -> Result<Self> {
         if !(64..=MAX_KEYS).contains(&cap) {
-            return Err(format!("multistream --max-kv must be between 64 and {MAX_KEYS}").into());
+            return Err(MultistreamGpuError::MaxKvOutOfRange {
+                min: 64,
+                max: MAX_KEYS,
+            }
+            .into());
         }
         if adapter.is_some() && layout.is_some() {
-            return Err("an IMSA adapter owns its channel layout".into());
+            return Err(MultistreamGpuError::AdapterOwnsLayout.into());
         }
         let model = RuntimeModel::load_runtime(path)?;
         let parsed = adapter
             .map(|p| -> Result<_> {
                 Ok((
                     p.to_string(),
-                    inkspren_core::multistream::imsa::Adapter::parse(fs::read(p)?)?,
+                    inkspren_core::multistream::imsa::Adapter::parse(fs::read(p)?).map_err(
+                        |detail| MultistreamGpuError::InvalidAdapterArchive {
+                            detail: detail.into(),
+                        },
+                    )?,
                 ))
             })
             .transpose()?;
@@ -107,7 +115,7 @@ impl Multistream {
         no_patch: bool,
     ) -> Result<Self> {
         if model.uses_mixed_iq() {
-            return Err("mixed IQ multistream is not supported".into());
+            return Err(MultistreamGpuError::MixedIqUnsupported.into());
         }
         let silence = adapter
             .as_ref()
@@ -118,7 +126,7 @@ impl Multistream {
             || !tokenizer.is_special(silence)
             || tokenizer.eos == silence
         {
-            return Err("model lacks the Inkling multistream silence token".into());
+            return Err(MultistreamGpuError::MissingSilenceToken.into());
         }
         let layout = adapter
             .as_ref()
@@ -146,7 +154,7 @@ impl Multistream {
         )?;
         #[cfg(feature = "iq3")]
         if model.uses_packed_iq() && !device.uses_native_iq3_prefill() {
-            return Err("multistream requires native IQ3 experts".into());
+            return Err(MultistreamGpuError::RequiresNativeIq3Experts.into());
         }
         device.load_multistream_attention()?;
 
@@ -183,7 +191,9 @@ impl Multistream {
             .cloned()
             .collect();
         let plan = PatchPlan::resolve_for_cli("multistream", &non_imsa, no_patch, &fp)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            .map_err(|detail| ImplantGpuError::PatchPlan {
+                detail: detail.into(),
+            })?;
         for (name, reason) in &plan.skipped {
             eprintln!("[implant] skipped {name:?} (incompatible): {reason}");
         }
@@ -286,21 +296,24 @@ impl Multistream {
         if inputs.len() != self.layout().inputs().len()
             || forced.is_some_and(|ids| ids.len() != self.layout().outputs().len())
         {
-            return Err("multistream tick axes do not match the channel layout".into());
+            return Err(MultistreamGpuError::TickAxisMismatch.into());
         }
         if self.broken {
-            return Err("previous multistream tick failed; reset required".into());
+            return Err(MultistreamGpuError::ResetRequiredAfterFailure.into());
         }
         if inputs
             .iter()
             .flatten()
             .any(|&token| token as usize >= self.model.n_vocab)
         {
-            return Err("multistream input token outside vocabulary".into());
+            return Err(MultistreamGpuError::InputTokenOutOfVocab.into());
         }
-        let plan = self.clock.plan(inputs)?;
+        let plan = self
+            .clock
+            .plan(inputs)
+            .map_err(inkspren_core::CoreError::from)?;
         let tick_i32 =
-            i32::try_from(plan.tick).map_err(|_| "multistream tick counter exhausted")?;
+            i32::try_from(plan.tick).map_err(|_| MultistreamGpuError::TickCounterExhausted)?;
         self.cache
             .reserve_multistream(plan.key_count, self.cap, &mut self.device)?;
         if plan.key_count != plan.past_keys {
@@ -333,7 +346,7 @@ impl Multistream {
                 for (i, row) in logits.iter_mut().enumerate() {
                     let (tok, sp) = s
                         .sample_one(row, self.model.softcap, sil)
-                        .ok_or("non-finite multistream logits")?;
+                        .ok_or(MultistreamGpuError::NonFiniteLogits)?;
                     next[i] = tok;
                     sil_probs[i] = sp;
                 }
@@ -482,7 +495,7 @@ fn sample_heads(logits: &[Vec<f32>], softcap_value: f32) -> Result<Vec<u32>> {
         let mut best = f32::NEG_INFINITY;
         for (i, &v) in row.iter().enumerate() {
             if !v.is_finite() {
-                return Err("non-finite multistream logits".into());
+                return Err(MultistreamGpuError::NonFiniteLogits.into());
             }
             if v > best_raw {
                 best_raw = v;

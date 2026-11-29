@@ -24,24 +24,9 @@ pub(crate) const RECEIPT_WORDS: usize = DETECTOR + 1;
 // A pre-launch capture or instantiate failure: nothing of the trial executed,
 // the snapshot is restored and the stream is drained, so the controller may
 // degrade to the whole B1 graph instead of treating this as a device fault.
-#[derive(Debug)]
-pub(crate) struct CaptureUnavailable {
-    source: String,
+fn capture_unavailable(source: crate::GpuError) -> crate::GpuError {
+    crate::ScheduleError::VerifyGraphUnavailable { source }.into()
 }
-
-impl CaptureUnavailable {
-    fn new(source: Box<dyn std::error::Error>) -> Self {
-        Self { source: source.to_string() }
-    }
-}
-
-impl std::fmt::Display for CaptureUnavailable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "W4 verify graph unavailable: {}", self.source)
-    }
-}
-
-impl std::error::Error for CaptureUnavailable {}
 
 fn words(address: u64) -> [u32; 2] {
     [address as u32, (address >> 32) as u32]
@@ -409,7 +394,7 @@ impl Step<'_> {
                 Err(error) => {
                     // Nothing of this graph executed: body launches were held
                     // by the (now ended) capture, instantiate precedes launch.
-                    return Err(Box::new(CaptureUnavailable::new(error)));
+                    return Err(capture_unavailable(error));
                 }
             }
         }
@@ -859,7 +844,7 @@ impl Verify {
                     step.device.check_experts()?;
                     return Ok((head, gate));
                 }
-                Err(error) if error.is::<CaptureUnavailable>() => {
+                Err(error) if error.is_verify_graph_unavailable() => {
                     step.device.stream.synchronize()?;
                 }
                 Err(error) => return Err(error),
@@ -1140,7 +1125,7 @@ fn q5_logits_fit_between_live_rows_and_the_tail() {
 #[cfg(test)]
 #[test]
 #[ignore = "requires a gfx1201 GPU and INK_TEST_IQ3_MODEL"]
-fn sampled_w4_head_matches_scalar_bits_and_continuation() -> Result<()> {
+fn sampled_w4_head_matches_scalar_bits_and_continuation() -> std::result::Result<(), Box<dyn std::error::Error>> {
     use inkspren_core::runtime::InferenceSession;
     use crate::{fresh_session, reload, Guidance, Profile, SessionKind, Tokenizer};
 

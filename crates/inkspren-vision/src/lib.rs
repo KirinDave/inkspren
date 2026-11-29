@@ -4,10 +4,212 @@ mod encoder;
 mod preprocess;
 mod weights;
 
+use facet::Facet;
+use facet_error as error;
+use smol_str::SmolStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+/// Compact boxed error type for image validation, preprocessing, projector weights, and encoding.
+///
+/// Follows the `serde_json::Error` pattern so `Result<T, VisionError>` is pointer-sized on stack.
+#[derive(Debug)]
+pub struct VisionError {
+    kind: Box<VisionErrorKind>,
+}
+
+const _: () = assert!(std::mem::size_of::<VisionError>() == std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::size_of::<Result<()>>() == std::mem::size_of::<usize>());
+
+impl VisionError {
+    #[cold]
+    #[inline(never)]
+    pub fn new(kind: VisionErrorKind) -> Self {
+        Self {
+            kind: Box::new(kind),
+        }
+    }
+
+    pub fn kind(&self) -> &VisionErrorKind {
+        &self.kind
+    }
+
+    pub fn into_kind(self) -> VisionErrorKind {
+        *self.kind
+    }
+}
+
+impl std::fmt::Display for VisionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.kind, f)
+    }
+}
+
+impl std::error::Error for VisionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.kind.source()
+    }
+}
+
+macro_rules! impl_from_vision_kind {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl From<$ty> for VisionError {
+                #[cold]
+                #[inline(never)]
+                fn from(err: $ty) -> Self {
+                    Self::new(VisionErrorKind::from(err))
+                }
+            }
+        )*
+    };
+}
+
+impl_from_vision_kind!(
+    VisionErrorKind,
+    image::ImageError,
+    rayon::ThreadPoolBuildError,
+    std::io::Error,
+);
+
+/// Structured error categories for image validation, preprocessing, projector weights, and encoding.
+#[derive(Debug, Facet)]
+#[repr(u8)]
+#[facet(derive(Error))]
+#[non_exhaustive]
+pub enum VisionErrorKind {
+    /// request exceeds {limit} projected image positions (got {rows})
+    PositionBudgetExceeded { rows: usize, limit: usize },
+
+    /// unsupported image media type `{media_type}`; expected image/png or image/jpeg
+    UnsupportedMediaType { media_type: SmolStr },
+
+    /// image bytes are neither PNG nor JPEG
+    UnrecognizedImageBytes,
+
+    /// declared {declared} but image bytes are {actual}
+    MediaTypeMismatch {
+        declared: &'static str,
+        actual: &'static str,
+    },
+
+    /// image header dimensions {width}x{height} are empty
+    EmptyDimensions { width: u32, height: u32 },
+
+    /// image header dimensions {width}x{height} exceed the {limit}-pixel edge limit
+    EdgeLimitExceeded { width: u32, height: u32, limit: u32 },
+
+    /// image header dimensions {width}x{height} exceed the {limit}-pixel limit
+    PixelLimitExceeded { width: u32, height: u32, limit: u64 },
+
+    /// PNG is truncated or does not start with an IHDR chunk
+    InvalidPngHeader,
+
+    /// JPEG segment markers are malformed
+    MalformedJpegMarkers,
+
+    /// JPEG segment length is malformed
+    MalformedJpegSegmentLength,
+
+    /// JPEG frame header is truncated
+    TruncatedJpegFrameHeader,
+
+    /// JPEG has no frame header before its first scan
+    MissingJpegFrameHeader,
+
+    /// unsupported image format for preprocessing; expected PNG or JPEG
+    UnsupportedPreprocessFormat,
+
+    /// image decode failed
+    ImageDecode(
+        #[facet(opaque)]
+        #[facet(error::from)]
+        image::ImageError,
+    ),
+
+    /// image decoded to {decoded_width}x{decoded_height}, but header declared {declared_width}x{declared_height}
+    DecodedDimensionMismatch {
+        decoded_width: u32,
+        decoded_height: u32,
+        declared_width: u32,
+        declared_height: u32,
+    },
+
+    /// projector path is not valid UTF-8
+    NonUtf8ProjectorPath,
+
+    /// incompatible Inkling 2 Mini vision projector geometry
+    IncompatibleProjectorGeometry,
+
+    /// invalid Inkling vision layer-norm epsilon
+    InvalidLayerNormEpsilon,
+
+    /// missing Inkling vision metadata `{key}`
+    MissingMetadata { key: &'static str },
+
+    /// expected 3 components in metadata `{key}`, got {got}
+    InvalidRgbMetadata { key: &'static str, got: usize },
+
+    /// invalid Inkling vision channel normalization
+    InvalidChannelNormalization,
+
+    /// unaligned FP16 projector tensor `{name}`
+    UnalignedTensor { name: SmolStr },
+
+    /// missing projector tensor `{name}`
+    MissingTensor { name: SmolStr },
+
+    /// unexpected projector tensor `{name}`: got type {got_ty} (expected {expected_ty}), shape {got_shape:?} (expected {expected_shape:?})
+    UnexpectedTensorLayout {
+        name: SmolStr,
+        got_ty: u32,
+        expected_ty: u32,
+        got_shape: Vec<u64>,
+        expected_shape: Vec<u64>,
+    },
+
+    /// encoder input dimensions {width}x{height} must be positive multiples of patch side {patch}
+    InvalidEncoderDimensions {
+        width: usize,
+        height: usize,
+        patch: usize,
+    },
+
+    /// encoder pixel buffer holds {got} floats, expected {expected} for {width}x{height} RGB
+    PixelBufferLengthMismatch {
+        got: usize,
+        expected: usize,
+        width: usize,
+        height: usize,
+    },
+
+    /// encoder weight `{tensor}` holds {got} elements, expected {expected}
+    InvalidWeightLength {
+        tensor: SmolStr,
+        got: usize,
+        expected: usize,
+    },
+
+    /// encoder tower holds {got} blocks, expected {expected}
+    InvalidBlockCount { got: usize, expected: usize },
+
+    /// vision thread pool initialization failed
+    ThreadPool(
+        #[facet(opaque)]
+        #[facet(error::from)]
+        rayon::ThreadPoolBuildError,
+    ),
+
+    /// vision I/O failure
+    Io(
+        #[facet(opaque)]
+        #[facet(error::from)]
+        std::io::Error,
+    ),
+}
+
+pub type Error = VisionError;
+pub type Result<T> = std::result::Result<T, VisionError>;
 
 /// Width of one projected row: the Inkling 2 Mini residual width.
 pub const LATENT_WIDTH: usize = 2304;
@@ -15,21 +217,6 @@ pub const LATENT_WIDTH: usize = 2304;
 pub const MAX_ROWS: usize = 4096;
 const MAX_PIXELS: u64 = 64 << 20;
 const MAX_EDGE: u32 = 16_384;
-
-#[derive(Debug)]
-struct Error(String);
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Error {}
-
-fn fail<T>(message: impl AsRef<str>) -> Result<T> {
-    Err(Box::new(Error(format!("vision: {}", message.as_ref()))))
-}
 
 pub fn validate_input(compressed: &[u8], media_type: &str) -> Result<()> {
     Image::parse(compressed, media_type).map(|_| ())
@@ -84,17 +271,17 @@ impl Projector {
         const GRID: usize = 40;
         let rows = (width / GRID) * (height / GRID);
         if rows > remaining {
-            return fail("request exceeds 4096 projected image positions");
+            return Err(VisionErrorKind::PositionBudgetExceeded {
+                rows,
+                limit: remaining,
+            }
+            .into());
         }
         let preprocess = started.elapsed();
         let started = Instant::now();
         let values = self
             .pool
-            .install(|| {
-                encoder::encode(&self.weights, &prepared.pixels, width, height)
-                    .map_err(|e| e.to_string())
-            })
-            .map_err(Error)?;
+            .install(|| encoder::encode(&self.weights, &prepared.pixels, width, height))?;
         assert_eq!(values.len(), rows * LATENT_WIDTH);
         Ok(Projection {
             values,
@@ -151,37 +338,44 @@ impl Image {
             "image/png" => Format::Png,
             "image/jpeg" => Format::Jpeg,
             other => {
-                return fail(format!(
-                    "media type {other:?} is not image/png or image/jpeg"
-                ))
+                return Err(VisionErrorKind::UnsupportedMediaType {
+                    media_type: other.into(),
+                }
+                .into())
             }
         };
         let Some(actual) = Format::of(compressed) else {
-            return fail("image bytes are neither PNG nor JPEG");
+            return Err(VisionErrorKind::UnrecognizedImageBytes.into());
         };
         if actual != declared {
-            return fail(format!(
-                "declared {} but the bytes are {}",
-                declared.media_type(),
-                actual.media_type()
-            ));
+            return Err(VisionErrorKind::MediaTypeMismatch {
+                declared: declared.media_type(),
+                actual: actual.media_type(),
+            }
+            .into());
         }
         let (width, height) = match declared {
             Format::Png => png_size(compressed)?,
             Format::Jpeg => jpeg_size(compressed)?,
         };
         if width == 0 || height == 0 {
-            return fail(format!("header dimensions {width}x{height} are empty"));
+            return Err(VisionErrorKind::EmptyDimensions { width, height }.into());
         }
         if width > MAX_EDGE || height > MAX_EDGE {
-            return fail(format!(
-                "header dimensions {width}x{height} exceed the {MAX_EDGE}-pixel edge limit"
-            ));
+            return Err(VisionErrorKind::EdgeLimitExceeded {
+                width,
+                height,
+                limit: MAX_EDGE,
+            }
+            .into());
         }
         if u64::from(width) * u64::from(height) > MAX_PIXELS {
-            return fail(format!(
-                "header dimensions {width}x{height} exceed the {MAX_PIXELS}-pixel limit"
-            ));
+            return Err(VisionErrorKind::PixelLimitExceeded {
+                width,
+                height,
+                limit: MAX_PIXELS,
+            }
+            .into());
         }
         Ok(Self {
             width,
@@ -197,7 +391,7 @@ impl Image {
 fn png_size(bytes: &[u8]) -> Result<(u32, u32)> {
     // IHDR is the first chunk of every PNG, right after the 8-byte signature.
     if bytes.len() < 24 || bytes[12..16] != *b"IHDR" {
-        return fail("PNG is truncated or does not start with an IHDR chunk");
+        return Err(VisionErrorKind::InvalidPngHeader.into());
     }
     let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
     let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
@@ -210,7 +404,7 @@ fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32)> {
     let mut at = 2usize;
     while at + 1 < bytes.len() {
         if bytes[at] != 0xFF {
-            return fail("JPEG segment markers are malformed");
+            return Err(VisionErrorKind::MalformedJpegMarkers.into());
         }
         let mut marker_at = at + 1;
         while marker_at < bytes.len() && bytes[marker_at] == 0xFF {
@@ -231,12 +425,12 @@ fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32)> {
         };
         let length = usize::from(u16::from_be_bytes([length[0], length[1]]));
         if length < 2 {
-            return fail("JPEG segment length is malformed");
+            return Err(VisionErrorKind::MalformedJpegSegmentLength.into());
         }
         // SOF0..SOF3, SOF5..SOF7, SOF9..SOF11 and SOF13..SOF15 carry the frame size.
         if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
             let Some(frame) = bytes.get(at..at + 7) else {
-                return fail("JPEG frame header is truncated");
+                return Err(VisionErrorKind::TruncatedJpegFrameHeader.into());
             };
             let height = u32::from(u16::from_be_bytes([frame[3], frame[4]]));
             let width = u32::from(u16::from_be_bytes([frame[5], frame[6]]));
@@ -244,7 +438,7 @@ fn jpeg_size(bytes: &[u8]) -> Result<(u32, u32)> {
         }
         at += length;
     }
-    fail("JPEG has no frame header before its first scan")
+    Err(VisionErrorKind::MissingJpegFrameHeader.into())
 }
 
 #[cfg(test)]
@@ -298,7 +492,7 @@ mod tests {
     fn rejects_media_types_this_projector_cannot_decode() {
         let error = Image::parse(b"RIFF....WEBPVP8 ", "image/webp").unwrap_err();
         assert!(
-            error.to_string().contains("is not image/png or image/jpeg"),
+            matches!(error.kind(), VisionErrorKind::UnsupportedMediaType { media_type } if media_type == "image/webp"),
             "{error}"
         );
     }

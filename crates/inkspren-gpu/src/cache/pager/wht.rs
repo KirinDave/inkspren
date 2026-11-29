@@ -1,6 +1,6 @@
 pub(crate) mod cold;
 #[cfg(test)]
-mod gpu_tests;
+mod tests;
 
 use super::{Device, DevicePage, Result, table_capacity};
 use crate::model::abi::Argument;
@@ -229,14 +229,14 @@ impl Selection {
         if !(1..=super::super::super::MAX_POSITION_ROWS).contains(&limit)
             || top.is_some_and(|k| k > 128 || anchors.len() > k)
         {
-            return Err("invalid WHT sparse cap, retrieval budget or anchor count".into());
+            return Err(crate::CacheError::WhtInvalidConfig.into());
         }
         let mut anchors = anchors.to_vec();
         anchors.sort_unstable();
         if anchors.last().is_some_and(|&page| page >= capacity)
             || anchors.windows(2).any(|pages| pages[0] == pages[1])
         {
-            return Err("duplicate or out-of-range WHT anchor page".into());
+            return Err(crate::CacheError::WhtInvalidAnchor.into());
         }
         Ok(Self {
             top: top.unwrap_or(capacity),
@@ -264,11 +264,8 @@ impl Selection {
         words: usize,
         error: &'static str,
     ) -> Result<DedicatedBuffer<u32>> {
-        Ok(DedicatedBuffer::allocate_words(
-            &device.stream,
-            words,
-                    )?
-        .ok_or(error)?)
+        Ok(DedicatedBuffer::allocate_words(&device.stream, words)?
+            .ok_or(crate::CacheError::AllocationFailed { buffer: error })?)
     }
 
     fn scratch_growth(&self, end: usize) -> Option<usize> {
@@ -534,7 +531,7 @@ impl Pool {
         device.check_required_kv(overhead, base + self.cold.staging_pending_bytes())?;
         device.check_live_packed_growth(overhead, 0, base)?;
         let scratch = DevicePage::allocate_words(&device.stream, bytes / size_of::<u16>())?
-            .ok_or("GPU could not allocate WHT conversion page")?;
+            .ok_or(crate::CacheError::AllocationFailed { buffer: "WHT conversion page" })?;
         self.recent = Some(Recent { states: device.stream.alloc_zeros(words)?, scratch });
         Ok(())
     }
@@ -641,12 +638,7 @@ impl Pool {
                 overhead + self.allocation(),
                 B1_PARTIAL_WORDS * size_of::<f32>(),
             )?;
-            self.partial = Some(device.stream.alloc_zeros(B1_PARTIAL_WORDS).map_err(|err| {
-                format!(
-                    "GPU WHT B1 partial allocation ({} bytes) failed: {err}",
-                    B1_PARTIAL_WORDS * size_of::<f32>()
-                )
-            })?);
+            self.partial = Some(device.stream.alloc_zeros(B1_PARTIAL_WORDS)?);
         }
         Ok(())
     }
@@ -940,10 +932,12 @@ impl Pool {
                                 &device.stream,
                                 page_words,
                                                             )?
-                            .ok_or("GPU could not allocate a required recent WHT page")?
+                            .ok_or(crate::CacheError::AllocationFailed {
+                                buffer: "required recent WHT page",
+                            })?
                         }
                         None => {
-                            return Err("WHT cannot fit its recent and new pages on device".into());
+                            return Err(crate::CacheError::WhtDeviceFull.into());
                         }
                     }
                 }
@@ -1130,7 +1124,9 @@ impl Pool {
                     Page::Backed(loc)
                 } else {
                     let mut owner = DevicePage::allocate_words(&device.stream, page_words)?
-                        .ok_or("GPU could not allocate WHT page while restoring snapshot")?;
+                        .ok_or(crate::CacheError::AllocationFailed {
+                            buffer: "WHT page while restoring snapshot",
+                        })?;
                     device.stream.memcpy_htod(words, owner.buffer_mut())?;
                     device.publish_page_encoding(
                         owner.buffer(),

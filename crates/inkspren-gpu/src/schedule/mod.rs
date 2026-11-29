@@ -786,7 +786,7 @@ impl<'a> Step<'a> {
         let result = match body {
             Ok(value) => value,
             Err(error) => {
-                super::driver::before_cleanup(error.as_ref());
+                super::driver::before_cleanup(&error);
                 graph.abort();
                 return Err(error);
             }

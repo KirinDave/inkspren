@@ -682,7 +682,10 @@ impl std::fmt::Display for IgnoredSetting {
 #[facet(derive(Error))]
 pub(crate) enum UsageError {
     /// --{flag} is only supported by {commands}
-    CommandScope { flag: String, commands: &'static str },
+    CommandScope {
+        flag: smol_str::SmolStr,
+        commands: &'static str,
+    },
     /// --{flag} is not supported by serve
     ServeGenerationFlag { flag: &'static str },
     /// --ctx must be an integer of at least 64 tokens
@@ -718,13 +721,13 @@ pub(crate) enum UsageError {
     /// --active-device-kv-mib expects a nonzero capacity in MiB
     DeviceKvCapacity,
     /// --{flag} is a GPU pager option; Metal's cache is exact and has no pager
-    PagerOptionOnMetal { flag: String },
+    PagerOptionOnMetal { flag: smol_str::SmolStr },
     /// --kv4 requires the ROCm native IQ3 backend
     Kv4Backend,
     /// --{flag} is a GPU chat mode
-    GpuChatMode { flag: String },
+    GpuChatMode { flag: smol_str::SmolStr },
     /// --drafter {value} requires an x86_64 Linux ROCm IQ3 build; use --drafter off
-    DrafterBackend { value: String },
+    DrafterBackend { value: smol_str::SmolStr },
     /// --max-kv must be a positive number of keys
     MaxKvPositive,
     /// --max-ticks must be a positive tick count
@@ -744,25 +747,29 @@ pub(crate) enum UsageError {
     /// --reference and -m MODEL are exclusive
     PolicyModeExclusive,
     /// {message}
-    Message { message: String },
+    Message { message: smol_str::SmolStr },
 }
 
 impl UsageError {
     /// The flag spelling of a setting field.
-    pub(crate) fn flag(setting: &str) -> String {
-        setting.replace('_', "-")
+    pub(crate) fn flag(setting: &str) -> smol_str::SmolStr {
+        setting.replace('_', "-").into()
     }
 }
 
 impl From<String> for UsageError {
     fn from(message: String) -> Self {
-        Self::Message { message }
+        Self::Message {
+            message: message.into(),
+        }
     }
 }
 
 impl From<&'static str> for UsageError {
     fn from(message: &'static str) -> Self {
-        Self::Message { message: message.to_string() }
+        Self::Message {
+            message: message.into(),
+        }
     }
 }
 
@@ -776,7 +783,7 @@ pub(crate) fn unsupported(setting: &str, backend: Backend, value: &str) -> Optio
             if backend == Backend::Rocm && cfg!(all(feature = "rocm", feature = "iq3")) {
                 None
             } else {
-                Some(UsageError::DrafterBackend { value: value.to_string() })
+                Some(UsageError::DrafterBackend { value: value.into() })
             }
         }
         _ => None,
@@ -788,9 +795,9 @@ pub(crate) fn unsupported(setting: &str, backend: Backend, value: &str) -> Optio
 #[repr(u8)]
 #[facet(derive(Error))]
 pub(crate) enum StartupError {
-    /// read prompt file {path}: {source}
+    /// failed to read prompt file `{path}`
     PromptFile {
-        path: String,
+        path: smol_str::SmolStr,
         #[facet(opaque)]
         #[facet(error::source)]
         source: std::io::Error,
@@ -801,11 +808,11 @@ pub(crate) enum StartupError {
     UnknownCommand,
     /// serve requires building with the serve feature
     ServeNeedsFeature,
-    /// a native drafter requires an x86_64 Linux ROCm IQ3 build; use --drafter off
+    /// a native drafter requires a Linux ROCm IQ3 build; use --drafter off
     DrafterBackendBuild,
     /// target GGUF path is not UTF-8
     NonUtf8ModelPath,
-    /// resolve the model: {source}
+    /// failed to resolve model asset
     Asset {
         #[facet(opaque)]
         #[facet(error::source)]

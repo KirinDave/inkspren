@@ -3,7 +3,7 @@
 //! actuators.
 
 use crate::driver::{Buffer, Stream};
-use inkspren_core::Result;
+use crate::Result;
 use smol_str::SmolStr;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -96,7 +96,11 @@ impl SignalBus {
         }
         let id = self.signal_slots.len();
         if id >= MAX_SLOTS {
-            return Err(format!("SignalBus exceeded {MAX_SLOTS} signal slots").into());
+            return Err(crate::ImplantGpuError::SignalBusFull {
+                kind: "signal",
+                limit: MAX_SLOTS,
+            }
+            .into());
         }
         self.signal_slots.insert(name.into(), id as u32);
         Ok(id as u32)
@@ -108,7 +112,11 @@ impl SignalBus {
         }
         let id = self.sensor_slots.len();
         if id >= MAX_SLOTS {
-            return Err(format!("SignalBus exceeded {MAX_SLOTS} sensor slots").into());
+            return Err(crate::ImplantGpuError::SignalBusFull {
+                kind: "sensor",
+                limit: MAX_SLOTS,
+            }
+            .into());
         }
         self.sensor_slots.insert(name.into(), id as u32);
         Ok(id as u32)
@@ -120,7 +128,11 @@ impl SignalBus {
         }
         let id = self.actuator_slots.len();
         if id >= MAX_SLOTS {
-            return Err(format!("SignalBus exceeded {MAX_SLOTS} actuator slots").into());
+            return Err(crate::ImplantGpuError::SignalBusFull {
+                kind: "actuator",
+                limit: MAX_SLOTS,
+            }
+            .into());
         }
         self.actuator_slots.insert(name.into(), id as u32);
         Ok(id as u32)

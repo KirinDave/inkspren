@@ -37,24 +37,7 @@ const MAX_PIXELS: usize = MAX_TOKENS * TOKEN_PX * TOKEN_PX;
 /// The pad pixel before normalization (`fill_value` of the reference).
 const PAD_VALUE: f32 = -1.0;
 
-/// A compressed image this module will not decode, or a payload that disagrees
-/// with the dimensions declared for it.
-#[derive(Debug)]
-pub(super) struct Error(String);
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Error {}
-
-type Result<T> = std::result::Result<T, Error>;
-
-fn fail<T>(message: impl Into<String>) -> Result<T> {
-    Err(Error(message.into()))
-}
+use super::{Result, VisionErrorKind};
 
 /// The projector's RGB view of a decoded image: `stb_image`'s reductions for the
 /// cases `image` converts differently.
@@ -99,19 +82,17 @@ pub(super) fn prepare(
     std: [f32; 3],
 ) -> Result<Prepared> {
     if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg) {
-        return fail(format!(
-            "cannot preprocess {format:?}: the projector takes PNG or JPEG"
-        ));
+        return Err(VisionErrorKind::UnsupportedPreprocessFormat.into());
     }
-    let decoded = ImageReader::with_format(std::io::Cursor::new(compressed), format)
-        .decode()
-        .or_else(|error| fail(format!("cannot decode the image: {error}")))?;
+    let decoded = ImageReader::with_format(std::io::Cursor::new(compressed), format).decode()?;
     if (decoded.width(), decoded.height()) != (width, height) {
-        return fail(format!(
-            "the image decodes to {}x{}, but was declared as {width}x{height}",
-            decoded.width(),
-            decoded.height()
-        ));
+        return Err(VisionErrorKind::DecodedDimensionMismatch {
+            decoded_width: decoded.width(),
+            decoded_height: decoded.height(),
+            declared_width: width,
+            declared_height: height,
+        }
+        .into());
     }
 
     let target = target_size(width as usize, height as usize);
@@ -566,20 +547,34 @@ mod tests {
     #[test]
     fn refuses_a_payload_that_disagrees_with_its_declared_size() {
         let error = prepare(&gradient_png(4, 4), 8, 4, ImageFormat::Png, HALF, HALF).unwrap_err();
-        assert!(error.to_string().contains("declared as 8x4"), "{error}");
+        assert!(
+            matches!(
+                error.kind(),
+                VisionErrorKind::DecodedDimensionMismatch {
+                    decoded_width: 4,
+                    decoded_height: 4,
+                    declared_width: 8,
+                    declared_height: 4,
+                }
+            ),
+            "{error}"
+        );
     }
 
     #[test]
     fn refuses_formats_the_projector_cannot_take() {
         let error = prepare(b"RIFF....WEBPVP8 ", 1, 1, ImageFormat::WebP, HALF, HALF).unwrap_err();
-        assert!(error.to_string().contains("PNG or JPEG"), "{error}");
+        assert!(
+            matches!(error.kind(), VisionErrorKind::UnsupportedPreprocessFormat),
+            "{error}"
+        );
     }
 
     #[test]
     fn refuses_bytes_that_are_not_the_declared_format() {
         let error = prepare(b"not a png", 1, 1, ImageFormat::Png, HALF, HALF).unwrap_err();
         assert!(
-            error.to_string().contains("cannot decode the image"),
+            matches!(error.kind(), VisionErrorKind::ImageDecode(_)),
             "{error}"
         );
     }

@@ -41,7 +41,11 @@ impl RuntimeModel {
                     RuntimeFormat::Q4
                 }
                 #[cfg(not(feature = "q4"))]
-                return Err(crate::driver::Q4_FEATURE_ERROR.into());
+                return Err(crate::ModelError::UnsupportedFormat {
+                    format: "Q4_K_M",
+                    hint: crate::driver::Q4_FEATURE_ERROR,
+                }
+                .into());
             }
             (T_Q4_K, T_Q5_K) | (T_IQ4_XS, T_IQ4_XS) => {
                 #[cfg(feature = "iq3")]
@@ -53,14 +57,18 @@ impl RuntimeModel {
                     }
                 }
                 #[cfg(not(feature = "iq3"))]
-                return Err(crate::driver::IQ3_FEATURE_ERROR.into());
+                return Err(crate::ModelError::UnsupportedFormat {
+                    format: "IQ3_XXS / IQ2_XXS",
+                    hint: crate::driver::IQ3_FEATURE_ERROR,
+                }
+                .into());
             }
             _ => {
-                return Err(fail(format!(
-                    "unsupported native embedding/output formats {}/{}",
-                    type_name(embedding),
-                    type_name(output)
-                )))
+                return Err(crate::ModelError::UnsupportedEmbeddingOutput {
+                    embedding_ty: embedding,
+                    output_ty: output,
+                }
+                .into());
             }
         };
         bind_format(g, format)

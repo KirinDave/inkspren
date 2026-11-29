@@ -1,10 +1,11 @@
 use super::*;
+use crate::error::IkvError;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::sync::atomic::AtomicU64;
 
-pub type StateResult<T> = Result<T, Box<dyn std::error::Error>>;
+pub type StateResult<T> = crate::Result<T>;
 
 /// Runtime storage boundary: separate chronological K and V in [slot][head][row][lane].
 pub trait ReadState {
@@ -25,7 +26,7 @@ pub fn write_cartridge_checked(
     before_publish: impl FnOnce() -> StateResult<()>,
 ) -> StateResult<IkvHeader> {
     if ids.is_empty() || ids.iter().any(|&id| id >= vocab) || format > KV_FMT_WHT_K3V2 {
-        return Err("invalid IKV1 token sequence, vocabulary or codec".into());
+        return Err(IkvError::InvalidInput.into());
     }
     let h = plan(source, content_hash, vocab, ids.len(), format, conditioned)?;
     let temp = PendingFile::new(path)?;
@@ -117,11 +118,11 @@ pub fn write_cartridge_checked(
     pad(&mut out, &mut pos, h.cs_tail_off)?;
     let conv = state.conv()?;
     if conv.len() != (IKV_N_FULL + IKV_N_SWA) * NCH * 3 {
-        return Err("invalid state convolution extent".into());
+        return Err(IkvError::InvalidConvExtent.into());
     }
     for v in conv {
         if !v.is_finite() || (quantized && v.abs() > 65_504.0) {
-            return Err("invalid convolution value for IKV1 codec".into());
+            return Err(IkvError::InvalidConvValue.into());
         }
         if quantized {
             out.write_all(&f32_to_f16(v).to_le_bytes())?;
@@ -148,12 +149,12 @@ fn plan(
     let limit = n
         .div_ceil(IKV_PAGE_TOKS)
         .checked_mul(IKV_N_FULL * NKV * IKV_PAGE_TOKS * 512)
-        .ok_or("IKV1 extent overflow")?;
+        .ok_or(IkvError::ExtentOverflow)?;
     // Leave room for the remaining fixed-size sections and alignment.
     limit
         .checked_mul(2)
         .and_then(|x| x.checked_add(1 << 29))
-        .ok_or("IKV1 extent overflow")?;
+        .ok_or(IkvError::ExtentOverflow)?;
     let mut name = source.len().min(MAX_SOURCE_NAME_BYTES);
     while !source.is_char_boundary(name) {
         name -= 1;
@@ -241,10 +242,10 @@ fn write_u16(out: &mut impl Write, data: &[u16]) -> std::io::Result<()> {
 }
 fn check_plane(k: &[u16], v: &[u16], heads: usize, rows: usize) -> StateResult<()> {
     if k.len() != heads * rows * HD || v.len() != k.len() {
-        return Err("invalid cartridge state plane extent".into());
+        return Err(IkvError::InvalidPlaneExtent.into());
     }
     if k.iter().chain(v).any(|&x| x & 0x7c00 == 0x7c00) {
-        return Err("nonfinite cartridge state".into());
+        return Err(IkvError::NonFiniteState.into());
     }
     Ok(())
 }

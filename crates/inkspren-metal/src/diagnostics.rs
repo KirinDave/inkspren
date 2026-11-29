@@ -537,7 +537,7 @@ pub fn command(cmd: &str, o: &Opts) -> Result<()> {
         let eng = Engine::load(&o.model, o.ctx);
         let fp = inkspren_core::implant::ModelFingerprint::from_gguf(&eng.g);
         let plan = inkspren_core::implant::PatchPlan::resolve_for_cli(cmd, &o.patches, o.no_patch, &fp)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            .map_err(|detail| inkspren_core::CoreError::new(inkspren_core::CoreErrorKind::PatchPlan { detail: detail.into() }))?;
         if !o.quiet {
             for (name, reason) in &plan.skipped {
                 eprintln!("[implant] skipped {name:?} (incompatible): {reason}");
@@ -551,11 +551,13 @@ pub fn command(cmd: &str, o: &Opts) -> Result<()> {
             }
         }
         eng.attach_patches(plan)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            .map_err(|detail| inkspren_core::CoreError::new(inkspren_core::CoreErrorKind::PatchPlan { detail: detail.into() }))?;
         if cmd == "bench" { if let Ok(v) = std::env::var("INK_SKIP") { eng.skip.set(v.parse().unwrap()); } }
         if cmd == "run" && std::env::var_os("INK_KV_PREALLOC").is_some() {
-            let cap = o.ctx.ok_or("INK_KV_PREALLOC requires an explicit --ctx")?;
-            if cap > eng.position_limit() { return Err("explicit preallocation exceeds Metal KV limit".into()); }
+            let cap = o.ctx.ok_or(inkspren_core::ConfigError::PreallocRequiresExplicitCtx)?;
+            if cap > eng.position_limit() {
+                return Err(inkspren_core::ConfigError::PreallocExceedsMetalLimit.into());
+            }
             eng.reserve(cap, false);
         }
         let tk = Tokenizer::load(&eng.g);

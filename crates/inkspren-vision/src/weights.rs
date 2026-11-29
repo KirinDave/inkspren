@@ -1,4 +1,4 @@
-use super::{fail, Result, LATENT_WIDTH};
+use super::{Result, VisionErrorKind, LATENT_WIDTH};
 use inkspren_core::gguf::{Gguf, Value};
 use half::slice::{HalfBitsSliceExt, HalfFloatSliceExt};
 use std::path::Path;
@@ -43,7 +43,9 @@ const LAYERS: u64 = 23;
 
 impl Weights {
     pub fn open(path: &Path) -> Result<Self> {
-        let path = path.to_str().ok_or("projector path is not UTF-8")?;
+        let path = path
+            .to_str()
+            .ok_or(VisionErrorKind::NonUtf8ProjectorPath)?;
         let gguf = Gguf::open(path)?;
         let valid_geometry = [
             ("projection_dim", LATENT_WIDTH as u64),
@@ -62,18 +64,22 @@ impl Weights {
         if !valid_geometry
             || !matches!(gguf.kv.get("clip.vision.projector_type"), Some(Value::S(kind)) if kind == "inkling2v")
         {
-            return fail("incompatible Inkling 2 Mini projector geometry");
+            return Err(VisionErrorKind::IncompatibleProjectorGeometry.into());
         }
         let eps = match gguf.kv.get("clip.vision.attention.layer_norm_epsilon") {
             Some(Value::F(eps)) if eps.is_finite() && *eps > 0.0 => *eps as f32,
-            _ => return fail("invalid Inkling vision layer-norm epsilon"),
+            _ => return Err(VisionErrorKind::InvalidLayerNormEpsilon.into()),
         };
-        let rgb = |key| -> Result<[f32; 3]> {
+        let rgb = |key: &'static str| -> Result<[f32; 3]> {
             let Some(Value::AF(values)) = gguf.kv.get(key) else {
-                return fail(format!("missing Inkling vision metadata {key}"));
+                return Err(VisionErrorKind::MissingMetadata { key }.into());
             };
             let [a, b, c] = values.as_slice() else {
-                return fail(format!("expected three components in {key}"));
+                return Err(VisionErrorKind::InvalidRgbMetadata {
+                    key,
+                    got: values.len(),
+                }
+                .into());
             };
             Ok([*a as f32, *b as f32, *c as f32])
         };
@@ -84,7 +90,7 @@ impl Weights {
                 .into_iter()
                 .all(|value| value.is_finite() && value > 0.0)
         {
-            return fail("invalid Inkling vision channel normalization");
+            return Err(VisionErrorKind::InvalidChannelNormalization.into());
         }
         let gguf = &gguf;
         let mut blocks = Vec::with_capacity(LAYERS as usize);
@@ -170,7 +176,7 @@ fn f16_into(g: &Gguf, name: &str, shape: &[u64], target: &mut Vec<f32>) -> Resul
     // u16 accepts every bit pattern. The GGUF alignment keeps the halfwords aligned.
     let (prefix, bits, suffix) = unsafe { bytes.align_to::<u16>() };
     if !prefix.is_empty() || !suffix.is_empty() {
-        return fail(format!("unaligned FP16 tensor {name}"));
+        return Err(VisionErrorKind::UnalignedTensor { name: name.into() }.into());
     }
     let start = target.len();
     target.resize(start + bits.len(), 0.0);
@@ -181,13 +187,17 @@ fn f16_into(g: &Gguf, name: &str, shape: &[u64], target: &mut Vec<f32>) -> Resul
 
 fn data<'a>(g: &'a Gguf, name: &str, ty: u32, shape: &[u64]) -> Result<&'a [u8]> {
     let Some(tensor) = g.opt(name) else {
-        return fail(format!("missing projector tensor {name}"));
+        return Err(VisionErrorKind::MissingTensor { name: name.into() }.into());
     };
     if tensor.ty != ty || tensor.ne != shape {
-        return fail(format!(
-            "unexpected projector tensor {name} type {} shape {:?}",
-            tensor.ty, tensor.ne
-        ));
+        return Err(VisionErrorKind::UnexpectedTensorLayout {
+            name: name.into(),
+            got_ty: tensor.ty,
+            expected_ty: ty,
+            got_shape: tensor.ne.clone(),
+            expected_shape: shape.to_vec(),
+        }
+        .into());
     }
     Ok(g.bytes(tensor))
 }

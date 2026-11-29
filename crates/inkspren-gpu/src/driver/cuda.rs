@@ -117,8 +117,11 @@ pub(crate) fn load_module(
 pub(crate) fn compile_module(
     ctx: &Arc<Context>,
     source: &str,
-) -> inkspren_core::Result<Arc<Module>> {
-    Ok(ctx.load_module(cudarc::nvrtc::compile_ptx(source)?)?)
+) -> crate::Result<Arc<Module>> {
+    let ptx = cudarc::nvrtc::compile_ptx(source).map_err(|err| crate::GpuErrorKind::KernelCompile {
+        detail: err.to_string().into(),
+    })?;
+    Ok(ctx.load_module(ptx)?)
 }
 
 pub(crate) unsafe fn alloc_pinned<T: DeviceRepr>(
@@ -139,18 +142,20 @@ pub(crate) fn read_back<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZ
     Ok(ReadBack { owner, ptr })
 }
 
-pub(crate) fn device_ordinal() -> inkspren_core::Result<usize> {
+pub(crate) fn device_ordinal() -> crate::Result<usize> {
     let raw = std::env::var("INK_CUDA_DEVICE").ok();
     Ok(raw.map(|s| s.parse()).transpose()?.unwrap_or(0))
 }
 
-pub(crate) fn validate_device(ctx: &Arc<Context>) -> inkspren_core::Result<PathBuf> {
+pub(crate) fn validate_device(ctx: &Arc<Context>) -> crate::Result<PathBuf> {
     let (major, minor) = ctx.compute_capability()?;
     let warp = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_WARP_SIZE)?;
     if (major, minor) < (7, 5) || warp != 32 {
-        return Err(format!(
-            "CUDA requires sm_75+ (Turing or newer) warp32; found sm_{major}{minor}/warp{warp}"
-        )
+        return Err(crate::GpuErrorKind::UnsupportedDevice {
+            arch: format!("sm_{major}{minor}").into(),
+            warp_size: warp,
+            required: "sm_75+ (Turing or newer) warp32",
+        }
         .into());
     }
     let domain = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_PCI_DOMAIN_ID)?;
@@ -161,7 +166,7 @@ pub(crate) fn validate_device(ctx: &Arc<Context>) -> inkspren_core::Result<PathB
     )))
 }
 
-pub(crate) fn device_free(ctx: &Context, _sysfs: &Path) -> inkspren_core::Result<(usize, usize)> {
+pub(crate) fn device_free(ctx: &Context, _sysfs: &Path) -> crate::Result<(usize, usize)> {
     let (free, _) = ctx.mem_get_info()?;
     Ok((free, free))
 }

@@ -29,10 +29,18 @@ impl Head {
         tokenizer: &Tokenizer,
         path: &str,
     ) -> Result<Box<Self>> {
-        let json = std::fs::read_to_string(path)
-            .map_err(|e| format!("read policy circuit {path:?}: {e}"))?;
-        let policy = inkspren_core::policy::Policy::parse(&json)
-            .map_err(|e| format!("parse policy circuit {path:?}: {e}"))?;
+        let json = std::fs::read_to_string(path).map_err(|source| {
+            crate::ImplantGpuError::PolicyReadIo {
+                path: path.into(),
+                source,
+            }
+        })?;
+        let policy = inkspren_core::policy::Policy::parse(&json).map_err(|source| {
+            crate::ImplantGpuError::PolicyParseFailed {
+                path: path.into(),
+                source,
+            }
+        })?;
         let compiled = policy.compiled();
         let layout = workspace(
             [
@@ -48,7 +56,7 @@ impl Head {
             || widths.iter().any(|&n| !(1..=26).contains(&n))
             || widths.iter().sum::<usize>() != compiled.outputs
         {
-            return Err("unsupported native policy output fields".into());
+            return Err(crate::ImplantGpuError::UnsupportedPolicyFields.into());
         }
         let codes = code_ids(tokenizer, *widths.iter().max().unwrap(), model.n_vocab)?;
         Ok(Box::new(Self::new(stream, model, compiled, layout, &codes)?))
@@ -72,10 +80,10 @@ impl Head {
             T_Q4_K => "k_policy_q4_directions",
             T_Q5_K => "k_policy_q5_directions",
             T_Q6_K => "k_policy_q6_directions",
-            _ => return Err("policy requires a Q4_K, Q5_K, or Q6_K output projection".into()),
+            _ => return Err(crate::ImplantGpuError::UnsupportedPolicyOutputQuant.into()),
         };
         if codes.is_empty() || codes.len() > 26 || tensor.ne.first().copied() != Some(E as u64) {
-            return Err("policy direction layout is not supported".into());
+            return Err(crate::ImplantGpuError::UnsupportedPolicyDirectionLayout.into());
         }
         let row_bytes = tensor.row_bytes() as usize;
         let mut packed = Vec::with_capacity(row_bytes * codes.len());
@@ -86,7 +94,7 @@ impl Head {
                     .g
                     .bytes(tensor)
                     .get(start..start + row_bytes)
-                    .ok_or("policy code is outside the model output projection")?,
+                    .ok_or(crate::ImplantGpuError::PolicyCodeOutOfVocab)?,
             );
         }
         let module = driver::load_module(
@@ -112,7 +120,7 @@ impl Head {
             let rms = (row.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / E as f64).sqrt();
             !rms.is_finite() || (rms - 1.0).abs() > 1e-4
         }) {
-            return Err("model policy code row has invalid RMS".into());
+            return Err(crate::ImplantGpuError::InvalidPolicyCodeRms.into());
         }
         let mut weights = stream.alloc_zeros::<f32>(layout.weight_words)?;
         let mut offset = 0;
@@ -204,7 +212,7 @@ impl Head {
         winner: u32,
     ) -> Result<()> {
         if winner as usize >= count {
-            return Err("policy vocabulary selector returned an invalid ID".into());
+            return Err(crate::ImplantGpuError::InvalidPolicySelectorId.into());
         }
         let values = activations.slice(logits..logits + count);
         let count = count as u32;
@@ -220,7 +228,7 @@ impl Head {
         let mut verdict = [0];
         stream.memcpy_dtoh(&self.verdict, &mut verdict)?;
         if verdict[0] != 0 {
-            Err("policy vocabulary winner was tied, non-finite, or not maximal".into())
+            Err(crate::ImplantGpuError::InvalidPolicyWinner.into())
         } else {
             Ok(())
         }
@@ -247,7 +255,7 @@ fn workspace([inputs, rules, gates, outputs]: [usize; 4], weights: [usize; 4]) -
             .into_iter()
             .any(|n| n == 0 || n > max_words)
     {
-        return Err("policy dimensions are outside the native bounds".into());
+        return Err(crate::ImplantGpuError::PolicyDimensionsOutOfBounds.into());
     }
     let expected = [
         rules * (inputs + 1),
@@ -258,7 +266,7 @@ fn workspace([inputs, rules, gates, outputs]: [usize; 4], weights: [usize; 4]) -
     let weight_words = expected.into_iter().sum();
     let bytes = (2 * rules + inputs + gates) * size_of::<f32>();
     if bytes > MAX_SHARED_BYTES || weight_words > MAX_WEIGHT_WORDS || weights != expected {
-        return Err("policy coefficients do not fit the native workspace".into());
+        return Err(crate::ImplantGpuError::PolicyWorkspaceOverflow.into());
     }
     Ok(Layout {
         weight_words,
@@ -268,7 +276,7 @@ fn workspace([inputs, rules, gates, outputs]: [usize; 4], weights: [usize; 4]) -
 
 fn code_ids(tokenizer: &Tokenizer, width: usize, n_vocab: usize) -> Result<Vec<u32>> {
     if !(1..=26).contains(&width) {
-        return Err("native policy supports 1 to 26 categories per field".into());
+        return Err(crate::ImplantGpuError::PolicyCategoryRangeUnsupported.into());
     }
     let mut codes = Vec::with_capacity(width);
     for byte in b'A'..b'A' + width as u8 {
@@ -276,14 +284,14 @@ fn code_ids(tokenizer: &Tokenizer, width: usize, n_vocab: usize) -> Result<Vec<u
         let text = std::str::from_utf8(&data)?;
         let ids = tokenizer.encode(text, false);
         let &[id] = ids.as_slice() else {
-            return Err("policy readout code is not a single token".into());
+            return Err(crate::ImplantGpuError::PolicyCodeNotSingleToken.into());
         };
         if id as usize >= n_vocab
             || tokenizer.is_special(id)
             || tokenizer.decode_bytes(id) != data
             || codes.contains(&id)
         {
-            return Err("policy readout code is not a distinct ordinary token".into());
+            return Err(crate::ImplantGpuError::PolicyCodeNotDistinctOrdinary.into());
         }
         codes.push(id);
     }
@@ -334,7 +342,7 @@ impl NativePolicy {
             || widths.iter().any(|&n| !(1..=26).contains(&n))
             || widths.iter().sum::<usize>() != compiled.outputs
         {
-            return Err("unsupported native policy output fields".into());
+            return Err(crate::ImplantGpuError::UnsupportedPolicyFields.into());
         }
         let mut engine = Engine::load_encoded(
             model_path,
@@ -347,7 +355,7 @@ impl NativePolicy {
             Encoding::Fp16,
         )?;
         if engine.guidance() != Guidance::Hidden {
-            return Err("native policy requires effective Hidden guidance".into());
+            return Err(crate::ImplantGpuError::PolicyRequiresHiddenGuidance.into());
         }
         crate::report_policy(&engine);
         let tokenizer = Tokenizer::load(&engine.model.g);
@@ -410,7 +418,7 @@ impl NativePolicy {
             let fired = session.engine.device.policy_head.as_mut().unwrap().disarm();
             let winner = result?.expect("a greedy prefill returns the policy winner");
             if !fired {
-                return Err("policy readout did not run at the vocabulary projection".into());
+                return Err(crate::ImplantGpuError::PolicyReadoutNotExecuted.into());
             }
             session
                 .engine
@@ -432,7 +440,7 @@ fn category(codes: &[u32], winner: u32, field: usize) -> Result<usize> {
     codes
         .iter()
         .position(|&code| code == winner)
-        .ok_or_else(|| format!("off-code native winner {winner} for policy field {field}").into())
+        .ok_or_else(|| crate::ImplantGpuError::PolicyOffCodeWinner { winner, field }.into())
 }
 
 #[test]

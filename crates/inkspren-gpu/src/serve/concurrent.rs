@@ -680,9 +680,10 @@ impl Scheduler<'_> {
                 terminal,
             );
             if let Some(plan) = pack {
+                let patch_key = self.engine.device.patch_cache_key();
                 if self.packs.len() < 2
                     && !self.packs.iter().any(|other| other.tokens == plan.tokens)
-                    && !prefix::has_tool_cut(&self.cache, &plan.tokens, plan.start)
+                    && !prefix::has_tool_cut(&self.cache, &plan.tokens, plan.start, patch_key)
                 {
                     eprintln!("[tool-prefix] event=queued kind=exact rows={}", plan.tokens.len());
                     self.packs.push_back(plan);
@@ -707,7 +708,7 @@ impl Scheduler<'_> {
             match tool_prefix::Pack::new(self.engine, plan) {
                 Ok(pack) => self.packing = Some(pack),
                 Err(error) => {
-                    quantum::fail_if_context_lost(error.as_ref());
+                    quantum::fail_if_context_lost(&error);
                     self.engine.device.stream.synchronize()?;
                     eprintln!("[tool-prefix] event=skipped kind=exact reason=allocation rows={extent}");
                     return Ok(true);
@@ -722,10 +723,10 @@ impl Scheduler<'_> {
             Ok(true) => self.packing = Some(pack),
             Ok(false) => {},
             Err(error) => {
-                quantum::fail_if_context_lost(error.as_ref());
+                quantum::fail_if_context_lost(&error);
                 self.engine.device.stream.synchronize()?;
                 self.engine.device.reset()?;
-                eprintln!("[tool-prefix] event=skipped kind=exact reason=preparation");
+                eprintln!("[tool-prefix] event=skipped kind=exact reason=preparation error={error}");
             }
         }
         Ok(true)
@@ -761,7 +762,7 @@ pub(super) fn run(
     let cfg = &opts.concurrency;
     let approved = tool_prefix::ApprovedFiles::load(&opts.tool_prefix_files)?;
     if !approved.is_empty() && !tool_prefix::supported(engine) {
-        return Err("--tool-prefix-file requires resident native Fast IQ3 with dense FP16 and no patches".into());
+        return Err(crate::ServeGpuError::ToolPrefixUnsupportedEngine.into());
     }
     let limits = QueueLimits::new(cfg.admitted_requests, cfg.output_buffer_kib * 1024)?;
     let bytes = cfg.active_kv_mib * 1024 * 1024;
@@ -788,5 +789,7 @@ pub(super) fn run(
         trace: std::env::var_os("INK_CONCURRENCY_TRACE").is_some(),
         vision: vision::Vision::default(),
     };
-    inkspren_serve::run_worker(opts.port, limits, inkspren_serve::Sampling::of(opts), |worker| scheduler.drive(worker))
+    Ok(inkspren_serve::run_worker(opts.port, limits, inkspren_serve::Sampling::of(opts), |worker| {
+        scheduler.drive(worker).map_err(Into::into)
+    })?)
 }

@@ -105,8 +105,13 @@ pub(crate) fn load_module(
 pub(crate) fn compile_module(
     ctx: &Arc<Context>,
     source: &str,
-) -> inkspren_core::Result<Arc<Module>> {
-    Ok(ctx.load_module(rocmrc::hiprtc::compile_hsaco(source, ctx.gfx_version()?)?)?)
+) -> crate::Result<Arc<Module>> {
+    let hsaco = rocmrc::hiprtc::compile_hsaco(source, ctx.gfx_version()?).map_err(|err| {
+        crate::GpuErrorKind::KernelCompile {
+            detail: err.to_string().into(),
+        }
+    })?;
+    Ok(ctx.load_module(hsaco)?)
 }
 
 pub(crate) unsafe fn alloc_pinned<T: DeviceRepr>(
@@ -190,7 +195,7 @@ pub(crate) fn read_back<T: rocmrc::DeviceRepr + rocmrc::ValidAsZeroBits>(
     Ok(buffer)
 }
 
-pub(crate) fn device_ordinal() -> inkspren_core::Result<usize> {
+pub(crate) fn device_ordinal() -> crate::Result<usize> {
     Ok(std::env::var("INK_ROCM_DEVICE")
         .ok()
         .map(|s| s.parse())
@@ -198,14 +203,15 @@ pub(crate) fn device_ordinal() -> inkspren_core::Result<usize> {
         .unwrap_or(0))
 }
 
-pub(crate) fn validate_device(ctx: &Arc<Context>) -> inkspren_core::Result<PathBuf> {
+pub(crate) fn validate_device(ctx: &Arc<Context>) -> crate::Result<PathBuf> {
     let arch = ctx.gfx_arch()?;
     let props = ctx.properties()?;
     if arch.split(':').next() != Some("gfx1201") || props.warpSize != 32 {
-        return Err(format!(
-            "ROCm requires gfx1201 wave32; found {arch}/wave{}",
-            props.warpSize
-        )
+        return Err(crate::GpuErrorKind::UnsupportedDevice {
+            arch: arch.into(),
+            warp_size: props.warpSize,
+            required: "gfx1201 wave32",
+        }
         .into());
     }
     Ok(PathBuf::from(format!(
@@ -214,9 +220,9 @@ pub(crate) fn validate_device(ctx: &Arc<Context>) -> inkspren_core::Result<PathB
     )))
 }
 
-pub(crate) fn device_free(ctx: &Context, sysfs: &Path) -> inkspren_core::Result<(usize, usize)> {
+pub(crate) fn device_free(ctx: &Context, sysfs: &Path) -> crate::Result<(usize, usize)> {
     let (hip_free, _) = ctx.mem_get_info()?;
-    let read = |name| -> inkspren_core::Result<usize> {
+    let read = |name| -> crate::Result<usize> {
         Ok(std::fs::read_to_string(sysfs.join(name))?.trim().parse()?)
     };
     let total = read("mem_info_vram_total")?;

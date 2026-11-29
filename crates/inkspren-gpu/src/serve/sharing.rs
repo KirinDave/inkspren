@@ -5,7 +5,7 @@ use crate::model::abi::{AttnArgs, SharedAttentionArgs};
 use crate::cache::Encoding;
 use crate::driver::Buffer;
 use crate::schedule::Step;
-use inkspren_core::Result;
+use crate::Result;
 use std::{num::NonZeroUsize, rc::Rc, time::Instant};
 
 pub(crate) struct Master(Live);
@@ -86,10 +86,10 @@ pub(crate) struct Limits {
 fn branch_ends(seam: usize, rows: [usize; 2], limit: usize) -> Result<[usize; 2]> {
     let [Some(a), Some(b)] = rows.map(|rows| seam.checked_add(rows).filter(|&end| end <= limit))
     else {
-        return Err("fork-exact prefix and tail exceed the native position limit".into());
+        return Err(crate::ServeGpuError::ForkPrefixExceedsLimit.into());
     };
     if seam == 0 {
-        return Err("fork-exact requires a nonempty prefix".into());
+        return Err(crate::ServeGpuError::ForkEmptyPrefix.into());
     }
     Ok([a, b])
 }
@@ -104,22 +104,22 @@ impl Fork<'_> {
     fn active(&self, side: Side) -> Result<&Branch> {
         self.slots[side as usize]
             .as_ref()
-            .ok_or_else(|| "fork branch has retired".into())
+            .ok_or_else(|| crate::ServeGpuError::ForkBranchRetired.into())
     }
 
     pub(crate) fn start(&mut self, side: Side, suffix: &[u32]) -> Result<()> {
         let b = self.active(side)?;
         if b.live.pos != b.master.0.pos {
-            return Err("fork branch already started".into());
+            return Err(crate::ServeGpuError::ForkBranchAlreadyStarted.into());
         }
         if suffix.is_empty() || suffix.len() > b.end - b.live.pos {
-            return Err("fork branch suffix does not fit its reserved tail".into());
+            return Err(crate::ServeGpuError::ForkSuffixExceedsTail.into());
         }
         if suffix
             .iter()
             .any(|&id| id as usize >= self.engine.model.n_vocab)
         {
-            return Err("fork branch suffix has an invalid token ID".into());
+            return Err(crate::ServeGpuError::ForkSuffixInvalidToken.into());
         }
         for (i, &id) in suffix.iter().enumerate() {
             self.step(side, id, i + 1 == suffix.len(), false)?;
@@ -132,13 +132,13 @@ impl Fork<'_> {
         self.active(side)?
             .live
             .pending
-            .ok_or_else(|| "fork branch has not started".into())
+            .ok_or_else(|| crate::ServeGpuError::ForkBranchNotStarted.into())
     }
 
     pub(crate) fn advance(&mut self, side: Side) -> Result<()> {
         let id = self.selected(side)?;
         if id == self.eos || self.active(side)?.live.pos == self.active(side)?.end {
-            return Err("fork branch is at EOS or its reserved tail limit".into());
+            return Err(crate::ServeGpuError::ForkBranchEnded.into());
         }
         self.step(side, id, true, true)
     }
@@ -174,7 +174,7 @@ impl Engine {
             || !self.device.uses_native_iq3_prefill()
             || !self.prefill.is_fast()
         {
-            return Err("fork-exact requires native Fast IQ3 with FP16 history".into());
+            return Err(crate::ServeGpuError::ForkRequiresFastIq3Fp16.into());
         }
         let seam = prefix.len();
         let rows = limits.tail_rows.map(NonZeroUsize::get);
@@ -192,7 +192,7 @@ impl Engine {
             .flatten()
             .any(|&words| u32::try_from(words).is_err())
         {
-            return Err("fork-exact exceeds the native row-address limit".into());
+            return Err(crate::ServeGpuError::ForkExceedsRowLimit.into());
         }
         let bytes = allocation.iter().flatten().sum::<usize>() * size_of::<u16>()
             + tape
@@ -200,9 +200,10 @@ impl Engine {
                 .map(|&tokens| self.device.sequence_fixed_bytes(tokens))
                 .sum::<usize>();
         if bytes > limits.device_bytes.get() {
-            return Err(format!(
-                "fork-exact needs {bytes} bytes, exceeding its device-state budget"
-            )
+            return Err(crate::ServeGpuError::ForkBudgetExceeded {
+                bytes,
+                limit: limits.device_bytes.get(),
+            }
             .into());
         }
         self.device.enter_sequence_mode()?;
@@ -229,7 +230,7 @@ impl Engine {
             .map(|&id| id as u32)
             .eq(prefix.iter().copied())
         {
-            return Err("fork-exact master tape does not match the canonical prefix".into());
+            return Err(crate::ServeGpuError::ForkMasterTapeMismatch.into());
         }
         let master = Rc::new(Master(seed));
         let make_branch = |cache, index: usize| -> Result<Option<Branch>> {

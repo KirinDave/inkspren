@@ -86,7 +86,7 @@ pub fn run(
             .ctx
             .unwrap_or(16384)
             .checked_next_multiple_of(64)
-            .ok_or("Metal release context overflows")?,
+            .ok_or(inkspren_core::ConfigError::MetalContextOverflow)?,
     };
     engine::KV8.store(common.kv8, Ordering::Relaxed);
     engine::KV_DISK.store(common.kv_disk, Ordering::Relaxed);

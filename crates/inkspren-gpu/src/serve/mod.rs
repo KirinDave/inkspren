@@ -4,7 +4,8 @@ use inkspren_core::sampler::Sampler;
 use inkspren_serve::media::Part;
 use inkspren_serve::tools::Turn;
 use inkspren_serve::{Failure, Outcome, Output, Reply, Request, Serialized};
-use inkspren_core::{effort_str, Opts, Result, Tokenizer};
+use crate::Result;
+use inkspren_core::{effort_str, Opts, Tokenizer};
 
 mod concurrent;
 pub(crate) mod concurrent_state;
@@ -33,13 +34,15 @@ struct Protocol {
 
 impl Protocol {
     fn load(tk: &Tokenizer) -> Result<Self> {
-        let special = |name: &str| match tk.encode(name, true).as_slice() {
-            &[id] if tk.is_special(id) => Ok(id),
-            _ => Err(format!("Inkling tokenizer is missing special token {name}")),
+        let special = |name: &'static str| -> Result<u32> {
+            match tk.encode(name, true).as_slice() {
+                &[id] if tk.is_special(id) => Ok(id),
+                _ => Err(crate::ServeGpuError::MissingSpecialToken { name }.into()),
+            }
         };
         let eos = special("<|content_model_end_sampling|>")?;
         if eos != tk.eos {
-            return Err("Inkling tokenizer EOS is not content_model_end_sampling".into());
+            return Err(crate::ServeGpuError::EosTokenMismatch.into());
         }
         Ok(Self {
             system: special("<|message_system|>")?,
@@ -439,10 +442,10 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
         return concurrent::run(options, tk, &protocol, &effort, session.engine);
     }
     if !options.tool_prefix_files.is_empty() {
-        return Err("--tool-prefix-file requires the concurrent Messages worker (--active-requests >= 2)".into());
+        return Err(crate::ServeGpuError::ToolPrefixRequiresConcurrent.into());
     }
     let serial = Serial::new(options, tk, &protocol, &effort);
-    inkspren_serve::run(
+    Ok(inkspren_serve::run(
         options.port,
         inkspren_serve::Sampling::of(options),
         (
@@ -451,8 +454,8 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
             DeviceIdle::new(options.parking.device_idle_after()?),
         ),
         |state, request, output, request_id| serial.infer(state, request, output, request_id),
-        |state| serial.idle(state),
-    )
+        |state| serial.idle(state).map_err(Into::into),
+    )?)
 }
 
 /// The state beside the session in the serial job loop.
@@ -560,7 +563,7 @@ impl<'a> Serial<'a> {
                     };
                     status.is_ok()
                 })
-                .map_err(internal)?;
+                .map_err(quantum::internal)?;
             status?;
             if output.cancelled() {
                 return Err(Failure::Cancelled);
@@ -1034,7 +1037,7 @@ mod cache_marker_tests {
 
     #[test]
     #[ignore = "requires the canonical Q4 GGUF; tokenizer metadata only, no GPU"]
-    fn merged_block_boundary_with_real_tokenizer() -> Result<()> {
+    fn merged_block_boundary_with_real_tokenizer() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let g = inkspren_core::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
         let tk = Tokenizer::load(&g);
         let a = "A stable prefix. ".repeat(400);

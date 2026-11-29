@@ -62,6 +62,7 @@ pub(super) struct Metadata {
     tokens: Box<[u32]>,
     images: Box<[ImageIdentity]>,
     mode: Guidance,
+    patch_cache_key: u64,
     shape: CheckpointShape,
     ttl: Option<Ttl>,
     anchor: bool,
@@ -162,6 +163,7 @@ fn plan_capture(
 fn matches_anchor(saved: &Metadata, tip: &Metadata) -> bool {
     saved.anchor
         && saved.mode == tip.mode
+        && saved.patch_cache_key == tip.patch_cache_key
         && *saved.images == *image_prefix(&tip.images, saved.tokens.len())
         && strict_match(&saved.tokens, &tip.tokens)
 }
@@ -186,9 +188,11 @@ pub(super) fn turn(
         PrefixAccess::Cold => return None,
     };
     let mode = engine.guidance();
+    let patch_cache_key = engine.device.patch_cache_key();
     let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
     let score = |saved_hint: &Option<PrefixScope>, meta: &Metadata| {
         let compatible = mode == meta.mode
+            && patch_cache_key == meta.patch_cache_key
             && meta.tokens.len() <= cap
             && meta.tool_start.is_none()
             && *meta.images == *image_prefix(&bounds.images, meta.tokens.len())
@@ -315,6 +319,7 @@ pub(super) fn prefill(
                     tokens: tokens[..end].into(),
                     images: saved_images.into(),
                     mode,
+                    patch_cache_key: session.engine.device.patch_cache_key(),
                     shape,
                     ttl: plan.ttl,
                     anchor: plan.anchor,
@@ -380,7 +385,7 @@ fn capture_draft(
                 Ok(true)
             }
             Err(error) => {
-                super::quantum::fail_if_context_lost(error.as_ref());
+                super::quantum::fail_if_context_lost(&error);
                 super::super::reload::drain(&engine.device.stream)?;
                 eprintln!(
                     "[inkspren] Messages draft capture skipped: request={request_id} error={error}"
@@ -420,7 +425,7 @@ fn resume_draft(
             }
             Ok(None) => {}
             Err(error) => {
-                super::quantum::fail_if_context_lost(error.as_ref());
+                super::quantum::fail_if_context_lost(&error);
                 super::super::reload::drain(&engine.device.stream)?;
                 eprintln!(
                     "[inkspren] Messages draft restore skipped: request={request_id} error={error}"
@@ -606,6 +611,7 @@ pub(super) fn capture_claim(
     let token_bytes = (size_of_val(&tokens[..end]) + size_of_val(saved_images)) as u64;
     let payload = session.engine.checkpoint_size(end) as u64;
     let mode = session.engine.guidance();
+    let patch_cache_key = session.engine.device.patch_cache_key();
     let captured = claim.capture(parking, token_bytes, payload, || -> Result<_> {
         let Some((shape, state)) = session.engine.capture_checkpoint(end, cancelled)? else {
             return Ok(None);
@@ -615,6 +621,7 @@ pub(super) fn capture_claim(
                 tokens: tokens[..end].into(),
                 images: saved_images.into(),
                 mode,
+                patch_cache_key,
                 shape,
                 ttl: capture.ttl,
                 anchor: capture.anchor,
@@ -653,12 +660,14 @@ pub(super) fn claim(
     };
     let hint_bytes = hint.as_ref().map_or(0, PrefixScope::bytes);
     let mode = engine.guidance();
+    let patch_cache_key = engine.device.patch_cache_key();
     let cap = bounds.marks.last().map_or(tokens.len(), |b| b.tokens);
     let score = |saved_hint: &Option<PrefixScope>, meta: &Metadata| {
         match_score(
             &meta.tokens,
             tokens,
             mode == meta.mode
+                && patch_cache_key == meta.patch_cache_key
                 && meta.tokens.len() <= cap
                 && meta.tool_start.is_none_or(|start| tool_lookup && bounds.tool_bodies.iter()
                     .any(|body| body.contains_cut(start, meta.tokens.len())))
@@ -674,8 +683,12 @@ pub(super) fn claim(
     })
 }
 
-pub(super) fn has_tool_cut(cache: &Cache, tokens: &[u32], start: usize) -> bool {
-    cache.any(|meta| meta.tool_start == Some(start) && meta.tokens.as_ref() == tokens)
+pub(super) fn has_tool_cut(cache: &Cache, tokens: &[u32], start: usize, patch_cache_key: u64) -> bool {
+    cache.any(|meta| {
+        meta.tool_start == Some(start)
+            && meta.patch_cache_key == patch_cache_key
+            && meta.tokens.as_ref() == tokens
+    })
 }
 
 pub(super) fn pack_cut(
@@ -686,8 +699,12 @@ pub(super) fn pack_cut(
     ttl: Option<Ttl>,
     at: Duration,
 ) -> Result<bool> {
+    let patch_cache_key = session.engine.device.patch_cache_key();
     let mut claim = cache.claim_distinct(None, 0, |_, meta| {
-        (meta.tool_start == Some(start) && meta.tokens.as_ref() == tokens).then_some(())
+        (meta.tool_start == Some(start)
+            && meta.patch_cache_key == patch_cache_key
+            && meta.tokens.as_ref() == tokens)
+            .then_some(())
     });
     if claim.checkpoint().is_some() {
         return Ok(false);
@@ -797,7 +814,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the canonical GGUF; uses CPU tokenizer, no engine or GPU"]
-    fn real_tokenizer_canonical_fork_turns() -> Result<()> {
+    fn real_tokenizer_canonical_fork_turns() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use super::super::{encode_request, Protocol, Request, Tokenizer, Turn};
         let g = inkspren_core::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
         let tk = Tokenizer::load(&g);
@@ -824,7 +841,7 @@ mod tests {
             }
             request
         };
-        let encode = |request: &Request| -> Result<_> {
+        let encode = |request: &Request| -> std::result::Result<_, Box<dyn std::error::Error>> {
             let (ids, bounds) = encode_request(&protocol, &tk, request, "none")
                 .map_err(|_| "prompt encoding failed")?;
             let rendered = super::super::vision::Vision::default().prompt(

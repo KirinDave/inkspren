@@ -1,5 +1,5 @@
 use super::{GpuAttnActuator, GpuPatchStack, GpuSparseSensor, NH};
-use inkspren_core::Result;
+use crate::Result;
 use crate::driver::{Buffer, LaunchConfig, PushKernelArg, Stream};
 use crate::schedule::verify_graph::{DETECTOR, WIDTH};
 use inkspren_core::traversal::{execution_slots, physical_layer};
@@ -243,7 +243,7 @@ impl GpuPatchStack {
         }
         let last_end = base as usize + (rows - 1) as usize * stride as usize + NH * super::HD;
         if last_end > arena.len() {
-            return Err("grouped attention scale exceeds the target arena".into());
+            return Err(crate::ImplantGpuError::AttentionScaleExceedsArena.into());
         }
         let k = self.kernels.as_ref().unwrap();
         for act in self.attn_actuators.iter().filter(|a| {

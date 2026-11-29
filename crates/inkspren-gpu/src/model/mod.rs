@@ -6,7 +6,7 @@ use inkspren_core::gguf::{type_name, Gguf, Tensor, Value, T_F32, T_Q4_K, T_Q5_0,
 pub(crate) mod abi;
 pub(crate) mod arena;
 #[cfg(test)]
-mod binding_tests;
+mod tests;
 pub(crate) mod embedding;
 #[cfg(any(test, feature = "iq3"))]
 mod iq3;
@@ -43,11 +43,7 @@ const LOOP_RANK: usize = 64;
 /// attn_res_query may drive at most the three attention input mixes
 const N_ATTN_Q_MAX: usize = 3;
 
-pub type Er = Box<dyn std::error::Error>;
-
-fn fail(msg: String) -> Er {
-    msg.into()
-}
+pub type Er = crate::GpuError;
 
 // ----------------------------------------------------------------------------- weights
 
@@ -316,9 +312,10 @@ impl Pb {
     /// like `f32`, but the table's presence must match `expect` (the swa pattern decides which layers carry it)
     fn opt_f32(&mut self, g: &Gguf, name: &str, ne: &[u64], expect: bool) -> Result<i32, Er> {
         if g.opt(name).is_some() != expect {
-            return Err(fail(format!(
-                "{name}: presence disagrees with attention.sliding_window_pattern"
-            )));
+            return Err(crate::ModelError::TensorPresenceMismatch {
+                name: name.into(),
+            }
+            .into());
         }
         Ok(if expect {
             self.f32(g, name, ne)? as i32
@@ -391,20 +388,27 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
     format.metadata(&g)?;
     let arch = match g.kv.get("general.architecture") {
         Some(Value::S(s)) => s.to_string(),
-        v => {
-            return Err(fail(format!(
-                "general.architecture: expected a string, found {v:?}"
-            )))
+        _ => {
+            return Err(crate::ModelError::InvalidMetadataType {
+                key: "general.architecture".into(),
+                expected: "a string",
+            }
+            .into());
         }
     };
     if arch != ARCH {
-        return Err(fail(format!("unsupported architecture {arch}")));
+        return Err(crate::ModelError::UnsupportedArchitecture { got: arch.into() }.into());
     }
     let a = |k: &str| format!("{ARCH}.{k}");
     let kv = |k: &str, want: usize| -> Result<(), Er> {
         let v = ku(&g, k)?;
         if v as usize != want {
-            return Err(fail(format!("{k}: expected {want}, found {v}")));
+            return Err(crate::ModelError::UnexpectedMetadataValue {
+                key: k.into(),
+                expected: want,
+                got: v,
+            }
+            .into());
         }
         Ok(())
     };
@@ -431,32 +435,39 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
                 if v.iter().all(|&x| x as usize == want) {
                     Ok(())
                 } else {
-                    Err(fail(format!(
-                        "{k}: expected {N_PHYS} entries of {want}, found {v:?}"
-                    )))
+                    Err(crate::ModelError::InvalidMetadataList {
+                        key: k.into(),
+                        expected_len: N_PHYS,
+                        expected_val: want,
+                    }
+                    .into())
                 }
             }
-            v => Err(fail(format!("{k}: expected an integer list, found {v:?}"))),
+            _ => Err(crate::ModelError::InvalidMetadataType {
+                key: k.into(),
+                expected: "an integer list",
+            }
+            .into()),
         }
     };
     ints(&a("attention.head_count"), NH)?;
     ints(&a("attention.head_count_kv"), NKV)?;
     let swa_pat = match g.kv.get(a("attention.sliding_window_pattern").as_str()) {
         Some(Value::AB(v)) if v.len() == N_PHYS => v.clone(),
-        v => {
-            return Err(fail(format!(
-                "{}: expected {N_PHYS} booleans, found {:?}",
-                a("attention.sliding_window_pattern"),
-                v
-            )))
+        _ => {
+            return Err(
+                crate::ModelError::InvalidSlidingWindowPattern { expected_len: N_PHYS }.into(),
+            );
         }
     };
     let n_vocab = ku(&g, &a("vocab_size_unpadded"))? as usize;
     let vocab_pad = ku(&g, &a("vocab_size"))? as usize;
     if n_vocab > vocab_pad {
-        return Err(fail(format!(
-            "vocab_size_unpadded {n_vocab} exceeds vocab_size {vocab_pad}"
-        )));
+        return Err(crate::ModelError::VocabSizeExceedsPadded {
+            unpadded: n_vocab,
+            padded: vocab_pad,
+        }
+        .into());
     }
 
     let mut pb = Pb {
@@ -482,11 +493,12 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
                     || rows == 0
                     || rows as usize > N_ATTN_Q_MAX
                 {
-                    return Err(fail(format!(
-                        "{arq}: expected F32 [{E}] or [{E}, 1..={N_ATTN_Q_MAX}], found {} {:?}",
-                        type_name(t.ty),
-                        t.ne
-                    )));
+                    return Err(crate::ModelError::InvalidAttnResQuery {
+                        name: arq.into(),
+                        got_ty: type_name(t.ty),
+                        got_shape: t.ne.clone(),
+                    }
+                    .into());
                 }
                 (pb.f32(&g, &arq, &t.ne)? as i32, rows as u32)
             }
@@ -506,9 +518,7 @@ fn bind_format<F: BindFormat>(g: Gguf, format: F) -> Result<BoundModel<F>, Er> {
                 .small(&mut set, &g, &name, (4 * NKV) as u64)
                 .map(Some),
             (None, false) => Ok(None),
-            _ => Err(fail(format!(
-                "{name}: presence disagrees with attention.sliding_window_pattern"
-            ))),
+            _ => Err(crate::ModelError::TensorPresenceMismatch { name: name.into() }.into()),
         };
         let kconvp = conv(n("attn_k_conv_proj.weight"))?;
         let vconvp = conv(n("attn_v_conv_proj.weight"))?;
@@ -760,9 +770,12 @@ fn qw(set: &mut SetPlanner, g: &Gguf, name: &str, tys: &[u32], ne: &[u64]) -> Re
 }
 
 fn tensor<'a>(g: &'a Gguf, name: &str) -> Result<&'a Tensor, Er> {
-    g.tensors
-        .get(name)
-        .ok_or_else(|| fail(format!("missing tensor {name}")))
+    g.tensors.get(name).ok_or_else(|| {
+        crate::ModelError::MissingTensor {
+            name: name.into(),
+        }
+        .into()
+    })
 }
 
 /// exact type and shape: every QW/PB offset the engine hands a kernel is only as safe as the
@@ -774,16 +787,20 @@ fn check(t: &Tensor, name: &str, tys: &[u32], ne: &[u64]) -> Result<(), Er> {
             .map(|&t| type_name(t))
             .collect::<Vec<_>>()
             .join("|");
-        return Err(fail(format!(
-            "{name}: expected {want} data, found {}",
-            type_name(t.ty)
-        )));
+        return Err(crate::ModelError::UnexpectedTensorType {
+            name: name.into(),
+            expected: want.into(),
+            got: type_name(t.ty),
+        }
+        .into());
     }
     if t.ne != ne {
-        return Err(fail(format!(
-            "{name}: expected shape {ne:?}, found {:?}",
-            t.ne
-        )));
+        return Err(crate::ModelError::UnexpectedTensorShape {
+            name: name.into(),
+            expected: ne.to_vec(),
+            got: t.ne.clone(),
+        }
+        .into());
     }
     Ok(())
 }
@@ -792,8 +809,15 @@ fn ku(g: &Gguf, key: &str) -> Result<u64, Er> {
     match g.kv.get(key) {
         Some(Value::U(u)) => Ok(*u),
         Some(Value::I(i)) => Ok(*i as u64),
-        Some(v) => Err(fail(format!("{key}: expected an integer, found {v:?}"))),
-        None => Err(fail(format!("missing metadata {key}"))),
+        Some(_) => Err(crate::ModelError::InvalidMetadataType {
+            key: key.into(),
+            expected: "an integer",
+        }
+        .into()),
+        None => Err(crate::ModelError::MissingMetadata {
+            key: key.into(),
+        }
+        .into()),
     }
 }
 
@@ -801,7 +825,14 @@ fn kf(g: &Gguf, key: &str) -> Result<f64, Er> {
     match g.kv.get(key) {
         Some(Value::F(f)) => Ok(*f),
         Some(Value::U(_) | Value::I(_) | Value::B(_)) => ku(g, key).map(|u| u as f64),
-        Some(v) => Err(fail(format!("{key}: expected a number, found {v:?}"))),
-        None => Err(fail(format!("missing metadata {key}"))),
+        Some(_) => Err(crate::ModelError::InvalidMetadataType {
+            key: key.into(),
+            expected: "a number",
+        }
+        .into()),
+        None => Err(crate::ModelError::MissingMetadata {
+            key: key.into(),
+        }
+        .into()),
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::{CoreError, IkvError, Result};
 use std::ops::Range;
 
 impl MountedIkv {
@@ -6,11 +7,11 @@ impl MountedIkv {
     pub fn decode_sliding_range(
         &self,
         rows: Range<usize>,
-    ) -> Result<(Vec<u16>, Vec<u16>, u64), String> {
+    ) -> Result<(Vec<u16>, Vec<u16>, u64)> {
         let n = self.swa_tail_len();
         let tail_base = self.n_tokens() - n;
         if rows.start > rows.end || rows.start < tail_base || rows.end > self.n_tokens() {
-            return Err("SWA selection is outside the stored IKV1 tail".into());
+            return Err(IkvError::SwaSelectionOutOfRange.into());
         }
         if rows.is_empty() {
             return Ok((Vec::new(), Vec::new(), 0));
@@ -77,9 +78,9 @@ impl MountedIkv {
         Ok((keys, values, (dc_bytes + heads * raw.len()) as u64))
     }
 
-    pub fn decode_convolution_tail(&self) -> Result<(Vec<f32>, u64), String> {
+    pub fn decode_convolution_tail(&self) -> Result<(Vec<f32>, u64)> {
         if self.header.cs_tail_len == 0 {
-            return Err("IKV1 cartridge has no terminal convolution state".into());
+            return Err(IkvError::MissingConvolutionTail.into());
         }
         let mut raw = vec![0; self.header.cs_tail_len as usize];
         self.read_section(&mut raw, self.header.cs_tail_off)?;
@@ -96,10 +97,10 @@ impl MountedIkv {
         Ok((words, self.header.cs_tail_len))
     }
 
-    fn read_section(&self, out: &mut [u8], off: u64) -> Result<(), String> {
+    fn read_section(&self, out: &mut [u8], off: u64) -> Result<()> {
         self.file
             .read_exact_at(out, off)
-            .map_err(|e| format!("read IKV1 {} at {off}: {e}", self.path))
+            .map_err(|e| CoreError::io_context("read IKV1 section", &self.path, e))
     }
 }
 

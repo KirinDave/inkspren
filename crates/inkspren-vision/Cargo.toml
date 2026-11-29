@@ -6,6 +6,9 @@ license = "GPL-3.0-or-later"
 
 [dependencies]
 inkspren-core = { path = "../inkspren-core" }
+facet = { version = "0.46", features = ["smol_str"] }
+facet-error = "0.46"
+smol_str = "0.3"
 gemm = { version = "0.19", default-features = false, features = ["std", "rayon"] }
 half = "2.7"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }

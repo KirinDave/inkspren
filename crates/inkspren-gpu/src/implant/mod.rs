@@ -398,7 +398,9 @@ impl GpuPatchStack {
         let changed = self
             .plan
             .set_param(patch_name, key, value)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            .map_err(|detail| crate::ImplantGpuError::PatchPlan {
+                detail: detail.into(),
+            })?;
         if !changed {
             return Ok(false);
         }
@@ -525,9 +527,10 @@ impl GpuPatchStack {
                         16 => 0,
                         17 => 1,
                         other => {
-                            return Err(format!(
-                                "SparseMoeSensor {name:?} supports physical layer 16 or 17, got {other}"
-                            )
+                            return Err(crate::ImplantGpuError::UnsupportedSensorLayer {
+                                name: name.as_str().into(),
+                                layer: other as u8,
+                            }
                             .into())
                         }
                     };
@@ -591,10 +594,11 @@ impl GpuPatchStack {
                 PatchSpec::MultistreamImsa { path, .. } => {
                     #[cfg(any(feature = "rocm", feature = "cuda"))]
                     {
-                        let m = model.ok_or(
-                            "attaching MultistreamImsa requires a loaded RuntimeModel",
-                        )?;
-                        let raw = inkspren_core::multistream::imsa::Adapter::parse(std::fs::read(path)?)?;
+                        let m = model.ok_or(crate::ImplantGpuError::MissingModel)?;
+                        let raw = inkspren_core::multistream::imsa::Adapter::parse(std::fs::read(path)?)
+                            .map_err(|detail| crate::MultistreamGpuError::InvalidAdapterArchive {
+                                detail: detail.into(),
+                            })?;
                         let spec = super::multistream::adapter::BoundAdapter::validate(raw, m)?;
                         let kernels =
                             super::device::multistream::AdapterKernels::load(stream, &spec.raw.payload)?;
@@ -1006,7 +1010,12 @@ impl GpuPatchStack {
             _ => return Ok(()),
         };
         if (post_rows as usize) > MAX_AMP_TOKENS {
-            return Err(format!("implant post_rows {post_rows} exceeds {MAX_AMP_TOKENS}").into());
+            return Err(crate::ImplantGpuError::RowsExceedLimit {
+                kind: "implant post",
+                rows: post_rows as usize,
+                limit: MAX_AMP_TOKENS,
+            }
+            .into());
         }
         let Some(k) = self.kernels.as_mut() else {
             return Ok(());
@@ -1015,7 +1024,7 @@ impl GpuPatchStack {
             Some(
                 self.writer_tx
                     .as_mut()
-                    .ok_or("sparse MoE writer trial staging without a bound sidecar")?,
+                    .ok_or(crate::ImplantGpuError::MissingTrialSidecar)?,
             )
         } else {
             None
@@ -1026,7 +1035,7 @@ impl GpuPatchStack {
             Some(
                 self.writer_diag
                     .as_mut()
-                    .ok_or("sparse MoE writers without installed diagnostics")?,
+                    .ok_or(crate::ImplantGpuError::MissingDiagnostics)?,
             )
         };
         let li_u32 = layer_idx as u32;

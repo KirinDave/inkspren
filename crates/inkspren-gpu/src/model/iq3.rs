@@ -139,14 +139,19 @@ impl BindFormat for Iq3 {
         ] {
             let actual = ku(g, key)?;
             if actual != expected {
-                return Err(fail(format!("{key}: expected {expected}, found {actual}")));
+                return Err(crate::ModelError::UnexpectedMetadataValue {
+                    key: key.into(),
+                    expected: expected as usize,
+                    got: actual,
+                }
+                .into());
             }
         }
         if !matches!(
             g.kv.get("inkling2_loop.loop.varying"),
             Some(Value::B(false))
         ) {
-            return Err(fail("IQ3 binding requires nonvarying loop weights".into()));
+            return Err(crate::ModelError::VaryingLoopWeights.into());
         }
         Ok(())
     }
@@ -161,7 +166,14 @@ impl BindFormat for Iq3 {
             3
         };
         if (swa, rows) != (want_swa, want_rows) {
-            return Err(fail(format!("blk.{layer}: expected SWA={want_swa} and {want_rows} attention-residual queries, found SWA={swa} and {rows}")));
+            return Err(crate::ModelError::UnexpectedLayerGeometry {
+                layer,
+                want_swa,
+                got_swa: swa,
+                want_rows,
+                got_rows: rows,
+            }
+            .into());
         }
         Ok(())
     }
@@ -175,7 +187,10 @@ impl BindFormat for Iq3 {
             assert!(roles.insert(name.as_str()));
         }
         if let Some(name) = g.tensors.keys().find(|name| !roles.contains(name.as_str())) {
-            return Err(fail(format!("IQ3 binding: unexpected tensor {name}")));
+            return Err(crate::ModelError::UnexpectedTensor {
+                name: name.clone(),
+            }
+            .into());
         }
         Ok(())
     }
@@ -318,9 +333,7 @@ pub(super) fn mixed_experts(
         ]),
         (None, None) => None,
         _ => {
-            return Err(fail(format!(
-                "blk.{layer}: both expert scale tables must be present or absent"
-            )))
+            return Err(crate::ModelError::MismatchedExpertScaleTables { layer }.into())
         }
     };
     Ok(Iq3Experts::Mixed { gu, down, scales })

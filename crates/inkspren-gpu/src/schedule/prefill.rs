@@ -64,20 +64,9 @@ fn transient_prefill_only_changes_long_fast_ranges() {
     }
 }
 
-#[derive(Debug)]
-pub(crate) struct Cancelled;
-
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("prefill cancelled")
-    }
-}
-
-impl std::error::Error for Cancelled {}
-
-pub(crate) fn check_cancelled(cancel: Option<&dyn Fn() -> bool>) -> inkspren_core::Result<()> {
+pub(crate) fn check_cancelled(cancel: Option<&dyn Fn() -> bool>) -> crate::Result<()> {
     if cancel.is_some_and(|cancel| cancel()) {
-        return Err(Cancelled.into());
+        return Err(crate::ScheduleError::Cancelled.into());
     }
     Ok(())
 }
@@ -85,14 +74,14 @@ pub(crate) fn check_cancelled(cancel: Option<&dyn Fn() -> bool>) -> inkspren_cor
 pub(crate) fn checkpoint(
     stream: &crate::driver::Stream,
     cancel: Option<&dyn Fn() -> bool>,
-) -> inkspren_core::Result<()> {
+) -> crate::Result<()> {
     checkpoint_after(|| stream.synchronize(), cancel)
 }
 
 fn checkpoint_after(
     fence: impl FnOnce() -> Result<(), crate::driver::Error>,
     cancel: Option<&dyn Fn() -> bool>,
-) -> inkspren_core::Result<()> {
+) -> crate::Result<()> {
     if cancel.is_some() {
         crate::driver::guard_cleanup(fence())?;
     }
@@ -127,7 +116,7 @@ fn segment_fence_poison_precedes_cancellation() {
         assert!(fenced.get());
         true
     }));
-    assert!(result.unwrap_err().is::<Cancelled>());
+    assert!(result.unwrap_err().is_cancelled());
     let path = module_path!().split_once("::").unwrap().1;
     let child = Command::new(std::env::current_exe().unwrap())
         .args(["--nocapture", "--exact", &format!("{path}::segment_fence_poison_precedes_cancellation")])

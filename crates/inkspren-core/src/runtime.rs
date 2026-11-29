@@ -1,15 +1,13 @@
 //! Backend-neutral runtime configuration, session trait, and shared `run`/`chat`/`bench` loops.
 
+use crate::error::Result;
 use crate::guidance::Guidance;
 use crate::renderer::Renderer;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
-use std::error::Error;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
-
-pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub fn effort_str(e: &str) -> String {
     let v = match e.trim() {
@@ -186,30 +184,28 @@ pub mod parking {
     }
 
     impl Options {
-        pub fn device_idle_after(&self) -> super::Result<Option<Duration>> {
+        pub fn device_idle_after(&self) -> crate::Result<Option<Duration>> {
             if self.device_after_s > 365 * 24 * 60 * 60 {
-                return Err("--parking-device-after must be no more than one year in seconds".into());
+                return Err(crate::ConfigError::ParkingDeviceIdleTooLarge.into());
             }
             Ok((self.device_after_s != 0).then(|| Duration::from_secs(self.device_after_s)))
         }
 
-        pub fn limits(&self) -> super::Result<Limits> {
+        pub fn limits(&self) -> crate::Result<Limits> {
             let ram_bytes = self
                 .ram_mib
                 .checked_mul(MIB)
-                .ok_or("--parking-ram-mib is too large")?;
+                .ok_or(crate::ConfigError::ParkingRamOverflow)?;
             let disk = match &self.disk_dir {
                 None => None,
                 Some(dir) => {
                     if self.disk_after_s > 365 * 24 * 60 * 60 {
-                        return Err(
-                            "--parking-disk-after must be no more than one year in seconds".into(),
-                        );
+                        return Err(crate::ConfigError::ParkingDiskIdleTooLarge.into());
                     }
                     let bytes = self
                         .disk_mib
                         .checked_mul(MIB)
-                        .ok_or("--parking-disk-mib is too large")?;
+                        .ok_or(crate::ConfigError::ParkingDiskOverflow)?;
                     Some(Disk {
                         dir: dir.clone(),
                         bytes,

@@ -20,12 +20,13 @@ mod tests;
 use inkspren_core::assets::{self, TargetChoice, TargetKind};
 use inkspren_core::guidance;
 use inkspren_core::runtime::parking;
-use inkspren_core::{ConcurrencyOptions, GpuProfile, Kv4Selection, Opts, Result};
+use inkspren_core::{ConcurrencyOptions, CoreError, CoreErrorKind, GpuProfile, IkvError, Kv4Selection, Opts};
 #[cfg(all(
     target_os = "linux",
     any(feature = "rocm", feature = "cuda")
 ))]
 use inkspren_gpu as gpu;
+use jane_eyre::{Help, Report, Result};
 #[cfg(all(target_os = "macos", feature = "metal"))]
 use metal::ReleaseAction;
 
@@ -225,7 +226,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
     let c = &parsed.startup;
     let prompt = match c.file.as_ref().filter(|_| parsed.prompt_from_file()) {
         Some(path) => std::fs::read_to_string(path).map_err(|source| startup::StartupError::PromptFile {
-            path: path.display().to_string(),
+            path: path.display().to_string().into(),
             source,
         })?,
         None => c.prompt.clone(),
@@ -349,7 +350,7 @@ fn parse_layers(argv: impl IntoIterator<Item = String>) -> Result<startup::Parse
             eprintln!("{report}");
             std::process::exit(2);
         }
-        Err(startup::ParseError::Other(error)) => return Err(error.into()),
+        Err(startup::ParseError::Other(error)) => return Err(eyre::eyre!("{error}")),
     };
     let command = parsed.command.as_str();
     if let Err(error) = validate(command, &parsed) {
@@ -405,10 +406,20 @@ pub(crate) fn resolve_model_path(value: &str) -> Result<(String, bool)> {
         choice,
         TargetChoice::Registered(TargetKind::Iq3)
     );
-    let path = assets::resolve_target(choice)?
+    let is_registered = matches!(choice, TargetChoice::Registered(_));
+    let path = assets::resolve_target(choice)
+        .map_err(|source| startup::StartupError::Asset { source })
+        .map_err(|err| {
+            let report = Report::new(err);
+            if is_registered && std::env::var_os("INK_OFFLINE").is_some() {
+                report.suggestion("pass a local GGUF path with --model /path/to/model.gguf")
+            } else {
+                report
+            }
+        })?
         .into_os_string()
         .into_string()
-        .map_err(|_| "target GGUF path is not UTF-8")?;
+        .map_err(|_| startup::StartupError::NonUtf8ModelPath)?;
     Ok((path, registered_iq3))
 }
 
@@ -442,27 +453,95 @@ fn target_choice(value: &str, default: TargetKind) -> TargetChoice {
 
 pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
     if !matches!(command, "run" | "chat" | "serve" | "bench" | "check") {
-        return Err(format!("unknown command {command:?}; use inkspren help").into());
+        return Err(startup::StartupError::UnknownCommand.into());
     }
     #[cfg(all(target_os = "linux", not(feature = "serve")))]
     if command == "serve" {
-        return Err("serve requires building with the serve feature".into());
+        return Err(
+            Report::new(startup::StartupError::ServeNeedsFeature)
+                .suggestion("rebuild with `cargo build --release --features serve`"),
+        );
     }
     if options.drafter.explicit() {
         if !cfg!(all(target_os = "linux", feature = "rocm", feature = "iq3")) {
-            return Err("a native drafter requires a Linux ROCm IQ3 build; use --drafter off".into());
+            return Err(startup::StartupError::DrafterBackendBuild.into());
         }
         if !matches!(command, "run" | "chat" | "serve") {
-            return Err("native drafters are available for run, chat, serve, and ROCm cartridge read".into());
+            return Err(startup::UsageError::DrafterCommand.into());
         }
     }
     if options.kv8 && options.kv_disk {
-        return Err("--kv8 and --kv-disk are mutually exclusive".into());
+        return Err(startup::UsageError::Kv8AndKvDisk.into());
     }
     let (model, registered_iq3) = resolve_model_path(&options.model)?;
     options.registered_iq3 = registered_iq3;
     options.model = model;
     Ok(())
+}
+
+pub(crate) fn enrich_core_error(err: CoreError) -> Report {
+    let suggestion = match err.kind() {
+        CoreErrorKind::Ikv(IkvError::ProvenanceMismatch) => {
+            Some("re-pack the cartridge with the current model/source, or pass --raw-source")
+        }
+        CoreErrorKind::Ikv(IkvError::VocabMismatch { .. }) => {
+            Some("mount this cartridge with the matching model checkpoint or re-pack it")
+        }
+        CoreErrorKind::Ikv(IkvError::SourceChanged) => {
+            Some("wait for writes to finish and re-run `inkspren cartridge pack`")
+        }
+        _ => None,
+    };
+    let report = Report::new(err);
+    match suggestion {
+        Some(s) => report.suggestion(s),
+        None => report,
+    }
+}
+
+#[cfg(all(target_os = "linux", any(feature = "rocm", feature = "cuda")))]
+pub(crate) fn enrich_gpu_error(err: gpu::GpuError) -> Report {
+    use gpu::{DraftError, GpuErrorKind, ModelError, ServeGpuError};
+    if err.is_oom() {
+        return Report::new(err)
+            .suggestion("reduce KV memory pressure with --kv8, --kv4 sparse, or a smaller --ctx");
+    }
+    let suggestion: Option<String> = match err.kind() {
+        GpuErrorKind::Model(ModelError::UnsupportedFormat { hint, .. }) => {
+            Some(format!("rebuild with {hint}"))
+        }
+        GpuErrorKind::Model(ModelError::MissingExpertBridgeEnv) => {
+            Some("set INK_IQ3_BRIDGE or use default native IQ3 experts".into())
+        }
+        GpuErrorKind::Draft(
+            DraftError::RequestedDrafterUnavailable { .. } | DraftError::OpenFailed { .. },
+        ) => Some("pass --drafter off for ordinary target-only decode".into()),
+        GpuErrorKind::Draft(DraftError::RequiresRegisteredIq3Target) => {
+            Some("pass --model iq3 (or --drafter off for other checkpoints)".into())
+        }
+        GpuErrorKind::Serve(ServeGpuError::ToolPrefixRequiresConcurrent) => {
+            Some("pass --active-requests 2 (or higher) to enable the concurrent Messages worker".into())
+        }
+        GpuErrorKind::Core(core) => {
+            let extra = match core.kind() {
+                CoreErrorKind::Ikv(IkvError::ProvenanceMismatch) => Some(
+                    "re-pack the cartridge with the current model/source, or pass --raw-source"
+                        .into(),
+                ),
+                CoreErrorKind::Ikv(IkvError::VocabMismatch { .. }) => {
+                    Some("mount this cartridge with the matching model checkpoint or re-pack it".into())
+                }
+                _ => None,
+            };
+            extra
+        }
+        _ => None,
+    };
+    let report = Report::new(err);
+    match suggestion {
+        Some(s) => report.suggestion(s),
+        None => report,
+    }
 }
 
 /// Opt-in structured events on stderr: `INKSPREN_LOG=info` (or `RUST_LOG`), off otherwise.
@@ -524,13 +603,17 @@ pub(crate) fn main() -> Result<()> {
         }
         startup::Command::Cartridge(_) => unreachable!("handled above"),
         #[cfg(all(target_os = "linux", feature = "rocm"))]
-        startup::Command::Multistream(args) => return gpu::run_multistream(args.into(), &options),
+        startup::Command::Multistream(args) => {
+            return gpu::run_multistream(args.into(), &options).map_err(enrich_gpu_error);
+        }
         #[cfg(all(
             feature = "serve",
             all(feature = "rocm", feature = "iq3"),
             target_os = "linux"
         ))]
-        startup::Command::ForkExact(args) => return gpu::local_fork::run(args.into()),
+        startup::Command::ForkExact(args) => {
+            return gpu::local_fork::run(args.into()).map_err(enrich_gpu_error);
+        }
         #[cfg(all(target_os = "macos", feature = "metal"))]
         startup::Command::Multistream(args) => {
             let release = metal::ReleaseOptions {
@@ -629,12 +712,12 @@ pub(crate) fn main() -> Result<()> {
         return metal_release(ReleaseAction::Serve, release_options(&parsed, &options), &options, model_explicit);
     }
     #[cfg(all(target_os = "macos", feature = "metal"))]
-    inkspren_metal::command(&command, &options)?;
+    inkspren_metal::command(&command, &options).map_err(enrich_core_error)?;
     #[cfg(all(
         target_os = "linux",
         any(feature = "rocm", feature = "cuda")
     ))]
-    gpu::command(&command, &options)?;
+    gpu::command(&command, &options).map_err(enrich_gpu_error)?;
     Ok(())
 }
 

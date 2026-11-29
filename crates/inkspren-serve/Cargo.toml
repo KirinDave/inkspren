@@ -9,6 +9,8 @@ inkspren-core = { path = "../inkspren-core" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 base64 = "0.23.1"
 bytes = "1"
+facet = "0.46"
+facet-error = "0.46"
 futures-util = { version = "0.3", default-features = false }
 libc = "0.2"
 ring = "0.17"

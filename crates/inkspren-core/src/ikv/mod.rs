@@ -622,18 +622,19 @@ impl IkvHeader {
         (self.n_tokens as usize).div_ceil(self.page_toks as usize)
     }
 
-    pub fn validate_sections(&self, file_bytes: u64) -> Result<(), String> {
+    pub fn validate_sections(&self, file_bytes: u64) -> Result<(), crate::IkvError> {
+        use crate::IkvError;
         if self.n_full_slots != IKV_N_FULL as u32 || self.n_swa_slots != IKV_N_SWA as u32
             || self.nkv != NKV as u32 || self.hd != HD as u32 || self.page_toks != IKV_PAGE_TOKS as u32
             || self.model_vocab == 0 || self.flags & !(IKV_FLAG_CS_FP32 | IKV_FLAG_PREFIX_CONDITIONED | IKV_FLAG_SWA_TIERED) != 0 {
-            return Err("incompatible IKV1 geometry or flags".into());
+            return Err(IkvError::IncompatibleGeometry);
         }
-        let mul = |n: u64, k: u64| n.checked_mul(k).ok_or("IKV1 section size overflow");
+        let mul = |n: u64, k: u64| n.checked_mul(k).ok_or(IkvError::SectionSizeOverflow);
         let pages = self.n_pages() as u64;
         let slots = IKV_N_FULL as u64 * NKV as u64;
         let tail = self.swa_tail_len as usize;
         if tail as u64 > self.n_tokens.min(EXT as u64) {
-            return Err("incompatible IKV1 SWA tail length".into());
+            return Err(IkvError::IncompatibleSwaTail);
         }
         let recent = tail.min(IKV_SWA_RECENT);
         let swa_head = match (self.kv_format, self.flags & IKV_FLAG_SWA_TIERED != 0) {
@@ -641,7 +642,7 @@ impl IkvHeader {
             (KV_FMT_WHT_KV4, false) => HD * 2 + tail * 132,
             (KV_FMT_WHT_K3V2, true) => HD * 2 + (tail - recent) * 68 + recent * 132,
             (KV_FMT_WHT_K3V2, false) => HD * 2 + tail * 132,
-            _ => return Err("incompatible IKV1 cache format flags".into()),
+            _ => return Err(IkvError::IncompatibleFormatFlags),
         };
         let cs_words = (IKV_N_FULL + IKV_N_SWA) * NCH * 3;
         let sw_len = if tail == 0 { 0 } else { IKV_N_SWA * NKV * swa_head } as u64;
@@ -656,9 +657,9 @@ impl IkvHeader {
         ];
         let mut previous = IKV_ALIGN;
         for (name, off, len, expected) in sections {
-            let end = off.checked_add(len).ok_or("IKV1 section offset overflow")?;
+            let end = off.checked_add(len).ok_or(IkvError::SectionOffsetOverflow)?;
             if len != expected || off < previous || off % IKV_ALIGN != 0 || end > file_bytes {
-                return Err(format!("invalid IKV1 {name} section"));
+                return Err(IkvError::InvalidSection { section: name });
             }
             previous = end;
         }
@@ -710,9 +711,10 @@ impl IkvHeader {
         buf
     }
 
-    pub fn deserialize(buf: &[u8]) -> Result<Self, String> {
+    pub fn deserialize(buf: &[u8]) -> Result<Self, crate::IkvError> {
+        use crate::IkvError;
         if buf.len() < FIXED_HEADER_BYTES {
-            return Err(format!("ikv header truncated ({} bytes)", buf.len()));
+            return Err(IkvError::TruncatedHeader { bytes: buf.len() });
         }
         let rd_u32 = |o: &mut usize| -> u32 {
             let v = u32::from_le_bytes(buf[*o..*o + 4].try_into().unwrap());
@@ -728,16 +730,19 @@ impl IkvHeader {
         magic.copy_from_slice(&buf[0..8]);
         let mut o = 8usize;
         if magic != IKV_MAGIC {
-            return Err(format!("invalid .ikv magic: {:?}", magic));
+            return Err(IkvError::InvalidMagic);
         }
         let version = rd_u32(&mut o);
         if version != IKV_VERSION {
-            return Err(format!("unsupported .ikv version {version} (expected {IKV_VERSION})"));
+            return Err(IkvError::UnsupportedVersion {
+                version,
+                expected: IKV_VERSION,
+            });
         }
         let flags = rd_u32(&mut o);
         let kv_format = rd_u32(&mut o);
         if kv_format > KV_FMT_WHT_K3V2 {
-            return Err(format!("unsupported .ikv kv_format {kv_format}"));
+            return Err(IkvError::UnsupportedCodec { format: kv_format });
         }
         let n_tokens = rd_u64(&mut o);
         let swa_tail_len = rd_u32(&mut o);
@@ -765,16 +770,17 @@ impl IkvHeader {
         debug_assert_eq!(o, FIXED_HEADER_BYTES);
 
         if source_name_len as usize > MAX_SOURCE_NAME_BYTES {
-            return Err("ikv source_name exceeds wire limit".into());
+            return Err(IkvError::SourceNameTooLong);
         }
         let name_end = FIXED_HEADER_BYTES + source_name_len as usize;
         if name_end > buf.len() {
-            return Err("ikv source_name extends past header page".into());
+            return Err(IkvError::SourceNamePastHeader);
         }
         let source_name = std::str::from_utf8(&buf[FIXED_HEADER_BYTES..name_end])
-            .map_err(|_| "ikv source_name is not UTF-8")?.to_owned();
+            .map_err(|_| IkvError::NonUtf8SourceName)?
+            .to_owned();
         if n_tokens == 0 || usize::try_from(n_tokens).is_err() || page_toks == 0 {
-            return Err("invalid IKV1 token/page count".into());
+            return Err(IkvError::InvalidTokenOrPageCount);
         }
         Ok(Self {
             magic,
@@ -864,19 +870,27 @@ pub struct MountedIkv {
 
 impl MountedIkv {
     /// Open an `.ikv` cartridge with `F_NOCACHE` enabled and load ONLY its lightweight index (header + DC + sketches).
-    pub fn open(path: &str) -> Result<Self, String> {
-        let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
-        let file_bytes = file.metadata().map_err(|e| format!("stat {path}: {e}"))?.len();
+    pub fn open(path: &str) -> crate::Result<Self> {
+        use crate::{CoreError, IkvError};
+        let file = File::open(path).map_err(|e| CoreError::io_context("open cartridge", path, e))?;
+        let file_bytes = file
+            .metadata()
+            .map_err(|e| CoreError::io_context("stat cartridge", path, e))?
+            .len();
         #[cfg(target_os = "macos")]
         unsafe {
             libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
         }
         let mut hdr_buf = vec![0u8; IKV_ALIGN as usize];
         if file_bytes < IKV_ALIGN {
-            return Err(format!("{path}: file too small ({file_bytes} B)"));
+            return Err(IkvError::FileTooSmall {
+                path: path.into(),
+                bytes: file_bytes,
+            }
+            .into());
         }
         file.read_exact_at(&mut hdr_buf, 0)
-            .map_err(|e| format!("read header {path}: {e}"))?;
+            .map_err(|e| CoreError::io_context("read cartridge header", path, e))?;
         let header = IkvHeader::deserialize(&hdr_buf)?;
         header.validate_sections(file_bytes)?;
         if header.n_full_slots as usize != IKV_N_FULL
@@ -885,10 +899,7 @@ impl MountedIkv {
             || header.hd as usize != HD
             || header.page_toks as usize != IKV_PAGE_TOKS
         {
-            return Err(format!(
-                "{path}: incompatible geometry full={} swa={} nkv={} hd={} page={}",
-                header.n_full_slots, header.n_swa_slots, header.nkv, header.hd, header.page_toks
-            ));
+            return Err(IkvError::IncompatibleGeometry.into());
         }
 
         // Load DC key means (16 KiB)
@@ -897,7 +908,7 @@ impl MountedIkv {
         let mut dc_raw = vec![0u8; dc_elems * 2];
         if header.dc_mean_len as usize == dc_raw.len() {
             file.read_exact_at(&mut dc_raw, header.dc_mean_off)
-                .map_err(|e| format!("read dc_mean {path}: {e}"))?;
+                .map_err(|e| CoreError::io_context("read cartridge DC means", path, e))?;
         }
         let mut dc_mean = vec![0.0f32; dc_elems];
         for i in 0..dc_elems {
@@ -918,7 +929,7 @@ impl MountedIkv {
                 )
             };
             file.read_exact_at(sk_bytes, header.page_sketch_off)
-                .map_err(|e| format!("read page_sketch {path}: {e}"))?;
+                .map_err(|e| CoreError::io_context("read cartridge page sketches", path, e))?;
         }
 
         Ok(Self {
@@ -948,24 +959,28 @@ impl MountedIkv {
     }
 
     /// Read the first `count` raw token IDs (`count <= n_tokens`) directly from the cartridge.
-    pub fn read_tokens_prefix(&self, count: usize) -> Result<Vec<u32>, String> {
+    pub fn read_tokens_prefix(&self, count: usize) -> crate::Result<Vec<u32>> {
         let n = count.min(self.n_tokens());
         self.read_tokens_range(0, n)
     }
 
     /// Read all `n_tokens` raw token IDs from the cartridge.
-    pub fn read_all_tokens(&self) -> Result<Vec<u32>, String> {
+    pub fn read_all_tokens(&self) -> crate::Result<Vec<u32>> {
         self.read_tokens_range(0, self.n_tokens())
     }
 
     /// Read raw token IDs for range `[t_start .. t_end)` directly via `pread`.
-    pub fn read_tokens_range(&self, t_start: usize, t_end: usize) -> Result<Vec<u32>, String> {
+    pub fn read_tokens_range(&self, t_start: usize, t_end: usize) -> crate::Result<Vec<u32>> {
+        use crate::{CoreError, IkvError};
         let n_toks = self.n_tokens();
         if t_start > t_end || t_end > n_toks {
-            return Err(format!(
-                "token range [{t_start}..{t_end}) out of bounds for {} ({n_toks} tok)",
-                self.path
-            ));
+            return Err(IkvError::TokenRangeOutOfBounds {
+                path: self.path.as_str().into(),
+                start: t_start,
+                end: t_end,
+                total: n_toks,
+            }
+            .into());
         }
         let n = t_end - t_start;
         if n == 0 {
@@ -975,29 +990,44 @@ impl MountedIkv {
         let off = self.header.tokens_off + (t_start as u64) * 4;
         self.file
             .read_exact_at(&mut raw, off)
-            .map_err(|e| format!("read tokens [{t_start}..{t_end}) {}: {e}", self.path))?;
+            .map_err(|e| CoreError::io_context("read cartridge tokens", &self.path, e))?;
         let mut toks = Vec::with_capacity(n);
         for chunk in raw.chunks_exact(4) {
             let id = u32::from_le_bytes(chunk.try_into().unwrap());
-            if id >= self.header.model_vocab { return Err(format!("invalid IKV1 token ID {id}")); }
+            if id >= self.header.model_vocab {
+                return Err(IkvError::TokenIdOutOfRange {
+                    id,
+                    vocab: self.header.model_vocab,
+                }
+                .into());
+            }
             toks.push(id);
         }
         Ok(toks)
     }
 
     /// Read a single 4096-aligned Full-attention page directly via `F_NOCACHE pread` (256K demand-paging primitive).
-    pub fn read_full_page(&self, page_idx: usize, out_buf: &mut [u8]) -> Result<(), String> {
+    pub fn read_full_page(&self, page_idx: usize, out_buf: &mut [u8]) -> crate::Result<()> {
+        use crate::{CoreError, IkvError};
         let pbytes = self.full_page_bytes();
         if page_idx >= self.header.n_pages() {
-            return Err(format!("page {page_idx} out of range ({})", self.header.n_pages()));
+            return Err(IkvError::PageOutOfRange {
+                page: page_idx,
+                total: self.header.n_pages(),
+            }
+            .into());
         }
         if out_buf.len() != pbytes {
-            return Err(format!("page buf len {} != expected {}", out_buf.len(), pbytes));
+            return Err(IkvError::PageBufferLengthMismatch {
+                got: out_buf.len(),
+                expected: pbytes,
+            }
+            .into());
         }
         let off = self.header.full_pages_off + (page_idx as u64) * (pbytes as u64);
         self.file
             .read_exact_at(out_buf, off)
-            .map_err(|e| format!("pread page {page_idx} of {}: {e}", self.path))
+            .map_err(|e| CoreError::io_context("read cartridge full page", &self.path, e))
     }
 
     /// Score all pages for `(fi, g)` in RAM using the `WHT-2bit` sub-block sketches + `dc_mean`
@@ -1053,13 +1083,17 @@ impl MountedIkv {
         dst_pos0: usize,
         k_heads: &[usize],
         v_heads: &[usize],
-    ) -> Result<(usize, u64), String> {
+    ) -> crate::Result<(usize, u64)> {
+        use crate::{CoreError, IkvError};
         let n_toks = self.n_tokens();
         if t_start > t_end || t_end > n_toks {
-            return Err(format!(
-                "full-KV slice [{t_start}..{t_end}) out of bounds for {} ({n_toks} tok)",
-                self.path
-            ));
+            return Err(IkvError::TokenRangeOutOfBounds {
+                path: self.path.as_str().into(),
+                start: t_start,
+                end: t_end,
+                total: n_toks,
+            }
+            .into());
         }
         if t_start == t_end {
             return Ok((0, 0));
@@ -1090,7 +1124,7 @@ impl MountedIkv {
             let file_off = self.header.full_pages_off + (p_cur as u64) * (page_b as u64);
             self.file
                 .read_exact_at(&mut io_buf[..read_len], file_off)
-                .map_err(|e| format!("pread full_pages {} @ page {p_cur}: {e}", self.path))?;
+                .map_err(|e| CoreError::io_context("read cartridge full pages", &self.path, e))?;
             bytes_read += read_len as u64;
 
             let n_tasks = n_p * IKV_N_FULL * NKV;
@@ -1203,13 +1237,16 @@ impl MountedIkv {
         &self,
         t_start: usize,
         t_end: usize,
-    ) -> Result<(Vec<u16>, Vec<u16>, usize, u64), String> {
+    ) -> crate::Result<(Vec<u16>, Vec<u16>, usize, u64)> {
         let n_toks = self.n_tokens();
         if t_start > t_end || t_end > n_toks {
-            return Err(format!(
-                "full-KV slice [{t_start}..{t_end}) out of bounds for {} ({n_toks} tok)",
-                self.path
-            ));
+            return Err(crate::IkvError::TokenRangeOutOfBounds {
+                path: self.path.as_str().into(),
+                start: t_start,
+                end: t_end,
+                total: n_toks,
+            }
+            .into());
         }
         let len = t_end - t_start;
         let head_elems = len * HD;
@@ -1263,9 +1300,9 @@ fn is_skipped_ext(p: &Path) -> bool {
     BINARY_EXTS.iter().any(|&e| e == lower)
 }
 
-fn walk_dir_sorted(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn walk_dir_sorted(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> crate::Result<()> {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map_err(|e| format!("read_dir {}: {e}", dir.display()))?
+        .map_err(|e| crate::CoreError::io_context("read directory", dir, e))?
         .filter_map(|e| e.ok().map(|x| x.path()))
         .collect();
     entries.sort();
@@ -1290,21 +1327,30 @@ fn walk_dir_sorted(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()
 
 /// Read a single file or recursively concatenate a directory of text/code files into canonical
 /// `// === FILE: <relpath> ===\n...` document framing. Returns `(doc_text, source_name, n_files, raw_bytes)`.
-pub fn collect_input_document(input_path: &str) -> Result<(String, String, usize, usize), String> {
+pub fn collect_input_document(input_path: &str) -> crate::Result<(String, String, usize, usize)> {
+    use crate::{CoreError, IkvError};
     let p = Path::new(input_path);
     if !p.exists() {
-        return Err(format!("input path does not exist: {input_path}"));
+        return Err(IkvError::InputNotFound {
+            path: input_path.into(),
+        }
+        .into());
     }
     let mut doc = String::new();
     let mut n_files = 0usize;
     if p.is_file() {
-        let bytes = std::fs::read(p).map_err(|e| format!("read {input_path}: {e}"))?;
+        let bytes =
+            std::fs::read(p).map_err(|e| CoreError::io_context("read input file", p, e))?;
         let probe = &bytes[..bytes.len().min(8192)];
         if probe.contains(&0) {
-            return Err(format!("input file appears binary: {input_path}"));
+            return Err(IkvError::BinaryInput {
+                path: input_path.into(),
+            }
+            .into());
         }
-        let text = String::from_utf8(bytes)
-            .map_err(|_| format!("input file is not valid UTF-8: {input_path}"))?;
+        let text = String::from_utf8(bytes).map_err(|_| IkvError::NonUtf8Input {
+            path: input_path.into(),
+        })?;
         let name = p
             .file_name()
             .and_then(|s| s.to_str())
@@ -1347,7 +1393,10 @@ pub fn collect_input_document(input_path: &str) -> Result<(String, String, usize
             n_files += 1;
         }
         if n_files == 0 {
-            return Err(format!("no readable UTF-8 text files found in {input_path}"));
+            return Err(IkvError::NoTextFilesFound {
+                path: input_path.into(),
+            }
+            .into());
         }
         let name = p
             .file_name()
@@ -1357,7 +1406,10 @@ pub fn collect_input_document(input_path: &str) -> Result<(String, String, usize
         let raw_len = doc.len();
         Ok((doc, name, n_files, raw_len))
     } else {
-        Err(format!("unsupported input path type: {input_path}"))
+        Err(IkvError::UnsupportedInputPath {
+            path: input_path.into(),
+        }
+        .into())
     }
 }
 
@@ -1365,15 +1417,12 @@ pub fn collect_input_document(input_path: &str) -> Result<(String, String, usize
 // Prefill & Streaming `.ikv` Cartridge Compiler
 // =============================================================================
 
-
-
-pub fn write_pad_to_4k<W: Write>(w: &mut W, cur: &mut u64) -> Result<(), String> {
+pub fn write_pad_to_4k<W: Write>(w: &mut W, cur: &mut u64) -> crate::Result<()> {
     let aligned = align_up(*cur, IKV_ALIGN);
     let pad = (aligned - *cur) as usize;
     if pad > 0 {
         static ZEROS: [u8; 4096] = [0u8; 4096];
-        w.write_all(&ZEROS[..pad])
-            .map_err(|e| format!("write alignment pad: {e}"))?;
+        w.write_all(&ZEROS[..pad])?;
         *cur = aligned;
     }
     Ok(())
@@ -1585,20 +1634,28 @@ pub struct SliceStitchStats {
 /// Read only the 4 KiB header of an `.ikv` cartridge (`F_NOCACHE`) and print format,
 /// token/page geometry, content hash, all 6 aligned sections, and compression stats in `< 1 ms`
 /// without loading the GGUF model or touching the GPU.
-pub fn inspect_ikv(path: &str) -> Result<(), String> {
+pub fn inspect_ikv(path: &str) -> crate::Result<()> {
+    use crate::{CoreError, IkvError};
     let t0 = Instant::now();
-    let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
-    let file_bytes = file.metadata().map_err(|e| format!("stat {path}: {e}"))?.len();
+    let file = File::open(path).map_err(|e| CoreError::io_context("open cartridge", path, e))?;
+    let file_bytes = file
+        .metadata()
+        .map_err(|e| CoreError::io_context("stat cartridge", path, e))?
+        .len();
     #[cfg(target_os = "macos")]
     unsafe {
         libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
     }
     if file_bytes < IKV_ALIGN {
-        return Err(format!("{path}: file too small ({file_bytes} B < {IKV_ALIGN} B header)"));
+        return Err(IkvError::FileTooSmall {
+            path: path.into(),
+            bytes: file_bytes,
+        }
+        .into());
     }
     let mut hdr_buf = vec![0u8; IKV_ALIGN as usize];
     file.read_exact_at(&mut hdr_buf, 0)
-        .map_err(|e| format!("read header {path}: {e}"))?;
+        .map_err(|e| CoreError::io_context("read cartridge header", path, e))?;
     let h = IkvHeader::deserialize(&hdr_buf)?;
     h.validate_sections(file_bytes)?;
     let elapsed_us = t0.elapsed().as_secs_f64() * 1e6;

@@ -2,13 +2,11 @@ use super::device::Device;
 pub(crate) mod backing;
 mod device_page;
 pub(crate) use device_page::{fence_for_drop, DedicatedBuffer, DenseKv};
-#[cfg(all(test, feature = "serve"))]
-mod growth_test;
 pub(crate) mod paged_attention;
 #[cfg(feature = "serve")]
 pub(crate) mod paged_prefix;
 pub(crate) mod pager;
-mod placement;
+pub(crate) mod placement;
 use super::model::{RuntimeModel, EXT, HD, NKV, N_SLOT};
 use super::Result;
 use crate::driver::Stream;
@@ -243,7 +241,7 @@ impl Geometry {
         let preferred = required
             .checked_add(required / 16)
             .and_then(|n| n.checked_next_multiple_of(MIN_CAP))
-            .ok_or("KV capacity overflow")?
+            .ok_or(crate::CacheError::CapacityOverflow)?
             .min(max_ctx);
         let cap_rows = cap.map_or(max_ctx, |bytes| {
             bytes / (self.count[1] * self.encoding.row_words() * size_of::<u16>())
@@ -336,7 +334,8 @@ impl Geometry {
         let words = self.elements([self.cap[0], cap])[1];
         device.check_required_kv(pager_bytes, words * size_of::<u16>())?;
         let stream = &device.stream;
-        let mut recent = DenseKv::allocate(stream, words)?.ok_or("could not allocate recent KV ring")?;
+        let mut recent = DenseKv::allocate(stream, words)?
+            .ok_or(crate::CacheError::AllocationFailed { buffer: "recent KV ring" })?;
         let vw = self.encoding.vector_words();
         let old_stride = self.cap[1] * vw;
         let stride = cap * vw;
@@ -374,7 +373,7 @@ impl Geometry {
                     return Ok(());
                 }
             }
-            return Err("GPU allocation failed for the live SWA ring".into());
+            return Err(crate::CacheError::AllocationFailed { buffer: "live SWA ring" }.into());
         }
         Ok(())
     }
@@ -386,7 +385,7 @@ impl Geometry {
         }
         let before = device.swa.buffer().num_bytes() + device.full.buffer().num_bytes();
         if !self.resize(device, [0, 0])? {
-            return Err("could not allocate idle KV ABI sentinels".into());
+            return Err(crate::CacheError::AllocationFailed { buffer: "idle KV ABI sentinels" }.into());
         }
         Ok(before - device.swa.buffer().num_bytes() - device.full.buffer().num_bytes())
     }
@@ -398,7 +397,7 @@ impl Geometry {
         if self.cap[1] < required {
             let target = required.next_multiple_of(MIN_CAP).min(cap);
             if !self.resize(device, [target; 2])? {
-                return Err("multistream FP16 KV allocation failed".into());
+                return Err(crate::CacheError::AllocationFailed { buffer: "multistream FP16 KV" }.into());
             }
         }
         Ok(())
@@ -631,5 +630,134 @@ mod tests {
         assert_eq!(Geometry::capacities(1), [1, 1]);
         assert_eq!(Geometry::capacities(EXT), [EXT, EXT]);
         assert_eq!(Geometry::capacities(EXT + 1), [EXT, EXT + 1]);
+    }
+}
+
+#[cfg(all(test, feature = "serve"))]
+mod growth_tests {
+    use super::{resize_plane, DenseKv, Result, HD, HEAD_ROWS, MIN_CAP};
+    use crate::driver::{Buffer, Function, LaunchConfig, PushKernelArg, Stream};
+    use std::sync::Arc;
+
+    const WIDTH: usize = 16;
+    const COMMITTED: usize = 592;
+    const CAP: usize = 640;
+    const VISITS: [usize; 2] = [40, 8];
+    const HEADS: [usize; 2] = [VISITS[0] * HEAD_ROWS, VISITS[1] * HEAD_ROWS];
+
+    fn produce(
+        stream: &Stream,
+        fill: &Function,
+        buffer: &mut Buffer<u16>,
+        plane: usize,
+        cap: usize,
+        start: usize,
+    ) -> Result<()> {
+        let (plane_id, cap, start, rows) = (plane as u32, cap as u32, start as u32, WIDTH as u32);
+        let mut launch = stream.launch_builder(fill);
+        launch
+            .arg(buffer)
+            .arg(&plane_id)
+            .arg(&cap)
+            .arg(&start)
+            .arg(&rows);
+        // The grid covers precisely the committed chunk and allocated stripe count.
+        unsafe {
+            launch.launch(LaunchConfig {
+                grid_dim: ((rows * HD as u32).div_ceil(256), HEADS[plane] as u32, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn replay(
+        stream: &Arc<Stream>,
+        fill: &Function,
+        elastic: bool,
+    ) -> Result<([Vec<u16>; 2], Vec<usize>)> {
+        let initial = if elastic { MIN_CAP } else { CAP };
+        let mut planes = [
+            DenseKv::allocate(stream, HEADS[0] * initial * HD)?
+                .ok_or(crate::CacheError::AllocationFailed { buffer: "initial SWA plane" })?,
+            DenseKv::allocate(stream, HEADS[1] * initial * HD)?
+                .ok_or(crate::CacheError::AllocationFailed { buffer: "initial full plane" })?,
+        ];
+        let mut cap = initial;
+        let mut capacities = vec![initial];
+        for start in (0..COMMITTED).step_by(WIDTH) {
+            if start + WIDTH > cap {
+                let next = cap + MIN_CAP;
+                let (true, Some(swa)) = resize_plane(stream, &planes[0], cap, next, VISITS[0], HD)?
+                else {
+                    return Err(crate::CacheError::PlaneGrowthFailed { plane: "SWA" }.into());
+                };
+                let (true, Some(full)) = resize_plane(stream, &planes[1], cap, next, VISITS[1], HD)?
+                else {
+                    return Err(crate::CacheError::PlaneGrowthFailed { plane: "full" }.into());
+                };
+                stream.synchronize()?;
+                planes = [swa, full];
+                cap = next;
+                capacities.push(cap);
+            }
+            for (plane, owner) in planes.iter_mut().enumerate() {
+                produce(stream, fill, owner.buffer_mut(), plane, cap, start)?;
+            }
+        }
+        assert_eq!(cap, CAP);
+        let swa = stream.clone_dtoh(planes[0].buffer())?;
+        let full = stream.clone_dtoh(planes[1].buffer())?;
+        stream.synchronize()?;
+        Ok(([swa, full], capacities))
+    }
+
+    fn compare(plane: usize, grown: &[u16], direct: &[u16]) {
+        assert_eq!(grown.len(), HEADS[plane] * CAP * HD);
+        assert_eq!(direct.len(), grown.len());
+        for (index, (&grown, &direct)) in grown.iter().zip(direct).enumerate() {
+            let (head, row, channel) = (index / (CAP * HD), index / HD % CAP, index % HD);
+            let expected = if row < COMMITTED {
+                (1 + (4099 * plane + 769 * head + 131 * row + 193 * channel) % 65535) as u16
+            } else {
+                0
+            };
+            assert!(grown == expected && direct == expected,
+                "plane {plane}, head {head}, row {row}, channel {channel}: expected {expected}, grown {grown}, direct {direct}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires named exclusive gfx1201 handoff; no model is loaded"]
+    fn synthetic_live_growth() -> Result<()> {
+        let ctx = crate::driver::new_context(crate::driver::device_ordinal()?)?;
+        crate::driver::validate_device(&ctx)?;
+        let stream = ctx.new_stream()?;
+        let source = r#"extern "C" __global__ void k_growth_pattern(unsigned short *dst, unsigned plane, unsigned cap,
+                                                  unsigned start, unsigned rows) {
+        const unsigned cell = blockIdx.x * blockDim.x + threadIdx.x;
+        if (cell >= rows * 128) return;
+        const unsigned head = blockIdx.y;
+        const unsigned row = start + cell / 128;
+        const unsigned channel = cell % 128;
+        const unsigned pattern = 1 + (plane * 4099 + head * 769 + row * 131 + channel * 193) % 65535;
+        dst[(head * cap + row) * 128 + channel] = static_cast<unsigned short>(pattern);
+    }"#;
+        let module = crate::driver::compile_module(&ctx, source)?;
+        let fill = module.load_function("k_growth_pattern")?;
+        let (grown, growth) = replay(&stream, &fill, true)?;
+        let (direct, fixed) = replay(&stream, &fill, false)?;
+        assert_eq!(growth, [64, 128, 192, 256, 320, 384, 448, 512, 576, 640]);
+        assert_eq!(fixed, [640]);
+        for plane in 0..2 {
+            compare(plane, &grown[plane], &direct[plane]);
+        }
+        println!(
+            "dense KV growth exact: {} live and {} unwritten u16 words per arm",
+            HEADS.iter().sum::<usize>() * COMMITTED * HD,
+            HEADS.iter().sum::<usize>() * (CAP - COMMITTED) * HD
+        );
+        Ok(())
     }
 }

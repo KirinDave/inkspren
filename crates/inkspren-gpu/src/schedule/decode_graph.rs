@@ -40,7 +40,7 @@ impl GraphBuilder {
         })?;
         if graph.is_null() {
             recorded?;
-            return Err("HIP did not return a captured decode graph".into());
+            return Err(crate::ScheduleError::HipGraphCaptureEmpty.into());
         }
         let mut builder = Self::from_graph(stream, graph);
         recorded?;
@@ -51,7 +51,7 @@ impl GraphBuilder {
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(crate) fn finish_captured(stream: &Arc<Stream>, graph: RawGraph) -> Result<DecodeGraph> {
         if graph.is_null() {
-            return Err("HIP capture returned no graph".into());
+            return Err(crate::ScheduleError::HipGraphCaptureEmpty.into());
         }
         Self::from_graph(stream, graph).finish((0, MoeArgs::default()), 0)
     }

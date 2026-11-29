@@ -22,6 +22,8 @@ inkspren-core = { path = "../inkspren-core" }
 inkspren-serve = { path = "../inkspren-serve", optional = true }
 inkspren-vision = { path = "../inkspren-vision", optional = true }
 arrayvec = "0.7"
+facet = { version = "0.46", features = ["smol_str"] }
+facet-error = "0.46"
 libc = "0.2"
 memchr = "2"
 ring = "0.17"

@@ -6,6 +6,7 @@ mod device;
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 mod draft;
 mod driver;
+pub mod error;
 #[cfg(feature = "iq3")]
 mod experts;
 pub mod implant;
@@ -16,6 +17,10 @@ mod schedule;
 #[cfg(feature = "serve")]
 mod serve;
 
+pub use error::{
+    CacheError, CartridgeGpuError, DraftError, Error, GpuError, GpuErrorKind, ImplantGpuError,
+    ModelError, MultistreamGpuError, Result, ScheduleError, ServeGpuError,
+};
 pub use inkspren_core::{GpuProfile as Profile, Kv4Selection, Scheduling};
 
 #[cfg(all(feature = "serve", feature = "rocm", feature = "iq3"))]
@@ -62,7 +67,7 @@ const MAX_SPLIT: usize = 256;
 use inkspren_core::runtime::{self as cli_runtime, InferenceSession, Stats};
 use inkspren_core::guidance::Guidance;
 use inkspren_core::sampler::Sampler;
-use inkspren_core::{softcap, Opts, Result, Tokenizer};
+use inkspren_core::{softcap, Opts, Tokenizer};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::time::Instant;
@@ -74,10 +79,11 @@ const MAX_POSITION_ROWS: usize = i32::MAX as usize - 4096;
 
 fn validate_context_cap(cap: Option<usize>) -> Result<Option<usize>> {
     if cap.is_some_and(|n| !(64..=MAX_POSITION_ROWS).contains(&n)) {
-        return Err(format!(
-            "{} --ctx must be between 64 and {MAX_POSITION_ROWS} tokens",
-            driver::BACKEND_NAME
-        )
+        return Err(ScheduleError::ContextCapOutOfRange {
+            backend: driver::BACKEND_NAME,
+            min: 64,
+            max: MAX_POSITION_ROWS,
+        }
         .into());
     }
     Ok(cap)
@@ -337,11 +343,11 @@ impl Engine {
     fn check_position(&self, n: usize) -> Result<()> {
         if n > self.position_limit() {
             return Err(match self.context_cap {
-                Some(cap) => format!("context full ({cap} tokens)"),
-                None => format!(
-                    "{} position encoding limit ({MAX_POSITION_ROWS} tokens)",
-                    driver::BACKEND_NAME
-                ),
+                Some(cap) => ScheduleError::ContextFull { cap },
+                None => ScheduleError::PositionLimitExceeded {
+                    backend: driver::BACKEND_NAME,
+                    max: MAX_POSITION_ROWS,
+                },
             }
             .into());
         }
@@ -397,7 +403,7 @@ impl Engine {
             return Ok(());
         }
         if self.pager_policy.contiguous_only {
-            return Err("contiguous-only acceptance arm cannot grow".into());
+            return Err(ScheduleError::ContiguousArmCannotGrow.into());
         }
         assert!(start <= self.cache.capacities_now()[1]);
         self.cache.reserve_swa(end, &mut self.device)?;
@@ -533,7 +539,9 @@ impl Engine {
     ) -> Result<()> {
         let fp = inkspren_core::implant::ModelFingerprint::from_gguf(&self.model.g);
         let plan = inkspren_core::implant::PatchPlan::resolve_for_cli(cmd, explicit, no_patch, &fp)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            .map_err(|detail| ImplantGpuError::PatchPlan {
+                detail: detail.into(),
+            })?;
         if !quiet {
             for (name, reason) in &plan.skipped {
                 eprintln!("[implant] skipped {name:?} (incompatible): {reason}");
@@ -592,15 +600,19 @@ impl Engine {
     }
 
     fn set_tokens(&mut self, pos: usize, tokens: &[u32]) -> Result<()> {
-        if tokens
+        if let Some(&id) = tokens
             .iter()
-            .any(|&token| token as usize >= self.model.n_vocab)
+            .find(|&&token| token as usize >= self.model.n_vocab)
         {
-            return Err("token id outside model vocabulary".into());
+            return Err(ScheduleError::TokenOutOfVocab {
+                id,
+                vocab: self.model.n_vocab,
+            }
+            .into());
         }
         let end = pos
             .checked_add(tokens.len())
-            .ok_or("token positions overflow")?;
+            .ok_or(ScheduleError::PositionOverflow)?;
         self.reserve_token_tape(end)?;
         // The sampled decode path feeds exactly one id at a time.
         let [token] = tokens else {
@@ -648,7 +660,7 @@ impl Engine {
         generation: bool,
         _tap: bool,
     ) -> Result<()> {
-        let end = pos.checked_add(1).ok_or("token position overflow")?;
+        let end = pos.checked_add(1).ok_or(ScheduleError::PositionOverflow)?;
         self.reserve_token_tape(end)?;
         self.prepare_range(pos, end)?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -765,7 +777,7 @@ impl Engine {
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 if _text_only && self.pager.is_none() {
                     if let Err(error) = self.device.start_prefill_graphs(new_ids, pager_bytes, self.cache.encoding()) {
-                        driver::before_cleanup(error.as_ref());
+                        driver::before_cleanup(&error);
                         self.device.finish_wide_prefill(self.arena, false)?;
                         return Err(error);
                     }
@@ -821,7 +833,7 @@ impl Engine {
         }
         let result = self.prefill_range(pos, tokens, emit_last, cancelled, None);
         if let Err(error) = &result {
-            driver::before_cleanup(error.as_ref());
+            driver::before_cleanup(&error);
         }
         let cleanup = self
             .device
@@ -859,11 +871,11 @@ impl Engine {
         images: &[ImageRows],
     ) -> Result<bool> {
         if let Some(rows) = images.iter().find(|rows| !rows.values.len().is_multiple_of(E)) {
-            return Err(format!(
-                "image rows from {} hold {} f32 values, not whole {E}-element rows",
-                rows.start,
-                rows.values.len()
-            )
+            return Err(ScheduleError::ImageRowsMisaligned {
+                start: rows.start,
+                len: rows.values.len(),
+                embed_dim: E,
+            }
             .into());
         }
         self.prefill_span(pos, tokens, emit_last, cancelled, readout, images)
@@ -880,7 +892,7 @@ impl Engine {
     ) -> Result<bool> {
         let end = pos
             .checked_add(tokens.len())
-            .ok_or("token position overflow")?;
+            .ok_or(ScheduleError::PositionOverflow)?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.device.check_draft_frontier(pos)?;
         self.set_tokens(pos, tokens)?;
@@ -909,7 +921,7 @@ impl Engine {
             images,
             checkpoint,
         ) {
-            Err(error) if error.is::<prefill::Cancelled>() => return Ok(false),
+            Err(error) if error.is_cancelled() => return Ok(false),
             Err(error) => return Err(error),
             Ok(Some(consumed)) => {
                 cursor += consumed;
@@ -959,7 +971,7 @@ impl Engine {
                     step.enable_draft_taps(ids.len());
                 }
                 match step.prefill_chunk(start, ids, emit, readout.as_mut(), checkpoint, images) {
-                    Err(error) if error.is::<prefill::Cancelled>() => return Ok(false),
+                    Err(error) if error.is_cancelled() => return Ok(false),
                     result => result?,
                 }
             }
@@ -1239,12 +1251,12 @@ impl Session<'_> {
             .chain(tokens.iter().copied())
             .collect();
         if input.is_empty() {
-            return Err("empty prompt".into());
+            return Err(ScheduleError::EmptyPrompt.into());
         }
         let end = self
             .pos
             .checked_add(input.len())
-            .ok_or("token position overflow")?;
+            .ok_or(ScheduleError::PositionOverflow)?;
         self.engine.reserve(end)?;
         // If this retained turn will require migration, do it while no writes from
         // the turn exist. The pending token remains outside the committed rows.
@@ -1315,7 +1327,7 @@ impl Session<'_> {
 }
 
 impl InferenceSession for Session<'_> {
-    fn reset(&mut self) -> Result<()> {
+    fn reset(&mut self) -> inkspren_core::Result<()> {
         self.engine.reset()?;
         self.clear_turn();
         Ok(())
@@ -1332,15 +1344,16 @@ impl InferenceSession for Session<'_> {
     fn softcap(&self) -> f32 {
         self.engine.model.softcap
     }
-    fn prepare(&mut self, tokens: usize) -> Result<()> {
-        self.engine.reserve(
-            self.pos
-                .checked_add(tokens)
-                .ok_or("token position overflow")?,
-        )
+    fn prepare(&mut self, tokens: usize) -> inkspren_core::Result<()> {
+        let target = self
+            .pos
+            .checked_add(tokens)
+            .ok_or_else(|| GpuError::from(ScheduleError::PositionOverflow))?;
+        self.engine.reserve(target)?;
+        Ok(())
     }
 
-    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
+    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> inkspren_core::Result<Option<u32>> {
         Ok(self
             .prefill_inner(tokens, None::<fn() -> bool>, greedy)?
             .expect("prefill cannot stop without a cancellation check"))
@@ -1352,7 +1365,7 @@ impl InferenceSession for Session<'_> {
         max: usize,
         sampler: &mut Sampler,
         on_token: impl FnMut(u32) -> bool,
-    ) -> Result<()> {
+    ) -> inkspren_core::Result<()> {
         if max == 0 {
             return Ok(());
         }
@@ -1440,7 +1453,7 @@ impl InferenceSession for Session<'_> {
 
 fn check(engine: &mut Engine, prefix: &str) -> Result<()> {
     if prefix.is_empty() {
-        return Err("check requires --ref PREFIX".into());
+        return Err(ScheduleError::MissingReferencePrefix.into());
     }
     let tokens: Vec<u32> = fs::read_to_string(format!("{prefix}.tokens"))?
         .lines()
@@ -1451,7 +1464,7 @@ fn check(engine: &mut Engine, prefix: &str) -> Result<()> {
     let size = reference.get_ref().metadata()?.len();
     let rows = (size / raw.len() as u64) as usize;
     if rows == 0 || rows > tokens.len() || size % raw.len() as u64 != 0 {
-        return Err("reference logits and token list have incompatible lengths".into());
+        return Err(ScheduleError::ReferenceLengthMismatch.into());
     }
     let from = tokens.len() - rows;
     engine.reserve(tokens.len())?;
@@ -1495,7 +1508,7 @@ fn check(engine: &mut Engine, prefix: &str) -> Result<()> {
         }),
     )?;
     if !passed {
-        return Err("reference logit gate failed".into());
+        return Err(ScheduleError::ReferenceLogitGateFailed.into());
     }
     Ok(())
 }
@@ -1510,7 +1523,7 @@ struct Scores {
 
 fn compare(expected: &[f32], actual: &[f32]) -> Result<Scores> {
     if !expected.iter().chain(actual).all(|x| x.is_finite()) {
-        return Err("non-finite logits".into());
+        return Err(ScheduleError::NonFiniteLogits.into());
     }
     fn peak(xs: &[f32]) -> (usize, f32) {
         xs.iter()
@@ -1655,7 +1668,7 @@ impl Engine {
     pub(crate) fn capture_session_snapshot(&mut self, pos: usize) -> Result<SessionSnapshot> {
         let dense_rows = self
             .snapshot_dense_rows(pos)
-            .ok_or("active cache layout does not support snapshots")?;
+            .ok_or(CacheError::SnapshotUnsupportedLayout)?;
         let shape = self.device.prefix_shape_at(&self.cache, pos, dense_rows);
         let target = self.device.capture_prefix_at(&self.cache, shape)?;
         let wht = match self.pager.as_ref().and_then(|p| p.wht.as_ref()) {
@@ -1703,7 +1716,10 @@ impl Engine {
                     if full != recent_rows {
                         let target_swa = swa.max(pos.min(self::model::EXT));
                         if !self.cache.resize(&mut self.device, [target_swa, recent_rows])? {
-                            return Err("GPU could not resize recent KV ring for snapshot restore".into());
+                            return Err(CacheError::AllocationFailed {
+                                buffer: "recent KV ring for snapshot restore",
+                            }
+                            .into());
                         }
                     }
                 }
@@ -1753,7 +1769,10 @@ impl Engine {
                     false,
                 )?;
                 if !ok {
-                    return Err("GPU could not reserve dense KV cache for snapshot restore".into());
+                    return Err(CacheError::AllocationFailed {
+                        buffer: "dense KV cache for snapshot restore",
+                    }
+                    .into());
                 }
             }
             self.device.restore_prefix_state(&self.cache, &snap.target)?;
@@ -1786,7 +1805,11 @@ impl Engine {
 
 fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)> {
     if options.kv_disk {
-        return Err("--kv-disk is a Metal-only option".into());
+        return Err(ScheduleError::UnsupportedOption {
+            option: "--kv-disk",
+            requirement: "Metal-only option",
+        }
+        .into());
     }
     let profile = Profile::select(cmd, options.gpu_profile);
     let encoding = cache_encoding(cmd, options, profile)?;
@@ -1812,10 +1835,18 @@ fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)>
     engine.attach_patches(cmd, &options.patches, options.no_patch, options.quiet, Some(&tk))?;
     if options.kv4.is_some() {
         if engine.model.uses_mixed_iq() {
-            return Err("mixed IQ with KV4 is not supported".into());
+            return Err(ScheduleError::UnsupportedOption {
+                option: "--kv4",
+                requirement: "not supported with mixed IQ checkpoints",
+            }
+            .into());
         }
         if engine.model.uses_packed_iq() && !engine.device.uses_native_iq3_prefill() {
-            return Err("--kv4 requires the native IQ3 backend".into());
+            return Err(ScheduleError::UnsupportedOption {
+                option: "--kv4",
+                requirement: "requires the native IQ3 backend",
+            }
+            .into());
         }
         engine.pager_policy.kv4 = options.kv4;
     }
@@ -1838,15 +1869,21 @@ pub fn command(cmd: &str, options: &Opts) -> Result<()> {
         #[cfg(feature = "serve")]
         "serve" => {}
         _ => {
-            return Err(format!(
-                "command {cmd:?} is not available on the {} backend",
-                driver::BACKEND_NAME
-            )
+            return Err(ScheduleError::UnsupportedOption {
+                option: "command",
+                requirement: "not available on this GPU backend",
+            }
             .into())
         }
     }
     if cmd == "chat" && options.reuse_prefix_tokens.is_none() && !options.local_slots {
-        if options.kv_disk { return Err("--kv-disk is a Metal-only option".into()); }
+        if options.kv_disk {
+            return Err(ScheduleError::UnsupportedOption {
+                option: "--kv-disk",
+                requirement: "Metal-only option",
+            }
+            .into());
+        }
         let profile = Profile::select(cmd, options.gpu_profile);
         let encoding = cache_encoding(cmd, options, profile)?;
         validate_kv4_options(cmd, options, profile)?;
@@ -1859,19 +1896,19 @@ pub fn command(cmd: &str, options: &Opts) -> Result<()> {
     let mut session = fresh_session(&mut engine, tk.eos);
     if options.local_slots {
         let mut slots = local_slots::LocalSlots::new(session, options.seed);
-        return cli_runtime::command(cmd, options, &tk, &mut slots);
+        return cli_runtime::command(cmd, options, &tk, &mut slots).map_err(Into::into);
     }
     if cmd == "chat" {
         if let Some(tokens) = options.reuse_prefix_tokens {
             let mut chat = private_chat::PrivateChat::new(session, tokens)?;
-            return cli_runtime::command(cmd, options, &tk, &mut chat);
+            return cli_runtime::command(cmd, options, &tk, &mut chat).map_err(Into::into);
         }
     }
     #[cfg(feature = "serve")]
     if cmd == "serve" {
         return serve::run(options, &tk, &mut session);
     }
-    cli_runtime::command(cmd, options, &tk, &mut session)
+    cli_runtime::command(cmd, options, &tk, &mut session).map_err(Into::into)
 }
 
 fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<()> {
@@ -1879,13 +1916,25 @@ fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<(
         return Ok(());
     }
     if !matches!(cmd, "run" | "chat") {
-        return Err("--kv4 is available for native GPU run and chat".into());
+        return Err(ScheduleError::UnsupportedOption {
+            option: "--kv4",
+            requirement: "available for native GPU run and chat",
+        }
+        .into());
     }
     if options.kv8 || options.kv_v8_on_spill {
-        return Err("--kv4 is mutually exclusive with --kv8 and --kv-v8-on-spill".into());
+        return Err(ScheduleError::UnsupportedOption {
+            option: "--kv4",
+            requirement: "mutually exclusive with --kv8 and --kv-v8-on-spill",
+        }
+        .into());
     }
     if profile != Profile::Fast {
-        return Err("--kv4 requires --profile fast".into());
+        return Err(ScheduleError::UnsupportedOption {
+            option: "--kv4",
+            requirement: "requires --profile fast",
+        }
+        .into());
     }
     Ok(())
 }
@@ -1910,10 +1959,18 @@ fn default_auto_sparse_kv8(cmd: &str, options: &Opts, profile: Profile) -> bool 
 
 fn cache_encoding(cmd: &str, options: &Opts, profile: Profile) -> Result<cache::Encoding> {
     if options.kv8 && options.kv_v8_on_spill {
-        return Err("--kv8 and --kv-v8-on-spill are mutually exclusive".into());
+        return Err(ScheduleError::UnsupportedOption {
+            option: "--kv8",
+            requirement: "mutually exclusive with --kv-v8-on-spill",
+        }
+        .into());
     }
     if options.kv8 && !matches!(cmd, "run" | "chat" | "serve") {
-        return Err("--kv8 is available for native GPU run, chat, and serve".into());
+        return Err(ScheduleError::UnsupportedOption {
+            option: "--kv8",
+            requirement: "available for native GPU run, chat, and serve",
+        }
+        .into());
     }
     Ok(if options.kv8 || default_auto_sparse_kv8(cmd, options, profile) {
         cache::Encoding::Kv8

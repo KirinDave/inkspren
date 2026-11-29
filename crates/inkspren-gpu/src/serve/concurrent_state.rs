@@ -3,7 +3,7 @@ use crate::cache::pager::Pager;
 use crate::device::SequenceBuffers;
 use crate::model::{NCH, N_SLOT};
 use crate::{Engine, Geometry, Session, Stats};
-use inkspren_core::Result;
+use crate::Result;
 
 pub(crate) struct Live {
     pub(super) cache: Geometry,

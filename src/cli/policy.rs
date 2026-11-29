@@ -1,9 +1,8 @@
+use eyre::{bail, WrapErr};
 use facet::Facet;
 use figue as args;
-use inkspren_core::{
-    policy::{Policy, MAX_JSON_BYTES},
-    Result,
-};
+use inkspren_core::policy::{Policy, MAX_JSON_BYTES};
+use jane_eyre::Result;
 use serde_json::Value;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
@@ -42,16 +41,16 @@ pub(crate) fn run(args: PolicyArgs) -> Result<()> {
 fn run_policy(args: PolicyArgs) -> Result<()> {
     let path = args.policy.display();
     let source = File::open(&args.policy)
-        .map_err(|error| format!("could not open policy {path}: {error}"))?;
+        .wrap_err_with(|| format!("could not open policy {path}"))?;
     let mut text = String::new();
     source
         .take((MAX_JSON_BYTES + 1) as u64)
         .read_to_string(&mut text)
-        .map_err(|error| format!("could not read policy {path}: {error}"))?;
+        .wrap_err_with(|| format!("could not read policy {path}"))?;
     if text.len() > MAX_JSON_BYTES {
-        return Err(format!("policy {path} exceeds {MAX_JSON_BYTES} bytes").into());
+        bail!("policy {path} exceeds {MAX_JSON_BYTES} bytes");
     }
-    let policy = Policy::parse(&text).map_err(|error| format!("invalid policy {path}: {error}"))?;
+    let policy = Policy::parse(&text).wrap_err_with(|| format!("invalid policy {path}"))?;
     let stdin = io::stdin().lock();
     let stdout = io::stdout().lock();
     match args.model {
@@ -74,9 +73,14 @@ fn native(stdin: impl BufRead, stdout: impl Write, policy: &Policy, model: &str)
         let tick = policy.parse_tick(line)?;
         let engine = match &mut engine {
             Some(engine) => engine,
-            None => engine.insert(NativePolicy::load(model, policy.compiled())?),
+            None => engine.insert(
+                NativePolicy::load(model, policy.compiled())
+                    .map_err(crate::cli::enrich_gpu_error)?,
+            ),
         };
-        let categories = engine.decide(&policy.encode(&tick), tick.prompt())?;
+        let categories = engine
+            .decide(&policy.encode(&tick), tick.prompt())
+            .map_err(crate::cli::enrich_gpu_error)?;
         Ok(policy.decode(&categories)?)
     })
 }
@@ -91,7 +95,7 @@ fn native(
     _policy: &Policy,
     _model: &str,
 ) -> Result<()> {
-    Err("native policy needs a Linux x86_64 ROCm or CUDA build; use --reference".into())
+    bail!("native policy needs a Linux ROCm or CUDA build; use --reference")
 }
 
 fn jsonl(
@@ -110,11 +114,11 @@ fn jsonl(
         }
         let response = (|| -> Result<Value> {
             if n > MAX_ROW_BYTES {
-                return Err("request exceeds 256 KiB".into());
+                bail!("request exceeds 256 KiB");
             }
             decide(std::str::from_utf8(&line)?)
         })()
-        .map_err(|error| format!("policy input line {number}: {error}"))?;
+        .wrap_err_with(|| format!("policy input line {number}"))?;
         serde_json::to_writer(&mut write, &response)?;
         write.write_all(b"\n")?;
         write.flush()?;
@@ -154,6 +158,6 @@ mod tests {
             panic!("oversized request dispatched")
         })
         .unwrap_err();
-        assert!(err.to_string().contains("exceeds 256 KiB"));
+        assert!(format!("{err:#}").contains("exceeds 256 KiB"));
     }
 }

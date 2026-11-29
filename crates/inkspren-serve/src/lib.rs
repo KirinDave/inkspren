@@ -143,10 +143,17 @@ impl Reply {
     }
 }
 
+#[derive(Debug, facet::Facet)]
+#[repr(u8)]
+#[facet(derive(Error))]
 pub enum Failure {
+    /// invalid request: {0}
     Invalid(String),
+    /// server capacity exceeded: {0}
     Capacity(&'static str),
+    /// internal server error: {0}
     Internal(String),
+    /// request cancelled
     Cancelled,
 }
 
@@ -250,14 +257,10 @@ pub struct QueueLimits {
 impl QueueLimits {
     pub fn new(admitted: usize, output_bytes: usize) -> inkspren_core::Result<Self> {
         if !(1..=Semaphore::MAX_PERMITS).contains(&admitted) {
-            return Err(
-                "Messages admitted request limit must be positive and fit the queue".into(),
-            );
+            return Err(inkspren_core::ConfigError::QueueAdmittedOutOfRange.into());
         }
         if !(2..=Semaphore::MAX_PERMITS.min(u32::MAX as usize)).contains(&output_bytes) {
-            return Err(
-                "Messages output buffer must be at least two bytes and fit the queue".into(),
-            );
+            return Err(inkspren_core::ConfigError::QueueOutputBufferOutOfRange.into());
         }
         Ok(Self {
             admitted,

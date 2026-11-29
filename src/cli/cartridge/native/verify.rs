@@ -6,15 +6,14 @@ pub(super) fn run(
     tk: &Tokenizer,
     args: &VerifyArgs,
     question: &str,
-) -> StateResult<()> {
+) -> CliResult<()> {
     let source = &args.input;
     let output = Path::new(&args.output);
-    let (doc, name, files, _) = ikv::collect_input_document(source)?;
+    let (doc, name, files, _) =
+        ikv::collect_input_document(source).map_err(crate::cli::enrich_core_error)?;
     let ids = tk.encode(&doc, false);
     if files != 1 || !(2..=128).contains(&ids.len()) || question.is_empty() {
-        return Err(
-            "verify requires a single 2–128-token framed source plus a fixed --prompt".into(),
-        );
+        bail!("verify requires a single 2–128-token framed source plus a fixed --prompt");
     }
     // Reserve this nominated output, never overwrite a prior fixture.
     let _reservation = OpenOptions::new()
@@ -36,12 +35,16 @@ fn compare(
     doc: &str,
     name: &str,
     ids: &[u32],
-) -> StateResult<()> {
+) -> CliResult<()> {
     let t = Instant::now();
-    engine.prefill(ids)?;
-    let truth_full = engine.read(Family::Full, 0..ids.len())?;
-    let truth_swa = engine.read(Family::Sliding, 0..ids.len())?;
-    let truth_conv = engine.read_conv()?;
+    engine.prefill(ids).map_err(crate::cli::enrich_gpu_error)?;
+    let truth_full = engine
+        .read(Family::Full, 0..ids.len())
+        .map_err(crate::cli::enrich_gpu_error)?;
+    let truth_swa = engine
+        .read(Family::Sliding, 0..ids.len())
+        .map_err(crate::cli::enrich_gpu_error)?;
+    let truth_conv = engine.read_conv().map_err(crate::cli::enrich_gpu_error)?;
     let write_started = Instant::now();
     let mut bytes = 0;
     let hash = ikv::fnv1a_bytes(doc.as_bytes());
@@ -55,36 +58,68 @@ fn compare(
         false,
         &Export { engine, origin: 0 },
         || Ok(()),
-    )?;
+    )
+    .map_err(crate::cli::enrich_core_error)?;
     let write_ms = ms(write_started);
-    let query = tk.encode(&question, false);
-    let first = engine.prefill(&query)?;
-    let head = engine.logits()?;
-    engine.reset()?;
+    let query = tk.encode(question, false);
+    let first = engine.prefill(&query).map_err(crate::cli::enrich_gpu_error)?;
+    let head = engine.logits().map_err(crate::cli::enrich_gpu_error)?;
+    engine.reset().map_err(crate::cli::enrich_gpu_error)?;
     let open = Instant::now();
-    let cart = MountedIkv::open(output.to_str().ok_or("output path is not UTF-8")?)?;
+    let cart = MountedIkv::open(
+        output
+            .to_str()
+            .ok_or_else(|| eyre!("output path is not UTF-8"))?,
+    )
+    .map_err(crate::cli::enrich_core_error)?;
     let opened = ms(open);
     let restore = Instant::now();
-    let tape = cart.read_all_tokens()?;
+    let tape = cart
+        .read_all_tokens()
+        .map_err(crate::cli::enrich_core_error)?;
     if tape != ids {
-        return Err("native roundtrip token tape differs".into());
+        bail!("native roundtrip token tape differs");
     }
-    let (keys, values, n) = cart.decode_sliding_range(0..ids.len())?;
-    let (conv, c) = cart.decode_convolution_tail()?;
+    let (keys, values, n) = cart
+        .decode_sliding_range(0..ids.len())
+        .map_err(crate::cli::enrich_core_error)?;
+    let (conv, c) = cart
+        .decode_convolution_tail()
+        .map_err(crate::cli::enrich_core_error)?;
     bytes += n + c;
-    engine.mount(&tape, 0, Some((0, Planes { keys, values }, conv)), |r| {
-        let (keys, values, _, p) = cart.decode_full_kv_range(r.start, r.end)?;
-        bytes += p;
-        Ok(Planes { keys, values })
-    })?;
+    engine
+        .mount(&tape, 0, Some((0, Planes { keys, values }, conv)), |r| {
+            let (keys, values, _, p) = cart.decode_full_kv_range(r.start, r.end)?;
+            bytes += p;
+            Ok(Planes { keys, values })
+        })
+        .map_err(crate::cli::enrich_gpu_error)?;
     let restore_ms = ms(restore);
-    exact_planes(&truth_full, engine.read(Family::Full, 0..ids.len())?)?;
-    exact_planes(&truth_swa, engine.read(Family::Sliding, 0..ids.len())?)?;
-    exact_float(&truth_conv, &engine.read_conv()?, "conv state")?;
-    let actual_first = engine.prefill(&query)?;
-    exact_float(&head, &engine.logits()?, "query head")?;
+    exact_planes(
+        &truth_full,
+        engine
+            .read(Family::Full, 0..ids.len())
+            .map_err(crate::cli::enrich_gpu_error)?,
+    )?;
+    exact_planes(
+        &truth_swa,
+        engine
+            .read(Family::Sliding, 0..ids.len())
+            .map_err(crate::cli::enrich_gpu_error)?,
+    )?;
+    exact_float(
+        &truth_conv,
+        &engine.read_conv().map_err(crate::cli::enrich_gpu_error)?,
+        "conv state",
+    )?;
+    let actual_first = engine.prefill(&query).map_err(crate::cli::enrich_gpu_error)?;
+    exact_float(
+        &head,
+        &engine.logits().map_err(crate::cli::enrich_gpu_error)?,
+        "query head",
+    )?;
     if actual_first != first {
-        return Err("native roundtrip selected ID differs".into());
+        bail!("native roundtrip selected ID differs");
     }
     receipt(
         json!({"operation":"verify", "source_hash":format!("{hash:016x}"), "ids":ids, "query_ids":query, "first_id":first,
@@ -95,28 +130,27 @@ fn compare(
     Ok(())
 }
 
-fn exact_planes(expected: &Planes, actual: Planes) -> StateResult<()> {
+fn exact_planes(expected: &Planes, actual: Planes) -> CliResult<()> {
     if actual.keys != expected.keys || actual.values != expected.values {
-        return Err("native roundtrip KV words differ".into());
+        bail!("native roundtrip KV words differ");
     }
     Ok(())
 }
 
-fn exact_float(expected: &[f32], actual: &[f32], name: &str) -> StateResult<()> {
+fn exact_float(expected: &[f32], actual: &[f32], name: &str) -> CliResult<()> {
     if expected.len() != actual.len() {
-        return Err(format!("native {name} extent differs").into());
+        bail!("native {name} extent differs");
     }
     if let Some(i) = expected
         .iter()
         .zip(actual)
         .position(|(&a, &b)| !a.is_finite() || a.to_bits() != b.to_bits())
     {
-        return Err(format!(
+        bail!(
             "native {name} first nonfinite/different word {i}: {:08x} != {:08x}",
             expected[i].to_bits(),
             actual[i].to_bits()
-        )
-        .into());
+        );
     }
     Ok(())
 }

@@ -68,26 +68,16 @@ unsafe extern "C" {
     fn ink_draft_checkpoint_close(snapshot: *mut c_void);
 }
 
-#[derive(Debug)]
-struct NativeError {
-    operation: &'static str,
-    detail: String,
-}
-
-impl std::fmt::Display for NativeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "native draft {}: {}", self.operation, self.detail)
-    }
-}
-
-impl std::error::Error for NativeError {}
-
-fn native_error(operation: &'static str, buffer: &[c_char; 512]) -> Box<dyn std::error::Error> {
+fn native_error(operation: &'static str, buffer: &[c_char; 512]) -> crate::GpuError {
     // Native errors are NUL terminated within the supplied buffer.
     let detail = unsafe { CStr::from_ptr(buffer.as_ptr()) }
         .to_string_lossy()
         .into_owned();
-    Box::new(NativeError { operation, detail })
+    crate::DraftError::Native {
+        operation,
+        detail: detail.into(),
+    }
+    .into()
 }
 
 /// A single producer. Consumers enqueue on this stream and use a proposal before reset or reuse.
@@ -122,9 +112,7 @@ impl Drafter {
             || (emb.ty, head.ty, norm.ty) != (T_Q4_K, T_Q5_K, T_F32)
             || e.model.n_vocab != 200_058
         {
-            return Err(
-                "native drafts require the supported IQ3 target embedding, head and norm".into(),
-            );
+            return Err(crate::DraftError::UnsupportedTargetWeights.into());
         }
         let weights_path = CString::new(paths.model.as_os_str().as_bytes())?;
         let shortlist_path = paths
@@ -230,7 +218,7 @@ impl Drafter {
         assert!(!ids.is_empty() && ids.len() <= buf.len() / (4 * E));
         let end = pos
             .checked_add(ids.len())
-            .ok_or("draft position overflow")?;
+            .ok_or(crate::DraftError::PositionOverflow)?;
         i32::try_from(end)?;
         let pos = i32::try_from(pos)?;
         let rows = i32::try_from(ids.len())?;

@@ -80,7 +80,7 @@ impl<'a> LocalChat<'a> {
         let engine = &mut *self.session.engine;
         engine.reserve(tokens.len())?;
         if !engine.can_snapshot_prefix(tokens.len()) {
-            return self.session.prefill(tokens, greedy);
+            return Ok(self.session.prefill(tokens, greedy)?);
         }
         let guidance = engine.guidance();
         let hit = self.checkpoints.longest(tokens, guidance, |state| {
@@ -132,12 +132,12 @@ impl<'a> LocalChat<'a> {
 }
 
 impl InferenceSession for LocalChat<'_> {
-    fn reset(&mut self) -> Result<()> {
+    fn reset(&mut self) -> inkspren_core::Result<()> {
         self.checkpoints.0.clear();
         self.session.reset()
     }
 
-    fn chat_command(&mut self, line: &str) -> Result<bool> {
+    fn chat_command(&mut self, line: &str) -> inkspren_core::Result<bool> {
         if line.trim() != "/new" {
             return Ok(false);
         }
@@ -158,13 +158,13 @@ impl InferenceSession for LocalChat<'_> {
     fn softcap(&self) -> f32 {
         self.session.softcap()
     }
-    fn prepare(&mut self, tokens: usize) -> Result<()> {
+    fn prepare(&mut self, tokens: usize) -> inkspren_core::Result<()> {
         self.session.prepare(tokens)
     }
 
-    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
+    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> inkspren_core::Result<Option<u32>> {
         if starts_chat(self.session.pos, self.session.pending) {
-            self.first(tokens, greedy)
+            Ok(self.first(tokens, greedy)?)
         } else {
             self.session.prefill(tokens, greedy)
         }
@@ -176,7 +176,7 @@ impl InferenceSession for LocalChat<'_> {
         max: usize,
         sampler: &mut Sampler,
         on_token: impl FnMut(u32) -> bool,
-    ) -> Result<()> {
+    ) -> inkspren_core::Result<()> {
         self.session.generate(first, max, sampler, on_token)
     }
 

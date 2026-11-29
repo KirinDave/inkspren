@@ -22,7 +22,7 @@ pub(crate) struct DraftTaps {
 impl DraftTaps {
     pub(crate) fn new(stream: &Arc<Stream>, capacity: usize, start: usize, consume: Box<Consume>) -> Result<Self> {
         let words = capacity.checked_mul(TAP_ROW_WORDS).filter(|&n| n > 0)
-            .ok_or("invalid drafter feature capacity")?;
+            .ok_or(crate::DraftError::InvalidTapCapacity)?;
         let rows = stream.alloc_zeros(words)?;
         Ok(Self { rows, next: start, consume })
     }
@@ -83,7 +83,7 @@ impl Device {
 
     pub(crate) fn check_draft_frontier(&self, start: usize) -> Result<()> {
         if self.draft_taps.as_ref().is_some_and(|t| t.next != start) {
-            return Err("drafter needs the matching accepted history before target reuse".into());
+            return Err(crate::DraftError::MissingAcceptedHistory.into());
         }
         Ok(())
     }

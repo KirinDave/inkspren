@@ -3,7 +3,7 @@ use super::{Device, SequenceBuffers};
 use crate::model::abi::{ArgPack, SharedAttentionArgs};
 use crate::driver::{Buffer, LaunchConfig, PushKernelArg};
 use crate::model::NKV;
-use inkspren_core::Result;
+use crate::Result;
 use std::ops::Range;
 
 impl SequenceBuffers {

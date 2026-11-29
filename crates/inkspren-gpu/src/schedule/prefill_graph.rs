@@ -271,7 +271,7 @@ impl Cache {
     ) -> Result<(bool, Option<usize>)> {
         let pending = self.pending.as_mut().unwrap();
         if args.is_some() && pending.packs.len() == self.slab.len() {
-            return Err("segmented prefill parameter slab exhausted".into());
+            return Err(crate::ScheduleError::PrefillParamSlabExhausted.into());
         }
         let index = args.map(|args| {
             let index = pending.packs.len();

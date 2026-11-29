@@ -384,8 +384,8 @@ impl Iq3Mode {
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             Some("ggml") => Ok(Self::Ggml),
             #[cfg(feature = "cuda")]
-            Some("hybrid" | "ggml") => Err("INK_IQ3_EXPERTS=ggml or hybrid requires the ROCm-only GGML expert bridge; CUDA supports native IQ3".into()),
-            _ => Err("INK_IQ3_EXPERTS must be ggml, native, or hybrid".into()),
+            Some("hybrid" | "ggml") => Err(crate::ModelError::ExpertBridgeRequiresRocm.into()),
+            _ => Err(crate::ModelError::InvalidExpertBackendEnv.into()),
         }
     }
 }
@@ -491,8 +491,12 @@ fn load_iq3(
             .map_or(set.size(), |bank| bank.dense_bytes());
         host.resize(bytes, 0);
         set.pack(&model.g, &mut host);
-        sets.push(Some(stream.clone_htod(&host).map_err(|error| {
-            format!("IQ3 resident weight set {index} ({} bytes): {error}", bytes)
+        sets.push(Some(stream.clone_htod(&host).map_err(|source| {
+            crate::ModelError::ResidentSetUploadFailed {
+                set: index,
+                bytes,
+                source,
+            }
         })?));
         total += bytes;
     }
@@ -669,8 +673,10 @@ impl Device {
             taps: None,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             detector: self.implants.new_signal_state(&self.stream)?,
-            swa: DenseKv::allocate(&self.stream, kv[0])?.ok_or("allocate sequence SWA KV")?,
-            full: DenseKv::allocate(&self.stream, kv[1])?.ok_or("allocate sequence full KV")?,
+            swa: DenseKv::allocate(&self.stream, kv[0])?
+                .ok_or(crate::CacheError::AllocationFailed { buffer: "sequence SWA KV" })?,
+            full: DenseKv::allocate(&self.stream, kv[1])?
+                .ok_or(crate::CacheError::AllocationFailed { buffer: "sequence full KV" })?,
             cs: self.stream.alloc_zeros(self.cs.len())?,
             toks: self.stream.alloc_zeros(tokens)?,
         })
@@ -683,7 +689,7 @@ impl Device {
         {
             self.clear_whole_decode()?;
             if self.draft_taps.is_some() {
-                return Err("drafter taps are unsupported with swapped sequences".into());
+                return Err(crate::DraftError::UnsupportedWithSwappedSequences.into());
             }
             self.whole_decode.enabled &= self.implants.has_verify_transaction();
         }
@@ -763,14 +769,13 @@ impl Device {
         };
         #[cfg(feature = "iq3")]
         if model.uses_mixed_iq() && iq3_mode != Iq3Mode::Native {
-            return Err("mixed IQ requires native experts".into());
+            return Err(crate::ModelError::MixedIqRequiresNativeExperts.into());
         }
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         let iq3_api = (model.uses_packed_iq() && iq3_mode != Iq3Mode::Native)
             .then(|| {
-                let path = std::env::var_os("INK_IQ3_BRIDGE").ok_or(
-                "IQ3 requires INK_IQ3_BRIDGE pointing to a locally built, pinned expert companion",
-            )?;
+                let path = std::env::var_os("INK_IQ3_BRIDGE")
+                    .ok_or(crate::ModelError::MissingExpertBridgeEnv)?;
                 BridgeApi::load(std::path::Path::new(&path))
             })
             .transpose()?;
@@ -933,9 +938,9 @@ impl Device {
                 #[cfg(feature = "q4")]
                 q4_integer,
                 swa: DenseKv::allocate(&stream, kv[0])?
-                    .ok_or("initial SWA KV allocation failed")?,
+                    .ok_or(crate::CacheError::AllocationFailed { buffer: "initial SWA KV" })?,
                 full: DenseKv::allocate(&stream, kv[1])?
-                    .ok_or("initial full KV allocation failed")?,
+                    .ok_or(crate::CacheError::AllocationFailed { buffer: "initial full KV" })?,
                 cs: stream.alloc_zeros(cs)?,
                 toks: stream.alloc_zeros(token_capacity)?,
                 selection: Selection::new(&stream, model.n_vocab)?,
@@ -1382,13 +1387,13 @@ impl Device {
 
     pub(super) fn reserve_tokens(&mut self, required: usize, limit: usize) -> Result<()> {
         let cap = inkspren_core::context::grow_tape(self.toks.len(), required, limit)
-            .ok_or("token buffer request exceeds context")?;
+            .ok_or(crate::CacheError::TokenBufferOverflow)?;
         if cap == self.toks.len() {
             return Ok(());
         }
         let bytes = cap
             .checked_mul(size_of::<i32>())
-            .ok_or("token tape byte size overflow")?;
+            .ok_or(crate::CacheError::TokenBufferOverflow)?;
         if self.hot_pair_bytes() != 0 {
             let live = self.cache_headroom(0)?;
             if live.hip_free.min(live.pci_free) < bytes {
@@ -1440,7 +1445,12 @@ impl Device {
                 + self.swa.buffer().num_bytes() + self.full.buffer().num_bytes()
                 + _device + _backing;
             if _additional > cap.saturating_sub(owned) {
-                return Err(format!("live KV budget: packed growth needs {_additional} bytes with {owned} of {cap} bytes already owned").into());
+                return Err(crate::CacheError::LiveKvBudgetExceeded {
+                    needed: _additional,
+                    owned,
+                    cap,
+                }
+                .into());
             }
         }
         Ok(())
@@ -1464,9 +1474,10 @@ impl Device {
     pub(super) fn check_required_kv(&self, pager_bytes: usize, additional: usize) -> Result<()> {
         if let Some(remaining) = self.remaining_device_budget(pager_bytes) {
             if additional > remaining {
-                return Err(format!(
-                    "KV device budget: {additional} bytes required, {remaining} remaining"
-                )
+                return Err(crate::CacheError::DeviceBudgetExceeded {
+                    required: additional,
+                    remaining,
+                }
                 .into());
             }
         }
@@ -1605,7 +1616,7 @@ impl Device {
         unsafe {
             #[cfg(feature = "iq3")]
             if receipt && selection.failed.completed_slice()[0] != 0 {
-                return Err(super::native_experts::EXPERT_FAILURE.into());
+                return Err(crate::ModelError::ExpertKernelFailed.into());
             }
             Ok(match input {
                 SelectionInput::Token(_) => Selected::Token(selection.token.completed_slice()[0] as u32),
@@ -1656,8 +1667,7 @@ impl Device {
         }
         match super::prefill_graph::Cache::new(&self.stream, width, encoding) {
             Ok(cache) => self.wide.as_mut().unwrap().graph = Some(cache),
-            Err(err) if err.downcast_ref::<crate::driver::Error>()
-                .is_some_and(|err| err.0 == crate::driver::OOM_STATUS) => {
+            Err(err) if err.is_oom() => {
                 crate::driver::acknowledge_oom(&self.ctx)?;
             }
             Err(err) => return Err(err),
@@ -1725,7 +1735,7 @@ impl Device {
         rows: std::ops::Range<usize>,
         args: &multistream::Embed,
     ) -> Result<()> {
-        let ad = self.implants.imsa().ok_or("missing IMSA adapter")?;
+        let ad = self.implants.imsa().ok_or(crate::MultistreamGpuError::MissingAdapter)?;
         let mut dst = self.act.slice_mut(rows);
         let mut call = self.stream.launch_builder(&ad.kernels.embed);
         call.arg(self.embedding.tile())
@@ -1750,7 +1760,7 @@ impl Device {
         args: &multistream::Lora,
         add_b: bool,
     ) -> Result<()> {
-        let ad = self.implants.imsa().ok_or("missing IMSA adapter")?;
+        let ad = self.implants.imsa().ok_or(crate::MultistreamGpuError::MissingAdapter)?;
         let mut dst = self.act.slice_mut(rows);
         let mut call = self.stream.launch_builder(&ad.kernels.lora_a);
         call.arg(&mut dst).arg(&ad.kernels.payload).arg(args);
@@ -1781,7 +1791,7 @@ impl Device {
         rows: std::ops::Range<usize>,
         args: &multistream::Output,
     ) -> Result<()> {
-        let ad = self.implants.imsa().ok_or("missing IMSA adapter")?;
+        let ad = self.implants.imsa().ok_or(crate::MultistreamGpuError::MissingAdapter)?;
         let mut dst = self.act.slice_mut(rows);
         let mut call = self.stream.launch_builder(&ad.kernels.output);
         call.arg(&mut dst).arg(&ad.kernels.payload).arg(args);
@@ -1801,7 +1811,7 @@ impl Device {
         rows: std::ops::Range<usize>,
         args: &multistream::CtrlGf,
     ) -> Result<()> {
-        let ad = self.implants.imsa().ok_or("missing IMSA adapter")?;
+        let ad = self.implants.imsa().ok_or(crate::MultistreamGpuError::MissingAdapter)?;
         let mut dst = self.act.slice_mut(rows);
         let mut call = self.stream.launch_builder(&ad.kernels.ctrl_gf);
         call.arg(&self.pb)
@@ -2200,9 +2210,11 @@ impl Device {
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     pub(super) fn resident_draft_head(&self, w: super::model::QW) -> Result<*const u8> {
         let WeightStorage::Iq3 { sets, .. } = &self.weights else {
-            return Err("draft head requires the resident IQ3 backend".into());
+            return Err(crate::DraftError::HeadNotResident.into());
         };
-        let head = sets[super::model::OUTPUT_SET].as_ref().ok_or("draft head is not resident")?;
+        let head = sets[super::model::OUTPUT_SET]
+            .as_ref()
+            .ok_or(crate::DraftError::HeadNotResident)?;
         let start = w.off as usize;
         assert!(start + w.rows as usize * w.row_bytes as usize <= head.len());
         let (ptr, _guard) = head.device_ptr(&self.stream);
@@ -2725,7 +2737,7 @@ impl Device {
     #[cfg(feature = "cartridge")]
     pub(super) fn cartridge_set_conv(&mut self, words: &[f32]) -> Result<()> {
         if words.len() != self.cs.len() {
-            return Err("bad cartridge convolution geometry".into());
+            return Err(crate::CartridgeGpuError::InvalidKvGeometry.into());
         }
         self.stream.memcpy_htod(words, &mut self.cs)?;
         Ok(())
@@ -2802,7 +2814,7 @@ impl Device {
         state: &PrefixState,
     ) -> Result<()> {
         if !self.prefix_state_fits(cache, state) {
-            return Err("prefix snapshot no longer matches the cache geometry".into());
+            return Err(crate::CacheError::SnapshotGeometryMismatch.into());
         }
         let [swa, full] = cache.prefix_planes(state.shape.pos, state.shape.dense_rows);
         let stream = &self.stream;
@@ -2875,7 +2887,7 @@ mod expert_mode_tests {
 
     #[test]
     #[ignore = "requires a real backend, INK_TEST_MODEL and INK_TEST_IMSA"]
-    fn imsa_attach_and_clear_share_real_adapter_state() -> super::Result<()> {
+    fn imsa_attach_and_clear_share_real_adapter_state() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use crate::{Engine, Guidance, Profile, SessionKind, reload};
         let path = std::env::var("INK_TEST_MODEL")?;
         let adapter = std::env::var("INK_TEST_IMSA")?;
@@ -2895,7 +2907,7 @@ mod expert_mode_tests {
     #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     #[test]
     #[ignore = "requires gfx1201, INK_TEST_IQ3_MODEL and INK_TEST_IQ3_WEIGHT_BUDGET_BYTES"]
-    fn staged_iq3_records_only_resident_expert_banks() -> super::Result<()> {
+    fn staged_iq3_records_only_resident_expert_banks() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use super::{reload, Encoding, WeightStorage, N_PHYS};
         use crate::{Engine, Guidance, Profile, SessionKind};
         use inkspren_core::traversal::physical_layer;

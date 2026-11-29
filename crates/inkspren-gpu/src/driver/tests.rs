@@ -7,7 +7,7 @@ use std::ptr;
 
 #[test]
 #[ignore = "requires an explicitly assigned ROCm or CUDA GPU"]
-fn graph_and_event_roundtrip() -> inkspren_core::Result<()> {
+fn graph_and_event_roundtrip() -> crate::Result<()> {
     let ctx = new_context(device_ordinal()?)?;
     validate_device(&ctx)?;
     let stream = ctx.new_stream()?;

@@ -11,7 +11,7 @@
 use super::{GpuPatchStack, GpuSparseWriter};
 use crate::driver::{Buffer, LaunchConfig, PushKernelArg, Stream};
 use inkspren_core::traversal::{execution_slots, physical_layer};
-use inkspren_core::Result;
+use crate::Result;
 use std::sync::Arc;
 
 /// Verify-trial staging width; must equal `verify_graph::WIDTH` where the trial
@@ -277,7 +277,9 @@ mod tests {
             expert_weight_ty: None,
         };
         let mut plan = PatchPlan::resolve_for_cli("check", &["static:6.0".to_string()], false, &fp)
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+            .map_err(|detail| crate::ImplantGpuError::PatchPlan {
+                detail: detail.into(),
+            })?;
         let inkspren_core::implant::PatchSpec::SparseMoeWriter { visits, .. } = &mut plan.active[0].patches[0] else {
             unreachable!("static preset must install a writer");
         };

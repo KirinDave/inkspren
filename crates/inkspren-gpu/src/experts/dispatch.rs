@@ -108,18 +108,25 @@ pub(crate) struct ExpertRows {
 
 impl ExpertRows {
     pub(crate) fn validate(self, len: usize, capacity: usize) -> Result<()> {
-        let invalid = "invalid IQ3 activation arena rows";
         if !(1..=capacity).contains(&self.tokens) {
-            return Err(format!(
-                "{invalid}: {} tokens exceed capacity {capacity}",
-                self.tokens
-            )
-            .into());
+            return Err(crate::ModelError::InvalidExpertDispatch.into());
         }
         let mut spans = [
-            self.x..self.x.checked_add(E).ok_or(invalid)?,
-            self.routes..self.routes.checked_add(2 * TOPK).ok_or(invalid)?,
-            self.y..self.y.checked_add(E).ok_or(invalid)?,
+            self.x
+                ..self
+                    .x
+                    .checked_add(E)
+                    .ok_or(crate::ModelError::InvalidExpertDispatch)?,
+            self.routes
+                ..self
+                    .routes
+                    .checked_add(2 * TOPK)
+                    .ok_or(crate::ModelError::InvalidExpertDispatch)?,
+            self.y
+                ..self
+                    .y
+                    .checked_add(E)
+                    .ok_or(crate::ModelError::InvalidExpertDispatch)?,
         ];
         spans.sort_unstable_by_key(|r| r.start);
         let first = spans[0].start;
@@ -133,20 +140,21 @@ impl ExpertRows {
                 .checked_add_signed(last.max(0))
                 .is_some_and(|e| e <= len)
         {
-            return Err(invalid.into());
+            return Err(crate::ModelError::InvalidExpertDispatch.into());
         }
         Ok(())
     }
 }
 
 pub(crate) fn stack_span(w: QW, k: usize, len: usize) -> Result<Range<usize>> {
-    let invalid = "invalid guarded IQ3 expert stack";
     let start = usize::try_from(w.off)?;
     let (bytes, block) = type_block(w.ty);
     let row = k / block * bytes;
     let expert = row * E;
     let guard = (GUARD_WIDTH - k % GUARD_WIDTH) / block * bytes;
-    let end = start.checked_add(expert * NEXP + guard).ok_or(invalid)?;
+    let end = start
+        .checked_add(expert * NEXP + guard)
+        .ok_or(crate::ModelError::InvalidExpertDispatch)?;
     if w.k as usize != k
         || w.rows as usize != E
         || w.row_bytes as usize != row
@@ -155,7 +163,7 @@ pub(crate) fn stack_span(w: QW, k: usize, len: usize) -> Result<Range<usize>> {
         || end != stack_range(w, k).end
         || end > len
     {
-        return Err(invalid.into());
+        return Err(crate::ModelError::InvalidExpertDispatch.into());
     }
     Ok(start..end)
 }

@@ -2,12 +2,12 @@ use super::super::{Sampler, Session};
 use inkspren_serve::Failure;
 use std::{ops::Range, time::Instant};
 
-use super::super::driver::Diagnostic;
 pub(crate) use super::super::driver::fail_if_context_lost;
 
-pub(super) fn internal(error: Box<dyn std::error::Error>) -> Failure {
-    fail_if_context_lost(error.as_ref());
-    Failure::Internal(Diagnostic(error.as_ref()).to_string())
+pub(super) fn internal(error: impl Into<crate::GpuError>) -> Failure {
+    let error = error.into();
+    fail_if_context_lost(&error);
+    Failure::Internal(error.safe_diagnostic())
 }
 
 pub(super) fn next_prompt_rows(
@@ -49,7 +49,7 @@ pub(super) fn prefill(
         engine.prefill_range_media(rows.start, &full[rows], emit, Some(&cancelled), None, images)
     };
     if let Err(error) = &result {
-        fail_if_context_lost(error.as_ref());
+        fail_if_context_lost(&error);
     }
     if width > engine.prefill_width
         && (end == boundary || !matches!(result, Ok(true)) || cancelled())
@@ -108,11 +108,11 @@ mod tests {
 
         const CHILD: &str = "INK_TEST_FATAL_WORKER";
         if std::env::var_os(CHILD).is_some() {
-            let _ = internal(Box::new(driver::Error(driver::ILLEGAL_ADDRESS_STATUS)));
+            let _ = internal(driver::Error(driver::ILLEGAL_ADDRESS_STATUS));
             panic!("poisoned worker survived");
         }
         assert!(matches!(
-            internal(Box::new(driver::Error(driver::OOM_STATUS))),
+            internal(driver::Error(driver::OOM_STATUS)),
             Failure::Internal(_)
         ));
         let path = module_path!().split_once("::").unwrap().1;

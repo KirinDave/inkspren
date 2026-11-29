@@ -3,7 +3,7 @@ use super::device_page::{fence_for_drop, DevicePage};
 use crate::device::Device;
 use crate::driver::{Buffer, HostBuffer};
 use crate::model::{HD, NKV, N_SLOT};
-use inkspren_core::Result;
+use crate::Result;
 use std::{io, ops::Range, path::PathBuf};
 
 #[cfg(feature = "serve")]
@@ -154,7 +154,7 @@ impl Pager {
         let max_bytes = row_offset(
             limit
                 .checked_sub(origin)
-                .ok_or("KV origin exceeds context")?,
+                .ok_or(crate::CacheError::OriginExceedsContext)?,
             encoding.row_words(),
         )?;
         let visits = std::array::from_fn(|slot| {
@@ -297,9 +297,11 @@ impl Pager {
     pub fn check_start(&self, slot: usize, start: usize) -> Result<()> {
         let expected = self.resident_rows + self.visit(slot).rows;
         if expected != start {
-            return Err(format!(
-                "KV cache discontinuity at slot {slot}: expected {expected}, received {start}"
-            )
+            return Err(crate::CacheError::Discontinuity {
+                slot,
+                expected,
+                received: start,
+            }
             .into());
         }
         Ok(())
@@ -348,7 +350,9 @@ impl Pager {
     }
 
     fn ensure_table(visit: &mut Visit, device: &Device, index: usize) -> Result<()> {
-        let required = index.checked_add(1).ok_or("page table index overflow")?;
+        let required = index
+            .checked_add(1)
+            .ok_or(crate::CacheError::PageTableOverflow)?;
         let old = visit.table.as_ref();
         if old.is_some_and(|table| table.len() >= required) {
             return Ok(());
@@ -475,10 +479,14 @@ impl Pager {
         rows: usize,
     ) -> Result<()> {
         if self.trial.is_some() {
-            return Err("a pager trial is already in flight".into());
+            return Err(crate::CacheError::TrialAlreadyInFlight.into());
         }
         if rows > TRIAL_ROWS {
-            return Err(format!("pager trial rows {rows} exceed the bound of {TRIAL_ROWS}").into());
+            return Err(crate::CacheError::TrialRowsExceedBound {
+                rows,
+                limit: TRIAL_ROWS,
+            }
+            .into());
         }
         let mut full = [false; N_SLOT];
         let mut count = 0;
@@ -487,7 +495,7 @@ impl Pager {
             count += usize::from(full[slot]);
         }
         if rows > 0 && count == 0 {
-            return Err("pager trial has no full-attention visits to stage".into());
+            return Err(crate::CacheError::TrialNoFullVisits.into());
         }
         for slot in 0..N_SLOT {
             if full[slot] {
@@ -527,20 +535,23 @@ impl Pager {
     pub(crate) fn commit_trial(&mut self, device: &Device, keep: usize) -> Result<()> {
         let (start, order, bases) = {
             let Some(trial) = self.trial.as_ref() else {
-                return Err("commit_trial without a pager trial in flight".into());
+                return Err(crate::CacheError::CommitWithoutTrial.into());
             };
             if keep > trial.rows {
-                return Err(
-                    format!("trial keep {keep} exceeds the staged bound {}", trial.rows).into(),
-                );
+                return Err(crate::CacheError::TrialKeepExceedsBound {
+                    keep,
+                    bound: trial.rows,
+                }
+                .into());
             }
             if keep > 0 {
                 for slot in 0..N_SLOT {
                     if self.visits[slot].is_some() && trial.staged[slot] != trial.rows {
-                        return Err(format!(
-                            "pager trial slot {slot} staged {} of {} rows",
-                            trial.staged[slot], trial.rows
-                        )
+                        return Err(crate::CacheError::TrialIncompleteSlot {
+                            slot,
+                            staged: trial.staged[slot],
+                            bound: trial.rows,
+                        }
                         .into());
                     }
                 }
@@ -608,18 +619,20 @@ impl Pager {
         let bound = trial.rows;
         let base = trial.bases[slot];
         if positions.start != expected {
-            return Err(format!(
-                "KV cache discontinuity at slot {slot}: trial expected {expected}, received {}",
-                positions.start
-            )
+            return Err(crate::CacheError::Discontinuity {
+                slot,
+                expected,
+                received: positions.start,
+            }
             .into());
         }
         if staged + positions.len() > bound {
-            return Err(format!(
-                "pager trial staging {}+{} rows at slot {slot} exceeds the declared bound {bound}",
+            return Err(crate::CacheError::TrialStagingOverflow {
+                slot,
                 staged,
-                positions.len()
-            )
+                additional: positions.len(),
+                bound,
+            }
             .into());
         }
         let words = positions.len() * row_words;
@@ -828,7 +841,7 @@ fn rollback_visit(visit: &mut Visit, mark: VisitMark, row_words: usize) -> Resul
 fn row_offset(rows: usize, row_words: usize) -> Result<u64> {
     u64::try_from(rows)?
         .checked_mul((row_words * size_of::<u16>()) as u64)
-        .ok_or_else(|| "KV cache row offset overflow".into())
+        .ok_or_else(|| crate::CacheError::RowOffsetOverflow.into())
 }
 
 fn host_fits_page(tile_bytes: usize) -> io::Result<bool> {
@@ -863,7 +876,7 @@ fn spill_directory() -> PathBuf {
 fn table_capacity(required: usize) -> Result<usize> {
     Ok(required
         .checked_next_power_of_two()
-        .ok_or("page table capacity overflow")?)
+        .ok_or(crate::CacheError::PageTableOverflow)?)
 }
 
 #[cfg(test)]

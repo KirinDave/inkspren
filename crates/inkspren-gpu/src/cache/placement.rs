@@ -1,4 +1,4 @@
-use std::{fmt, num::NonZeroUsize};
+use std::num::NonZeroUsize;
 
 // Dense attention addresses each of the two allocations in u32 elements, not bytes.
 const MAX_DENSE_ELEMENTS: usize = u32::MAX as usize;
@@ -57,24 +57,17 @@ pub(super) enum DenseLimit {
     Memory,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum PlacementError {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, facet::Facet)]
+#[repr(u8)]
+#[facet(derive(Error))]
+pub enum PlacementError {
+    /// invalid KV placement geometry
     InvalidGeometry,
+    /// invalid dense KV growth bounds
     InvalidGrowth,
+    /// KV placement arithmetic overflow
     Overflow,
 }
-
-impl fmt::Display for PlacementError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidGeometry => "invalid KV placement geometry",
-            Self::InvalidGrowth => "invalid dense KV growth bounds",
-            Self::Overflow => "KV placement arithmetic overflow",
-        })
-    }
-}
-
-impl std::error::Error for PlacementError {}
 
 impl KvShape {
     fn elements_per_row(self) -> Result<[usize; 2], PlacementError> {

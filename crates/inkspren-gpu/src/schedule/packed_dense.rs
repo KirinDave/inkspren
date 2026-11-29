@@ -1,7 +1,7 @@
 use crate::KernelId;
 use super::{Range, Seg, Step};
 use inkspren_core::gguf::{T_IQ3_XXS, T_IQ4_XS, T_Q4_K, T_Q5_K, T_Q6_K};
-use inkspren_core::Result;
+use crate::Result;
 
 #[derive(Clone, Copy)]
 pub(super) enum Projection {

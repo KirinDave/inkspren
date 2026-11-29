@@ -96,11 +96,15 @@ impl BoundAdapter {
         let mut controls = [raw.silence_id, raw.tool_id, raw.peer_id, raw.eom_id];
         controls.sort_unstable();
         if controls.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err("IMSA control IDs must be distinct".into());
+            return Err(crate::MultistreamGpuError::AdapterControlIdsNotDistinct.into());
         }
         for id in controls {
             if id as usize >= model.n_vocab {
-                return Err(format!("IMSA control id {id} outside model vocabulary").into());
+                return Err(crate::MultistreamGpuError::AdapterControlIdOutOfVocab {
+                    id,
+                    vocab: model.n_vocab,
+                }
+                .into());
             }
         }
         let rank = raw.out_head_rank as usize;
@@ -122,10 +126,11 @@ impl BoundAdapter {
         for (name, shape) in shapes {
             if let Some(t) = raw.tensor(name) {
                 if t.shape != shape {
-                    return Err(format!(
-                        "IMSA {name} must match Inkling width: expected {shape:?}, got {:?}",
-                        t.shape
-                    )
+                    return Err(crate::MultistreamGpuError::InvalidAdapterTensorShape {
+                        name: name.into(),
+                        expected: shape.to_vec(),
+                        got: t.shape.clone(),
+                    }
                     .into());
                 }
             }
@@ -133,12 +138,18 @@ impl BoundAdapter {
         let check_pb = |name: &str, offset: u32, shape: &[usize]| -> Result<()> {
             if let Some(t) = raw.tensor(name) {
                 if t.dtype != Dtype::F32 || t.shape != shape {
-                    return Err(
-                        format!("IMSA {name} must be f32 {shape:?}, got {:?}", t.shape).into(),
-                    );
+                    return Err(crate::MultistreamGpuError::InvalidAdapterTensorShape {
+                        name: name.into(),
+                        expected: shape.to_vec(),
+                        got: t.shape.clone(),
+                    }
+                    .into());
                 }
                 if offset as usize + t.nbytes > model.pb.len() {
-                    return Err(format!("IMSA {name} runs past parameter buffer").into());
+                    return Err(crate::MultistreamGpuError::AdapterTensorPastPb {
+                        name: name.into(),
+                    }
+                    .into());
                 }
             }
             Ok(())
@@ -146,17 +157,21 @@ impl BoundAdapter {
         let validate_lora = |name: &str, input: u32, output: u32| -> Result<()> {
             if let Some(l) = raw.lora(name, 0) {
                 if l.rank > 64 {
-                    return Err(format!(
-                        "IMSA {name} rank {} exceeds the native limit of 64",
-                        l.rank
-                    )
+                    return Err(crate::MultistreamGpuError::AdapterLoraRankTooLarge {
+                        name: name.into(),
+                        rank: l.rank,
+                        limit: 64,
+                    }
                     .into());
                 }
                 if l.in_dim != input || l.out_dim != output {
-                    return Err(format!(
-                        "IMSA {name}: expected {input} → {output}, got {} → {}",
-                        l.in_dim, l.out_dim
-                    )
+                    return Err(crate::MultistreamGpuError::AdapterLoraDimsMismatch {
+                        name: name.into(),
+                        want_in: input,
+                        want_out: output,
+                        got_in: l.in_dim,
+                        got_out: l.out_dim,
+                    }
                     .into());
                 }
             }
@@ -208,7 +223,10 @@ impl BoundAdapter {
                     let gain = raw.lora(&format!("{prefix}.gain"), 0);
                     let forget = raw.lora(&format!("{prefix}.forget"), 0);
                     if gain.map(|p| p.rank) != forget.map(|p| p.rank) {
-                        return Err(format!("IMSA {prefix}: controller gain and forget must have matching rank and presence").into());
+                        return Err(crate::MultistreamGpuError::ControllerRankMismatch {
+                            prefix: prefix.into(),
+                        }
+                        .into());
                     }
                 }
             }
@@ -222,10 +240,10 @@ impl BoundAdapter {
                 if [q, kv].iter().any(|t| {
                     t.dtype != Dtype::F32 || t.nbytes != 2 * (LOOP_END - LOOP_START) * E * 4
                 }) {
-                    return Err("invalid IMSA cross-pass message query shape".into());
+                    return Err(crate::MultistreamGpuError::InvalidCrossPassQueryShape.into());
                 }
             }
-            _ => return Err("IMSA must supply paired cross-pass message query tensors".into()),
+            _ => return Err(crate::MultistreamGpuError::MissingPairedCrossPassQueries.into()),
         }
         let values = |name: &str| -> Option<Vec<f32>> {
             let t = raw.tensor(name)?;

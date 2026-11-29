@@ -24,9 +24,9 @@
 //! output feedback; nothing here feeds an expected emission back as input.
 
 use crate::multistream::{Multistream, TickReceipt};
+use crate::{MultistreamGpuError, Result, Tokenizer};
 use inkspren_core::MultistreamRun;
 use inkspren_core::Opts;
-use crate::{Result, Tokenizer};
 use inkspren_core::multistream::tick::ChannelLayout;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -112,14 +112,27 @@ fn read_layout(path: &Path) -> Result<ChannelLayout> {
         .take((MAX_LINE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_LINE_BYTES {
-        return Err("channel layout file exceeds 256 KiB".into());
+        return Err(MultistreamGpuError::LayoutFileTooLarge {
+            max_bytes: MAX_LINE_BYTES,
+        }
+        .into());
     }
-    Ok(ChannelLayout::from_json(&serde_json::from_slice(&bytes)?)?)
+    ChannelLayout::from_json(&serde_json::from_slice(&bytes)?).map_err(|detail| {
+        MultistreamGpuError::InvalidChannelLayout {
+            detail: detail.into(),
+        }
+        .into()
+    })
 }
 
 fn open(path: &Path) -> Result<File> {
-    File::open(path)
-        .map_err(|error| format!("could not open ticks {}: {error}", path.display()).into())
+    File::open(path).map_err(|source| {
+        MultistreamGpuError::ScriptOpenFailed {
+            path: path.display().to_string().into(),
+            source,
+        }
+        .into()
+    })
 }
 
 
@@ -149,42 +162,59 @@ enum Entry {
     Text(String),
 }
 
-fn parse_line(line: &str, at: &str, vocab: Option<u32>, input_count: usize) -> Result<TickLine> {
+fn parse_line(line: &str, line_no: usize, vocab: Option<u32>, input_count: usize) -> Result<TickLine> {
     let mut object = match serde_json::from_str::<Value>(line) {
         Ok(Value::Object(object)) => object,
-        Ok(other) => return Err(format!("{at}: expected a JSON object, got {other}").into()),
-        Err(error) => return Err(format!("{at}: invalid JSON: {error}").into()),
+        Ok(_) => return Err(MultistreamGpuError::ScriptLineNotObject { line: line_no }.into()),
+        Err(source) => {
+            return Err(MultistreamGpuError::ScriptLineInvalidJson {
+                line: line_no,
+                source,
+            }
+            .into());
+        }
     };
-    let inputs = object
-        .remove("inputs")
-        .ok_or_else(|| format!("{at}: missing \"inputs\""))?;
+    let inputs = object.remove("inputs").ok_or(MultistreamGpuError::ScriptLineInvalidField {
+        line: line_no,
+        field: "inputs",
+    })?;
     let interrupt = match object.remove("interrupt") {
         None => false,
         Some(Value::Bool(flag)) => flag,
-        Some(other) => {
-            return Err(format!("{at}: \"interrupt\" must be true or false, got {other}").into());
+        Some(_) => {
+            return Err(MultistreamGpuError::ScriptLineInvalidField {
+                line: line_no,
+                field: "interrupt",
+            }
+            .into());
         }
     };
     if let Some((key, _)) = object.into_iter().next() {
-        return Err(format!(
-            "{at}: unknown key {key:?}; expected \"inputs\" and optional \"interrupt\""
-        )
+        return Err(MultistreamGpuError::ScriptLineUnknownKey {
+            line: line_no,
+            key: key.into(),
+        }
         .into());
     }
     let Value::Array(entries) = inputs else {
-        return Err(format!("{at}: \"inputs\" must be an array of {input_count} entries").into());
+        return Err(MultistreamGpuError::ScriptLineInvalidField {
+            line: line_no,
+            field: "inputs",
+        }
+        .into());
     };
     if entries.len() != input_count {
-        return Err(format!(
-            "{at}: \"inputs\" needs {input_count} entries, got {}",
-            entries.len()
-        )
+        return Err(MultistreamGpuError::ScriptInputsLengthMismatch {
+            line: line_no,
+            expected: input_count,
+            got: entries.len(),
+        }
         .into());
     }
     let parsed = entries
         .into_iter()
         .enumerate()
-        .map(|(channel, entry)| parse_entry(entry, channel, at, vocab))
+        .map(|(channel, entry)| parse_entry(entry, channel, line_no, vocab))
         .collect::<Result<_>>()?;
     Ok(TickLine {
         inputs: parsed,
@@ -192,35 +222,40 @@ fn parse_line(line: &str, at: &str, vocab: Option<u32>, input_count: usize) -> R
     })
 }
 
-fn parse_entry(entry: Value, channel: usize, at: &str, vocab: Option<u32>) -> Result<Entry> {
+fn parse_entry(entry: Value, channel: usize, line_no: usize, vocab: Option<u32>) -> Result<Entry> {
     match entry {
         Value::Null => Ok(Entry::Idle),
         Value::Number(number) => {
             let id = number
                 .as_u64()
                 .and_then(|id| u32::try_from(id).ok())
-                .ok_or_else(|| {
-                    format!(
-                        "{at}: channel {channel}: token id must be a non-negative integer below 2^32, got {number}"
-                    )
+                .ok_or(MultistreamGpuError::ScriptChannelInvalidEntry {
+                    line: line_no,
+                    channel,
                 })?;
             if let Some(vocab) = vocab {
                 if id >= vocab {
-                    return Err(format!(
-                        "{at}: channel {channel}: token id {id} is outside the vocabulary of {vocab}"
-                    )
+                    return Err(MultistreamGpuError::ScriptChannelTokenOutOfVocab {
+                        line: line_no,
+                        channel,
+                        id,
+                        vocab,
+                    }
                     .into());
                 }
             }
             Ok(Entry::Id(id))
         }
-        Value::String(text) if text.is_empty() => {
-            Err(format!("{at}: channel {channel}: text is empty").into())
+        Value::String(text) if text.is_empty() => Err(MultistreamGpuError::ScriptChannelEmptyText {
+            line: line_no,
+            channel,
         }
+        .into()),
         Value::String(text) => Ok(Entry::Text(text)),
-        other => Err(format!(
-            "{at}: channel {channel}: expected null, a token id, or text, got {other}"
-        )
+        _ => Err(MultistreamGpuError::ScriptChannelInvalidEntry {
+            line: line_no,
+            channel,
+        }
         .into()),
     }
 }
@@ -242,10 +277,11 @@ fn resolve(
             Entry::Idle => {}
             Entry::Id(id) => {
                 if !queues[channel].is_empty() {
-                    return Err(format!(
-                        "channel {channel}: token id {id} queued behind {} pending token(s); tick them out or set \"interrupt\":true",
-                        queues[channel].len()
-                    )
+                    return Err(MultistreamGpuError::ChannelQueueBlocked {
+                        channel,
+                        id,
+                        pending: queues[channel].len(),
+                    }
                     .into());
                 }
                 inputs[channel] = Some(id);
@@ -253,9 +289,7 @@ fn resolve(
             Entry::Text(text) => {
                 let tokens = encode(&text);
                 if tokens.is_empty() {
-                    return Err(
-                        format!("channel {channel}: text {text:?} encodes to no tokens").into(),
-                    );
+                    return Err(MultistreamGpuError::ChannelEmptyEncoding { channel }.into());
                 }
                 queues[channel].extend(tokens);
             }
@@ -473,26 +507,38 @@ fn run_script(driver: &mut Driver, mut input: impl BufRead, out: &mut impl Write
             break;
         }
         line_no += 1;
-        let at = format!("line {line_no}");
         if read > MAX_LINE_BYTES {
-            return Err(format!("{at}: exceeds {MAX_LINE_BYTES} bytes").into());
+            return Err(MultistreamGpuError::ScriptLineTooLarge {
+                line: line_no,
+                max_bytes: MAX_LINE_BYTES,
+            }
+            .into());
         }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let text = std::str::from_utf8(&line).map_err(|error| format!("{at}: {error}"))?;
-        let tick = parse_line(text, &at, driver.vocab, driver.queues.len())?;
+        let text = std::str::from_utf8(&line).map_err(|source| {
+            MultistreamGpuError::ScriptLineInvalidUtf8 {
+                line: line_no,
+                source,
+            }
+        })?;
+        let tick = parse_line(text, line_no, driver.vocab, driver.queues.len())?;
         if let Some(max) = driver.max_ticks {
             if driver.ticks >= max {
-                return Err(format!(
-                    "{at}: script continues past --max-ticks {max}; raise the cap or shorten the script"
-                )
+                return Err(MultistreamGpuError::ScriptExceedsMaxTicks {
+                    line: line_no,
+                    max,
+                }
                 .into());
             }
         }
-        driver
-            .step(tick, out)
-            .map_err(|error| format!("{at}: {error}"))?;
+        driver.step(tick, out).map_err(|source| {
+            MultistreamGpuError::ScriptStepFailed {
+                line: line_no,
+                source,
+            }
+        })?;
     }
     summary(driver);
     Ok(())
@@ -522,7 +568,7 @@ fn run_interactive(
             eprintln!("[multistream] line exceeds {MAX_LINE_BYTES} bytes");
             continue;
         }
-        let text = std::str::from_utf8(&line).map_err(|error| format!("input line: {error}"))?;
+        let text = std::str::from_utf8(&line)?;
         let trimmed = text.trim();
         let started = driver.ticks;
         match trimmed {
@@ -544,8 +590,7 @@ fn run_interactive(
                 eprintln!("[multistream] unknown command {command:?}; /help lists them");
             }
             line if line.starts_with('{') => {
-                let at = format!("tick {}", driver.ticks);
-                match parse_line(line, &at, driver.vocab, driver.queues.len()) {
+                match parse_line(line, driver.ticks as usize, driver.vocab, driver.queues.len()) {
                     Ok(tick) => driver.step(tick, out)?,
                     Err(error) => eprintln!("[multistream] {error}"),
                 }
@@ -588,7 +633,7 @@ mod tests {
     use super::*;
 
     fn parse(script: &str, vocab: Option<u32>) -> Result<TickLine> {
-        parse_line(script, "line 1", vocab, 3)
+        parse_line(script, 1, vocab, 3)
     }
 
 

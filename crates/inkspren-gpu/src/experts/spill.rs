@@ -30,7 +30,7 @@ impl Bank {
         let gu = (stack_span(gu, E, size)?, gu.expert_bytes as usize);
         let down = (stack_span(down, FF, size)?, down.expert_bytes as usize);
         if gu.0.end > down.0.start || down.0.end.next_multiple_of(128) != size {
-            return Err("IQ3 expert stacks must form the tail of their weight set".into());
+            return Err(crate::ModelError::ExpertsMustFormTail.into());
         }
         let dense = gu.0.start;
         let stack = |(range, stride): (Range<usize>, usize)| Stack {
@@ -79,10 +79,13 @@ impl Placement {
         let sizes: [usize; N_PHYS] = std::array::from_fn(|i| banks[i].size);
         let fixed = total - sizes.iter().sum::<usize>();
         let available = budget.saturating_sub(Spill::metadata_bytes());
-        let (cold, stage_bytes) = select_banks(sizes, fixed, available).ok_or_else(|| format!(
-            "IQ3 weights need {fixed} resident dense bytes plus {} bytes of bounded expert staging (weight budget {budget})",
-            sizes.iter().copied().max().unwrap() + Spill::metadata_bytes()
-        ))?;
+        let (cold, stage_bytes) = select_banks(sizes, fixed, available).ok_or_else(|| {
+            crate::ModelError::WeightBudgetTooSmall {
+                fixed_bytes: fixed,
+                staging_bytes: sizes.iter().copied().max().unwrap() + Spill::metadata_bytes(),
+                budget,
+            }
+        })?;
         let mut banks = banks.into_iter();
         Ok(Some(Self {
             banks: std::array::from_fn(|i| {
@@ -208,7 +211,7 @@ impl Spill {
         let mut mask = [0u32; MASK_WORDS + 1];
         stream.memcpy_dtoh(&self.mask, &mut mask[..])?;
         if mask[MASK_WORDS] != 0 {
-            return Err("invalid IQ3 route before expert staging".into());
+            return Err(crate::ModelError::InvalidExpertRoute.into());
         }
         let want = mask[..MASK_WORDS]
             .iter()
@@ -300,7 +303,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires INK_TEST_IQ3_MODEL; CPU-only"]
-    fn physical_spill_layout_matches_gguf() -> Result<()> {
+    fn physical_spill_layout_matches_gguf() -> std::result::Result<(), Box<dyn std::error::Error>> {
         let model = RuntimeModel::load_runtime(&std::env::var("INK_TEST_IQ3_MODEL")?)?;
         assert!(model.uses_packed_iq());
         let full: usize = model

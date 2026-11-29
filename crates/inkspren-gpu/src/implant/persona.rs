@@ -2,7 +2,7 @@
 
 use crate::driver::{Buffer, Function, LaunchConfig, PushKernelArg, Stream};
 use crate::model::{RuntimeModel, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS};
-use inkspren_core::Result;
+use crate::Result;
 use inkspren_core::implant::persona::{LinPair, PersonaArchive, StructTarget};
 use inkspren_core::implant::PersonaPartMask;
 use std::path::Path;
@@ -97,13 +97,17 @@ impl GpuPersona {
             PersonaArchive::empty("empty0", N_PHYS)
         } else {
             PersonaArchive::load_file(Path::new(eris_path), N_PHYS, E, FF, NEXP)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+                .map_err(|detail| crate::ImplantGpuError::PersonaArchive {
+                    detail: detail.into(),
+                })?
         };
         let ad1 = if ziz_path.is_empty() {
             PersonaArchive::empty("empty1", N_PHYS)
         } else {
             PersonaArchive::load_file(Path::new(ziz_path), N_PHYS, E, FF, NEXP)
-                .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?
+                .map_err(|detail| crate::ImplantGpuError::PersonaArchive {
+                    detail: detail.into(),
+                })?
         };
         let ctx = stream.context();
         let module = crate::driver::load_module(
@@ -328,7 +332,12 @@ impl GpuPersona {
             return Ok(());
         }
         if (tokens as usize) > MAX_TMP_TOKENS {
-            return Err(format!("persona LoRA tokens {tokens} exceeds {MAX_TMP_TOKENS}").into());
+            return Err(crate::ImplantGpuError::RowsExceedLimit {
+                kind: "persona LoRA",
+                rows: tokens as usize,
+                limit: MAX_TMP_TOKENS,
+            }
+            .into());
         }
         let (s0, s1, _, _) = self.scales();
         if s0 == 0.0 && s1 == 0.0 {
@@ -565,7 +574,12 @@ impl GpuPersona {
             return Ok(());
         }
         if tokens > MAX_TRIAL_ROWS {
-            return Err(format!("persona trial rows {tokens} exceeds {MAX_TRIAL_ROWS}").into());
+            return Err(crate::ImplantGpuError::RowsExceedLimit {
+                kind: "persona trial",
+                rows: tokens as usize,
+                limit: MAX_TRIAL_ROWS as usize,
+            }
+            .into());
         }
         let (_, _, ms0, ms1) = self.scales();
         if ms0 == 0.0 && ms1 == 0.0 {

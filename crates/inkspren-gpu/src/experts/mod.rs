@@ -10,7 +10,7 @@ use self::dispatch::{
 use self::routed_mmvq::{MmvqWeights, RoutedMmvq};
 use crate::model::{ExpertScale, Iq3Experts, Situ, E, FF, TOPK};
 use crate::schedule::prefill::{iq3_switch, FAST_PREFILL_WIDTH};
-use inkspren_core::Result;
+use crate::Result;
 use crate::driver::{Buffer, DevicePtr, Function, LaunchConfig, PushKernelArg, Stream};
 use std::{ffi::OsStr, sync::Arc};
 
@@ -108,7 +108,7 @@ fn mmvq_full(value: Option<&OsStr>, fast_defaults: bool) -> Result<Option<bool>>
         Some(value) if value == "off" => Ok(None),
         Some(value) if value == "gu" => Ok(Some(false)),
         Some(value) if value == "full" => Ok(Some(true)),
-        _ => Err("INK_IQ3_MMVQ must be off, gu or full".into()),
+        _ => Err(crate::ModelError::InvalidMmvqEnv.into()),
     }
 }
 
@@ -225,9 +225,6 @@ impl WideExpertScratch {
         results.into_iter().collect()
     }
 }
-
-pub(super) const EXPERT_FAILURE: &str =
-    "native IQ3 experts encountered an invalid route or non-finite projection";
 
 pub(super) struct NativeExperts {
     stream: Arc<Stream>,
@@ -445,7 +442,7 @@ impl NativeExperts {
         let mut failed = [0u32];
         self.stream.memcpy_dtoh(&self.failed, &mut failed[..])?;
         if failed[0] != 0 {
-            return Err(EXPERT_FAILURE.into());
+            return Err(crate::ModelError::ExpertKernelFailed.into());
         }
         Ok(())
     }
@@ -989,7 +986,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires the guarded gfx1201 slot and canonical IQ3 GGUF"]
-    fn matrix_and_sparse_prefill_agree_with_reversed_singletons() -> Result<()> {
+    fn matrix_and_sparse_prefill_agree_with_reversed_singletons() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use crate::model::RuntimeExperts;
         let batch = 15;
         let model = std::env::var("INK_TEST_IQ3_MODEL")?;
@@ -1138,7 +1135,7 @@ mod tests {
     }
     #[test]
     #[ignore = "requires the guarded gfx1201 slot and canonical IQ3 GGUF"]
-    fn grouped_arithmetic_is_independent_of_bin_insertion_order() -> Result<()> {
+    fn grouped_arithmetic_is_independent_of_bin_insertion_order() -> std::result::Result<(), Box<dyn std::error::Error>> {
         use crate::model::{RuntimeExperts, RuntimeModel};
         const BATCH: usize = 23;
         const Y: usize = E + 2 * TOPK;

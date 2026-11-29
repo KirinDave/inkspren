@@ -13,7 +13,7 @@ impl Pager {
         words: &[u16],
     ) -> Result<bool> {
         if self.trial.is_some() {
-            return Err("paged V8 import during an active trial".into());
+            return Err(crate::CacheError::PagedImportDuringTrial.into());
         }
         self.check_start(slot, start)?;
         assert_eq!(words.len(), V8_WORDS);
@@ -89,7 +89,7 @@ impl Pager {
         let row_words = self.encoding.row_words();
         assert!(words.len().is_multiple_of(row_words));
         if self.trial.is_some() {
-            return Err("paged import during an active trial".into());
+            return Err(crate::CacheError::PagedImportDuringTrial.into());
         }
         self.append_rows(
             device,

@@ -1,7 +1,11 @@
+use eyre::{bail, eyre, WrapErr};
 use inkspren_core::ikv::slice::{resolve_line_range, SliceSpec};
 use inkspren_core::ikv::{self, MountedIkv, ReadState, StateResult, IKV_FLAG_PREFIX_CONDITIONED};
-use inkspren_core::{guidance::Guidance, renderer::Renderer, tokenizer::Tokenizer, DrafterChoice};
+use inkspren_core::{
+    guidance::Guidance, renderer::Renderer, tokenizer::Tokenizer, DrafterChoice, IkvError,
+};
 use inkspren_gpu::cartridge::{Family, Native, Planes, CONV_WORDS, SLIDING_ROWS};
+use jane_eyre::Result as CliResult;
 use serde_json::json;
 use std::{io::Write, ops::Range, path::Path, time::Instant};
 
@@ -21,7 +25,7 @@ impl ReadState for Export<'_> {
         self.read(Family::Sliding, r)
     }
     fn conv(&self) -> StateResult<Vec<f32>> {
-        self.engine.read_conv()
+        Ok(self.engine.read_conv()?)
     }
 }
 impl Export<'_> {
@@ -35,12 +39,14 @@ impl Export<'_> {
 
 use super::{CartridgeSettings, PackArgs, ReadArgs, VerifyArgs};
 
-pub(super) fn parse_lines(value: &str) -> StateResult<SliceSpec> {
-    let (start, end) = value.split_once(':').ok_or("--lines expects FIRST:LAST")?;
+pub(super) fn parse_lines(value: &str) -> CliResult<SliceSpec> {
+    let (start, end) = value
+        .split_once(':')
+        .ok_or_else(|| eyre!("--lines expects FIRST:LAST"))?;
     let start = start.parse()?;
     let end = end.parse()?;
     if start == 0 || start > end {
-        return Err("--lines needs 1 <= FIRST <= LAST".into());
+        bail!("--lines needs 1 <= FIRST <= LAST");
     }
     Ok(SliceSpec::LineRange {
         start,
@@ -51,8 +57,8 @@ pub(super) fn parse_lines(value: &str) -> StateResult<SliceSpec> {
 fn with_engine(
     settings: &CartridgeSettings,
     drafter: DrafterChoice,
-    action: impl FnOnce(&mut Native, &Tokenizer) -> StateResult<()>,
-) -> StateResult<()> {
+    action: impl FnOnce(&mut Native, &Tokenizer) -> CliResult<()>,
+) -> CliResult<()> {
     let load = Instant::now();
     let (model, registered_iq3) =
         crate::cli::resolve_model_path(settings.model.as_deref().unwrap_or("auto"))?;
@@ -62,13 +68,14 @@ fn with_engine(
         settings.ctx,
         Guidance::Hidden,
         drafter,
-    )?;
+    )
+    .map_err(crate::cli::enrich_gpu_error)?;
     if engine.guidance() != Guidance::Hidden {
-        return Err("native effective guidance is not Hidden".into());
+        bail!("native effective guidance is not Hidden");
     }
     let slots = engine.slot_map();
     if slots.iter().filter(|&&x| x).count() != ikv::IKV_N_FULL {
-        return Err("native slot map is not IKV1 compatible".into());
+        bail!("native slot map is not IKV1 compatible");
     }
     let tk = engine.tokenizer();
     eprintln!(
@@ -78,16 +85,16 @@ fn with_engine(
     action(&mut engine, &tk)
 }
 
-pub(super) fn pack_command(args: PackArgs, settings: CartridgeSettings) -> StateResult<()> {
+pub(super) fn pack_command(args: PackArgs, settings: CartridgeSettings) -> CliResult<()> {
     with_engine(&settings, DrafterChoice::Off, |engine, tk| {
         pack(engine, tk, &args)
     })
 }
 
-pub(super) fn read_command(args: ReadArgs, settings: CartridgeSettings) -> StateResult<()> {
+pub(super) fn read_command(args: ReadArgs, settings: CartridgeSettings) -> CliResult<()> {
     let question = settings.question()?;
     if question.is_empty() {
-        return Err("read requires a nonempty prompt".into());
+        bail!("read requires a nonempty prompt");
     }
     let lines = args.lines.as_deref().map(parse_lines).transpose()?;
     let drafter = settings.drafter.unwrap_or(DrafterChoice::Auto);
@@ -104,24 +111,26 @@ pub(super) fn read_command(args: ReadArgs, settings: CartridgeSettings) -> State
     })
 }
 
-pub(super) fn verify_command(args: VerifyArgs, settings: CartridgeSettings) -> StateResult<()> {
+pub(super) fn verify_command(args: VerifyArgs, settings: CartridgeSettings) -> CliResult<()> {
     let question = settings.question()?;
     with_engine(&settings, DrafterChoice::Off, |engine, tk| {
         verify::run(engine, tk, &args, &question)
     })
 }
 
-fn pack(engine: &mut Native, tk: &Tokenizer, o: &PackArgs) -> StateResult<()> {
+fn pack(engine: &mut Native, tk: &Tokenizer, o: &PackArgs) -> CliResult<()> {
     let file = &o.input;
     let output = Path::new(&o.output);
     let bits = o.kv_bits.unwrap_or(16);
     let started = Instant::now();
-    let (doc, name, files, _) = ikv::collect_input_document(file)?;
+    let (doc, name, files, _) = ikv::collect_input_document(file).map_err(crate::cli::enrich_core_error)?;
     let ids = tk.encode(&doc, false);
     let hash = ikv::fnv1a_bytes(doc.as_bytes());
-    engine.prefill(&ikv::canonical_file_prefix(tk))?;
+    engine
+        .prefill(&ikv::canonical_file_prefix(tk))
+        .map_err(crate::cli::enrich_gpu_error)?;
     let origin = engine.position();
-    engine.prefill(&ids)?;
+    engine.prefill(&ids).map_err(crate::cli::enrich_gpu_error)?;
     let prefill_ms = ms(started);
     let write = Instant::now();
     // Reopen and compare the exact source snapshot before permitting the atomic final rename.
@@ -137,11 +146,12 @@ fn pack(engine: &mut Native, tk: &Tokenizer, o: &PackArgs) -> StateResult<()> {
         &src,
         || {
             if ikv::collect_input_document(file)?.0 != doc {
-                return Err("source changed while packing; cartridge not published".into());
+                return Err(IkvError::SourceChanged.into());
             }
             Ok(())
         },
-    )?;
+    )
+    .map_err(crate::cli::enrich_core_error)?;
     receipt(
         json!({"operation":"pack","source":h.source_name,"content_hash":format!("{hash:016x}"),"source_bytes":doc.len(),"source_files":files,"framed_tokens":ids.len(),"conditioning_tokens":origin,
         "artifact_bytes":std::fs::metadata(output)?.len(),"prefill_ms":prefill_ms,"write_ms":ms(write),"compile_ms":ms(started),"wire_format":h.kv_format,"guidance":"hidden","profile":"fast"}),
@@ -157,12 +167,13 @@ struct Source {
 }
 
 impl Source {
-    fn load(path: &str, tk: &Tokenizer) -> StateResult<Self> {
-        let text = std::fs::read_to_string(path)?;
+    fn load(path: &str, tk: &Tokenizer) -> CliResult<Self> {
+        let text = std::fs::read_to_string(path)
+            .wrap_err_with(|| format!("failed to read source file `{path}`"))?;
         let name = Path::new(path)
             .file_name()
             .and_then(|x| x.to_str())
-            .ok_or("source path has no UTF-8 file name")?
+            .ok_or_else(|| eyre!("source path `{path}` has no UTF-8 file name"))?
             .to_owned();
         let doc = ikv::format_file_document(&name, &text);
         Ok(Self {
@@ -182,18 +193,18 @@ fn read(
     system: &str,
     lines: Option<SliceSpec>,
     max_tokens: Option<usize>,
-) -> StateResult<()> {
+) -> CliResult<()> {
     let sources = o
         .source
         .iter()
         .map(|path| Source::load(path, tk))
-        .collect::<StateResult<Vec<_>>>()?;
+        .collect::<CliResult<Vec<_>>>()?;
     let bounds = lines
         .as_ref()
         .map(|spec| {
             resolve_line_range(&sources[0].text, spec)
                 .map(|(_, _, b, e)| b..e)
-                .ok_or("empty source range")
+                .ok_or_else(|| eyre!("empty source range"))
         })
         .transpose()?;
     let t = Instant::now();
@@ -224,10 +235,10 @@ fn read(
             .iter()
             .map(|path| {
                 let opened = Instant::now();
-                let cart = MountedIkv::open(path)?;
+                let cart = MountedIkv::open(path).map_err(crate::cli::enrich_core_error)?;
                 Ok((cart, ms(opened)))
             })
-            .collect::<StateResult<Vec<_>>>()?
+            .collect::<CliResult<Vec<_>>>()?
     };
     if bounds.is_none() {
         let lengths = if o.raw_source {
@@ -241,13 +252,16 @@ fn read(
         let initial = lengths
             .into_iter()
             .try_fold(sys_count + initial_question_ids.len(), |n, add| {
-                n.checked_add(add).ok_or("cartridge context size overflow")
+                n.checked_add(add)
+                    .ok_or_else(|| eyre!("cartridge context size overflow"))
             })?;
         // Size the known first turn while the dense planes are still empty.
-        engine.prepare(initial)?;
+        engine.prepare(initial).map_err(crate::cli::enrich_gpu_error)?;
     }
     let mut raw_source_count = 0;
-    engine.prefill(&system_ids)?;
+    engine
+        .prefill(&system_ids)
+        .map_err(crate::cli::enrich_gpu_error)?;
     let mut mounts = Vec::new();
     if o.raw_source {
         for source in &sources {
@@ -256,22 +270,34 @@ fn read(
                 |r| tk.encode(&source.text[r.clone()], false),
             );
             if !selection.is_empty() {
-                engine.prefill(&selection)?;
+                engine
+                    .prefill(&selection)
+                    .map_err(crate::cli::enrich_gpu_error)?;
             }
             raw_source_count += selection.len();
         }
     } else {
         for (i, (cart, open_ms)) in cartridges.into_iter().enumerate() {
             if cart.header.model_vocab as usize != engine.vocab() {
-                return Err("cartridge vocabulary does not match model".into());
+                return Err(crate::cli::enrich_core_error(
+                    IkvError::VocabMismatch {
+                        cartridge: cart.header.model_vocab,
+                        model: engine.vocab(),
+                    }
+                    .into(),
+                ));
             }
-            let original = cart.read_all_tokens()?;
+            let original = cart
+                .read_all_tokens()
+                .map_err(crate::cli::enrich_core_error)?;
             if let Some(source) = sources.get(i) {
                 if cart.header.source_name != source.name
                     || cart.header.content_hash != source.hash
                     || original != source.ids
                 {
-                    return Err("cartridge miss: framed source edition or canonical token tape changed; use --raw-source".into());
+                    return Err(crate::cli::enrich_core_error(
+                        IkvError::ProvenanceMismatch.into(),
+                    ));
                 }
             }
             let (r, lead, tail) = if let Some(r) = &bounds {
@@ -284,7 +310,7 @@ fn read(
                     r.start,
                     r.end,
                 )
-                .ok_or("cannot map exact source slice")?;
+                .ok_or_else(|| eyre!("cannot map exact source slice"))?;
                 (
                     mapped.t_start..mapped.t_end,
                     mapped.lead_text,
@@ -296,7 +322,9 @@ fn read(
             let lead_ids = tk.encode(&lead, false);
             let tail_ids = tk.encode(&tail, false);
             if !lead_ids.is_empty() {
-                engine.prefill(&lead_ids)?;
+                engine
+                    .prefill(&lead_ids)
+                    .map_err(crate::cli::enrich_gpu_error)?;
             }
             let start = engine.position();
             let mounted = &original[r.clone()];
@@ -309,8 +337,12 @@ fn read(
                 && (r.start == 0 || r.len() >= SLIDING_ROWS);
             let state = if eof {
                 let first = r.len().saturating_sub(SLIDING_ROWS);
-                let (keys, values, n) = cart.decode_sliding_range(r.start + first..r.end)?;
-                let (c, b) = cart.decode_convolution_tail()?;
+                let (keys, values, n) = cart
+                    .decode_sliding_range(r.start + first..r.end)
+                    .map_err(crate::cli::enrich_core_error)?;
+                let (c, b) = cart
+                    .decode_convolution_tail()
+                    .map_err(crate::cli::enrich_core_error)?;
                 bytes += n + b;
                 Some((first, Planes { keys, values }, c))
             } else {
@@ -318,17 +350,21 @@ fn read(
             };
             if !mounted.is_empty() {
                 // No position-dependent transform: Inkling K/V has no RoPE.
-                engine.mount(mounted, r.start, state, |local| {
-                    let (keys, values, p, b) =
-                        cart.decode_full_kv_range(r.start + local.start, r.start + local.end)?;
-                    pages += p;
-                    bytes += b;
-                    Ok(Planes { keys, values })
-                })?;
+                engine
+                    .mount(mounted, r.start, state, |local| {
+                        let (keys, values, p, b) = cart
+                            .decode_full_kv_range(r.start + local.start, r.start + local.end)?;
+                        pages += p;
+                        bytes += b;
+                        Ok(Planes { keys, values })
+                    })
+                    .map_err(crate::cli::enrich_gpu_error)?;
             }
             let mount_ms = ms(mount);
             if !tail_ids.is_empty() {
-                engine.prefill(&tail_ids)?;
+                engine
+                    .prefill(&tail_ids)
+                    .map_err(crate::cli::enrich_gpu_error)?;
             }
             raw_source_count += lead_ids.len() + tail_ids.len();
             mounts.push(json!({"status":if mounted.is_empty(){"raw-boundary-only"}else{"explicit-import"},"source":cart.header.source_name,"content_hash":format!("{:016x}",cart.header.content_hash),
@@ -353,9 +389,7 @@ fn read(
     )?;
     for (i, question) in o.follow_up.iter().enumerate() {
         if !ended {
-            return Err(
-                "previous answer did not end naturally; no retained follow-up was run".into(),
-            );
+            bail!("previous answer did not end naturally; no retained follow-up was run");
         }
         let started = Instant::now();
         let mut q = vec![tk.eos];
@@ -387,9 +421,9 @@ fn generate(
     t: Instant,
     max: usize,
     mut fields: serde_json::Value,
-) -> StateResult<bool> {
+) -> CliResult<bool> {
     let before = engine.position();
-    let token = engine.prefill(&q)?;
+    let token = engine.prefill(&q).map_err(crate::cli::enrich_gpu_error)?;
     let prefill_ms = ms(t);
     let dec = Instant::now();
     let mut out = std::io::stdout().lock();
@@ -397,17 +431,20 @@ fn generate(
     let mut selected = Vec::new();
     let cap = max.min(engine.limit().saturating_sub(engine.position()));
     let mut first_visible = None;
-    let eos = engine.generate_greedy(token, cap, tk.eos, |tok| {
-        selected.push(tok);
-        if first_visible.is_none()
-            && !renderer.thinking
-            && !tk.is_special(tok)
-            && std::str::from_utf8(&tk.decode_bytes(tok)).is_ok_and(|s| !s.trim().is_empty())
-        {
-            first_visible = Some(ms(t));
-        }
-        renderer.push(tk, tok, &mut out);
-    })?;
+    let eos = engine
+        .generate_greedy(token, cap, tk.eos, |tok| {
+            selected.push(tok);
+            if first_visible.is_none()
+                && !renderer.thinking
+                && !tk.is_special(tok)
+                && std::str::from_utf8(&tk.decode_bytes(tok))
+                    .is_ok_and(|s| !s.trim().is_empty())
+            {
+                first_visible = Some(ms(t));
+            }
+            renderer.push(tk, tok, &mut out);
+        })
+        .map_err(crate::cli::enrich_gpu_error)?;
     if eos {
         selected.push(tk.eos);
     }

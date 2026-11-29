@@ -2,7 +2,8 @@ use crate::cache::Encoding;
 use crate::serve::sharing::{Limits, Side};
 use crate::{driver, reload, Engine, Guidance, Profile, SessionKind, Tokenizer};
 use inkspren_core::renderer::Renderer;
-use inkspren_core::{ForkExactConfig, Result};
+use crate::Result;
+use inkspren_core::ForkExactConfig;
 use serde_json::{json, Value};
 use std::{
     fs::File,
@@ -24,9 +25,7 @@ impl BranchPlan<'_> {
             .checked_add(self.decisions.get() - 1)
             .is_none_or(|required| required > self.rows.get())
         {
-            return Err(
-                "fork suffix and generation do not fit the branch's private tail_rows".into(),
-            );
+            return Err(crate::ServeGpuError::ForkTailOverflow.into());
         }
         Ok(())
     }
@@ -52,35 +51,44 @@ fn positive(value: &Value) -> Option<NonZeroUsize> {
 
 fn plan(value: &Value) -> Result<Plan<'_>> {
     if !is_object(value, &["prefix", "branches", "device_mib"]) {
-        return Err("fork plan needs exactly prefix, branches, and device_mib".into());
+        return Err(crate::ServeGpuError::ForkInvalidPlanField {
+            field: "prefix, branches, and device_mib",
+        }
+        .into());
     }
     let prefix = value["prefix"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .ok_or("fork prefix must be a nonempty string")?;
+        .ok_or(crate::ServeGpuError::ForkInvalidPlanField { field: "prefix" })?;
     let budget = positive(&value["device_mib"])
         .and_then(|mib| mib.get().checked_mul(1 << 20))
         .and_then(NonZeroUsize::new)
-        .ok_or("fork device_mib must be a positive representable budget")?;
+        .ok_or(crate::ServeGpuError::ForkInvalidPlanField {
+            field: "device_mib",
+        })?;
     let [a, b] = value["branches"]
         .as_array()
         .map(Vec::as_slice)
-        .ok_or("fork plan needs two branches")?
+        .ok_or(crate::ServeGpuError::ForkInvalidPlanField { field: "branches" })?
     else {
-        return Err("fork plan needs two branches".into());
+        return Err(crate::ServeGpuError::ForkInvalidPlanField { field: "branches" }.into());
     };
     fn parse_branch(v: &Value) -> Result<BranchPlan<'_>> {
         if !is_object(v, &["suffix", "tail_rows", "max_tokens"]) {
-            return Err("fork branch needs exactly suffix, tail_rows, and max_tokens".into());
+            return Err(crate::ServeGpuError::ForkInvalidPlanField {
+                field: "branch (suffix, tail_rows, max_tokens)",
+            }
+            .into());
         }
         let suffix = v["suffix"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .ok_or("fork suffix must be a nonempty string")?;
-        let rows = positive(&v["tail_rows"]).ok_or("fork tail_rows must be a positive integer")?;
+            .ok_or(crate::ServeGpuError::ForkInvalidPlanField { field: "suffix" })?;
+        let rows = positive(&v["tail_rows"])
+            .ok_or(crate::ServeGpuError::ForkInvalidPlanField { field: "tail_rows" })?;
         let decisions = positive(&v["max_tokens"])
             .filter(|n| *n <= rows)
-            .ok_or("fork max_tokens must be positive and no greater than tail_rows")?;
+            .ok_or(crate::ServeGpuError::ForkInvalidPlanField { field: "max_tokens" })?;
         Ok(BranchPlan {
             suffix,
             rows,
@@ -101,19 +109,24 @@ fn canonical_suffix(
     suffix: &str,
 ) -> Result<Vec<u32>> {
     let combined = tk.encode(&[prefix, suffix].concat(), false);
-    let ids = combined.strip_prefix(prefix_ids).filter(|ids| !ids.is_empty())
-        .ok_or("fork suffix changes the canonical shared token boundary; move the boundary or add a separator")?;
+    let ids = combined
+        .strip_prefix(prefix_ids)
+        .filter(|ids| !ids.is_empty())
+        .ok_or(crate::ServeGpuError::ForkSuffixBreaksCanonicalBoundary)?;
     Ok(ids.to_vec())
 }
 
 pub fn run(args: ForkExactConfig) -> Result<()> {
-    let model = args.model.to_str().ok_or("model path must be valid UTF-8")?;
+    let model = args
+        .model
+        .to_str()
+        .ok_or(crate::ServeGpuError::ForkNonUtf8Path)?;
     let mut data = Vec::new();
     File::open(&args.plan)?
         .take(MAX_PLAN as u64 + 1)
         .read_to_end(&mut data)?;
     if data.len() > MAX_PLAN {
-        return Err("fork plan exceeds 512 KiB".into());
+        return Err(crate::ServeGpuError::ForkPlanTooLarge.into());
     }
     let value: Value = serde_json::from_slice(&data)?;
     let config = plan(&value)?;
@@ -211,7 +224,7 @@ fn local_fork_plan_requires_two_explicit_bounded_branches() {
 #[cfg(test)]
 #[test]
 #[ignore = "reads the pinned GGUF tokenizer and fork plan but does not access any GPU"]
-fn local_fork_plan_canonical_real_model_seams() -> Result<()> {
+fn local_fork_plan_canonical_real_model_seams() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let g = inkspren_core::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
     let tk = Tokenizer::load(&g);
     let value: Value = serde_json::from_reader(File::open(std::env::var("INK_TEST_FORK_PLAN")?)?)?;

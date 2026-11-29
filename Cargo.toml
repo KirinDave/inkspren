@@ -34,10 +34,13 @@ vision = ["dep:inkspren-vision", "inkspren-gpu?/vision"]
 [dependencies]
 inkspren-core = { path = "crates/inkspren-core" }
 inkspren-serve = { path = "crates/inkspren-serve", optional = true }
-facet = "0.46"
+facet = { version = "0.46", features = ["smol_str"] }
 facet-error = "0.46"
+eyre = "0.6"
+jane-eyre = "0.3"
 figue = "=4.0.5"
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
+smol_str = { version = "0.3", features = ["serde"] }
 strip-ansi-escapes = "0.2.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }

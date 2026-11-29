@@ -161,7 +161,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 impl InferenceSession for LocalSlots<'_> {
-    fn chat_command(&mut self, line: &str) -> Result<bool> {
+    fn chat_command(&mut self, line: &str) -> inkspren_core::Result<bool> {
         let mut words = line.split_whitespace();
         match words.next() {
             Some("/slots") => {
@@ -196,7 +196,7 @@ impl InferenceSession for LocalSlots<'_> {
         Ok(true)
     }
 
-    fn reset(&mut self) -> Result<()> {
+    fn reset(&mut self) -> inkspren_core::Result<()> {
         self.session.reset()?;
         self.slots.reset_rng();
         Ok(())
@@ -213,10 +213,10 @@ impl InferenceSession for LocalSlots<'_> {
     fn softcap(&self) -> f32 {
         self.session.softcap()
     }
-    fn prepare(&mut self, tokens: usize) -> Result<()> {
+    fn prepare(&mut self, tokens: usize) -> inkspren_core::Result<()> {
         self.session.prepare(tokens)
     }
-    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> Result<Option<u32>> {
+    fn prefill(&mut self, tokens: &[u32], greedy: bool) -> inkspren_core::Result<Option<u32>> {
         self.session.prefill(tokens, greedy)
     }
     fn generate(
@@ -225,7 +225,7 @@ impl InferenceSession for LocalSlots<'_> {
         max: usize,
         sampler: &mut Sampler,
         on_token: impl FnMut(u32) -> bool,
-    ) -> Result<()> {
+    ) -> inkspren_core::Result<()> {
         self.slots.generate(sampler, |sampler| {
             self.session.generate(first, max, sampler, on_token)
         })
@@ -277,7 +277,7 @@ mod tests {
         assert_eq!(slots.active, "b");
         assert_eq!(slots.parked["main"].conversation.state, Some(19));
         assert!(slots
-            .switch("main", Some(2), |_| Err("capture failed".into()))
+            .switch("main", Some(2), |_| Err(crate::CacheError::SlotCaptureFailed.into()))
             .is_err());
         assert_eq!(slots.active, "b");
         assert_eq!(slots.parked["main"].conversation.state, Some(19));

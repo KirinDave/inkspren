@@ -19,40 +19,14 @@ mod imp;
 pub(crate) use imp::*;
 
 #[cfg(feature = "serve")]
-fn lost_context<'a>(mut error: &'a (dyn std::error::Error + 'static)) -> Option<&'a Error> {
-    loop {
-        let lost = error.downcast_ref::<Error>().filter(|err| context_lost(err));
-        if lost.is_some() {
-            return lost;
-        }
-        error = error.source()?;
-    }
-}
-
-#[cfg(feature = "serve")]
-pub(super) struct Diagnostic<'a>(pub &'a (dyn std::error::Error + 'static));
-
-#[cfg(feature = "serve")]
-impl std::fmt::Display for Diagnostic<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(error) = self.0.downcast_ref::<Error>() {
-            // Vendor error formatting can query an unavailable or poisoned driver.
-            write!(f, "{BACKEND_NAME} driver status {:?}", error.0)
-        } else {
-            std::fmt::Display::fmt(self.0, f)
-        }
-    }
-}
-
-#[cfg(feature = "serve")]
-pub(super) fn fail_if_context_lost(error: &(dyn std::error::Error + 'static)) {
-    if let Some(error) = lost_context(error) {
-        inkspren_serve::worker_failed(Diagnostic(error));
+pub(super) fn fail_if_context_lost(error: &crate::GpuError) {
+    if error.is_context_lost() {
+        inkspren_serve::worker_failed(error.safe_diagnostic());
     }
 }
 
 // Shared with non-server callers; only a serving worker owns the fail-stop policy.
-pub(super) fn before_cleanup(_error: &(dyn std::error::Error + 'static)) {
+pub(super) fn before_cleanup(_error: &crate::GpuError) {
     #[cfg(feature = "serve")]
     if inkspren_serve::driving_worker() {
         fail_if_context_lost(_error);
@@ -61,7 +35,11 @@ pub(super) fn before_cleanup(_error: &(dyn std::error::Error + 'static)) {
 
 pub(super) fn guard_cleanup<T>(result: Result<T, Error>) -> Result<T, Error> {
     if let Err(error) = &result {
-        before_cleanup(error);
+        #[cfg(feature = "serve")]
+        if inkspren_serve::driving_worker() && context_lost(error) {
+            inkspren_serve::worker_failed(format!("{BACKEND_NAME} driver status {:?}", error.0));
+        }
+        let _ = error;
     }
     result
 }

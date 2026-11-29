@@ -80,7 +80,7 @@ impl Backing {
         if self.file.as_ref().map_or(0, PageBacking::len_bytes) + self.page_bytes as u64
             > self.file_limit
         {
-            return Err("WHT private backing limit reached".into());
+            return Err(crate::CacheError::WhtBackingLimitReached.into());
         }
         if self.file.is_none() {
             self.file = Some(open_disk(&mut self.directory, self.file_limit)?);
