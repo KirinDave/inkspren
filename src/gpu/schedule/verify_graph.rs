@@ -1,17 +1,16 @@
-// Dense W4 whole-step verification: one captured HIP graph replays the full
-// model over a four-row chunk, with per-row geometry from a device-side
-// WholeDecodeMeta table. The controller ([Verify]) owns the physical undo
-// journal for the trial and its partial commits.
+// Layer-major verification. Dense FP16 W4 can replay a whole-step graph;
+// short and paged trials run the same grouped traversal eagerly. The verifier
+// owns the bounded undo journal and commits only the accepted prefix.
 
 use super::{
-    full_tau, whole_decode::step_meta, Arena, ArgPack, Argument, AttnArgs, CombineChunkArgs,
-    EmbedArgs, FullAttentionArgs, GraphBuilder, KernelId, MoeArgs, NH, NKV, Result, Step,
-    SPLIT_TARGET, Visit,
+    Arena, ArgPack, Argument, AttnArgs, CombineChunkArgs, EmbedArgs, FullAttentionArgs,
+    GraphBuilder, KernelId, MoeArgs, NH, NKV, Result, SPLIT_TARGET, Step, Visit, full_tau,
+    whole_decode::step_meta,
 };
 use crate::gpu::{
-    driver::{self, DevicePtr, DevicePtrMut, LaunchConfig, Stream},
-    model::{EMBED_SET, EXT, HD},
     Engine, Sampler,
+    driver::{self, DevicePtr, DevicePtrMut, LaunchConfig, Stream},
+    model::{EMBED_SET, EXT},
 };
 use rocmrc::hip::{result::HipError, sys};
 use std::{ops::Range, ptr::NonNull, time::Instant};
@@ -292,55 +291,72 @@ impl Step<'_> {
         }
     }
 
-    // Caller has already reserved the physical KV/tape range and saved the transaction.
-    fn verify_graph(
+    // A short valid prefix of the producer buffer is the entire trial. The return
+    // receipt is host-visible before traversal, so no EOS/padding row is executed.
+    fn verify_proposals(
         &mut self,
-        pos: usize,
         rows: NonNull<i32>,
         root: u32,
         eos: u32,
-        key: VerifyKey,
-    ) -> Result<()> {
+        limit: usize,
+    ) -> Result<[u32; DETECTOR]> {
         let stream = self.device.stream.clone();
-        stream.context().bind_to_thread()?;
-        let metadata: [[u32; 8]; WIDTH] =
-            std::array::from_fn(|i| step_meta(pos + i, full_tau(self.model, pos + i)));
-        let (receipt, rebuild) = {
-            let verify = self.device.whole_decode.verify.as_mut().unwrap();
-            stream.memcpy_htod(metadata.as_flattened(), &mut verify.metadata)?;
-            let live = LiveInputs {
-                metadata: driver::address(verify.metadata.device_ptr(&stream).0),
-                proposals: driver::address(verify.proposals.device_ptr(&stream).0),
-                table: driver::address(verify.table.device_ptr(&stream).0),
-                head: key.head,
-                stock_loop: key.stock_loop,
-            };
-            self.verify_live = Some(live);
-            let receipt = words(driver::address(verify.receipt.device_ptr(&stream).0));
-            let rebuild = !verify.graph.as_ref().is_some_and(|(old, _)| *old == key);
-            (receipt, rebuild)
-        };
-        self.verifier_prefix = key.journal;
-        // The producer and this copy are sequential on the target stream. The captured
-        // graph only sees the stable proposal buffer, never the producer's allocation.
+        let v = self.device.whole_decode.verify.as_ref().unwrap();
+        let proposals = words(driver::address(v.proposals.device_ptr(&stream).0));
+        let receipt = words(driver::address(v.receipt.device_ptr(&stream).0));
         self.go(
             KernelId::VerifyPack,
             &PackProposal {
                 source: words(rows.as_ptr() as u64),
-                proposals: words(self.verify_live.unwrap().proposals),
+                proposals,
                 receipt,
                 root,
                 eos,
-                width: WIDTH as u32,
+                width: limit as u32,
                 vocab: self.model.n_vocab as u32,
             },
             (1, 1, 1),
             1,
         )?;
+        let v = self.device.whole_decode.verify.as_ref().unwrap();
+        let mut result = [0; DETECTOR];
+        result[..8].copy_from_slice(&stream.clone_dtoh(&v.receipt.slice(..8))?);
+        Ok(result)
+    }
+
+    fn verify_eager(&mut self, pos: usize, ids: &[u32], key: VerifyKey) -> Result<()> {
+        self.verifier_prefix = key.journal;
+        self.device.stream.memcpy_htod(
+            &ids.iter().map(|&id| id as i32).collect::<Vec<_>>(),
+            &mut self.device.toks.slice_mut(pos..pos + ids.len()),
+        )?;
+        self.device.stage_embedding(self.model, ids)?;
+        self.prefill_body(pos, ids.len(), false, None, None, &[], !key.head.sampled())
+    }
+
+    // Caller has already packed a full-width valid proposal and saved the transaction.
+    fn verify_graph(&mut self, pos: usize, key: VerifyKey) -> Result<()> {
+        let stream = self.device.stream.clone();
+        stream.context().bind_to_thread()?;
+        let metadata: [[u32; 8]; WIDTH] =
+            std::array::from_fn(|i| step_meta(pos + i, full_tau(self.model, pos + i)));
+        let rebuild = {
+            let verify = self.device.whole_decode.verify.as_mut().unwrap();
+            stream.memcpy_htod(metadata.as_flattened(), &mut verify.metadata)?;
+            self.verify_live = Some(LiveInputs {
+                metadata: driver::address(verify.metadata.device_ptr(&stream).0),
+                proposals: driver::address(verify.proposals.device_ptr(&stream).0),
+                table: driver::address(verify.table.device_ptr(&stream).0),
+                head: key.head,
+                stock_loop: key.stock_loop,
+            });
+            !verify.graph.as_ref().is_some_and(|(old, _)| *old == key)
+        };
+        self.verifier_prefix = key.journal;
         if rebuild {
             let started = Instant::now();
             let captured = GraphBuilder::capture(&stream, || {
-                self.prefill_body(0, WIDTH, false, None, None, &[])
+                self.prefill_body(0, WIDTH, false, None, None, &[], false)
             })
             .and_then(|builder| {
                 let nodes = builder.node_count();
@@ -355,7 +371,10 @@ impl Step<'_> {
                     verify.builds += 1;
                     eprintln!(
                         "[inkling] whole W4 HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={}",
-                        key.tapped, key.head.sampled(), started.elapsed().as_secs_f64() * 1000., key.head.label()
+                        key.tapped,
+                        key.head.sampled(),
+                        started.elapsed().as_secs_f64() * 1000.,
+                        key.head.label(),
                     );
                 }
                 Err(error) => {
@@ -370,19 +389,26 @@ impl Step<'_> {
             verify.graph.as_ref().unwrap().1.launch()?;
             verify.replays += 1;
         }
-        if key.head.sampled() {
-            return Ok(());
-        }
+        Ok(())
+    }
+
+    fn verify_collect(&mut self, pos: usize, width: usize, result: &mut [u32; DETECTOR]) -> Result<()> {
+        let stream = self.device.stream.clone();
+        let buffer = &self.device.whole_decode.verify.as_ref().unwrap().receipt;
+        let receipt = words(driver::address(buffer.device_ptr(&stream).0));
         self.go(
             KernelId::VerifyCollect,
             &CollectProposal {
                 receipt,
                 pos: pos as u32,
-                width: WIDTH as u32,
+                width: width as u32,
             },
             (1, 1, 1),
             32,
-        )
+        )?;
+        let buffer = &self.device.whole_decode.verify.as_ref().unwrap().receipt;
+        result[8..8 + width].copy_from_slice(&stream.clone_dtoh(&buffer.slice(8..8 + width))?);
+        Ok(())
     }
 
     pub(super) fn verify_embed(&mut self, row: usize, live: LiveInputs) -> Result<()> {
@@ -523,6 +549,22 @@ impl Step<'_> {
 /// trial into `keep` accepted rows (0 restores).
 pub(in crate::gpu) struct Verify {
     undo: Undo,
+    active: Option<Trial>,
+}
+
+#[derive(Clone, Copy)]
+struct Trial {
+    pos: usize,
+    width: usize,
+    pager: TrialPager,
+}
+
+#[derive(Clone, Copy)]
+enum TrialPager {
+    Dense,
+    Raw,
+    Packed,
+    Recent,
 }
 
 pub(in crate::gpu) struct Checked {
@@ -531,6 +573,7 @@ pub(in crate::gpu) struct Checked {
     #[cfg(test)]
     pub active: bool,
     head: VerifyHead,
+    width: usize,
 }
 
 impl Checked {
@@ -552,7 +595,7 @@ impl Checked {
                 // The tapped trunk left the normalized inputs in their reverse
                 // chronological rows. Project only the row the walk reached.
                 let ar = e.arena;
-                let row = physical_row(row);
+                let row = self.width - 1 - row;
                 let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
                 step.weight = super::OUTPUT_SET;
                 step.device.bind(step.model, step.weight)?;
@@ -573,22 +616,36 @@ impl Verify {
         e.device.load_verify_graph(&e.model, WIDTH)?;
         let cs_words = e.device.speculation_cs().len();
         let undo = Undo::new(&e.device.stream, &e.cache, cs_words)?;
-        Ok(Self { undo })
+        Ok(Self {
+            undo,
+            active: None,
+        })
     }
 
     #[cfg(feature = "serve")]
     pub(in crate::gpu) fn for_sequence(e: &Engine, cache: &super::super::Geometry) -> Result<Self> {
-        Ok(Self { undo: Undo::new(&e.device.stream, cache, e.device.sequence_cs_bytes() / size_of::<f32>())? })
+        Ok(Self {
+            undo: Undo::new(
+                &e.device.stream,
+                cache,
+                e.device.sequence_cs_bytes() / size_of::<f32>(),
+            )?,
+            active: None,
+        })
     }
 
     #[cfg(feature = "serve")]
     pub(in crate::gpu) fn sequence_bytes(e: &Engine) -> usize {
         let [swa, full] = e.cache.prefix_planes(0, 0);
+        let vector = e.cache.encoding().vector_words();
         let cs = e.device.sequence_cs_bytes();
-        (swa.heads + full.heads) * WIDTH * HD * size_of::<u16>() + cs + cs / 3
+        (swa.heads + full.heads) * WIDTH * vector * size_of::<u16>()
+            + cs
+            + cs / 3
             + (WIDTH + 1) * size_of::<i32>()
     }
 
+    #[cfg(test)]
     pub(in crate::gpu) fn check(
         &mut self,
         e: &mut Engine,
@@ -598,20 +655,111 @@ impl Verify {
         rows: NonNull<i32>,
         sampled: bool,
     ) -> Result<Checked> {
-        guards(e, pos)?;
-        self.undo.save(e, pos, WIDTH)?;
-        match self.trial(e, pos, root, eos, rows, sampled) {
-            Ok(receipt) => Ok(receipt),
+        self.check_width(e, pos, root, eos, rows, sampled, WIDTH)
+    }
+
+    pub(in crate::gpu) fn check_width(
+        &mut self,
+        e: &mut Engine,
+        pos: usize,
+        root: u32,
+        eos: u32,
+        rows: NonNull<i32>,
+        sampled: bool,
+        limit: usize,
+    ) -> Result<Checked> {
+        assert!(self.active.is_none() && (1..=WIDTH).contains(&limit));
+        e.check_position(pos + limit)?;
+        e.prepare_range(pos, pos + limit)?;
+        let limit = if e.pager.as_ref().is_some_and(|p| p.wht.is_some()) {
+            // Keep the selected far set identical to the row's own causal set.
+            // The next trial may start at that far frontier; it need not be scalar.
+            packed_width(pos, limit)
+        } else {
+            limit
+        };
+        e.reserve_token_tape(pos + limit)?;
+        let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
+        let mut receipt = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill)
+            .verify_proposals(rows, root, eos, limit)?;
+        let width = receipt[7] as usize;
+        assert!((1..=limit).contains(&width));
+        let pager_kind = if let Some(pager) = e.pager.as_mut() {
+            let overhead = pager.allocated_workspace().0;
+            if let Some(pool) = &mut pager.wht {
+                let slots = (0..crate::gpu::model::N_SLOT).filter(|&slot| e.cache.is_full(slot));
+                if pool.recent.is_some() {
+                    for slot in slots {
+                        let (k, v, cap) = e.cache.slot(slot);
+                        pool.import_until(
+                            &e.device,
+                            overhead,
+                            slot,
+                            [k as usize, v as usize, cap as usize],
+                            pos,
+                            false,
+                        )?;
+                    }
+                    TrialPager::Recent
+                } else {
+                    pool.begin_trial(&e.device, overhead, slots, pos, width)?;
+                    TrialPager::Packed
+                }
+            } else {
+                pager.begin_trial(&e.device, pos, width)?;
+                TrialPager::Raw
+            }
+        } else {
+            TrialPager::Dense
+        };
+        let trial = Trial {
+            pos,
+            width,
+            pager: pager_kind,
+        };
+        if let Err(error) = self.undo.save(e, trial) {
+            Self::finish_pager(e, trial, 0)?;
+            return Err(error);
+        }
+        self.active = Some(trial);
+        match self.trial(e, root, sampled, &mut receipt) {
+            Ok((head, gate)) => {
+                let active = gate == u32::MAX;
+                let safe_rows = if active { 0 } else { gate as usize };
+                assert!(safe_rows <= width);
+                Ok(Checked { receipt, head, width, safe_rows, #[cfg(test)] active })
+            }
             Err(error) => {
-                // Pre-submit rollback: the target state returns to `pos`
-                // (synchronized) before the caller sees the error.
-                self.undo.restore(e, pos, WIDTH)?;
+                self.commit(e, pos, 0)?;
                 Err(error)
             }
         }
     }
 
-    pub(in crate::gpu) fn commit_selected(&mut self, e: &mut Engine, pos: usize, keep: usize, correction: Option<u32>) -> Result<()> {
+    fn finish_pager(e: &mut Engine, trial: Trial, keep: usize) -> Result<()> {
+        match trial.pager {
+            TrialPager::Raw => e.pager.as_mut().unwrap().commit_trial(&e.device, keep),
+            TrialPager::Packed => {
+                e.pager
+                    .as_mut()
+                    .unwrap()
+                    .wht
+                    .as_mut()
+                    .unwrap()
+                    .finish_trial(keep);
+                Ok(())
+            }
+            TrialPager::Dense | TrialPager::Recent => Ok(()),
+        }
+    }
+
+    pub(in crate::gpu) fn commit_selected(
+        &mut self,
+        e: &mut Engine,
+        pos: usize,
+        keep: usize,
+        correction: Option<u32>,
+    ) -> Result<()> {
         self.commit(e, pos, keep)?;
         if keep != 0 && e.device.implants.has_stock_loop_escape() {
             e.device.publish_verify_loop(keep)?;
@@ -623,180 +771,202 @@ impl Verify {
     }
 
     pub(in crate::gpu) fn commit(&mut self, e: &mut Engine, pos: usize, keep: usize) -> Result<()> {
-        match keep {
-            0 => self.undo.restore(e, pos, WIDTH),
-            WIDTH => Ok(()),
-            _ if (1..WIDTH).contains(&keep) => self.undo.commit_suffix(e, pos, WIDTH, keep),
-            _ => Err(format!("invalid W4 verify keep={keep}").into()),
+        let trial = self.active.take().expect("unchecked verifier commit");
+        assert_eq!(trial.pos, pos);
+        assert!(keep <= trial.width);
+        if let Err(error) = Self::finish_pager(e, trial, keep) {
+            Self::finish_pager(e, trial, 0)?;
+            self.undo.restore(e, trial, 0)?;
+            return Err(error);
         }
+        if keep < trial.width {
+            self.undo.restore(e, trial, keep)?;
+        }
+        Ok(())
     }
 
     fn trial(
         &mut self,
         e: &mut Engine,
-        pos: usize,
         root: u32,
-        eos: u32,
-        rows: NonNull<i32>,
         sampled: bool,
-    ) -> Result<Checked> {
+        receipt: &mut [u32; DETECTOR],
+    ) -> Result<(VerifyHead, u32)> {
+        let Trial { pos, width, pager } = self.active.unwrap();
         let stream = e.device.stream.clone();
-        let (ptr, _write) = self.undo.row0.as_mut().unwrap().device_ptr_mut(&stream);
+        let (ptr, _write) = self.undo.row0.device_ptr_mut(&stream);
         let [lo, hi] = pointer_words(ptr as u64);
         let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
         let tapped = e.device.draft_capacity().is_some();
         let stock_loop = e.device.implants.has_stock_loop_escape();
-        let mut step = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill);
-        if tapped {
-            step.enable_draft_taps(WIDTH);
-        }
+        let graph = width == WIDTH
+            && matches!(pager, TrialPager::Dense)
+            && !e.cache.encoding().is_kv8()
+            && pos % EXT + width <= e.cache.capacities_now()[0]
+            && e.device.can_capture_whole_decode();
+        let key = VerifyKey {
+            journal: [lo, hi, 0],
+            tapped,
+            head: VerifyHead::new(sampled, None),
+            stock_loop,
+        };
         assert!(!sampled || tapped);
-        let head = VerifyHead::new(sampled, step.verify_head_scratch());
-        step.verify_graph(pos, rows, root, eos, VerifyKey { journal: [lo, hi, 0], tapped, head, stock_loop })?;
-        let receipt = &e.device.whole_decode.verify.as_ref().unwrap().receipt;
-        let words = if stock_loop { DETECTOR + 1 } else if sampled { 8 } else { DETECTOR };
-        let result = stream.clone_dtoh(&receipt.slice(..words))?;
-        e.device.check_experts()?;
-        let mut checks = [0; DETECTOR];
-        let predicted_words = DETECTOR.min(words);
-        checks[..predicted_words].copy_from_slice(&result[..predicted_words]);
-        let gate = if stock_loop { result[DETECTOR] } else { WIDTH as u32 };
-        let active = gate == u32::MAX;
-        let safe_rows = if active { 0 } else { gate as usize };
-        assert!(safe_rows <= WIDTH);
-        Ok(Checked {
-            receipt: checks,
-            head,
-            safe_rows,
-            #[cfg(test)]
-            active,
-        })
+        if graph {
+            let mut step = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill);
+            if tapped {
+                step.enable_draft_taps(width);
+            }
+            let head = VerifyHead::new(sampled, step.verify_head_scratch());
+            match step.verify_graph(pos, VerifyKey { head, ..key }) {
+                Ok(()) => {
+                    if !sampled {
+                        step.verify_collect(pos, width, receipt)?;
+                    }
+                    let gate = if stock_loop {
+                        let buffer = &step.device.whole_decode.verify.as_ref().unwrap().receipt;
+                        stream.clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
+                    } else {
+                        width as u32
+                    };
+                    step.device.check_experts()?;
+                    return Ok((head, gate));
+                }
+                Err(error) if error.is::<CaptureUnavailable>() => {
+                    step.device.stream.synchronize()?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        // The stock detector's gate and replay are only qualified in a full graph.
+        if stock_loop {
+            return Ok((key.head, 0));
+        }
+        let mut step = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill);
+        step.use_pager(e.pager.as_mut());
+        if tapped {
+            step.enable_draft_taps(width);
+        }
+        let mut ids = [root; WIDTH];
+        ids[1..width].copy_from_slice(&receipt[..width - 1]);
+        step.verify_eager(pos, &ids[..width], key)?;
+        if !sampled {
+            step.verify_collect(pos, width, receipt)?;
+        }
+        step.device.check_experts()?;
+        Ok((key.head, width as u32))
     }
 }
 
-fn guards(e: &Engine, pos: usize) -> Result<()> {
-    if !e.device.can_capture_whole_decode() || !e.prefill.is_fast() {
-        return Err("W4 verify needs the fast native whole-capture device".into());
-    }
-    if !e.dense_covers(pos + WIDTH) {
-        return Err("W4 verify window exceeds dense coverage".into());
-    }
-    if pos % EXT + WIDTH > e.cache.capacities_now()[0] {
-        return Err("W4 verify window intersects the SWA wrap".into());
-    }
-    if pos + WIDTH >= e.device.toks.len() {
-        return Err("W4 verify window exceeds the token tape".into());
-    }
-    Ok(())
-}
-
-// Bounded physical undo for one W4 trial: the SWA and full KV planes of the
-// window, the speculation conv state, the token tape and the row0 journal the
-// captured graph writes its first-row conv inputs into.
+// Only the physical rows touched by <=4 inputs and the fixed conv/tape state.
 struct Undo {
     swa: driver::Buffer<u16>,
-    full: Option<driver::Buffer<u16>>,
+    full: driver::Buffer<u16>,
     cs: driver::Buffer<f32>,
     toks: driver::Buffer<i32>,
-    row0: Option<driver::Buffer<f32>>,
-    width: usize,
+    row0: driver::Buffer<f32>,
 }
 
 impl Undo {
-    fn new(stream: &std::sync::Arc<driver::Stream>, cache: &super::super::Geometry, cs_words: usize) -> Result<Self> {
+    fn new(
+        stream: &std::sync::Arc<driver::Stream>,
+        cache: &super::super::Geometry,
+        cs_words: usize,
+    ) -> Result<Self> {
         let [swa, full] = cache.prefix_planes(0, 0);
+        let vector = cache.encoding().vector_words();
         Ok(Self {
-            swa: stream.alloc_zeros(swa.heads * WIDTH * HD)?,
-            full: Some(stream.alloc_zeros(full.heads * WIDTH * HD)?),
+            swa: stream.alloc_zeros(swa.heads * WIDTH * vector)?,
+            full: stream.alloc_zeros(full.heads * WIDTH * vector)?,
             cs: stream.alloc_zeros(cs_words)?,
-            row0: Some(stream.alloc_zeros(cs_words / 3)?),
+            row0: stream.alloc_zeros(cs_words / 3)?,
             toks: stream.alloc_zeros(WIDTH + 1)?,
-            width: WIDTH,
         })
     }
 
-    fn save(&mut self, e: &mut Engine, pos: usize, n: usize) -> Result<()> {
-        let stream = e.device.stream.clone();
-        let plane = e.cache.prefix_planes(0, 0)[0];
-        pitched(
-            &stream,
-            e.device.swa.buffer(),
-            pos % EXT * HD,
-            plane.pitch,
-            &mut self.swa,
-            0,
-            self.width * HD,
-            n * HD,
-            plane.heads,
-        )?;
-        stream.memcpy_dtod(e.device.speculation_cs(), &mut self.cs)?;
-        stream.memcpy_dtod(
-            &e.device.toks.slice(pos..=pos + n),
-            &mut self.toks.slice_mut(..=n),
-        )?;
-        if let Some(full) = &mut self.full {
-            let p = e.cache.prefix_planes(0, 0)[1];
-            pitched(
-                &stream,
-                e.device.full.buffer(),
-                pos * HD,
-                p.pitch,
-                full,
-                0,
-                self.width * HD,
-                n * HD,
-                p.heads,
-            )?;
+    fn save(&mut self, e: &mut Engine, trial: Trial) -> Result<()> {
+        let Trial { pos, width, pager } = trial;
+        let stream = &e.device.stream;
+        let planes = e.cache.prefix_planes(0, 0);
+        let caps = e.cache.capacities_now();
+        let vector = e.cache.encoding().vector_words();
+        let dense = matches!(pager, TrialPager::Dense | TrialPager::Recent);
+        for (index, (source, saved)) in [
+            (e.device.swa.buffer(), &mut self.swa),
+            (e.device.full.buffer(), &mut self.full),
+        ]
+        .into_iter()
+        .enumerate()
+        .take(if dense { 2 } else { 1 })
+        {
+            for (physical, relative, count) in physical_window(pos, 0..width, caps[index]) {
+                pitched(
+                    stream,
+                    source,
+                    physical * vector,
+                    planes[index].pitch,
+                    saved,
+                    relative * vector,
+                    WIDTH * vector,
+                    count * vector,
+                    planes[index].heads,
+                )?;
+            }
         }
+        stream.memcpy_dtod(
+            &e.device.toks.slice(pos..=pos + width),
+            &mut self.toks.slice_mut(..=width),
+        )?;
+        let stream = stream.clone();
+        stream.memcpy_dtod(e.device.speculation_cs(), &mut self.cs)?;
         Ok(())
     }
 
-    fn restore(&self, e: &mut Engine, pos: usize, n: usize) -> Result<()> {
-        let stream = e.device.stream.clone();
-        let plane = e.cache.prefix_planes(0, 0)[0];
-        pitched(
-            &stream,
-            &self.swa,
-            0,
-            self.width * HD,
-            e.device.swa.buffer_mut(),
-            pos % EXT * HD,
-            plane.pitch,
-            n * HD,
-            plane.heads,
-        )?;
-        stream.memcpy_dtod(&self.cs, e.device.speculation_cs())?;
+    fn restore(&self, e: &mut Engine, trial: Trial, keep: usize) -> Result<()> {
+        let Trial { pos, width, pager } = trial;
+        if keep == 0 {
+            let stream = e.device.stream.clone();
+            stream.memcpy_dtod(&self.cs, e.device.speculation_cs())?;
+        } else {
+            self.restore_conv(e, width, keep)?;
+        }
+        let stream = &e.device.stream;
+        let planes = e.cache.prefix_planes(0, 0);
+        let caps = e.cache.capacities_now();
+        let vector = e.cache.encoding().vector_words();
+        let dense = matches!(pager, TrialPager::Dense | TrialPager::Recent);
+        for (index, (saved, target)) in [
+            (&self.swa, e.device.swa.buffer_mut()),
+            (&self.full, e.device.full.buffer_mut()),
+        ]
+        .into_iter()
+        .enumerate()
+        .take(if dense { 2 } else { 1 })
+        {
+            for (physical, relative, count) in physical_window(pos, keep..width, caps[index]) {
+                pitched(
+                    stream,
+                    saved,
+                    relative * vector,
+                    WIDTH * vector,
+                    target,
+                    physical * vector,
+                    planes[index].pitch,
+                    count * vector,
+                    planes[index].heads,
+                )?;
+            }
+        }
+        // Keep the accepted input IDs and the one pending correction slot.
+        let first = if keep == 0 { 0 } else { keep + 1 };
         stream.memcpy_dtod(
-            &self.toks.slice(..=n),
-            &mut e.device.toks.slice_mut(pos..=pos + n),
+            &self.toks.slice(first..=width),
+            &mut e.device.toks.slice_mut(pos + first..=pos + width),
         )?;
-        self.restore_full(e, pos, n, 0)?;
         stream.synchronize()?;
         Ok(())
     }
 
-    fn restore_full(&self, e: &mut Engine, pos: usize, rows: usize, keep: usize) -> Result<()> {
-        let Some(full) = &self.full else {
-            return Ok(());
-        };
-        let p = e.cache.prefix_planes(0, 0)[1];
-        pitched(
-            &e.device.stream,
-            full,
-            keep * HD,
-            self.width * HD,
-            e.device.full.buffer_mut(),
-            (pos + keep) * HD,
-            p.pitch,
-            (rows - keep) * HD,
-            p.heads,
-        )?;
-        Ok(())
-    }
-
-    // Partial commit: rewind the live conv state to `keep` accepted rows via
-    // the journal, then restore only the rejected KV/tape suffix.
-    fn commit_suffix(&self, e: &mut Engine, pos: usize, rows: usize, keep: usize) -> Result<()> {
+    fn restore_conv(&self, e: &mut Engine, rows: usize, keep: usize) -> Result<()> {
         #[repr(C)]
         #[derive(Clone, Copy)]
         struct Restore([u32; 4]);
@@ -805,7 +975,7 @@ impl Undo {
         let stream = e.device.stream.clone();
         let channels = self.cs.len() / 3;
         let (original, _read) = self.cs.device_ptr(&stream);
-        let (row0, _journal) = self.row0.as_ref().unwrap().device_ptr(&stream);
+        let (row0, _journal) = self.row0.device_ptr(&stream);
         let [o_lo, o_hi] = pointer_words(original as u64);
         let [j_lo, j_hi] = pointer_words(row0 as u64);
         let args = ArgPack::with_prefix(
@@ -824,25 +994,53 @@ impl Undo {
             false,
             0..1,
         )?;
-        let plane = e.cache.prefix_planes(0, 0)[0];
-        pitched(
-            &stream,
-            &self.swa,
-            keep * HD,
-            self.width * HD,
-            e.device.swa.buffer_mut(),
-            ((pos % EXT) + keep) * HD,
-            plane.pitch,
-            (rows - keep) * HD,
-            plane.heads,
-        )?;
-        // The accepted inputs and their pending correction are already in the live tape.
-        stream.memcpy_dtod(
-            &self.toks.slice(keep + 1..=rows),
-            &mut e.device.toks.slice_mut(pos + keep + 1..=pos + rows),
-        )?;
-        self.restore_full(e, pos, rows, keep)
+        Ok(())
     }
+}
+
+fn packed_width(pos: usize, limit: usize) -> usize {
+    use crate::gpu::cache::pager::wht::{far_pages, PAGE_ROWS};
+    let next = EXT + (far_pages(pos) + 1) * PAGE_ROWS - 1;
+    limit.min(next - pos)
+}
+
+#[test]
+fn trial_cuts_at_exact_sparse_frontier_not_at_swa_wrap() {
+    assert_eq!(packed_width(EXT - 2, WIDTH), WIDTH);
+    assert_eq!(packed_width(EXT + 3 * 128 - 3, WIDTH), 2);
+    assert_eq!(packed_width(EXT + 3 * 128 - 2, WIDTH), 1);
+    assert_eq!(packed_width(EXT + 3 * 128 - 1, WIDTH), WIDTH);
+}
+
+fn physical_window(
+    pos: usize,
+    rows: Range<usize>,
+    cap: usize,
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    let physical = (pos + rows.start) % cap;
+    let first = rows.len().min(cap - physical);
+    [
+        (physical, rows.start, first),
+        (0, rows.start + first, rows.len() - first),
+    ]
+    .into_iter()
+    .filter(|&(_, _, count)| count != 0)
+}
+
+#[test]
+fn undo_rows_wrap_after_the_accepted_prefix() {
+    assert_eq!(
+        physical_window(1022, 0..4, 1024).collect::<Vec<_>>(),
+        [(1022, 0, 2), (0, 2, 2)]
+    );
+    assert_eq!(
+        physical_window(1022, 1..4, 1024).collect::<Vec<_>>(),
+        [(1023, 1, 1), (0, 2, 2)]
+    );
+    assert_eq!(
+        physical_window(1022, 2..4, 1024).collect::<Vec<_>>(),
+        [(0, 2, 2)]
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -923,12 +1121,13 @@ fn sampled_w4_head_matches_scalar_bits_and_continuation() -> Result<()> {
     session.prefill(&[100, 101, 102, 103, 104, 105, 106, 107], true)?;
     let pos = session.pos;
     let e = session.engine;
+    let seed = e.device.capture_prefix_state(&e.cache, pos)?;
     let stream = e.device.stream.clone();
-    let proposals = stream.clone_htod(&[108, eos as i32, 110, 111, 112, 113, 114])?;
+    let proposals = stream.clone_htod(&[108, 109, 110, 111, 112, 113, 114])?;
     let (ptr, _read) = proposals.device_ptr(&stream);
     let rows = NonNull::new(ptr.cast::<i32>()).unwrap();
     let selected = verify.check(e, pos, 99, eos, rows, true)?;
-    assert_eq!(selected.receipt[7], 2);
+    assert_eq!(selected.receipt[7], WIDTH as u32);
     let VerifyHead::SampledBatch(logits) = selected.head else {
         panic!("stock native IQ3 should qualify for the W4 head");
     };
@@ -958,7 +1157,7 @@ fn sampled_w4_head_matches_scalar_bits_and_continuation() -> Result<()> {
     let graphs = e.device.whole_decode.verify.as_ref().unwrap();
     assert_eq!((graphs.builds, graphs.replays), (1, 2));
 
-    verify.commit(e, pos, 0)?;
+    e.device.restore_prefix_state(&e.cache, &seed)?;
     e.device.release_verify()?;
     drop(verify);
     let mut verify = Verify::new(e)?;
@@ -992,7 +1191,7 @@ mod stock_cut_tests {
             let mut receipt = [0; DETECTOR];
             receipt[..3].copy_from_slice(&[11, 12, 13]);
             receipt[7] = WIDTH as u32;
-            let mut checked = Checked { head: VerifyHead::Greedy, receipt, safe_rows, active: false };
+            let mut checked = Checked { head: VerifyHead::Greedy, receipt, safe_rows, active: false, width: WIDTH };
             let cut = Some(checked.receipt[safe_rows - 1]);
             assert_eq!(checked.crossing_offer(safe_rows, cut), cut);
             assert_eq!(checked.crossing_offer(safe_rows - 1, cut), None);

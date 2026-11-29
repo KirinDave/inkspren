@@ -31,6 +31,14 @@ fn recent_ring_covers_a_full_tile_past_256k() {
 
 #[cfg(any(test, feature = "rocm"))]
 pub(in crate::gpu) const RECENT_ROWS: usize = EXT + 2 * PAGE_ROWS;
+// A legacy packed trial may write reserved suffix rows, but never expose them
+// to eviction. A rejected summary is overwritten when its page really seals.
+struct Trial {
+    pos: usize,
+    end: usize,
+    slots: [bool; N_SLOT],
+}
+
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub(in crate::gpu) struct RecentArgs {
@@ -471,6 +479,7 @@ pub(in crate::gpu) struct Pool {
     pub fetch: Option<Buffer<u32>>,
     pub recent: Option<Recent>,
     payload_cap: Option<usize>,
+    trial: Option<Trial>,
 }
 
 impl Pool {
@@ -492,6 +501,7 @@ impl Pool {
             fetch: None,
             recent: None,
             payload_cap,
+            trial: None,
         })
     }
 
@@ -643,8 +653,10 @@ impl Pool {
         self.visits
             .iter()
             .enumerate()
-            .filter(|(_, visit)| {
-                let sealed = if self.recent.is_some() { visit.rows / PAGE_ROWS } else { far_pages(visit.rows) };
+            .filter(|(slot, visit)| {
+                let rows = self.trial.as_ref().filter(|t| t.slots[*slot])
+                    .map_or(visit.rows, |t| t.pos);
+                let sealed = if self.recent.is_some() { rows / PAGE_ROWS } else { far_pages(rows) };
                 visit.first_device < sealed
             })
             .min_by_key(|(_, visit)| visit.first_device)
@@ -689,7 +701,7 @@ impl Pool {
     ) -> Result<bool> {
         // Wide scratch is optional. Admit it only after reserving a fully resident
         // prefill; otherwise let real chunk boundaries seal pages before recycling.
-        if self.cold.bytes() != [0, 0] {
+        if self.trial.is_some() || self.cold.bytes() != [0, 0] {
             return Ok(false);
         }
         let mut payload = 0;
@@ -737,6 +749,40 @@ impl Pool {
         }
     }
 
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) fn begin_trial(
+        &mut self,
+        device: &Device,
+        overhead: usize,
+        slots: impl Iterator<Item = usize>,
+        pos: usize,
+        rows: usize,
+    ) -> Result<()> {
+        assert!(self.trial.is_none() && self.recent.is_none());
+        assert!((1..=4).contains(&rows));
+        let end = pos + rows;
+        let mut trial = Trial { pos, end, slots: [false; N_SLOT] };
+        for slot in slots {
+            assert_eq!(self.visits[slot].rows, pos);
+            self.reserve(device, overhead, slot, end)?;
+            trial.slots[slot] = true;
+        }
+        self.trial = Some(trial);
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) fn finish_trial(&mut self, keep: usize) {
+        let trial = self.trial.take().expect("active packed trial");
+        assert!(keep <= trial.end - trial.pos);
+        for (slot, visit) in self.visits.iter_mut().enumerate() {
+            if trial.slots[slot] {
+                assert!(visit.rows <= trial.end && trial.pos + keep <= visit.rows);
+                visit.rows = trial.pos + keep;
+            }
+        }
+    }
+
     pub fn reserve(
         &mut self,
         device: &Device,
@@ -744,7 +790,12 @@ impl Pool {
         slot: usize,
         end: usize,
     ) -> Result<()> {
-        assert!(self.reserve_pages(device, overhead, slot, end, true)?);
+        if let Some(trial) = &self.trial {
+            assert!(trial.slots[slot] && end <= trial.end);
+            assert!(end.div_ceil(PAGE_ROWS) <= self.visits[slot].pages.len());
+        } else {
+            assert!(self.reserve_pages(device, overhead, slot, end, true)?);
+        }
         Ok(())
     }
 
@@ -878,6 +929,24 @@ impl Pool {
         }
         Ok(true)
     }
+}
+
+#[cfg(all(test, feature = "rocm-iq3"))]
+#[test]
+fn trial_never_turns_rejected_suffix_into_an_eviction_source() {
+    let pos = EXT + 3 * PAGE_ROWS - 2;
+    let mut pool = Pool::new(Mode::Kv4, 32 * PAGE_ROWS, 2, None).unwrap();
+    let slot = 0;
+    let visit = &mut pool.visits[slot];
+    visit.rows = pos + 4;
+    visit.first_device = far_pages(pos);
+    let mut slots = [false; N_SLOT];
+    slots[slot] = true;
+    pool.trial = Some(Trial { pos, end: pos + 4, slots });
+    assert_eq!(pool.eviction_slot(), None);
+    pool.finish_trial(0);
+    assert_eq!(pool.visits[slot].rows, pos);
+    assert_eq!(pool.eviction_slot(), None);
 }
 
 #[test]

@@ -12,6 +12,9 @@ impl Pager {
         start: usize,
         words: &[u16],
     ) -> Result<bool> {
+        if self.trial.is_some() {
+            return Err("paged V8 import during an active trial".into());
+        }
         self.check_start(slot, start)?;
         assert_eq!(words.len(), V8_WORDS);
         let visit = self.visit(slot);
@@ -85,11 +88,14 @@ impl Pager {
     ) -> Result<()> {
         let row_words = self.encoding.row_words();
         assert!(words.len().is_multiple_of(row_words));
+        if self.trial.is_some() {
+            return Err("paged import during an active trial".into());
+        }
         self.append_rows(
             device,
             slot,
             start..start + words.len() / row_words,
-            Some(words),
+            Rows::Host(words),
         )
     }
 }

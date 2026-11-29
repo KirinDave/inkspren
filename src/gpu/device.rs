@@ -2058,10 +2058,13 @@ impl Device {
                 KernelId::WhtAppendChunk,
                 KernelId::WhtFoldPages,
                 KernelId::WhtFoldPagesKv4,
+                KernelId::WhtFoldPagesKv4Independent,
                 KernelId::WhtFetchUnion,
+                KernelId::WhtFetchUnionIndependent,
                 KernelId::WhtMergePages,
                 KernelId::WhtSealChunk,
                 KernelId::WhtSelect,
+                KernelId::WhtSelectIndependent,
             ] {
                 self.functions.bind(id, module.load_function(id.name())?);
             }
@@ -2116,6 +2119,9 @@ impl Device {
         ] {
             self.functions.bind(id, module.load_function(id.name())?);
         }
+        #[cfg(feature = "rocm-iq3")]
+        self.functions.bind(KernelId::PagedKvPreparePrefix,
+            module.load_function(KernelId::PagedKvPreparePrefix.name())?);
         if !encoding.is_kv8() {
             let id = KernelId::PagedKvCommitRecent;
             self.functions.bind(id, module.load_function(id.name())?);

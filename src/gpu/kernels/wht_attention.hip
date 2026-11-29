@@ -200,18 +200,21 @@ INK_KERNEL(k_wht_seal_chunk) {
 
 // This stage scores up to sixteen chronological queries together, sharing a retrieval mask.
 // Four radix passes keep the complete threshold bucket; ties choose lower logical page IDs.
-INK_KERNEL(k_wht_select) {
-    const auto a = arg<SparseArgs>(packed_args);
+// Group = 1 scores one row per block instead, so every row of a trial keeps its own exact
+// mask; a trial shares one far cutoff because the caller confines it to a single page.
+namespace {
+template<uint Group>
+__device__ __forceinline__ void select_pages(SparseArgs a, float *A) {
     const auto &c = a.base.chunk;
     const uint tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
     const uint group = blockIdx.x, g = blockIdx.y;
-    const uint first = group*sp::subgroup, end = min(first+sp::subgroup,c.tokens);
+    const uint first = group*Group, end = min(first+Group,c.tokens);
     auto *mask = mask_for(a,group,g);
     auto *score = mask - a.far;
     const auto *pins = reinterpret_cast<const uint *>(a.pins.value());
     const auto *wht = reinterpret_cast<const sp::Wht2 *>(a.summary.value());
     const auto *quest = reinterpret_cast<const sp::Quest *>(a.summary.value());
-    __shared__ float q[sp::subgroup][3 * HD], sink[sp::subgroup][3];
+    __shared__ float q[Group][3 * HD], sink[Group][3];
     __shared__ uint hist[256], prefix, remaining, equal_base;
     __shared__ uint counts[8];
 
@@ -268,6 +271,15 @@ INK_KERNEL(k_wht_select) {
         if (tid == 0) for (uint i = 0; i < 8; ++i) equal_base += counts[i];
         __syncthreads();
     }
+}
+} // namespace
+
+INK_KERNEL(k_wht_select) {
+    select_pages<sp::subgroup>(arg<SparseArgs>(packed_args), A);
+}
+
+INK_KERNEL(k_wht_select_independent) {
+    select_pages<1>(arg<SparseArgs>(packed_args), A);
 }
 
 #ifdef INK_WHT_TEST_REFERENCE
@@ -572,7 +584,7 @@ __device__ __forceinline__ void resolve_range(
 }
 
 
-template<bool Kv4>
+template<bool Kv4, uint Group = sp::subgroup>
 __device__ __forceinline__ void fold_pages(
     const FoldArgs &f, const uchar *PB, float *A, Fold &tile, float *scratch) {
     const auto &s = f.sparse;
@@ -597,7 +609,7 @@ __device__ __forceinline__ void fold_pages(
 
     const auto *tables = reinterpret_cast<const uint64_t *>(f.table.value());
     const auto *relb = reinterpret_cast<const float4 *>(PB + d.relbias_w);
-    const auto *mask = s.style != 0 && s.top != 0 && s.top < s.far ? mask_for(s, row / sp::subgroup, g) : nullptr;
+    const auto *mask = s.style != 0 && s.top != 0 && s.top < s.far ? mask_for(s, row / Group, g) : nullptr;
     float m[3] = {-INFINITY, -INFINITY, -INFINITY}, z[3] = {};
     float4 val[3] = {};
     for (uint page = first; page < last; ++page) {
@@ -657,6 +669,12 @@ INK_KERNEL(k_wht_fold_pages_kv4) {
     __shared__ Fold tile;
     __shared__ float scratch[HD];
     fold_pages<true>(arg<FoldArgs>(packed_args), PB, A, tile, scratch);
+}
+
+INK_KERNEL(k_wht_fold_pages_kv4_independent) {
+    __shared__ Fold tile;
+    __shared__ float scratch[HD];
+    fold_pages<true, 1>(arg<FoldArgs>(packed_args), PB, A, tile, scratch);
 }
 
 INK_KERNEL(k_wht_merge_pages) {
@@ -739,14 +757,26 @@ static_assert(sizeof(FetchArgs) == 784 && alignof(FetchArgs) == 4);
 
 // Fold masks remain per query group/KV head; only the requested cold payloads
 // are unioned. One readback for this visit, before any backing transfer.
-INK_KERNEL(k_wht_fetch_union) {
-    const auto f = arg<FetchArgs>(packed_args);
+// Group = 1 unions each row's exact mask, so a per-row trial transfers exactly the
+// pages some row asked for: no padded bits, no page beyond the caller's far cutoff.
+namespace {
+template<uint Group>
+__device__ __forceinline__ void fetch_union(FetchArgs f) {
     const uint word = blockIdx.x * blockDim.x + threadIdx.x;
     if (word >= f.words) return;
     const auto &s = f.sparse;
-    const uint groups = (s.base.chunk.tokens + sp::subgroup - 1) / sp::subgroup;
+    const uint groups = (s.base.chunk.tokens + Group - 1) / Group;
     uint bits = 0;
     for (uint q = 0; q < groups; ++q)
         for (uint g = 0; g < NKV; ++g) bits |= mask_for(s, q, g)[word];
     reinterpret_cast<uint *>(f.target.value())[word] = bits;
+}
+} // namespace
+
+INK_KERNEL(k_wht_fetch_union) {
+    fetch_union<sp::subgroup>(arg<FetchArgs>(packed_args));
+}
+
+INK_KERNEL(k_wht_fetch_union_independent) {
+    fetch_union<1>(arg<FetchArgs>(packed_args));
 }

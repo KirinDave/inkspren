@@ -458,8 +458,6 @@ impl Engine {
                                                  overhead + pool.allocation())?;
         self.device.stream.synchronize()?;
         // No source owners are retired until every imported page and the tail are ready.
-        #[cfg(feature = "rocm-iq3")]
-        self.bypass_drafting("sparse Full cache uses ordinary decode", true)?;
         let [ram, file] = pool.backing_bytes();
         eprintln!("[inkling] Full KV migrated at row {pos}: sparse before {first}, FP16 recent from {first}, {ram} RAM + {file} file B, {:.3} s", started.elapsed().as_secs_f64());
         pager.wht = Some(pool);
@@ -469,8 +467,6 @@ impl Engine {
     }
 
     fn start_pager(&mut self, start: usize) -> Result<cache::pager::Pager> {
-        #[cfg(feature = "rocm-iq3")]
-        self.bypass_drafting("paged cache uses the ordinary verifier", true)?;
         let encoding = self.cache.encoding();
         self.device.release_hot_pairs()?;
         self.device
@@ -1437,8 +1433,7 @@ impl Engine {
             && !self.model.uses_mixed_iq()
             && self.device.uses_resident_native_iq3()
             && self.device.patch_plan().is_empty()
-            && !self.device.has_imsa()
-            && self.draft.is_none();
+            && !self.device.has_imsa();
     }
 }
 

@@ -101,13 +101,17 @@ kernels! {
     WhtAppendChunk => "k_wht_append_chunk",
     WhtFoldPages => "k_wht_fold_pages",
     WhtFoldPagesKv4 => "k_wht_fold_pages_kv4",
+    WhtFoldPagesKv4Independent => "k_wht_fold_pages_kv4_independent",
     WhtFetchUnion => "k_wht_fetch_union",
+    WhtFetchUnionIndependent => "k_wht_fetch_union_independent",
     WhtMergePages => "k_wht_merge_pages",
     WhtSealChunk => "k_wht_seal_chunk",
     WhtSelect => "k_wht_select",
+    WhtSelectIndependent => "k_wht_select_independent",
 
     // Paged attention, FP16 and KV8
     PagedKvPrepare => "k_paged_kv_prepare",
+    PagedKvPreparePrefix => "k_paged_kv_prepare_prefix",
     PagedAttnHistory => "k_paged_attn_history",
     PagedAttnCurrent => "k_paged_attn_current",
     PagedAttnFinish => "k_paged_attn_finish",

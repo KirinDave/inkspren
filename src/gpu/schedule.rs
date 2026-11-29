@@ -176,6 +176,8 @@ impl<'a> Step<'a> {
             return self.wht_attention(slot, args, pos, rows, act);
         }
         let pager = self.pager.as_deref_mut().expect("paged full attention");
+        #[cfg(feature = "rocm-iq3")]
+        let journal = self.verifier_prefix;
         let issue = |device: &mut Device,
                      name: KernelId,
                      args: &PagedArgs,
@@ -186,9 +188,16 @@ impl<'a> Step<'a> {
                 block_dim: (128, 1, 1),
                 shared_mem_bytes: 0,
             };
+            let pack = ArgPack::new(std::slice::from_ref(args));
+            #[cfg(feature = "rocm-iq3")]
+            let (name, pack) = if name == KernelId::PagedKvPrepare && journal != [0; 3] {
+                (KernelId::PagedKvPreparePrefix, ArgPack::with_prefix(args, journal))
+            } else {
+                (name, pack)
+            };
             device.dispatch_kv(
                 name,
-                &ArgPack::new(std::slice::from_ref(args)),
+                &pack,
                 config,
                 weight,
                 false,
@@ -321,6 +330,11 @@ impl<'a> Step<'a> {
         let overhead = pager.allocated_workspace().0;
         let pool = pager.wht.as_mut().unwrap();
         let end = pos + rows;
+        #[cfg(feature = "rocm-iq3")]
+        let journal = self.verifier_prefix;
+        #[cfg(not(feature = "rocm-iq3"))]
+        let journal = [0; 3];
+        let independent = journal != [0; 3] && pool.mode == super::cache::pager::wht::Mode::Kv4;
         let hybrid = pool.recent.is_some();
         let (k, v, cap) = self.cache.slot(slot);
         let [k, v, cap] = [k as usize, v as usize, cap as usize];
@@ -365,10 +379,15 @@ impl<'a> Step<'a> {
             row_count: 0,
         };
         let packed = |a| ArgPack::new(&[a]);
+        let prepare = (KernelId::PagedKvPrepare, ArgPack::new(&[base]));
+        #[cfg(feature = "rocm-iq3")]
+        let prepare = if journal == [0; 3] { prepare } else {
+            (KernelId::PagedKvPreparePrefix, ArgPack::with_prefix(&base, journal))
+        };
         issue(
             self.device,
-            KernelId::PagedKvPrepare,
-            &ArgPack::new(&[base]),
+            prepare.0,
+            &prepare.1,
             (NKV as u32, 1, 1),
             None,
         )?;
@@ -403,6 +422,7 @@ impl<'a> Step<'a> {
             None,
         )?;
         let fold_kernel = match pool.mode {
+            super::cache::pager::wht::Mode::Kv4 if independent => KernelId::WhtFoldPagesKv4Independent,
             super::cache::pager::wht::Mode::Kv4 => KernelId::WhtFoldPagesKv4,
             #[cfg(test)]
             super::cache::pager::wht::Mode::K3V2 => KernelId::WhtFoldPages,
@@ -423,12 +443,12 @@ impl<'a> Step<'a> {
             (0, None)
         };
         let mut attend = |device: &mut Device, sparse: Option<SparseArgs>| -> Result<()> {
-            let groups = rows.div_ceil(QUERY_GROUP);
+            let groups = if independent { rows } else { rows.div_ceil(QUERY_GROUP) };
             let scored = sparse.filter(|a| a.top > 0 && a.top < a.far);
             if let Some(a) = scored {
                 launch(
                     device,
-                    KernelId::WhtSelect,
+                    if independent { KernelId::WhtSelectIndependent } else { KernelId::WhtSelect },
                     &ArgPack::new(&[a]),
                     (groups as u32, NKV as u32, 1),
                     256,
@@ -488,7 +508,7 @@ impl<'a> Step<'a> {
                     let (ptr, guard) = fetch.device_ptr_mut(&stream);
                     issue(
                         device,
-                        KernelId::WhtFetchUnion,
+                        if independent { KernelId::WhtFetchUnionIndependent } else { KernelId::WhtFetchUnion },
                         &ArgPack::new(&[FetchArgs::new(a, ptr as usize, words)]),
                         (words.div_ceil(128) as u32, 1, 1),
                         None,
@@ -632,9 +652,10 @@ impl<'a> Step<'a> {
         images: &[ImageRows],
     ) -> Result<()> {
         self.device.stage_embedding(self.model, ids)?;
-        self.prefill_body(start, ids.len(), emit, readout, cancel, images)
+        self.prefill_body(start, ids.len(), emit, readout, cancel, images, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prefill_body(
         &mut self,
         start: usize,
@@ -643,6 +664,7 @@ impl<'a> Step<'a> {
         readout: Option<&mut LogitReadout<'_>>,
         cancel: Option<&dyn Fn() -> bool>,
         images: &[ImageRows],
+        all_argmax: bool,
     ) -> Result<()> {
         let positions = start..start + count;
         let first_readout = readout.as_ref().map(|readout| readout.first);
@@ -666,11 +688,22 @@ impl<'a> Step<'a> {
             blocks.push(cur);
             return self.verify_output(live, positions, &blocks);
         }
-        if let Some(readout) = readout.filter(|r| r.first <= last) {
+        if all_argmax || first_readout.is_some_and(|first| first <= last) {
+            let mut readout = readout;
+            let first = if all_argmax {
+                start
+            } else {
+                start.max(first_readout.unwrap())
+            };
             blocks.push(cur);
-            for pos in start.max(readout.first)..=last {
+            for pos in first..=last {
                 self.project_head(last - pos, &blocks)?;
-                readout.read(self.device, self.ar, pos)?;
+                if let Some(readout) = readout.as_deref_mut().filter(|r| r.first <= pos) {
+                    readout.read(self.device, self.ar, pos)?;
+                }
+                if all_argmax {
+                    self.write_argmax(pos, self.ar.logits)?;
+                }
             }
             blocks.pop();
         }
@@ -847,7 +880,6 @@ impl<'a> Step<'a> {
             })
     }
 
-    #[cfg(feature = "rocm-iq3")]
     fn write_argmax(&mut self, pos: usize, logits_off: u32) -> Result<()> {
         let ar = self.ar;
         let act = 0..ar.allocation_words();
@@ -860,7 +892,11 @@ impl<'a> Step<'a> {
             ..Default::default()
         };
         self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
-        self.whole_argmax(am, self.verify_live.unwrap().meta_at(pos), act)
+        #[cfg(feature = "rocm-iq3")]
+        if let Some(live) = self.verify_live {
+            return self.whole_argmax(am, live.meta_at(pos), act);
+        }
+        self.go_in(KernelId::Argmax2, &am, (1, 1, 1), 32, act, 0)
     }
 
     #[allow(clippy::too_many_arguments)]

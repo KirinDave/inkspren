@@ -191,7 +191,11 @@ impl Active {
             Phase::Setup => {
                 let plan = engine
                     .with_live(&mut self.live, tk.eos, |session| {
-                        let plan = prefix::prepare_claim(
+                        #[cfg(feature = "rocm-iq3")]
+                        if !images.is_empty() {
+                            session.engine.bypass_drafting("image input", false)?;
+                        }
+                        prefix::prepare_claim(
                             session,
                             cache,
                             self.claim.as_mut(),
@@ -200,12 +204,7 @@ impl Active {
                             completion.request_id(),
                             tool_request,
                             &cancel,
-                        )?;
-                        #[cfg(feature = "rocm-iq3")]
-                        if !images.is_empty() {
-                            session.engine.bypass_drafting("image input", false)?;
-                        }
-                        Ok(plan)
+                        )
                     })
                     .map_err(quantum::internal)?
                     .ok_or(Failure::Cancelled)?;

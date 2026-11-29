@@ -124,4 +124,30 @@ mod tests {
             assert_eq!(old_complete_pages(n, true), n.saturating_sub(2));
         }
     }
+
+    #[test]
+    fn trial_publish_width_keeps_the_originally_open_page_unsealable() {
+        // A deferred trial publishes at most TRIAL_ROWS rows, far below one
+        // tile. The page that was open before the publish either stays open
+        // or fills to become the newest complete page; sealing excludes both,
+        // so a publish rollback never meets a sealed V8 page it would have
+        // to truncate.
+        for pages in 1..8 {
+            for open in 0..TILE_ROWS {
+                for keep in 1..=TRIAL_ROWS {
+                    let filled = open + keep;
+                    if filled < TILE_ROWS {
+                        // Still the open tail.
+                        assert!(old_complete_pages(pages, true) <= pages - 1);
+                    } else {
+                        // Filled to the newest complete page, with at most one
+                        // trailing new open page of fewer than TILE_ROWS rows.
+                        let grew = filled > TILE_ROWS;
+                        let count = pages + usize::from(grew);
+                        assert!(old_complete_pages(count, grew) <= pages - 1);
+                    }
+                }
+            }
+        }
+    }
 }

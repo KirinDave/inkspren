@@ -67,6 +67,22 @@ impl Device {
                 WeightStorage::Iq3 { backend, spill: None, .. } if backend.mode().uses_native(true, 1))
     }
 
+    /// Cold expert banks use an eager grouped verifier. Its router, uploads and
+    /// expert kernels have to run in order for each visit on the owning stream.
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) fn can_verify_staged(&self) -> bool {
+        self.whole_decode.enabled
+            && self.wide.is_none()
+            && self.policy_head.is_none()
+            && self.patch_plan().is_empty()
+            && !self.implants.has_persona()
+            && !self.implants.has_imsa()
+            && matches!(&self.weights,
+                WeightStorage::Iq3 { backend, spill: Some(_), sets }
+                    if matches!(backend.as_ref(), super::Iq3Backend::Native(_))
+                        && sets[crate::gpu::model::OUTPUT_SET].is_some())
+    }
+
     pub(in crate::gpu) fn upload_whole_decode(
         &mut self,
         model: &RuntimeModel,

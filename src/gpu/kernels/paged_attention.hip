@@ -1,5 +1,6 @@
 #include "paged_attention.h"
 #include "paged_v8.h"
+#include "verifier_prefix.h"
 #ifdef INK_KV8
 #include "kv8_device.h"
 #endif
@@ -65,11 +66,21 @@ __device__ __forceinline__ float2 normalize_kv(float kx, float vx, const float r
 
 // One block per KV head advances raw taps oldest-first. The consumed projection
 // pair becomes that query's FP32 current row; pack rounds it after attention.
+//
+// Prefix is the journal a direct W4 trial rewinds from: row 0's convolution INPUT
+// is recorded for every channel in the caller's row-0 buffer (the layout
+// k_commit_conv_prefix reads), and the taps are journalled once the trial has kept
+// prefix.keep rows. Rows at or past keep never enter the KV8 staging plane; the
+// FP16 arm writes only the arena, and the caller's pack pass publishes the kept
+// prefix alone. prefix.keep stays 0 for an ordinary dispatch, which journals
+// nothing and advances the taps in place exactly as before.
+template<bool Prefix = false>
 __device__ __forceinline__ void kv_prepare(
     const PagedArgs &chunk, const uchar *PB, float *A, float *CS
 #ifdef INK_KV8
     , half *KV
 #endif
+    , VerifierPrefix prefix = {}
 ) {
     const AttnArgs &a = chunk.attn;
     const uint tid = threadIdx.x, g = blockIdx.x, c = g * HD + tid;
@@ -82,14 +93,26 @@ __device__ __forceinline__ void kv_prepare(
         constexpr float scale = 1.0f / 3.0f;
         const float kx = conv_kv(arena, PB, a.k_off, a.kconv_w, a.kdyn_off, g, c, scale, kt);
         const float vx = conv_kv(arena, PB, a.v_off, a.vconv_w, a.vdyn_off, g, c, scale, vt);
+        if constexpr (Prefix) {
+            if (prefix && row == 0) {
+                prefix.first(a.cs_off / 3 + c, kt.h2);
+                prefix.first(a.cs_off / 3 + NKV * HD + c, vt.h2);
+            }
+            if (row + 1 == prefix.keep) { kt.store(kh); vt.store(vh); }
+        }
         reduce_kv(kx, vx, red, sg, lane);
         __syncthreads();
         const auto [k, v] = normalize_kv(kx, vx, red);
 #ifdef INK_KV8
-        half *out = KV + size_t(row) * (2 * NKV * a.istr);
-        const auto stored = ink_kv8::store(out + g * a.istr, out + (NKV + g) * a.istr, tid, k, v);
-        arena[a.k_off + c] = stored.x;
-        arena[a.v_off + c] = stored.y;
+        if (!Prefix || !prefix.keep || row < prefix.keep) {
+            half *out = KV + size_t(row) * (2 * NKV * a.istr);
+            const auto stored = ink_kv8::store(out + g * a.istr, out + (NKV + g) * a.istr, tid, k, v);
+            arena[a.k_off + c] = stored.x;
+            arena[a.v_off + c] = stored.y;
+        } else {
+            arena[a.k_off + c] = k;
+            arena[a.v_off + c] = v;
+        }
 #else
         arena[a.k_off + c] = k;
         arena[a.v_off + c] = v;
@@ -97,7 +120,7 @@ __device__ __forceinline__ void kv_prepare(
         // No wave may overwrite this row's reduction while another wave reads it.
         __syncthreads();
     }
-    kt.store(kh); vt.store(vh);
+    if (!Prefix || !prefix.keep) { kt.store(kh); vt.store(vh); }
 }
 
 
@@ -317,6 +340,17 @@ INK_KERNEL(k_paged_kv_prepare) {
     kv_prepare(arg<PagedArgs>(packed_args), PB, A, CS, KV);
 #else
     kv_prepare(arg<PagedArgs>(packed_args), PB, A, CS);
+#endif
+}
+
+// Journal-capable prepare for a direct W4 trial: the same normalization and K/V
+// writes as an ordinary dispatch, plus the row-0 convolution-input capture and the
+// tap journal that k_commit_conv_prefix rewinds the chunk's CS from.
+INK_KERNEL(k_paged_kv_prepare_prefix) {
+#ifdef INK_KV8
+    kv_prepare<true>(arg<PagedArgs>(packed_args), PB, A, CS, KV, VerifierPrefix::read(packed_args));
+#else
+    kv_prepare<true>(arg<PagedArgs>(packed_args), PB, A, CS, VerifierPrefix::read(packed_args));
 #endif
 }
 

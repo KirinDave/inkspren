@@ -233,41 +233,42 @@ pub(super) fn prefill(
     if cancelled() {
         return Ok(());
     }
+    #[cfg(feature = "rocm-iq3")]
+    if !images.is_empty() {
+        session.engine.bypass_drafting("image input", false)?;
+    }
     let before = session.engine.cache.full_cap();
     let mode = session.engine.guidance();
     let time = Instant::now();
-    let Some((outcome, reused, mut bytes, restored_page_rows)) = (match claim.as_deref_mut() {
+    let Some((outcome, reused, bytes, restored_page_rows)) = (match claim.as_deref_mut() {
         None => Some((Outcome::Disabled, 0, 0, 0)),
         Some(claim) => restore(session, claim, &cancelled)?,
     }) else {
         return Ok(());
     };
-    let restored_bytes = bytes - size_of_val(&tokens[..reused]) as u64;
-    let restore = if reused == 0 {
-        Duration::ZERO
-    } else {
-        time.elapsed()
-    };
+    let restore = if reused == 0 { Duration::ZERO } else { time.elapsed() };
     if cancelled() {
         return Ok(());
     }
     #[cfg(feature = "rocm-iq3")]
-    if reused == 0 {
+    let (outcome, reused, bytes, restored_page_rows) = if reused == 0 {
         session.engine.reset_drafting()?;
+        (outcome, reused, bytes, restored_page_rows)
     } else {
-        let paired = claim
-            .as_ref()
-            .and_then(|claim| claim.checkpoint())
+        let paired = claim.as_ref().and_then(|claim| claim.checkpoint())
             .and_then(|(meta, _)| meta.draft.as_ref());
-        resume_draft(session.engine, reused, paired, request_id)?;
-    }
+        if resume_draft(session.engine, reused, paired, request_id)? {
+            (outcome, reused, bytes, restored_page_rows)
+        } else {
+            session.engine.reset()?;
+            (Outcome::Miss, 0, 0, 0)
+        }
+    };
+    let mut bytes = bytes;
+    let restored_bytes = bytes - size_of_val(&tokens[..reused]) as u64;
     let reserve_started = Instant::now();
     session.engine.reserve(tokens.len())?;
     let reserve_ms = reserve_started.elapsed().as_secs_f64() * 1000.;
-    #[cfg(feature = "rocm-iq3")]
-    if !images.is_empty() {
-        session.engine.bypass_drafting("image input", false)?;
-    }
     let advance = |session: &mut Session<'_>, start, end, emit| {
         if images.is_empty() {
             session.prefill_range(start, &tokens[start..end], emit, Some(&cancelled))
@@ -402,7 +403,10 @@ fn resume_draft(
     pos: usize,
     paired: Option<&(super::super::native_draft::Checkpoint, u64)>,
     request_id: &str,
-) -> Result<()> {
+) -> Result<bool> {
+    if engine.device.draft_capacity().is_none() {
+        return Ok(true);
+    }
     let started = Instant::now();
     if let Some((state, bytes)) = paired {
         match engine.resume_draft_checkpoint(pos, state) {
@@ -411,7 +415,7 @@ fn resume_draft(
                 let copied = if live { 0 } else { *bytes };
                 eprintln!("[inkling] Messages draft resume: request={request_id} mode={mode} rows={pos} image_bytes={bytes} imported_image_bytes={copied} elapsed_ms={:.3}",
                     started.elapsed().as_secs_f64() * 1000.);
-                return Ok(());
+                return Ok(true);
             }
             Ok(None) => {}
             Err(error) => {
@@ -423,8 +427,9 @@ fn resume_draft(
             }
         }
     }
-    engine.bypass_drafting("restored target-only Messages prefix", false)?;
-    Ok(())
+    // The target can be restored without taps, but a new producer cannot.
+    // Leave the draft owner attached; the caller resets both and prefills cold.
+    Ok(false)
 }
 
 fn restore(
@@ -452,6 +457,10 @@ fn read_snapshot(
     snapshot: &Residence<Checkpoint>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(Readout, Restored)> {
+    #[cfg(feature = "rocm-iq3")]
+    if session.engine.device.draft_capacity().is_some() && meta.draft.is_none() {
+        return Ok((Some((Outcome::Miss, 0, 0, 0)), Restored::Incompatible));
+    }
     let (source, outcome, bytes) = match snapshot {
         Residence::Ram(state) => (Restore::Ram(state), Outcome::Ram, state.bytes() as u64),
         Residence::Disk(file) => (Restore::Disk(file), Outcome::Disk, file.len_bytes()),
@@ -536,27 +545,11 @@ pub(super) fn prepare_claim(
     if reused != 0 {
         let paired = claim.as_ref().and_then(|claim| claim.checkpoint())
             .and_then(|(meta, _)| meta.draft.as_ref());
-        if tool_reused != 0 && session.engine.device.draft_capacity().is_some() {
-            let resumed = if let Some((state, _)) = paired {
-                match session.engine.resume_draft_checkpoint(reused, state) {
-                    Ok(state) => state.is_some(),
-                    Err(error) => {
-                        super::quantum::fail_if_context_lost(error.as_ref());
-                        super::super::reload::drain(&session.engine.device.stream)?;
-                        false
-                    }
-                }
-            } else {
-                false
-            };
-            if !resumed {
-                session.engine.reset()?;
-                reused = 0;
-                tool_reused = 0;
-                restored_bytes = 0;
-            }
-        } else if tool_reused == 0 {
-            resume_draft(session.engine, reused, paired, request_id)?;
+        if !resume_draft(session.engine, reused, paired, request_id)? {
+            session.engine.reset()?;
+            reused = 0;
+            tool_reused = 0;
+            restored_bytes = 0;
         }
     }
     #[cfg(not(feature = "rocm-iq3"))]

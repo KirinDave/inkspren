@@ -1,6 +1,5 @@
-use super::model::EXT;
 use super::native_draft::Drafter;
-use super::schedule::verify_graph::{CaptureUnavailable, Verify, WIDTH};
+use super::schedule::verify_graph::{Verify, WIDTH};
 use super::{Engine, Guidance, Opts, Result, Sampler, Session};
 use crate::assets::{self, DraftKind};
 use crate::cli::{cli_runtime::InferenceSession, DrafterChoice};
@@ -148,8 +147,6 @@ impl Engine {
             Some("drafting requires run, chat, or serve without local slot reuse")
         } else if !self.prefill.is_fast() || self.guidance() != Guidance::Hidden {
             Some("drafting requires the Fast GPU profile and Hidden guidance")
-        } else if opts.kv4.is_some() || opts.kv8 || opts.kv_v8_on_spill {
-            Some("drafting requires dense FP16 KV; explicit KV modes are unchanged")
         } else if self.model.uses_mixed_iq() || !self.device.uses_native_iq3_prefill() {
             Some("drafting requires native IQ3; use --model iq3")
         } else {
@@ -162,9 +159,8 @@ impl Engine {
                 || (!self.device.patch_plan().is_empty() && !self.device.implants.has_stock_loop_escape()))
                 .then_some("only stock loop-escape is verified for speculative decode; use --no-patch only if desired")
         }).or_else(|| {
-            (!self.device.can_capture_whole_decode()).then_some(
-                "drafting requires wholly resident native IQ3 weights and the standard arena",
-            )
+            (!(self.device.can_capture_whole_decode() || self.device.can_verify_staged()))
+                .then_some("drafting needs native IQ3 experts, a resident output head and the standard arena")
         });
         if opts.drafter == DrafterChoice::Off || !valid_command {
             return Ok(());
@@ -179,14 +175,6 @@ impl Engine {
                 "ordinary decode"
             };
             eprintln!("[inkling] drafter auto: {fallback} ({reason})");
-            return Ok(());
-        }
-        if self.position_limit() <= WIDTH {
-            let reason = "context leaves no room for a four-row target window";
-            if opts.drafter.explicit() {
-                return Err(reason.into());
-            }
-            eprintln!("[inkling] drafter auto: whole B1 ({reason})");
             return Ok(());
         }
         let kind = if opts.drafter == DrafterChoice::DFlash2 {
@@ -349,20 +337,19 @@ impl Session<'_> {
     ) -> Result<Group> {
         let e = &self.engine;
         let pos = self.pos;
-        let end = pos + WIDTH;
         let detector = e.draft.as_ref().map(|d| d.detector);
         if matches!(detector, Some(Detector::Scalar { pos: cut, id }) if (cut, id) == (pos, root)) {
             self.engine.draft.as_mut().unwrap().detector = Detector::CheckLive;
             return Ok(Group::Scalar);
         }
-        if root == self.eos
-            || remaining <= WIDTH
-            || self.ctx_left() < WIDTH
-            || e.device.draft_capacity().is_none()
-            || !e.device.can_capture_whole_decode()
-            || !e.dense_covers(end)
-            || end >= e.device.toks.len()
-            || pos % EXT + WIDTH > e.cache.capacities_now()[0]
+        let ctx = self.ctx_left();
+        if root == self.eos || remaining == 1 || ctx == 0 {
+            self.offer_token(root, remaining, on_token);
+            return Ok(Group::Stopped);
+        }
+        let limit = WIDTH.min(remaining - 1).min(ctx);
+        if e.draft.is_none() || e.device.draft_capacity().is_none()
+            || !(e.device.can_capture_whole_decode() || e.device.can_verify_staged())
         {
             return Ok(Group::Scalar);
         }
@@ -387,17 +374,15 @@ impl Session<'_> {
             )
             .ok_or("native drafter returned a null proposal")?;
             let sampled = !sampler.greedy();
-            let checked = runtime.verify.check(self.engine, pos, root, self.eos, rows, sampled)?;
+            let checked = runtime.verify.check_width(self.engine, pos, root, self.eos, rows, sampled, limit)?;
             let receipt = &checked.receipt;
             let offered = receipt[7] as usize;
             assert!((1..=WIDTH).contains(&offered));
             let valid = offered.min(checked.safe_rows);
             runtime.windows += 1;
-            if valid == 0 || offered == 1 {
+            if valid == 0 {
                 runtime.verify.commit(self.engine, pos, 0)?;
-                if valid == 0 {
-                    runtime.detector = Detector::CheckLive;
-                }
+                runtime.detector = Detector::CheckLive;
                 return Ok(Group::Scalar);
             }
             let mut ids = [root; WIDTH];
@@ -430,12 +415,6 @@ impl Session<'_> {
             })
         })();
         self.engine.draft = Some(runtime);
-        if let Err(error) = &result {
-            if error.is::<CaptureUnavailable>() {
-                self.engine.bypass_drafting(&error.to_string(), true)?;
-                return Ok(Group::Scalar);
-            }
-        }
         result
     }
 }

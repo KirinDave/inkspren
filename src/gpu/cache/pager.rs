@@ -20,6 +20,10 @@ pub(in crate::gpu) const ROW_WORDS: usize = 2 * NKV * HD;
 pub(super) const TILE_WORDS: usize = TILE_ROWS * ROW_WORDS;
 pub(super) const TILE_BYTES: usize = TILE_WORDS * size_of::<u16>();
 
+/// Rows one deferred trial may stage per Full visit. Mirrors the dense W4
+/// whole-step verify width; the pager itself stays independent of that path.
+const TRIAL_ROWS: usize = 4;
+
 #[derive(Default)]
 pub(in crate::gpu) struct Traffic {
     pub gpu_pages: usize,
@@ -83,6 +87,39 @@ impl Staging {
     }
 }
 
+/// One deferred write trial: the staged rows of a speculative chunk that no
+/// page, backing, page table or traffic state observes until publication.
+struct Trial {
+    start: usize,
+    rows: usize,
+    staged: [usize; N_SLOT],
+    /// Full-visit slots in first-stage order: publication replays them in the
+    /// order the visits would have committed directly, so device-page
+    /// allocation, host spill and V8 sealing keep their chronology.
+    order: Vec<usize>,
+    /// TRIAL_ROWS-sized slab region base in words per slot.
+    bases: [usize; N_SLOT],
+}
+
+/// Where `append_rows` reads one commit range from: the rows packed into
+/// `current`, caller-owned host words, or a trial slab region (row `i` of the
+/// range sits at `base + i * row_words`).
+#[derive(Clone, Copy)]
+enum Rows<'a> {
+    Current,
+    Host(&'a [u16]),
+    Trial(usize),
+}
+
+/// Pre-publish lengths of one visit, for rolling a failed publication back.
+#[derive(Clone, Copy)]
+struct VisitMark {
+    rows: usize,
+    pages: usize,
+    last_rows: usize,
+    device_pages: usize,
+}
+
 pub(in crate::gpu) struct Pager {
     pub resident_rows: usize,
     encoding: super::Encoding,
@@ -93,6 +130,10 @@ pub(in crate::gpu) struct Pager {
     visits: [Option<Visit>; N_SLOT],
     max_bytes: u64,
     staging: Option<Staging>,
+    /// Persistent device staging for trials: one TRIAL_ROWS region per Full
+    /// visit, allocated at the first `begin_trial` and reused afterwards.
+    slab: Option<Buffer<u16>>,
+    trial: Option<Trial>,
     device_closed: bool,
     disk_dir: Option<PathBuf>,
     device_page_cap: Option<usize>,
@@ -137,6 +178,8 @@ impl Pager {
             visits,
             max_bytes,
             staging: None,
+            slab: None,
+            trial: None,
             device_closed: false,
             disk_dir: None,
             device_page_cap,
@@ -184,7 +227,11 @@ impl Pager {
         let device = self.current.len() * size_of::<u16>()
             + self.fold.len() * size_of::<f32>()
             + size_of::<u64>()
-            + tables;
+            + tables
+            + self
+                .slab
+                .as_ref()
+                .map_or(0, |slab| slab.len() * size_of::<u16>());
         match &self.staging {
             Some(_) => (device + 2 * self.tile_bytes(), 3 * self.tile_bytes()),
             None => (device, 0),
@@ -389,8 +436,191 @@ impl Pager {
         })
     }
 
+    /// Commit the rows the caller packed into `current` for `positions`. While
+    /// a trial is in flight the rows stage to its private slab region instead:
+    /// nothing but the slab changes until `commit_trial`.
     pub fn commit(&mut self, device: &Device, slot: usize, positions: Range<usize>) -> Result<()> {
-        self.append_rows(device, slot, positions, None)
+        if self.trial.is_some() {
+            return self.stage_rows(device, slot, positions);
+        }
+        self.append_rows(device, slot, positions, Rows::Current)
+    }
+
+    /// Begin a bounded deferred trial of `rows` new rows at `start`. While it
+    /// is in flight, `commit` stages each Full visit's packed rows into a
+    /// per-visit region of the pager's private device slab; pages, backings,
+    /// page tables, traffic and the lengths `page` and `check_start` observe
+    /// stay at their committed values. Independent of the WHT pool: this
+    /// touches only pager state, and with a WHT pool attached the Full visits
+    /// never stage, so `commit_trial` reports them as not ready.
+    pub(in crate::gpu) fn begin_trial(
+        &mut self,
+        device: &Device,
+        start: usize,
+        rows: usize,
+    ) -> Result<()> {
+        if self.trial.is_some() {
+            return Err("a pager trial is already in flight".into());
+        }
+        if rows > TRIAL_ROWS {
+            return Err(format!("pager trial rows {rows} exceed the bound of {TRIAL_ROWS}").into());
+        }
+        let mut full = [false; N_SLOT];
+        let mut count = 0;
+        for slot in 0..N_SLOT {
+            full[slot] = self.visits[slot].is_some();
+            count += usize::from(full[slot]);
+        }
+        if rows > 0 && count == 0 {
+            return Err("pager trial has no full-attention visits to stage".into());
+        }
+        for slot in 0..N_SLOT {
+            if full[slot] {
+                self.check_start(slot, start)?;
+            }
+        }
+        let row_words = self.encoding.row_words();
+        if self.slab.is_none() {
+            self.slab = Some(
+                device
+                    .stream
+                    .alloc_zeros((count * TRIAL_ROWS * row_words).max(1))?,
+            );
+        }
+        let mut bases = [0; N_SLOT];
+        for (rank, slot) in (0..N_SLOT).filter(|&slot| full[slot]).enumerate() {
+            bases[slot] = rank * TRIAL_ROWS * row_words;
+        }
+        self.trial = Some(Trial {
+            start,
+            rows,
+            staged: [0; N_SLOT],
+            order: Vec::new(),
+            bases,
+        });
+        Ok(())
+    }
+
+    /// Publish the first `keep` staged rows, or discard the trial when `keep`
+    /// is zero. Publication waits until every Full visit staged the full trial
+    /// width, then replays the staged prefix through the ordinary append path
+    /// in staging order. If the publish I/O fails, every visit rolls back to
+    /// its pre-trial marks — `PageBacking::truncate` drops half-written tails —
+    /// while relocations pressure made of committed terrain (host spill, V8
+    /// sealing) stay; the trial itself remains in flight for an explicit
+    /// discard or retry.
+    pub(in crate::gpu) fn commit_trial(&mut self, device: &Device, keep: usize) -> Result<()> {
+        let (start, order, bases) = {
+            let Some(trial) = self.trial.as_ref() else {
+                return Err("commit_trial without a pager trial in flight".into());
+            };
+            if keep > trial.rows {
+                return Err(
+                    format!("trial keep {keep} exceeds the staged bound {}", trial.rows).into(),
+                );
+            }
+            if keep > 0 {
+                for slot in 0..N_SLOT {
+                    if self.visits[slot].is_some() && trial.staged[slot] != trial.rows {
+                        return Err(format!(
+                            "pager trial slot {slot} staged {} of {} rows",
+                            trial.staged[slot], trial.rows
+                        )
+                        .into());
+                    }
+                }
+            }
+            (trial.start, trial.order.clone(), trial.bases)
+        };
+        if keep == 0 {
+            self.trial = None;
+            return Ok(());
+        }
+        let marks = self.visit_marks();
+        let gpu_pages = self.traffic.gpu_pages;
+        for &slot in &order {
+            if let Err(error) =
+                self.append_rows(device, slot, start..start + keep, Rows::Trial(bases[slot]))
+            {
+                if let Err(failed) = self.rollback_publish(&marks, gpu_pages) {
+                    eprintln!("[inkling] pager trial publish rollback failed: {failed}");
+                    return Err(failed);
+                }
+                return Err(error);
+            }
+        }
+        self.trial = None;
+        Ok(())
+    }
+
+    fn visit_marks(&self) -> [Option<VisitMark>; N_SLOT] {
+        std::array::from_fn(|slot| {
+            self.visits[slot].as_ref().map(|visit| VisitMark {
+                rows: visit.rows,
+                pages: visit.pages.len(),
+                last_rows: visit.pages.last().map_or(0, |page| page.rows),
+                device_pages: visit.device_pages,
+            })
+        })
+    }
+
+    /// Restore every visit to its pre-publish marks and the live device-page
+    /// count behind `device_payload`. Byte and page-placement traffic stays:
+    /// the reported I/O really happened and pressure relocations of committed
+    /// terrain survive the rollback.
+    fn rollback_publish(
+        &mut self,
+        marks: &[Option<VisitMark>; N_SLOT],
+        gpu_pages: usize,
+    ) -> Result<()> {
+        let row_words = self.encoding.row_words();
+        for (slot, mark) in marks.iter().enumerate() {
+            if let Some(mark) = mark {
+                rollback_visit(self.visits[slot].as_mut().unwrap(), *mark, row_words)?;
+            }
+        }
+        self.traffic.gpu_pages = gpu_pages;
+        Ok(())
+    }
+
+    /// Stage one Full visit's packed `current` rows into its slab region.
+    fn stage_rows(&mut self, device: &Device, slot: usize, positions: Range<usize>) -> Result<()> {
+        self.visit(slot);
+        let row_words = self.encoding.row_words();
+        let trial = self.trial.as_ref().unwrap();
+        let staged = trial.staged[slot];
+        let expected = trial.start + staged;
+        let bound = trial.rows;
+        let base = trial.bases[slot];
+        if positions.start != expected {
+            return Err(format!(
+                "KV cache discontinuity at slot {slot}: trial expected {expected}, received {}",
+                positions.start
+            )
+            .into());
+        }
+        if staged + positions.len() > bound {
+            return Err(format!(
+                "pager trial staging {}+{} rows at slot {slot} exceeds the declared bound {bound}",
+                staged,
+                positions.len()
+            )
+            .into());
+        }
+        let words = positions.len() * row_words;
+        if words > 0 {
+            let from = base + staged * row_words;
+            let mut dst = self.slab.as_mut().unwrap().slice_mut(from..from + words);
+            device
+                .stream
+                .memcpy_dtod(&self.current.slice(..words), &mut dst)?;
+        }
+        let trial = self.trial.as_mut().unwrap();
+        trial.staged[slot] += positions.len();
+        if !trial.order.contains(&slot) {
+            trial.order.push(slot);
+        }
+        Ok(())
     }
 
     fn append_rows(
@@ -398,7 +628,7 @@ impl Pager {
         device: &Device,
         slot: usize,
         positions: Range<usize>,
-        host_source: Option<&[u16]>,
+        rows: Rows<'_>,
     ) -> Result<()> {
         self.check_start(slot, positions.start)?;
         let row_words = self.encoding.row_words();
@@ -439,28 +669,50 @@ impl Pager {
                 Storage::Device(d) => {
                     let offset = page.rows * row_words;
                     let mut dst = d.buffer_mut().slice_mut(offset..offset + words);
-                    if let Some(host) = host_source {
-                        device.stream.memcpy_htod(&host[source], &mut dst)?;
-                        device.stream.synchronize()?;
-                        self.traffic.h2d += row_offset(count, row_words)?;
-                    } else {
-                        device
-                            .stream
-                            .memcpy_dtod(&self.current.slice(source), &mut dst)?;
+                    match rows {
+                        Rows::Host(host) => {
+                            device.stream.memcpy_htod(&host[source], &mut dst)?;
+                            device.stream.synchronize()?;
+                            self.traffic.h2d += row_offset(count, row_words)?;
+                        }
+                        Rows::Current => {
+                            device
+                                .stream
+                                .memcpy_dtod(&self.current.slice(source), &mut dst)?;
+                        }
+                        Rows::Trial(base) => {
+                            let slab = self.slab.as_ref().unwrap();
+                            device.stream.memcpy_dtod(
+                                &slab.slice(base + source.start..base + source.end),
+                                &mut dst,
+                            )?;
+                        }
                     }
                 }
                 storage => {
                     let io = self.staging.as_mut().unwrap();
-                    let host = if let Some(host) = host_source {
-                        &host[source]
-                    } else {
-                        let host = &mut io.commit[..words];
-                        device
-                            .stream
-                            .memcpy_dtoh(&self.current.slice(source), host)?;
-                        device.stream.synchronize()?;
-                        self.traffic.d2h += row_offset(count, row_words)?;
-                        host
+                    let host = match rows {
+                        Rows::Host(host) => &host[source],
+                        Rows::Current => {
+                            let host = &mut io.commit[..words];
+                            device
+                                .stream
+                                .memcpy_dtoh(&self.current.slice(source), host)?;
+                            device.stream.synchronize()?;
+                            self.traffic.d2h += row_offset(count, row_words)?;
+                            host
+                        }
+                        Rows::Trial(base) => {
+                            let host = &mut io.commit[..words];
+                            let slab = self.slab.as_ref().unwrap();
+                            device.stream.memcpy_dtoh(
+                                &slab.slice(base + source.start..base + source.end),
+                                host,
+                            )?;
+                            device.stream.synchronize()?;
+                            self.traffic.d2h += row_offset(count, row_words)?;
+                            host
+                        }
                     };
                     match *storage {
                         Storage::Ram(offset) => {
@@ -521,6 +773,43 @@ impl Drop for Pager {
     }
 }
 
+/// Roll one visit back to its pre-publish `mark`. Pages the failed publish
+/// created are dropped and half-written backing tails truncated, so the
+/// accepted prefix stays exactly readable. Relocations pressure performed on
+/// committed terrain during the publish (a RAM page spilled to a fresh disk
+/// backing, a sealed V8 replacement) cannot be undone and stay: they hold
+/// only accepted rows. V8 sealing protects the newest complete page and the
+/// open tail, and a trial publishes at most `TRIAL_ROWS` rows, so the page
+/// whose rows this restores was never sealed during the publish.
+fn rollback_visit(visit: &mut Visit, mark: VisitMark, row_words: usize) -> Result<()> {
+    visit.pages.truncate(mark.pages);
+    if let Some(page) = visit.pages.last_mut() {
+        page.rows = mark.last_rows;
+    }
+    visit.rows = mark.rows;
+    visit.device_pages = mark.device_pages;
+    let mut ram = 0;
+    let mut disk = 0;
+    for page in &visit.pages {
+        match page.storage {
+            Storage::Ram(offset) => ram = ram.max(offset + row_offset(page.rows, row_words)?),
+            Storage::Disk(offset) => disk = disk.max(offset + row_offset(page.rows, row_words)?),
+            Storage::Device(_) | Storage::V8(_) => {}
+        }
+    }
+    // A relocation may already have shrunk a backing below its extent; only
+    // trailing speculative bytes are removed.
+    if visit.ram.len_bytes() > ram {
+        visit.ram.truncate(ram)?;
+    }
+    if let Some(backing) = visit.disk.as_mut() {
+        if backing.len_bytes() > disk {
+            backing.truncate(disk)?;
+        }
+    }
+    Ok(())
+}
+
 fn row_offset(rows: usize, row_words: usize) -> Result<u64> {
     u64::try_from(rows)?
         .checked_mul((row_words * size_of::<u16>()) as u64)
@@ -576,4 +865,134 @@ fn pointer_table_tracks_page_count() {
         assert_eq!(table_capacity(required).unwrap(), cap);
     }
     assert!(table_capacity(usize::MAX).is_err());
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use super::*;
+
+    const WORDS: usize = 8;
+
+    fn off(rows: usize) -> u64 {
+        row_offset(rows, WORDS).unwrap()
+    }
+
+    fn ram_page(rows: usize, offset: u64) -> Page {
+        Page {
+            rows,
+            storage: Storage::Ram(offset),
+        }
+    }
+
+    fn disk_page(rows: usize, offset: u64) -> Page {
+        Page {
+            rows,
+            storage: Storage::Disk(offset),
+        }
+    }
+
+    fn mark(rows: usize, pages: usize, last_rows: usize) -> VisitMark {
+        VisitMark {
+            rows,
+            pages,
+            last_rows,
+            device_pages: 0,
+        }
+    }
+
+    fn visit(pages: Vec<Page>, rows: usize) -> Visit {
+        Visit {
+            pages,
+            rows,
+            device_pages: 0,
+            packed_pages: 0,
+            table: None,
+            ram: PageBacking::ram(off(16)),
+            disk: None,
+        }
+    }
+
+    fn disk_backing() -> PageBacking {
+        PageBacking::temporary(&std::env::temp_dir(), off(16)).unwrap()
+    }
+
+    #[test]
+    fn failed_publish_trims_the_ram_tail_and_drops_new_pages() {
+        let mut visit = visit(vec![ram_page(3, 0)], 3);
+        visit.ram.append(&[0x1111; WORDS * 3]).unwrap();
+        // The publish appended two rows to the open page and opened a new one.
+        visit.ram.append(&[0x2222; WORDS * 2]).unwrap();
+        visit.pages[0].rows = 5;
+        visit.pages.push(ram_page(2, off(3)));
+        visit.rows = 5;
+        rollback_visit(&mut visit, mark(3, 1, 3), WORDS).unwrap();
+        assert_eq!(visit.pages.len(), 1);
+        assert_eq!(visit.pages[0].rows, 3);
+        assert_eq!(visit.rows, 3);
+        let mut words = [0; WORDS * 3];
+        visit.ram.read(0, &mut words).unwrap();
+        assert_eq!(&words[..WORDS], &[0x1111; WORDS]);
+        assert_eq!(visit.ram.len_bytes(), off(3));
+        assert_eq!(
+            visit.ram.read(off(3), &mut [0]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn failed_publish_keeps_a_relocated_page_and_truncates_its_disk_tail() {
+        let mut visit = visit(vec![ram_page(3, 0)], 3);
+        visit.ram.append(&[0x3333; WORDS * 3]).unwrap();
+        // Pressure spilled the open page to a fresh disk backing, then the
+        // publish appended two rows to it and opened a trailing new page.
+        let mut disk = disk_backing();
+        disk.append(&[0x3333; WORDS * 3]).unwrap();
+        disk.append(&[0x4444; WORDS * 2]).unwrap();
+        disk.append(&[0x5555; WORDS * 2]).unwrap();
+        visit.ram.truncate(0).unwrap();
+        visit.pages[0].storage = Storage::Disk(0);
+        visit.pages[0].rows = 5;
+        visit.pages.push(disk_page(2, off(5)));
+        visit.rows = 5;
+        visit.disk = Some(disk);
+        rollback_visit(&mut visit, mark(3, 1, 3), WORDS).unwrap();
+        assert_eq!(visit.pages.len(), 1);
+        assert_eq!(visit.pages[0].rows, 3);
+        assert_eq!(visit.rows, 3);
+        assert_eq!(visit.ram.len_bytes(), 0);
+        let disk = visit.disk.as_ref().unwrap();
+        assert_eq!(disk.len_bytes(), off(3));
+        let mut words = [0; WORDS * 3];
+        disk.read(0, &mut words).unwrap();
+        assert_eq!(&words[..WORDS], &[0x3333; WORDS]);
+        assert_eq!(
+            disk.read(off(3), &mut [0]).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn rollback_of_an_untouched_visit_is_a_no_op() {
+        let mut disk = disk_backing();
+        disk.append(&[0x6666; WORDS * 5]).unwrap();
+        let mut visit = visit(vec![disk_page(5, 0)], 5);
+        visit.disk = Some(disk);
+        rollback_visit(&mut visit, mark(5, 1, 5), WORDS).unwrap();
+        assert_eq!(visit.pages.len(), 1);
+        assert_eq!(visit.pages[0].rows, 5);
+        assert_eq!(visit.rows, 5);
+        assert_eq!(visit.disk.as_ref().unwrap().len_bytes(), off(5));
+    }
+
+    #[test]
+    fn failed_publish_of_an_empty_visit_clears_the_first_page() {
+        let mut visit = visit(vec![], 0);
+        visit.ram.append(&[0x7777; WORDS * 2]).unwrap();
+        visit.pages.push(ram_page(2, 0));
+        visit.rows = 2;
+        rollback_visit(&mut visit, mark(0, 0, 0), WORDS).unwrap();
+        assert!(visit.pages.is_empty());
+        assert_eq!(visit.rows, 0);
+        assert_eq!(visit.ram.len_bytes(), 0);
+    }
 }
