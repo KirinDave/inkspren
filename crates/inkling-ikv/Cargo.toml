@@ -6,14 +6,14 @@ description = "Pre-compiled .ikv KV-cache cartridges & instant multi-file stitch
 license = "GPL-3.0-or-later"
 
 [features]
-native = ["inkling/cartridge", "inkling/rocm-iq3", "dep:serde_json"]
+native = ["inkspren/cartridge", "inkspren/rocm-iq3", "dep:serde_json"]
 
 [dependencies]
-inkling = { path = "../..", default-features = false }
+inkspren = { path = "../..", default-features = false }
 serde_json = { version = "1", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-inkling = { path = "../..", default-features = false, features = ["metal"] }
+inkspren = { path = "../..", default-features = false, features = ["metal"] }
 libc = "0.2"
 objc2-metal = "0.3"
 

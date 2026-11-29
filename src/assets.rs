@@ -223,6 +223,7 @@ impl Cache {
             .filter(|p| p.is_absolute())
             .or_else(|| env_path("HOME").map(|p| p.join(".cache")));
         Self {
+            // The cache directory keeps the upstream name so existing downloads keep verifying.
             local: env_path("INK_ASSET_CACHE")
                 .or_else(|| xdg.as_ref().map(|p| p.join("inkling/assets"))),
             hub: env_path("HF_HUB_CACHE")
@@ -320,7 +321,7 @@ impl Cache {
             .open(&partial_path)?;
         let partial = Partial(partial_path);
         eprintln!(
-            "[inkling] fetching {} ({:.1} MiB)",
+            "[inkspren] fetching {} ({:.1} MiB)",
             asset.name,
             asset.bytes as f64 / 1048576.0
         );
@@ -333,7 +334,7 @@ impl Cache {
             Ok(())
         })();
         transfer.map_err(|e: io::Error| at_path("fetch pinned asset to", &dest, e))?;
-        eprintln!("[inkling] verified {}", asset.name);
+        eprintln!("[inkspren] verified {}", asset.name);
         fs::canonicalize(dest)
     }
 }
@@ -401,7 +402,7 @@ fn transfer(asset: Asset, from: &mut impl Read, mut to: Option<&mut File>) -> io
             f.write_all(&buf[..n])?;
             if now.elapsed() >= Duration::from_secs(5) {
                 eprintln!(
-                    "[inkling] {}: {:.1}/{:.1} MiB",
+                    "[inkspren] {}: {:.1}/{:.1} MiB",
                     asset.name,
                     bytes as f64 / 1048576.0,
                     asset.bytes as f64 / 1048576.0

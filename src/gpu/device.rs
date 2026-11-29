@@ -274,7 +274,7 @@ impl WeightCache {
             .map(Buffer::num_bytes)
             .sum::<usize>();
         eprintln!(
-            "[inkling] {:.2} GiB packed weights resident, {} of {} sets staged ({} MiB buffer), resident sets {resident_ids:?}",
+            "[inkspren] {:.2} GiB packed weights resident, {} of {} sets staged ({} MiB buffer), resident sets {resident_ids:?}",
             load_bytes as f64 / GIB as f64,
             self.resident.len() - 1 - resident_ids.len(),
             self.resident.len() - 1,
@@ -500,9 +500,9 @@ fn load_iq3(
         let cold: Vec<_> = (0..super::model::N_PHYS)
             .filter(|&id| spill.cold(id))
             .collect();
-        eprintln!("[inkling] {total} packed {quant} weight bytes resident, cold expert banks {cold:?}, {} shared stage bytes; input embedding in RAM", spill.bytes());
+        eprintln!("[inkspren] {total} packed {quant} weight bytes resident, cold expert banks {cold:?}, {} shared stage bytes; input embedding in RAM", spill.bytes());
     } else {
-        eprintln!("[inkling] {total} packed {quant} weight bytes resident, no staging; input embedding in RAM");
+        eprintln!("[inkspren] {total} packed {quant} weight bytes resident, no staging; input embedding in RAM");
     }
     // Placement::plan already bound the guarded spans for cold banks. Their
     // resident buffers contain only the dense prefix, not either expert stack.
@@ -907,7 +907,7 @@ impl Device {
             let (embedding, weights) = load_q4()?;
             let implants = super::implant::GpuPatchStack::new(
                 &stream,
-                inkling::implant::PatchPlan::default(),
+                inkspren::implant::PatchPlan::default(),
             )?;
             Ok(Self {
                 decode_graphs: (prefill_width == 256)
@@ -1470,7 +1470,7 @@ impl Device {
             let values = self.stream.clone_htod(source)?;
             assert!(image.uploaded.set((image_row, values)).is_ok());
             if std::env::var_os("INK_CONCURRENCY_TRACE").is_some() {
-                eprintln!("[inkling] vision upload_bytes={} enqueue_us={}", size_of_val(source), started.elapsed().as_micros());
+                eprintln!("[inkspren] vision upload_bytes={} enqueue_us={}", size_of_val(source), started.elapsed().as_micros());
             }
         }
         let (first, values) = image.uploaded.get().unwrap();
@@ -1648,14 +1648,14 @@ impl Device {
             if matches!(backend.as_ref(), Iq3Backend::Native(_)))
     }
 
-    pub(super) fn patch_plan(&self) -> &inkling::implant::PatchPlan {
+    pub(super) fn patch_plan(&self) -> &inkspren::implant::PatchPlan {
         self.implants.plan()
     }
 
     pub(super) fn set_patch_plan(
         &mut self,
         model: &RuntimeModel,
-        plan: inkling::implant::PatchPlan,
+        plan: inkspren::implant::PatchPlan,
     ) -> Result<()> {
         #[cfg(feature = "rocm-iq3")]
         self.clear_whole_decode()?;
@@ -1670,7 +1670,7 @@ impl Device {
         &mut self,
         model: &RuntimeModel,
         path: String,
-        raw: inkling::multistream_imsa::Adapter,
+        raw: inkspren::multistream_imsa::Adapter,
     ) -> Result<()> {
         #[cfg(feature = "rocm-iq3")]
         self.clear_whole_decode()?;
@@ -1886,7 +1886,7 @@ impl Device {
         self.implants.reset_session(&self.stream)
     }
 
-    pub(super) fn read_implant_trace(&self) -> Result<inkling::implant::FireTrace> {
+    pub(super) fn read_implant_trace(&self) -> Result<inkspren::implant::FireTrace> {
         self.implants.read_fire_trace(&self.stream)
     }
 
@@ -2842,11 +2842,11 @@ mod expert_mode_tests {
         let mut engine = Engine::load_encoded(&path, 256, 0, SessionKind::Command,
             Guidance::Hidden, Profile::Fast, reload::Placement::Untracked,
             crate::gpu::cache::Encoding::Fp16)?;
-        let raw = inkling::multistream_imsa::Adapter::parse(std::fs::read(adapter)?)?;
+        let raw = inkspren::multistream_imsa::Adapter::parse(std::fs::read(adapter)?)?;
         engine.device.attach_imsa_raw(&engine.model, "fixture".into(), raw)?;
         assert!(engine.device.has_imsa());
         assert!(engine.device.imsa_adapter().is_some());
-        engine.device.set_patch_plan(&engine.model, inkling::implant::PatchPlan::default())?;
+        engine.device.set_patch_plan(&engine.model, inkspren::implant::PatchPlan::default())?;
         assert!(!engine.device.has_imsa());
         assert!(engine.device.imsa_adapter().is_none());
         Ok(())

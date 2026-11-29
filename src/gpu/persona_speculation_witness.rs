@@ -86,7 +86,7 @@ fn archive(
     })
     .to_string();
     let mut raw = Vec::new();
-    raw.extend_from_slice(inkling::implant::persona::ILORA_MAGIC);
+    raw.extend_from_slice(inkspren::implant::persona::ILORA_MAGIC);
     raw.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
     raw.extend_from_slice(hdr.as_bytes());
     raw.extend_from_slice(&payload);

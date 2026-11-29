@@ -1,8 +1,8 @@
 # Native multistream
 
 ```sh
-inkling multistream --model PATH.gguf --base --ticks events.jsonl --max-ticks 128
-inkling multistream --model PATH.gguf --adapter PATH.imsa
+inkspren multistream --model PATH.gguf --base --ticks events.jsonl --max-ticks 128
+inkspren multistream --model PATH.gguf --adapter PATH.imsa
 ```
 
 Each JSON line advances one tick. The default input slots are user, peer and tool result. Supply a token ID, text, or `null`. Text queues on its channel and drains one token per tick; add framing and end-of-message tokens explicitly when the adapter expects them. `{"inputs":[null,null,null]}` advances the model with no external input. `"interrupt":true` discards pending input queues before accepting the new tick; it does not erase model state or rewrite produced output. A terminal without `--ticks` accepts text, JSON lines and `/idle`, `/interrupt`, `/reset`, `/config`, `/quit`.

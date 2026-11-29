@@ -254,8 +254,8 @@ mod tests {
         use crate::gpu::driver::{device_ordinal, new_context, validate_device};
         use crate::gpu::model::{FF, N_PHYS as NL, NH};
         use crate::gpu::schedule::verify_graph::DETECTOR;
-        use inkling::implant::tables::{CHANNELS, COEFFS, EXPERTS, WSP_WIDTH};
-        use inkling::implant::{ModelFingerprint, PatchPlan};
+        use inkspren::implant::tables::{CHANNELS, COEFFS, EXPERTS, WSP_WIDTH};
+        use inkspren::implant::{ModelFingerprint, PatchPlan};
 
         let ordinal = device_ordinal()?;
         let ctx = new_context(ordinal)?;
@@ -278,10 +278,10 @@ mod tests {
         };
         let mut plan = PatchPlan::resolve_for_cli("check", &["static:6.0".to_string()], false, &fp)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
-        let inkling::implant::PatchSpec::SparseMoeWriter { visits, .. } = &mut plan.active[0].patches[0] else {
+        let inkspren::implant::PatchSpec::SparseMoeWriter { visits, .. } = &mut plan.active[0].patches[0] else {
             unreachable!("static preset must install a writer");
         };
-        *visits = inkling::implant::VisitFilter::DecodeSlot(16);
+        *visits = inkspren::implant::VisitFilter::DecodeSlot(16);
         stack.set_plan(&stream, None, plan)?;
         let width = STAGE_WIDTH;
         let first = 0u32;

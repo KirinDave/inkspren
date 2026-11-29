@@ -216,7 +216,7 @@ impl<K: Eq + Clone, M, R: Payload> Parking<K, M, R> {
             self.demote_or_evict(i);
             processed += 1;
         }
-        eprintln!("[inkling] Messages idle parking: processed={processed} ram_before={ram_before} ram_after={} disk_before={disk_before} disk_after={} elapsed_ms={:.3}",
+        eprintln!("[inkspren] Messages idle parking: processed={processed} ram_before={ram_before} ram_after={} disk_before={disk_before} disk_after={} elapsed_ms={:.3}",
             self.ram_bytes(), self.disk_bytes(), started.elapsed().as_secs_f64() * 1000.);
     }
 

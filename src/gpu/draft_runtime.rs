@@ -88,7 +88,7 @@ impl DraftRuntime {
         }
         let [workspace, extra] = result.producer.lock().unwrap().bytes();
         eprintln!(
-            "[inkling] drafter={mode} verifier={verifier_label} tap_rows={tap_rows} producer_bytes={workspace} operand_bytes={extra}"
+            "[inkspren] drafter={mode} verifier={verifier_label} tap_rows={tap_rows} producer_bytes={workspace} operand_bytes={extra}"
         );
         Ok(result)
     }
@@ -183,7 +183,7 @@ impl Engine {
             } else {
                 "ordinary decode"
             };
-            eprintln!("[inkling] drafter auto: {fallback} ({reason})");
+            eprintln!("[inkspren] drafter auto: {fallback} ({reason})");
             return Ok(());
         }
         let kind = if opts.drafter == DrafterChoice::DFlash2 {
@@ -198,7 +198,7 @@ impl Engine {
                 Err(error) if !opts.drafter.explicit() => {
                     super::reload::drain(&self.device.stream)?;
                     self.device.release_verify()?;
-                    eprintln!("[inkling] drafter auto: ordinary decode ({error})");
+                    eprintln!("[inkspren] drafter auto: ordinary decode ({error})");
                 }
                 Err(error) => return Err(error),
             }
@@ -212,7 +212,7 @@ impl Engine {
                 // No target work was submitted. Only continue if the stream remains usable.
                 super::reload::drain(&self.device.stream)?;
                 self.device.release_verify()?;
-                eprintln!("[inkling] drafter auto: whole B1 ({error})");
+                eprintln!("[inkspren] drafter auto: whole B1 ({error})");
             }
             Err(error) => {
                 return Err(format!(
@@ -309,7 +309,7 @@ impl Engine {
                 self.draft = None;
             }
             if active {
-                eprintln!("[inkling] drafter bypass: {reason}");
+                eprintln!("[inkspren] drafter bypass: {reason}");
             }
         }
         Ok(())
@@ -330,7 +330,7 @@ impl Drop for Engine {
         // retire both before the borrowed resident head/model or journal can be dropped.
         if self.draft.is_some() {
             if let Err(error) = self.bypass_drafting("session retired", true) {
-                eprintln!("[inkling] drafter teardown: {error}");
+                eprintln!("[inkspren] drafter teardown: {error}");
             }
         }
     }

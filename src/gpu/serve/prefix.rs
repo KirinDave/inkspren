@@ -355,7 +355,7 @@ pub(super) fn prefill(
     // argmax id it would throw away.
     session.pending = Some(session.choose(sampler)?);
     let after = session.engine.cache.full_cap();
-    eprintln!("[inkling] Messages prefix: outcome={} logical={} processed={} request={request_id} restored_page_rows={restored_page_rows} snapshot_page_rows={snapshot_page_rows} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} source_revision={source_revision} restored={reused} restored_bytes={restored_bytes} captured={captured} captured_bytes={captured_bytes} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
+    eprintln!("[inkspren] Messages prefix: outcome={} logical={} processed={} request={request_id} restored_page_rows={restored_page_rows} snapshot_page_rows={snapshot_page_rows} snapshot_bytes={bytes} capture_ms={:.3} restore_ms={:.3} source_revision={source_revision} restored={reused} restored_bytes={restored_bytes} captured={captured} captured_bytes={captured_bytes} full_cap_before={before} full_cap_after={after} reserve_ms={reserve_ms:.3} prefill_ms={:.3}",
         outcome.label(), tokens.len(), tokens.len() - reused,
         capture.as_secs_f64() * 1000., restore.as_secs_f64() * 1000., started.elapsed().as_secs_f64() * 1000.);
     Ok(())
@@ -383,14 +383,14 @@ fn capture_draft(
                 super::quantum::fail_if_context_lost(error.as_ref());
                 super::super::reload::drain(&engine.device.stream)?;
                 eprintln!(
-                    "[inkling] Messages draft capture skipped: request={request_id} error={error}"
+                    "[inkspren] Messages draft capture skipped: request={request_id} error={error}"
                 );
                 Ok(false)
             }
         }
     })?;
     eprintln!(
-        "[inkling] Messages draft capture: request={request_id} rows={} bytes={} elapsed_ms={:.3}",
+        "[inkspren] Messages draft capture: request={request_id} rows={} bytes={} elapsed_ms={:.3}",
         if saved { pos } else { 0 },
         if saved { bytes } else { 0 },
         started.elapsed().as_secs_f64() * 1000.
@@ -414,7 +414,7 @@ fn resume_draft(
             Ok(Some(live)) => {
                 let mode = if live { "live" } else { "restore" };
                 let copied = if live { 0 } else { *bytes };
-                eprintln!("[inkling] Messages draft resume: request={request_id} mode={mode} rows={pos} image_bytes={bytes} imported_image_bytes={copied} elapsed_ms={:.3}",
+                eprintln!("[inkspren] Messages draft resume: request={request_id} mode={mode} rows={pos} image_bytes={bytes} imported_image_bytes={copied} elapsed_ms={:.3}",
                     started.elapsed().as_secs_f64() * 1000.);
                 return Ok(true);
             }
@@ -423,7 +423,7 @@ fn resume_draft(
                 super::quantum::fail_if_context_lost(error.as_ref());
                 super::super::reload::drain(&engine.device.stream)?;
                 eprintln!(
-                    "[inkling] Messages draft restore skipped: request={request_id} error={error}"
+                    "[inkspren] Messages draft restore skipped: request={request_id} error={error}"
                 );
             }
         }

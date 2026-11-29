@@ -1,4 +1,4 @@
-# inkling
+# inkspren
 
 A native inference engine for Thinking Machines’ Inkling 2 Mini. It reads GGUF
 weights and runs on Apple Silicon (Metal 4) or Linux (ROCm, `gfx1201`).
@@ -15,7 +15,7 @@ nix develop --command cargo build --release --locked
 Start a conversation with a Q4_K_M model:
 
 ```sh
-./target/release/inkling chat -m /path/to/Inkling-2-Mini-Q4_K_M.gguf
+./target/release/inkspren chat -m /path/to/Inkling-2-Mini-Q4_K_M.gguf
 ```
 
 Chat keeps context between turns; `/reset` starts over. For a single prompt,
@@ -28,22 +28,22 @@ Use `--effort low` for a shorter reasoning pass.
 
 For CUDA smoke testing on T4 or L4, see [Colab qualification](docs/cuda-colab.md).
 
-Use `inkling policy` to evaluate a designer-authored policy from JSONL game state
+Use `inkspren policy` to evaluate a designer-authored policy from JSONL game state
 and observations. See the [shopkeeper and lift examples](examples/policies/README.md)
 for the CPU interpreter and native GPU commands.
 
 ## Configuration
 
 Every option of `run`, `chat`, `serve`, `bench`, and `check` comes from four layers, highest
-first: the command line; `INKLING__<FIELD>` environment variables (`INKLING__TEMP=0.7`,
-`INKLING__PARKING_RAM_MIB=1024`); `--cfg FILE`, or `$XDG_CONFIG_HOME/inky/config.jsonc` when
-present; then the defaults that `inkling help` lists. A missing `--cfg` file is an error; the
-XDG file is optional. Unknown `INKLING__*` variables and unknown file keys are errors rather
+first: the command line; `INKSPREN__<FIELD>` environment variables (`INKSPREN__TEMP=0.7`,
+`INKSPREN__PARKING_RAM_MIB=1024`); `--cfg FILE`, or `$XDG_CONFIG_HOME/inkspren/config.jsonc` when
+present; then the defaults that `inkspren help` lists. A missing `--cfg` file is an error; the
+XDG file is optional. Unknown `INKSPREN__*` variables and unknown file keys are errors rather
 than being ignored, and a higher value replaces a lower one as a whole (a repeated `--patch`
 does not extend a list set in the environment).
 
 ```jsonc
-// ~/.config/inky/config.jsonc
+// ~/.config/inkspren/config.jsonc
 {
   "model": "iq3",
   "n": 1024,
@@ -55,7 +55,7 @@ does not extend a list set in the environment).
 
 `-n` and `--temp` stay optional: omitted means the command's own default (`2048` new tokens,
 `128` for `bench`; temperature `1.0`), while an explicit `0` is kept. Lists take an array in
-the file and a comma-separated value in the environment (`INKLING__PATCH=loop-escape,off`; a
+the file and a comma-separated value in the environment (`INKSPREN__PATCH=loop-escape,off`; a
 single element cannot be given through the environment). `serve` uses the configured sampling
 as the default for requests that omit `temperature`, `top_p`, or `top_k`; a request's own
 values win for that request.
@@ -87,7 +87,7 @@ keep their original format. If a safe conversion cannot make room, pages
 spill as usual. Private `/reuse` chat stays dense.
 
 ```sh
-inkling run -m /path/to/model.gguf --kv-v8-on-spill -f prompt.txt
+inkspren run -m /path/to/model.gguf --kv-v8-on-spill -f prompt.txt
 ```
 
 ### Target models and native drafting
@@ -115,7 +115,7 @@ and full attention, including pages that spill. It cannot be combined with
 `--kv-v8-on-spill`. Model weights and other buffers are unchanged.
 
 ```sh
-inkling run -m /path/to/model.gguf --kv8 -f prompt.txt
+inkspren run -m /path/to/model.gguf --kv8 -f prompt.txt
 ```
 
 ### ROCm growing KV
@@ -131,8 +131,8 @@ local slots, and private prefix reuse retain their existing policies.
 ### ROCm and CUDA KV4 from the first token (opt-in)
 
 ```sh
-inkling run -m /path/to/model.gguf --kv4 full -f prompt.txt
-inkling run -m /path/to/model.gguf --kv4 sparse -f prompt.txt
+inkspren run -m /path/to/model.gguf --kv4 full -f prompt.txt
+inkspren run -m /path/to/model.gguf --kv4 sparse -f prompt.txt
 ```
 
 Both store lossy 4-bit keys and values for full attention from the first token;
@@ -176,7 +176,7 @@ With `--features serve,rocm-iq3`, run two local continuations from one shared
 FP16 prefix:
 
 ```sh
-inkling fork-exact --model /path/to/iq3.gguf --plan fork.json
+inkspren fork-exact --model /path/to/iq3.gguf --plan fork.json
 ```
 
 ```json
@@ -205,7 +205,7 @@ both responses, selected IDs and EOS flags. No state survives the process.
 For image input, build the native ROCm server with the native CPU projector:
 
 ```sh
-nix develop .#iq3 --command cargo build --release --locked --features rocm-iq3,vision --bin inkling
+nix develop .#iq3 --command cargo build --release --locked --features rocm-iq3,vision --bin inkspren
 ```
 
 User content and tool-result content can interleave text with Base64 PNG or JPEG
@@ -226,7 +226,7 @@ the selected native sampler and use ordinary target decode rather than drafting.
 
 ```sh
 nix develop --command cargo build --release --locked --features serve
-./target/release/inkling serve -m /path/to/model.gguf
+./target/release/inkspren serve -m /path/to/model.gguf
 ```
 
 The server listens at `127.0.0.1:8899`:

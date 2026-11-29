@@ -1,6 +1,6 @@
 use crate::ikv::{self, MountedIkv, ReadState, StateResult, IKV_FLAG_PREFIX_CONDITIONED};
 use crate::slice::{resolve_line_range, SliceSpec};
-use inkling::{
+use inkspren::{
     gpu::cartridge::{Family, Native, Planes, SLIDING_ROWS},
     guidance::Guidance,
     renderer::Renderer,
@@ -368,7 +368,7 @@ fn read(engine: &mut Native, tk: &Tokenizer, o: &Args) -> StateResult<()> {
                 "frame_tokens":original.len(),"source_token_range":[r.start,r.end],"destination_token_range":[start,start+mounted.len()],"mounted_ids":mounted,
                 "source_byte_range":bounds.as_ref().map(|r|[r.start,r.end]),"raw_lead":lead,"raw_tail":tail,"raw_lead_ids":lead_ids,"raw_tail_ids":tail_ids,
                 "eof_swa_conv":eof,"prefix_conditioned_source":cart.header.flags & IKV_FLAG_PREFIX_CONDITIONED != 0,
-                "pages_read":pages,"payload_bytes_read":bytes,"state_bytes_restored":mounted.len()*ikv::IKV_N_FULL*8*128*4 + if eof { mounted.len().min(SLIDING_ROWS)*ikv::IKV_N_SWA*8*128*4+inkling::gpu::cartridge::CONV_WORDS*4 } else { 0 },"token_table_bytes_read":cart.header.tokens_len,"mount_ms":mount_ms,"open_ms":open_ms}));
+                "pages_read":pages,"payload_bytes_read":bytes,"state_bytes_restored":mounted.len()*ikv::IKV_N_FULL*8*128*4 + if eof { mounted.len().min(SLIDING_ROWS)*ikv::IKV_N_SWA*8*128*4+inkspren::gpu::cartridge::CONV_WORDS*4 } else { 0 },"token_table_bytes_read":cart.header.tokens_len,"mount_ms":mount_ms,"open_ms":open_ms}));
         }
     }
     let sources_json = sources.iter().map(|s|json!({"name":s.name,"content_hash":format!("{:016x}",s.hash),"framed_tokens":s.ids.len()})).collect::<Vec<_>>();

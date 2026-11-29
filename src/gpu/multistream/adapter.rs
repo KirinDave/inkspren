@@ -1,6 +1,6 @@
 use super::super::model::{E, HD, LOOP_END, LOOP_START, NKV, N_PHYS};
 use super::*;
-use inkling::multistream_imsa::{Adapter, Dtype, LoraPass};
+use inkspren::multistream_imsa::{Adapter, Dtype, LoraPass};
 
 pub(in crate::gpu) struct BoundAdapter {
     pub(crate) raw: Adapter,

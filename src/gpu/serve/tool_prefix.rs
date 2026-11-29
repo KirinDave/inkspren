@@ -257,10 +257,10 @@ mod tests {
             Guidance::Hidden, Profile::Fast, reload::Placement::Untracked,
             crate::gpu::cache::Encoding::Fp16)?;
         assert!(!tool_prefix_imsa(&engine));
-        let raw = inkling::multistream_imsa::Adapter::parse(std::fs::read(adapter)?)?;
+        let raw = inkspren::multistream_imsa::Adapter::parse(std::fs::read(adapter)?)?;
         engine.device.attach_imsa_raw(&engine.model, "fixture".into(), raw)?;
         assert!(tool_prefix_imsa(&engine));
-        engine.device.set_patch_plan(&engine.model, inkling::implant::PatchPlan::default())?;
+        engine.device.set_patch_plan(&engine.model, inkspren::implant::PatchPlan::default())?;
         assert!(!tool_prefix_imsa(&engine));
         Ok(())
     }

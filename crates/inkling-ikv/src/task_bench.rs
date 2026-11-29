@@ -18,13 +18,13 @@ use crate::ikv::{
     fnv1a_bytes, pack_tokens_to_ikv, prefill_chunks, stitch_mounted_ikvs, MountedIkv,
     TempFileGuard, KV_FMT_WHT_K3V2, KV_FMT_WHT_KV4,
 };
-use inkling::engine::{Engine, EXT};
-use inkling::kv256k::{
+use inkspren::engine::{Engine, EXT};
+use inkspren::kv256k::{
     proc_phys_footprint_bytes, DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession,
 };
-use inkling::sampler::Sampler;
-use inkling::session::Session;
-use inkling::tokenizer::Tokenizer;
+use inkspren::sampler::Sampler;
+use inkspren::session::Session;
+use inkspren::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::path::Path;
 use std::time::Instant;

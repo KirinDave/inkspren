@@ -5,8 +5,8 @@ use crate::gpu::device::multistream::{CtrlGf, Embed, Lora, Output};
 use crate::gpu::multistream::prefix_trace::{
     ControllerCapture, StateVector, TARGET_LAYER, TARGET_SLOT, TargetCapture,
 };
-use inkling::multistream_imsa::LoraPass;
-use inkling::multistream_tick::{MAX_CHANNELS, TickPlan};
+use inkspren::multistream_imsa::LoraPass;
+use inkspren::multistream_tick::{MAX_CHANNELS, TickPlan};
 
 #[repr(C)]
 #[derive(Clone, Copy)]

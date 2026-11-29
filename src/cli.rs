@@ -4,8 +4,8 @@ pub(crate) mod cli_runtime;
 #[path = "context.rs"]
 pub(crate) mod context;
 #[cfg(all(target_os = "macos", feature = "metal"))]
-use inkling::{engine, metal, session};
-use inkling::{guidance, tokenizer};
+use inkspren::{engine, metal, session};
+use inkspren::{guidance, tokenizer};
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[path = "metal_cli.rs"]
 pub(crate) mod metal_cli;
@@ -356,7 +356,7 @@ fn target_choice(value: &str, default: crate::assets::TargetKind) -> crate::asse
 
 pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
     if !matches!(command, "run" | "chat" | "serve" | "bench" | "check") {
-        return Err(format!("unknown command {command:?}; use inkling help").into());
+        return Err(format!("unknown command {command:?}; use inkspren help").into());
     }
     #[cfg(all(target_os = "linux", not(feature = "serve")))]
     if command == "serve" {
@@ -448,5 +448,5 @@ pub(crate) fn main() -> Result<()> {
     )
 )))]
 compile_error!(
-    "inkling requires the metal feature on macOS or the rocm/cuda feature on x86_64 Linux"
+    "inkspren requires the metal feature on macOS or the rocm/cuda feature on x86_64 Linux"
 );

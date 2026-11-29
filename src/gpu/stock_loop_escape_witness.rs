@@ -188,7 +188,7 @@ fn stock_w4_cuts_before_the_gate_and_publishes_only_the_prefix() -> Result<()> {
     let mut verify = Verify::new(e)?;
     let mut rows = stream.alloc_zeros::<i32>(7)?;
 
-    use inkling::implant::presets::{
+    use inkspren::implant::presets::{
         LOOP_ESCAPE_DECAY as DECAY, LOOP_ESCAPE_EMA_THRESH as GT, LOOP_ESCAPE_TAU17 as TAU,
     };
     for pos in [80, 95, 96, 97, 98, 99, 100] {
@@ -416,7 +416,7 @@ fn stock_w4_cuts_before_the_gate_and_publishes_only_the_prefix() -> Result<()> {
 fn composed_w4_applies_static_heads_and_publishes_only_safe_signal_state() -> Result<()> {
     use crate::gpu::driver::DevicePtr;
     use crate::gpu::schedule::verify_graph::{Verify, WIDTH};
-    use inkling::implant::{OnIncompatible, PatchBundle, PatchPlan, PatchSpec, SignalGate, VisitFilter};
+    use inkspren::implant::{OnIncompatible, PatchBundle, PatchPlan, PatchSpec, SignalGate, VisitFilter};
     use std::ptr::NonNull;
 
     let (mut engine, tk, prefix, forced) = stock_fixture()?;
@@ -426,7 +426,7 @@ fn composed_w4_applies_static_heads_and_publishes_only_safe_signal_state() -> Re
     let mut plan = PatchPlan::default();
     plan.active.push(PatchBundle {
         name: "composed-cut".into(), on_incompatible: OnIncompatible::Error,
-        compat: inkling::implant::presets::inkling2_loop_compat(),
+        compat: inkspren::implant::presets::inkling2_loop_compat(),
         patches: vec![
             PatchSpec::AttnHeadScale { name: "static".into(), visits: VisitFilter::DecodeSlot(17), scale: 0.7, gate: None, heads: vec![(17, 0), (17, 0), (17, 1)] },
             // Declarative order is deliberately different from execution order.

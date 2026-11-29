@@ -8,7 +8,7 @@ use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: inkling policy --policy FILE (--reference | -m MODEL)";
+const USAGE: &str = "usage: inkspren policy --policy FILE (--reference | -m MODEL)";
 const MAX_ROW_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, PartialEq)]

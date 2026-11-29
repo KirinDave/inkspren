@@ -7,7 +7,7 @@ const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/policies")
 
 fn reference(policy: &str, input: &str) -> Output {
     let file = Path::new(EXAMPLES).join(policy);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_inkling"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_inkspren"))
         .args(["policy", "--reference", "--policy"])
         .arg(file)
         .stdin(Stdio::piped())

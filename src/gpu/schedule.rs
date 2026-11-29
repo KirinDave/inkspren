@@ -93,7 +93,7 @@ pub(super) struct Step<'a> {
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
-    ms_rows: Option<&'a [inkling::multistream_tick::Row]>,
+    ms_rows: Option<&'a [inkspren::multistream_tick::Row]>,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     ms_visit: Option<Visit>,
     #[cfg(all(test, any(feature = "rocm", feature = "cuda-iq3")))]

@@ -399,7 +399,7 @@ impl Step<'_> {
                     verify.graphs[slot] = Some((key, graph));
                     verify.builds += 1;
                     eprintln!(
-                        "[inkling] whole W{width} HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={}",
+                        "[inkspren] whole W{width} HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={}",
                         key.tapped,
                         key.head.sampled(),
                         started.elapsed().as_secs_f64() * 1000.,

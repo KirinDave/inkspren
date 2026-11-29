@@ -546,7 +546,7 @@ impl Engine {
         let cs = gpu.buffer(N_SLOT * NCH * 3 * 4);
         let toks = RefCell::new(gpu.buffer((KV_CAP0 + 1) * size_of::<i32>()));
         let ctr = gpu.buffer(4096 * 4);
-        eprintln!("[inkling] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
+        eprintln!("[inkspren] loaded {} ({:.1} GiB mapped, {:.1} MiB params) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path), g.file_len as f64 / (1u64 << 30) as f64, pb.data.len() as f64 / (1 << 20) as f64, t0.elapsed());
         let tier = if KV_DISK.load(std::sync::atomic::Ordering::Relaxed) {
             assert!(!kv8, "--kv-disk keeps the exact fp16 cache; it cannot be combined with --kv8");
@@ -584,7 +584,7 @@ impl Engine {
         let ok = !eng.hgemm || eng.layout_ok();
         eng.release_batch();
         if !ok {
-            eprintln!("[inkling] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
+            eprintln!("[inkspren] unexpected tensor accumulator layout on this GPU/OS: using the slower prefill path");
             eng.hgemm = false;
         }
         if std::env::var("INK_NO_WARM").is_err() { eng.warm(); }
@@ -959,7 +959,7 @@ impl Engine {
             } else {
                 // (tiny hot rings in tests) no common boundary: divide the file part and the hot part separately - the same
                 // keys, summed in a different grouping
-                if lo > w0 && !t.unaligned.replace(true) { eprintln!("[inkling] --kv-disk: hot ring shorter than a split, sums are grouped differently from the in-memory path"); }
+                if lo > w0 && !t.unaligned.replace(true) { eprintln!("[inkspren] --kv-disk: hot ring shorter than a split, sums are grouped differently from the in-memory path"); }
                 let spl = |nk: usize| { let kps = KPS_CHUNK * nk.div_ceil(KPS_CHUNK * Self::split_target()); (kps, nk.div_ceil(kps)) };
                 let (mut c, mut sp) = (w0, 0usize);
                 while c < lo {
@@ -1404,7 +1404,7 @@ impl Engine {
             off += chunk;
         }
         e.end(); cb.commit(); cb.waitUntilCompleted();
-        eprintln!("[inkling] warmed {:.1} GiB of weights in {:.0?}", self.g.file_len as f64 / (1u64 << 30) as f64, t0.elapsed());
+        eprintln!("[inkspren] warmed {:.1} GiB of weights in {:.0?}", self.g.file_len as f64 / (1u64 << 30) as f64, t0.elapsed());
     }
 
     /// raw GPU read bandwidth over the mapped weights

@@ -7,10 +7,10 @@ mod tests {
     use crate::guidance::Guidance;
     use crate::sampler::Sampler;
     use crate::{Result, Tokenizer};
-    use inkling::implant::tables::{
+    use inkspren::implant::tables::{
         AXIS_U, CHANNELS, COEFFS, EXPERTS, ORTH_V, TAU_ALL, TAU_P3, WSP_K, WSP_WIDTH,
     };
-    use inkling::implant::{ModelFingerprint, PatchPlan};
+    use inkspren::implant::{ModelFingerprint, PatchPlan};
     use serde_json::{json, Value};
     use std::fs::{self, OpenOptions};
     use std::io::{stdout, Write};

@@ -17,10 +17,10 @@ use crate::ikv::{
     pack_tokens_to_ikv_preemptible, stitch_ikv_into_kv256k, stitch_ikv_slice_dense,
     stitch_ikv_slice_kv256k, stitch_mounted_ikvs, MountedIkv, PackOutcome, SliceStitchStats,
 };
-use inkling::engine::{Engine, EXT, HD, NKV, N_SLOT};
-use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
-use inkling::sampler::Sampler;
-use inkling::tokenizer::Tokenizer;
+use inkspren::engine::{Engine, EXT, HD, NKV, N_SLOT};
+use inkspren::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
+use inkspren::sampler::Sampler;
+use inkspren::tokenizer::Tokenizer;
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -2169,7 +2169,7 @@ fn compile_single_file_foreground(
 #[cfg(test)]
 mod gpu_verify_tests {
     use super::*;
-    use inkling::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
+    use inkspren::kv256k::{DuoHeadConfig, Kv256kConfig, Kv256kPool, Kv256kSession};
 
     fn softcap(x: f32, cap: f32) -> f32 {
         if cap > 0.0 {
@@ -2309,7 +2309,7 @@ mod gpu_verify_tests {
         let eval_steps = 16usize;
         let pt = 64usize;
         let top_k_a = 8usize;
-        let nfar_a = (n_prefix + 1 - inkling::engine::EXT) / pt;
+        let nfar_a = (n_prefix + 1 - inkspren::engine::EXT) / pt;
         println!(
             "  Prefix = {n_prefix} tok ({} pages, nfar={nfar_a}, top_k={top_k_a}) | Append chunk = {n_append} tok | Eval = {eval_steps} steps",
             n_prefix / pt
@@ -2713,7 +2713,7 @@ mod gpu_verify_tests {
                 sess_b.pinned_pages.len()
             );
             assert!(
-                sess_b.pos + 1 - files_end_pos > inkling::engine::EXT,
+                sess_b.pos + 1 - files_end_pos > inkspren::engine::EXT,
                 "All 4 files must be pushed completely beyond the 1,024-token local window"
             );
 

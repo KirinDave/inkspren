@@ -1,10 +1,10 @@
 //! Typed, layered startup configuration for the executable.
 //!
 //! Figue derives the command line from [`Cli`]. Every field of [`Startup`] is a flag, an environment
-//! variable (`INKLING__<FIELD>`), and a key of the optional JSONC config file; the command line wins
+//! variable (`INKSPREN__<FIELD>`), and a key of the optional JSONC config file; the command line wins
 //! over the environment, the environment over the file, and the file over the defaults declared here.
 //! `--cfg PATH` names a file explicitly and fails when it does not exist; without it the XDG path
-//! `$XDG_CONFIG_HOME/inky/config.jsonc` is used when present. Sampling overrides that arrive with an
+//! `$XDG_CONFIG_HOME/inkspren/config.jsonc` is used when present. Sampling overrides that arrive with an
 //! HTTP request are the service's own concern and never touch this module.
 
 use facet::Facet;
@@ -12,7 +12,7 @@ use figue::{self as args, Driver, DriverError, HelpConfig, MockEnv};
 use std::path::{Path, PathBuf};
 
 /// The optional configuration file, relative to the XDG configuration home.
-pub(crate) const CONFIG_FILE: &str = "inky/config.jsonc";
+pub(crate) const CONFIG_FILE: &str = "inkspren/config.jsonc";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Facet)]
 #[repr(u8)]
@@ -222,7 +222,7 @@ pub(crate) struct Cli {
     help: bool,
     #[facet(args::subcommand)]
     command: Command,
-    #[facet(args::config, args::env_prefix = "INKLING")]
+    #[facet(args::config, args::env_prefix = "INKSPREN")]
     #[facet(flatten)]
     pub(crate) cfg: Startup,
 }
@@ -416,27 +416,27 @@ pub(crate) fn xdg_config_home() -> Option<PathBuf> {
 /// Help for the whole command line, rendered from the same schema that parses it.
 pub(crate) fn help_text() -> String {
     let mut notes = String::from(
-        "Configuration layers, highest first: this command line; INKLING__<FIELD> environment \
-         variables in SCREAMING_SNAKE_CASE (INKLING__TEMP; escape a comma inside a text value as \\,); \
-         --cfg FILE or $XDG_CONFIG_HOME/inky/config.jsonc (JSON with comments); then the defaults \
+        "Configuration layers, highest first: this command line; INKSPREN__<FIELD> environment \
+         variables in SCREAMING_SNAKE_CASE (INKSPREN__TEMP; escape a comma inside a text value as \\,); \
+         --cfg FILE or $XDG_CONFIG_HOME/inkspren/config.jsonc (JSON with comments); then the defaults \
          shown. A missing explicit --cfg file is an error and the XDG file is optional. A value \
          replaces a lower one as a whole, so a repeated --patch does not extend a list from the \
          environment.",
     );
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-    notes.push_str(" Subcommands with their own options: `inkling multistream --help`");
+    notes.push_str(" Subcommands with their own options: `inkspren multistream --help`");
     #[cfg(all(
         feature = "serve",
         feature = "rocm-iq3",
         target_os = "linux",
         target_arch = "x86_64"
     ))]
-    notes.push_str(", `inkling fork-exact --help`");
-    notes.push_str("; `inkling policy --help` reads typed policy JSONL.");
+    notes.push_str(", `inkspren fork-exact --help`");
+    notes.push_str("; `inkspren policy --help` reads typed policy JSONL.");
     #[cfg(all(target_os = "macos", feature = "metal"))]
     notes.push_str(" Apple Metal release modes (docs/metal-upstream.md): multistream, serve, persona-serve, persona-check, batch, bench-batch, check-batch, prof-batch, kbatch, bench-offload, bench-moe-opt, bench-256k, needle-10m, kv-probe, kv-share-probe.");
     let help = figue::generate_help::<Cli>(&HelpConfig {
-        program_name: Some("inkling".into()),
+        program_name: Some("inkspren".into()),
         version: None,
         description: Some(notes),
         width: 80,
@@ -580,7 +580,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(parse_ok(&["run"], &[], Some(dir.path().to_path_buf())).command, Command::Run);
-        std::fs::create_dir_all(dir.path().join("inky")).unwrap();
+        std::fs::create_dir_all(dir.path().join("inkspren")).unwrap();
         std::fs::write(dir.path().join(CONFIG_FILE), "{ // comments allowed\n \"temp\": 0.25 }").unwrap();
         let parsed = parse_ok(&["run"], &[], Some(dir.path().to_path_buf()));
         assert_eq!(parsed.startup.temp, Some(0.25));
@@ -589,11 +589,11 @@ mod tests {
     #[test]
     fn cli_beats_env_beats_file_beats_defaults() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("inky")).unwrap();
+        std::fs::create_dir_all(dir.path().join("inkspren")).unwrap();
         std::fs::write(dir.path().join(CONFIG_FILE), r#"{"temp": 0.7, "top_p": 0.1, "n": 5}"#).unwrap();
         let parsed = parse_ok(
             &["run", "--temp", "0"],
-            &[("INKLING__TEMP", "0.8"), ("INKLING__N", "9")],
+            &[("INKSPREN__TEMP", "0.8"), ("INKSPREN__N", "9")],
             Some(dir.path().to_path_buf()),
         );
         assert_eq!(parsed.startup.temp, Some(0.0), "an explicit zero on the CLI wins");
@@ -614,12 +614,12 @@ mod tests {
 
     #[test]
     fn strict_layers_reject_unknown_keys_and_mistyped_values() {
-        match parse_err(&["run"], &[("INKLING__TEMPP", "1")], None) {
-            ParseError::Usage(report) => assert!(report.contains("INKLING__TEMPP"), "{report}"),
+        match parse_err(&["run"], &[("INKSPREN__TEMPP", "1")], None) {
+            ParseError::Usage(report) => assert!(report.contains("INKSPREN__TEMPP"), "{report}"),
             other => panic!("{other:?}"),
         }
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("inky")).unwrap();
+        std::fs::create_dir_all(dir.path().join("inkspren")).unwrap();
         std::fs::write(dir.path().join(CONFIG_FILE), r#"{"tempp": 1}"#).unwrap();
         match parse_err(&["run"], &[], Some(dir.path().to_path_buf())) {
             ParseError::Usage(report) => assert!(report.contains("tempp"), "{report}"),

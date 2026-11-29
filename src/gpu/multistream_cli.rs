@@ -25,7 +25,7 @@
 
 use super::multistream::{Multistream, Scheduling, TickReceipt};
 use super::{Result, Tokenizer};
-use inkling::multistream_tick::ChannelLayout;
+use inkspren::multistream_tick::ChannelLayout;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::File;
@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_MAX_KV: usize = 4096;
 const MAX_LINE_BYTES: usize = 256 * 1024;
 
-const USAGE: &str = "usage: inkling multistream --model PATH (--adapter PATH | --base) \
+const USAGE: &str = "usage: inkspren multistream --model PATH (--adapter PATH | --base) \
 [--layout PATH] [--scheduling adaptive|strict] [--ticks PATH] [--max-ticks N] [--max-kv N] [--device N] [--webui] [--port N]
 
   --model PATH     GGUF model (required)
@@ -107,9 +107,9 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         let tk = engine.clone_tokenizer();
         let active_path = args.adapter.clone().unwrap_or_else(|| "base".to_string());
         let adapters = if let Some(ref p) = args.adapter {
-            let discovered = inkling::webui::discover_adapters(p);
+            let discovered = inkspren::webui::discover_adapters(p);
             if discovered.is_empty() {
-                vec![inkling::webui::AdapterEntry {
+                vec![inkspren::webui::AdapterEntry {
                     name: Path::new(p)
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -121,7 +121,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 discovered
             }
         } else {
-            vec![inkling::webui::AdapterEntry {
+            vec![inkspren::webui::AdapterEntry {
                 name: "base".to_string(),
                 path: "base".to_string(),
             }]
@@ -133,7 +133,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         } else {
             args.seed
         };
-        inkling::webui::run_server_with(
+        inkspren::webui::run_server_with(
             &mut engine,
             tk,
             adapters,

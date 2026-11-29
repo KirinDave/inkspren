@@ -1,7 +1,7 @@
 use super::*;
 use crate::gpu::model::E;
-use inkling::multistream_imsa::Adapter;
-use inkling::multistream_tick::{CHANNELS, INPUTS, OUTPUTS};
+use inkspren::multistream_imsa::Adapter;
+use inkspren::multistream_tick::{CHANNELS, INPUTS, OUTPUTS};
 use std::collections::BTreeSet;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
@@ -73,7 +73,7 @@ pub(in crate::gpu) struct TraceRow {
 }
 
 impl PrefixTrace {
-    pub(in crate::gpu) fn begin_tick(&mut self, plan: &inkling::multistream_tick::TickPlan) {
+    pub(in crate::gpu) fn begin_tick(&mut self, plan: &inkspren::multistream_tick::TickPlan) {
         assert!(self.tick.is_none() && self.rows.is_empty());
         self.tick = Some(plan.tick);
         self.rows = plan

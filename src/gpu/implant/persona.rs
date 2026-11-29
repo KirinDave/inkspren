@@ -3,8 +3,8 @@
 use crate::gpu::driver::{Buffer, Function, LaunchConfig, PushKernelArg, Stream};
 use crate::gpu::model::{RuntimeModel, E, FF, LOOP_END, LOOP_START, NEXP, N_PHYS};
 use crate::Result;
-use inkling::implant::persona::{LinPair, PersonaArchive, StructTarget};
-use inkling::implant::PersonaPartMask;
+use inkspren::implant::persona::{LinPair, PersonaArchive, StructTarget};
+use inkspren::implant::PersonaPartMask;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -626,7 +626,7 @@ impl GpuPersona {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use inkling::implant::persona::ILORA_MAGIC;
+    use inkspren::implant::persona::ILORA_MAGIC;
     use serde_json::{Value, json};
 
     /// Minimal `ILOR0001` archive: f16 tensors from `entries`, zero payload.

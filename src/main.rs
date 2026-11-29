@@ -30,7 +30,7 @@ mod gpu;
 ))]
 mod serve;
 #[cfg(all(feature = "vision", target_os = "linux", target_arch = "x86_64", any(feature = "rocm", feature = "cuda"), any(test, not(feature = "cartridge"))))]
-use inkling::vision;
+use inkspren::vision;
 #[cfg(all(
     any(
         test,
@@ -56,8 +56,8 @@ use cli::effort_str;
 ))]
 use cli::{cli_runtime, first_turn, softcap, Opts, Result, Tokenizer};
 #[cfg(all(target_os = "macos", feature = "metal"))]
-use inkling::{engine, metal, session};
-use inkling::{gguf, guidance, policy, renderer, sampler, traversal};
+use inkspren::{engine, metal, session};
+use inkspren::{gguf, guidance, policy, renderer, sampler, traversal};
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     #[cfg(any(
@@ -72,6 +72,6 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         not(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))
     )))]
     {
-        inkling::run_cli()
+        inkspren::run_cli()
     }
 }

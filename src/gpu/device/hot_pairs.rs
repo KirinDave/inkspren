@@ -159,7 +159,7 @@ impl Cache {
         if self.bytes != 0 {
             self.learning = Learning::Idle;
             eprintln!(
-                "[inkling] Q4 hot experts: {pairs} pairs, {} bytes",
+                "[inkspren] Q4 hot experts: {pairs} pairs, {} bytes",
                 self.bytes
             );
         }
@@ -233,7 +233,7 @@ impl Device {
             }
         }
         eprintln!(
-            "[inkling] Q4 hot experts released: {} bytes",
+            "[inkspren] Q4 hot experts released: {} bytes",
             std::mem::take(&mut hot.bytes)
         );
         error.map_or(Ok(()), |err| Err(err.into()))

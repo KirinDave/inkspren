@@ -4,13 +4,13 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::atomic::Ordering;
 
-use inkling::batch::{self, BatchEngine, SampleCfg};
-use inkling::engine::{self, Engine};
-use inkling::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
-use inkling::{kv256k, kv_probe, kv_share, offload, persona, webui};
+use inkspren::batch::{self, BatchEngine, SampleCfg};
+use inkspren::engine::{self, Engine};
+use inkspren::multistream::{MsAdapter, MsEngine, MsSamplerCfg, CH_AGENT_IN, CH_USER_IN};
+use inkspren::{kv256k, kv_probe, kv_share, offload, persona, webui};
 
 use crate::{effort_str, first_turn, softcap, Opts, Result, Tokenizer};
-use inkling::renderer::Renderer;
+use inkspren::renderer::Renderer;
 
 pub(super) struct Options {
     batch: String,
@@ -342,7 +342,7 @@ fn run_batch(o: &Invocation<'_>) {
         }
     }
     eprintln!(
-        "[inkling batch] {} seqs (peak B={}) | prefill {} tok @ {:.1} tok/s ({:.1} ms) | decode {} tok in {} steps @ {:.1} tok/s ({:.2} tok/s/seq, {:.2} ms/step) | mem KV {:.0} MiB + CS {:.0} MiB + Act {:.0} MiB (cap {:.1} GiB)",
+        "[inkspren batch] {} seqs (peak B={}) | prefill {} tok @ {:.1} tok/s ({:.1} ms) | decode {} tok in {} steps @ {:.1} tok/s ({:.2} tok/s/seq, {:.2} ms/step) | mem KV {:.0} MiB + CS {:.0} MiB + Act {:.0} MiB (cap {:.1} GiB)",
         results.len(), stats.peak_batch,
         stats.prompt_tokens, stats.prompt_tokens as f64 / stats.prompt_time.as_secs_f64().max(1e-9), stats.prompt_time.as_secs_f64() * 1e3,
         stats.gen_tokens, stats.decode_steps,
@@ -770,8 +770,8 @@ fn attach_release_patches(eng: &Engine, cmd: &str, o: &Invocation<'_>) {
     if o.patches.is_empty() && cmd != "serve" {
         return;
     }
-    let fp = inkling::implant::ModelFingerprint::from_gguf(&eng.g);
-    let plan = inkling::implant::PatchPlan::resolve_for_cli(cmd, &o.patches, o.no_patch, &fp)
+    let fp = inkspren::implant::ModelFingerprint::from_gguf(&eng.g);
+    let plan = inkspren::implant::PatchPlan::resolve_for_cli(cmd, &o.patches, o.no_patch, &fp)
         .unwrap_or_else(|e| {
             eprintln!("error: {e}");
             std::process::exit(1);

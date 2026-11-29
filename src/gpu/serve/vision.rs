@@ -88,7 +88,7 @@ impl Vision {
                 ));
             }
             if std::env::var_os("INK_CONCURRENCY_TRACE").is_some() {
-                eprintln!("[inkling] vision cache=hit rows={rows}");
+                eprintln!("[inkspren] vision cache=hit rows={rows}");
             }
             return Ok(values);
         }
@@ -108,7 +108,7 @@ impl Vision {
             .project(&image.encoded, &image.media_type, remaining)
             .map_err(|error| Failure::Invalid(error.to_string()))?;
         if std::env::var_os("INK_CONCURRENCY_TRACE").is_some() {
-            eprintln!("[inkling] vision cache=miss plan=cpu decoded_to={}x{} rows={} load_us={} preprocess_us={} encode_us={}",
+            eprintln!("[inkspren] vision cache=miss plan=cpu decoded_to={}x{} rows={} load_us={} preprocess_us={} encode_us={}",
                 projected.width, projected.height, projected.values.len() / crate::gpu::model::E,
                 load.as_micros(), projected.preprocess.as_micros(), projected.encode.as_micros());
         }

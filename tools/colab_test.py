@@ -166,7 +166,7 @@ def qualify(
     gpu: str, digest: str, test: str, *, iq3: bool = False, bootstrap: bool = False
 ) -> str:
     feature = "cuda,cuda-iq3" if iq3 else "cuda"
-    cargo = f"cargo test --release --locked --no-default-features --features {feature} --bin inkling"
+    cargo = f"cargo test --release --locked --no-default-features --features {feature} --bin inkspren"
     selector = f"-- --ignored --exact {shlex.quote(test)}"
     return (
         probe(gpu, bootstrap=bootstrap)

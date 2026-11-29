@@ -512,8 +512,8 @@ pub(crate) fn command(cmd: &str, o: &Opts) -> crate::Result<()> {
     engine::KV_DISK.store(o.kv_disk, std::sync::atomic::Ordering::Relaxed);
     if matches!(cmd, "run" | "chat" | "bench") {
         let eng = Engine::load(&o.model, o.ctx);
-        let fp = inkling::implant::ModelFingerprint::from_gguf(&eng.g);
-        let plan = inkling::implant::PatchPlan::resolve_for_cli(cmd, &o.patches, o.no_patch, &fp)
+        let fp = inkspren::implant::ModelFingerprint::from_gguf(&eng.g);
+        let plan = inkspren::implant::PatchPlan::resolve_for_cli(cmd, &o.patches, o.no_patch, &fp)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         if !o.quiet {
             for (name, reason) in &plan.skipped {

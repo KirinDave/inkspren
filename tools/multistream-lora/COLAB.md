@@ -48,14 +48,14 @@ This is the same native seven-channel teacher-forced `Fast`/`Hidden` forward as 
 
 ```bash
 INK_CUDA_ARCHS=75,89 cargo test --locked --release --no-default-features \
-  --features cuda-iq3,serve --bin inkling --no-run
+  --features cuda-iq3,serve --bin inkspren --no-run
 # On an approved device. Use the same CUDA visibility for build and invocation if needed.
 CUDA_VISIBLE_DEVICES=0 INK_MS_LORA_MODEL="$MODEL" \
   INK_MS_LORA_EPISODE=/content/new/episode.jsonl \
   INK_MS_LORA_READOUT=/content/new/readout.imsa \
   INK_MS_LORA_CAPTURE=/content/new/trace \
   INK_CUDA_ARCHS=75,89 cargo test --locked --release --no-default-features \
-  --features cuda-iq3,serve --bin inkling -- --exact \
+  --features cuda-iq3,serve --bin inkspren -- --exact \
   gpu::multistream::prefix_trace::capture_lora_prefix --ignored --nocapture --test-threads=1
 ```
 

@@ -85,12 +85,12 @@ impl Step<'_> {
                 Ok((nodes, graph)) => {
                     self.device.whole_decode.graphs[index] = Some(graph);
                     self.device.whole_decode.builds += 1;
-                    eprintln!("[inkling] whole B1 HIP graph: argmax={argmax} taps={} nodes={nodes} build_ms={:.3}",
+                    eprintln!("[inkspren] whole B1 HIP graph: argmax={argmax} taps={} nodes={nodes} build_ms={:.3}",
                         self.draft_rows != 0, started.elapsed().as_secs_f64() * 1000.);
                 }
                 Err(error) => {
                     self.device.drain_whole_decode()?;
-                    eprintln!("[inkling] whole B1 capture failed, disabled: {error}");
+                    eprintln!("[inkspren] whole B1 capture failed, disabled: {error}");
                     return self.decode_body(0, true, argmax);
                 }
             }

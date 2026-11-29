@@ -6,10 +6,10 @@
 From the repository root, run the CPU reference or the native Linux GPU backend:
 
 ```sh
-inkling policy --policy examples/policies/lift.json --reference \
+inkspren policy --policy examples/policies/lift.json --reference \
   < examples/policies/lift.input.jsonl
 
-inkling policy --policy examples/policies/lift.json -m "$MODEL" \
+inkspren policy --policy examples/policies/lift.json -m "$MODEL" \
   < examples/policies/lift.input.jsonl
 ```
 

@@ -29,7 +29,7 @@ class SourceArchiveTest(unittest.TestCase):
             "src/credentials.json",
             "tools/private.py",
             "experiments/study.rs",
-            "target/release/inkling",
+            "target/release/inkspren",
         ):
             self.write(name, b"excluded")
         self.commit()

@@ -8,9 +8,9 @@ pub(super) mod prefix_trace;
 pub(super) mod tests;
 use super::*;
 use adapter::BoundAdapter;
-use inkling::implant::{FireTrace, ModelFingerprint, PatchPlan};
-use inkling::multistream_tick::{ChannelLayout, MsSamplerCfg, Row, TickOut, TickState, OUTPUTS};
-use inkling::webui::{AdapterMeta, MultistreamBackend};
+use inkspren::implant::{FireTrace, ModelFingerprint, PatchPlan};
+use inkspren::multistream_tick::{ChannelLayout, MsSamplerCfg, Row, TickOut, TickState, OUTPUTS};
+use inkspren::webui::{AdapterMeta, MultistreamBackend};
 use serde_json::{json, Value};
 
 const INKLING_SILENCE: u32 = 200007;
@@ -102,7 +102,7 @@ impl Multistream {
             .map(|p| -> Result<_> {
                 Ok((
                     p.to_string(),
-                    inkling::multistream_imsa::Adapter::parse(fs::read(p)?)?,
+                    inkspren::multistream_imsa::Adapter::parse(fs::read(p)?)?,
                 ))
             })
             .transpose()?;
@@ -121,7 +121,7 @@ impl Multistream {
     #[cfg(test)]
     fn load_bound(
         model: RuntimeModel,
-        adapter: Option<inkling::multistream_imsa::Adapter>,
+        adapter: Option<inkspren::multistream_imsa::Adapter>,
         cap: usize,
         ordinal: usize,
         layout: Option<ChannelLayout>,
@@ -142,7 +142,7 @@ impl Multistream {
     #[allow(clippy::too_many_arguments)]
     fn load_bound_inner(
         model: RuntimeModel,
-        adapter: Option<(String, inkling::multistream_imsa::Adapter)>,
+        adapter: Option<(String, inkspren::multistream_imsa::Adapter)>,
         cap: usize,
         ordinal: usize,
         layout: Option<ChannelLayout>,
@@ -218,7 +218,7 @@ impl Multistream {
 
     fn install_plan_with_raw(
         &mut self,
-        adapter: Option<(String, inkling::multistream_imsa::Adapter)>,
+        adapter: Option<(String, inkspren::multistream_imsa::Adapter)>,
         explicit_patches: &[String],
         no_patch: bool,
     ) -> Result<()> {
@@ -351,7 +351,7 @@ impl Multistream {
             .reserve_multistream(plan.key_count, self.cap, &mut self.device)?;
         if plan.key_count != plan.past_keys {
             self.device.reserve_tokens(plan.key_count, self.cap)?;
-            let ticks = [tick_i32; inkling::multistream_tick::MAX_CHANNELS];
+            let ticks = [tick_i32; inkspren::multistream_tick::MAX_CHANNELS];
             self.device.stream.memcpy_htod(
                 &ticks[..plan.key_count - plan.past_keys],
                 &mut self.device.toks.slice_mut(plan.past_keys..plan.key_count),
@@ -479,7 +479,7 @@ impl MultistreamBackend for Multistream {
     }
 
     fn swap_adapter(&mut self, path: &str) -> std::result::Result<(), String> {
-        let raw = inkling::multistream_imsa::Adapter::parse(
+        let raw = inkspren::multistream_imsa::Adapter::parse(
             fs::read(path).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;

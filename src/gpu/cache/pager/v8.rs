@@ -47,7 +47,7 @@ impl Pager {
         let packed = self.v8.pages - before;
         self.v8.active = packed != 0;
         eprintln!(
-            "[inkling] KV V8 at page pressure: packed={packed} saved_bytes={} elapsed_ms={:.3}",
+            "[inkspren] KV V8 at page pressure: packed={packed} saved_bytes={} elapsed_ms={:.3}",
             packed * (TILE_BYTES - V8_BYTES),
             start.elapsed().as_secs_f64() * 1000.
         );

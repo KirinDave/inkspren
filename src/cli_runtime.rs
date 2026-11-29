@@ -93,7 +93,7 @@ fn run<S: InferenceSession>(o: &Opts, tk: &Tokenizer, s: &mut S) -> Result<()> {
     })?;
     r.end(&mut out);
     let st = s.stats();
-    eprintln!("\n[inkling] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
+    eprintln!("\n[inkspren] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{} | {} at {} tokens",
               st.prompt_tokens, rate(st.prompt_tokens, st.prompt_time), st.gen_tokens, rate(st.gen_tokens, st.gen_time),
               if sampler.greedy() { " (greedy)" } else { "" }, s.memory_note(false), s.position());
     Ok(())
@@ -143,7 +143,7 @@ pub(crate) fn chat<S: InferenceSession>(
     } else {
         ""
     };
-    eprintln!("[inkling] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.{reuse_help}{reload_help}{slots_help}",
+    eprintln!("[inkspren] chat ready (effort {}, {}). empty line or Ctrl-D to quit, /reset to clear the context.{reuse_help}{reload_help}{slots_help}",
               o.effort, if sampler.greedy() { "greedy".to_string() } else { format!("temp {}", o.temp) });
     loop {
         print!("\n\x1b[1m> \x1b[0m");

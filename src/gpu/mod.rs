@@ -314,7 +314,7 @@ impl Engine {
         )?;
         device.stream.synchronize()?;
         eprintln!(
-            "[inkling] {} load: {:.3} s",
+            "[inkspren] {} load: {:.3} s",
             driver::BACKEND_NAME,
             started.elapsed().as_secs_f64()
         );
@@ -471,7 +471,7 @@ impl Engine {
         // No source owners are retired until every imported page and the tail are ready.
         let [ram, file] = pool.backing_bytes();
         let recent_label = if encoding.is_kv8() { "KV8" } else { "FP16" };
-        eprintln!("[inkling] Full KV migrated at row {pos}: sparse before {first}, {recent_label} recent from {first}, {ram} RAM + {file} file B, {:.3} s", started.elapsed().as_secs_f64());
+        eprintln!("[inkspren] Full KV migrated at row {pos}: sparse before {first}, {recent_label} recent from {first}, {ram} RAM + {file} file B, {:.3} s", started.elapsed().as_secs_f64());
         pager.wht = Some(pool);
         self.cache.install_recent(&mut self.device, recent, RECENT_ROWS);
         self.pager = Some(pager);
@@ -515,7 +515,7 @@ impl Engine {
             return Ok(pager);
         }
         eprintln!(
-            "[inkling] {} paging from logical row {start}, immutable dense stride {}",
+            "[inkspren] {} paging from logical row {start}, immutable dense stride {}",
             if encoding.is_kv8() { "KV8" } else { "FP16" },
             self.cache.capacities_now()[1]
         );
@@ -549,8 +549,8 @@ impl Engine {
         // `None` parses it only when such a circuit is actually active.
         tk: Option<&Tokenizer>,
     ) -> Result<()> {
-        let fp = inkling::implant::ModelFingerprint::from_gguf(&self.model.g);
-        let plan = inkling::implant::PatchPlan::resolve_for_cli(cmd, explicit, no_patch, &fp)
+        let fp = inkspren::implant::ModelFingerprint::from_gguf(&self.model.g);
+        let plan = inkspren::implant::PatchPlan::resolve_for_cli(cmd, explicit, no_patch, &fp)
             .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
         if !quiet {
             for (name, reason) in &plan.skipped {
@@ -566,7 +566,7 @@ impl Engine {
         }
         // Attach compiled policy state-machine circuit if requested in the PatchPlan.
         let policy_path = plan.patches().find_map(|p| match p {
-            inkling::implant::PatchSpec::PolicyCircuit { path, .. } => Some(path.clone()),
+            inkspren::implant::PatchSpec::PolicyCircuit { path, .. } => Some(path.clone()),
             _ => None,
         });
         if let Some(path) = policy_path {
@@ -603,7 +603,7 @@ impl Engine {
         // the stream has processed the frees. A pool may still reserve memory.
         self.device.stream.synchronize()?;
         let after = self.device.cache_headroom(0)?;
-        eprintln!("[inkling] Messages idle KV: retired_dense_bytes={dense_bytes} retired_pager_bytes={pager_bytes} hip_free_before={} hip_free_after={} pci_free_before={} pci_free_after={} elapsed_ms={:.3}",
+        eprintln!("[inkspren] Messages idle KV: retired_dense_bytes={dense_bytes} retired_pager_bytes={pager_bytes} hip_free_before={} hip_free_after={} pci_free_before={} pci_free_after={} elapsed_ms={:.3}",
             before.hip_free, after.hip_free, before.pci_free, after.pci_free,
             started.elapsed().as_secs_f64() * 1000.);
         Ok(())
@@ -1401,9 +1401,9 @@ impl InferenceSession for Session<'_> {
                 let (mode, windows, accepted) = draft.map_or(("off", 0, 0), |((_, w0, a0), (mode, w1, a1))| (mode, w1-w0, a1-a0));
                 let widths = self.engine.draft_width_hist();
                 if let Some(hist) = widths.as_deref() {
-                    eprintln!("[inkling] decode: drafter={mode} windows={windows} kept={accepted} widths={hist} whole_B1={graph} committed={} retained_input_end={before_pos} pending={} decode_ms={:.3}", self.pos-before_pos, self.pending.map_or(0, |id| id), elapsed.as_secs_f64()*1000.);
+                    eprintln!("[inkspren] decode: drafter={mode} windows={windows} kept={accepted} widths={hist} whole_B1={graph} committed={} retained_input_end={before_pos} pending={} decode_ms={:.3}", self.pos-before_pos, self.pending.map_or(0, |id| id), elapsed.as_secs_f64()*1000.);
                 } else {
-                    eprintln!("[inkling] decode: drafter={mode} W4_windows={windows} W4_kept={accepted} whole_B1={graph} committed={} retained_input_end={before_pos} pending={} decode_ms={:.3}", self.pos-before_pos, self.pending.map_or(0, |id| id), elapsed.as_secs_f64()*1000.);
+                    eprintln!("[inkspren] decode: drafter={mode} W4_windows={windows} W4_kept={accepted} whole_B1={graph} committed={} retained_input_end={before_pos} pending={} decode_ms={:.3}", self.pos-before_pos, self.pending.map_or(0, |id| id), elapsed.as_secs_f64()*1000.);
                 }
             }
         }
@@ -1775,7 +1775,7 @@ fn ordinary_chat(
         let allow_reload = !engine.model.uses_packed_iq();
         let session = fresh_session(&mut engine, tk.eos);
         let mut chat = local_chat::LocalChat::new(session);
-        eprintln!("[inkling] /new starts a chat keeping input checkpoints; /reset forgets them");
+        eprintln!("[inkspren] /new starts a chat keeping input checkpoints; /reset forgets them");
         if cli_runtime::chat(options, &tk, &mut chat, allow_reload)? == cli_runtime::ChatExit::Done
         {
             return Ok(());
@@ -1802,24 +1802,24 @@ fn report_policy(engine: &Engine) {
         Some(cap) => format!("configured context cap {cap} tokens"),
         None => "no configured context cap".into(),
     };
-    eprintln!("[inkling] {cap}; initial KV rows SWA={swa}, full={full}; token tape {tape} entries");
+    eprintln!("[inkspren] {cap}; initial KV rows SWA={swa}, full={full}; token tape {tape} entries");
     eprintln!(
-        "[inkling] native prefill: {} B{}",
+        "[inkspren] native prefill: {} B{}",
         engine.prefill.label(),
         engine.prefill_width
     );
     if engine.cache.encoding().is_kv8() {
-        eprintln!("[inkling] cache: KV8 (keys and values)");
+        eprintln!("[inkspren] cache: KV8 (keys and values)");
     }
     if let Some(mode) = engine.pager_policy.kv4 {
         let selection = match mode {
             Kv4Selection::Full => "full scan",
             Kv4Selection::Sparse => "WHT2 (24 far pages per head and query group)",
         };
-        eprintln!("[inkling] cache: KV4 full-attention K/V, FP16 sliding; selection: {selection}");
+        eprintln!("[inkspren] cache: KV4 full-attention K/V, FP16 sliding; selection: {selection}");
     }
     if engine.guidance() == Guidance::Hidden {
-        eprintln!("[inkling] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
+        eprintln!("[inkspren] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
     }
 }
 

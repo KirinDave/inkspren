@@ -47,7 +47,7 @@ impl Pager {
         let (count, stop) = self.promote_spare(device)?;
         if count > 0 {
             eprintln!(
-                "[inkling] paged decode: promoted {count} sealed RAM pages to spare VRAM ({stop:?})"
+                "[inkspren] paged decode: promoted {count} sealed RAM pages to spare VRAM ({stop:?})"
             );
         }
         Ok(())

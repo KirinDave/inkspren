@@ -128,7 +128,7 @@ impl<'a> LocalChat<'a> {
         self.session
             .commit_prefill(tokens.len(), tokens.len() - restored, started);
         if restored != 0 || end != 0 {
-            eprintln!("[inkling] chat input prefix: logical={} processed={} restored={restored} saved={} ram_bytes={}",
+            eprintln!("[inkspren] chat input prefix: logical={} processed={} restored={restored} saved={} ram_bytes={}",
                 tokens.len(), tokens.len() - restored, if end > restored { end } else { 0 }, self.checkpoints.bytes());
         }
         Ok(first)

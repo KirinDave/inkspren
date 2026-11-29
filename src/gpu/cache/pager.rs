@@ -558,7 +558,7 @@ impl Pager {
                 self.append_rows(device, slot, start..start + keep, Rows::Trial(bases[slot]))
             {
                 if let Err(failed) = self.rollback_publish(&marks, gpu_pages) {
-                    eprintln!("[inkling] pager trial publish rollback failed: {failed}");
+                    eprintln!("[inkspren] pager trial publish rollback failed: {failed}");
                     return Err(failed);
                 }
                 return Err(error);

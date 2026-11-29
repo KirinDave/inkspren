@@ -12,7 +12,7 @@ Set `IQ3_MODEL` to the path of your IQ3 GGUF.
 ```sh
 nix develop "path:$PWD"
 cargo build --locked --release --features rocm-iq3
-./target/release/inkling chat -m "$IQ3_MODEL" --greedy
+./target/release/inkspren chat -m "$IQ3_MODEL" --greedy
 ```
 
 Native experts are the default and need no GGML library, companion, or
@@ -45,7 +45,7 @@ cargo build --locked --release --features rocm-iq3
 tools/build-iq3-companion.sh target/iq3-companion
 export INK_IQ3_BRIDGE="$PWD/target/iq3-companion/liberisinky-iq3-bridge.so"
 export LD_LIBRARY_PATH="$INK_GGML_LIB_DIR:$INK_IQ3_RUNTIME_LIBS"
-INK_IQ3_EXPERTS=ggml ./target/release/inkling chat -m "$IQ3_MODEL" --greedy
+INK_IQ3_EXPERTS=ggml ./target/release/inkspren chat -m "$IQ3_MODEL" --greedy
 ```
 
 ### Hybrid comparison

@@ -1,5 +1,5 @@
 use super::*;
-use inkling::multistream_tick::OUTPUTS;
+use inkspren::multistream_tick::OUTPUTS;
 use std::io::Write;
 
 fn file(name: &str) -> Result<String> {
@@ -79,7 +79,7 @@ fn structural_on_model() -> Result<()> {
 }
 
 fn layout_fixture(input_count: usize, output_count: usize) -> Result<(ChannelLayout, String)> {
-    use inkling::multistream_tick::{Channel, Direction};
+    use inkspren::multistream_tick::{Channel, Direction};
     let channels = input_count + output_count;
     let mut order: Vec<_> = (0..output_count)
         .map(|i| Channel {

@@ -13,7 +13,7 @@ That flag does not establish the artifact's exact model or history lineage.
 
 ## ROCm (explicit opt-in)
 
-The Linux companion uses the same native ROCm runtime as `inkling`. Build from this
+The Linux companion uses the same native ROCm runtime as `inkspren`. Build from this
 repository in the ROCm development shell:
 
 ```sh

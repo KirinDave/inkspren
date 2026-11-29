@@ -1,5 +1,5 @@
 //! The executable's configuration layers, checked from the outside without a model: help and exit
-//! codes, and the precedence of the command line over `INKLING__*` over `inky/config.jsonc`, observed
+//! codes, and the precedence of the command line over `INKSPREN__*` over `inkspren/config.jsonc`, observed
 //! through the validation the parser applies before anything is loaded.
 
 use std::path::PathBuf;
@@ -18,13 +18,13 @@ impl Scratch {
         Self { dir }
     }
 
-    /// `inkling <args>` with an empty environment for the layers: no inherited `INKLING__*`, this
+    /// `inkling <args>` with an empty environment for the layers: no inherited `INKSPREN__*`, this
     /// scratch directory as `XDG_CONFIG_HOME`, no asset downloads.
     fn inkling(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_inkling"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_inkspren"));
         command.args(args).env("XDG_CONFIG_HOME", &self.dir).env("INK_OFFLINE", "1");
         for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("INKLING__") {
+            if key.to_string_lossy().starts_with("INKSPREN__") {
                 command.env_remove(key);
             }
         }
@@ -32,7 +32,7 @@ impl Scratch {
     }
 
     fn config(&self, body: &str) -> PathBuf {
-        let path = self.dir.join("inky").join("config.jsonc");
+        let path = self.dir.join("inkspren").join("config.jsonc");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, body).unwrap();
         path
@@ -76,7 +76,7 @@ fn help_is_generated_from_the_schema_and_exits_zero() {
             "--n <USIZE>",
             "--patch",
             "--[no-]kv-disk",
-            "INKLING__",
+            "INKSPREN__",
             "config.jsonc",
             "--cfg <FILE>",
             "run",
@@ -106,9 +106,9 @@ fn invalid_invocations_exit_two_with_the_offending_input() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(stderr(&output).contains(expected), "{args:?}: {}", stderr(&output));
     }
-    let output = run(scratch.inkling(&["run"]).env("INKLING__TEMPP", "1"));
+    let output = run(scratch.inkling(&["run"]).env("INKSPREN__TEMPP", "1"));
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("INKLING__TEMPP"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("INKSPREN__TEMPP"), "{}", stderr(&output));
     scratch.config(r#"{"tempp": 1}"#);
     let output = run(&mut scratch.inkling(&["run", "-m", MISSING_MODEL]));
     assert_eq!(output.status.code(), Some(2));
@@ -123,11 +123,11 @@ fn command_line_beats_environment_beats_config_file() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("positive multiple of 16"), "{}", stderr(&output));
 
-    let output = run(scratch.inkling(&["run", "-m", MISSING_MODEL]).env("INKLING__REUSE_PREFIX_TOKENS", "32"));
+    let output = run(scratch.inkling(&["run", "-m", MISSING_MODEL]).env("INKSPREN__REUSE_PREFIX_TOKENS", "32"));
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("only supported by native GPU chat"), "{}", stderr(&output));
 
-    let output = run(scratch.inkling(&["chat", "-m", MISSING_MODEL, "--reuse-prefix-tokens", "48"]).env("INKLING__REUSE_PREFIX_TOKENS", "8"));
+    let output = run(scratch.inkling(&["chat", "-m", MISSING_MODEL, "--reuse-prefix-tokens", "48"]).env("INKSPREN__REUSE_PREFIX_TOKENS", "8"));
     assert_eq!(output.status.code(), Some(1));
     assert!(!stderr(&output).contains("multiple of 16"), "{}", stderr(&output));
     assert!(stderr(&output).contains(MISSING_MODEL), "{}", stderr(&output));
@@ -218,5 +218,5 @@ fn policy_keeps_its_own_command_line() {
     let scratch = Scratch::new("policy");
     let output = run(&mut scratch.inkling(&["policy", "--help"]));
     assert!(output.status.success(), "{}", stderr(&output));
-    assert!(stdout(&output).contains("usage: inkling policy --policy FILE"), "{}", stdout(&output));
+    assert!(stdout(&output).contains("usage: inkspren policy --policy FILE"), "{}", stdout(&output));
 }

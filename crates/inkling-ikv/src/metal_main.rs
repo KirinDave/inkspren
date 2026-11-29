@@ -1,5 +1,5 @@
-use inkling::engine::Engine;
-use inkling::tokenizer::Tokenizer;
+use inkspren::engine::Engine;
+use inkspren::tokenizer::Tokenizer;
 
 const DEFAULT_MODEL: &str =
     "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";

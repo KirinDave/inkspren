@@ -129,7 +129,7 @@ fn roundtrip_exported_planes_and_preserve_previous_file_on_refusal() {
 #[test]
 #[ignore = "reads the pinned GGUF tokenizer specified by INK_TEST_MODEL, without a device"]
 fn canonical_file_prefix_preserves_the_upstream_framing() -> StateResult<()> {
-    let g = inkling::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
+    let g = inkspren::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
     let tk = Tokenizer::load(&g);
     let ids = canonical_file_prefix(&tk);
     let decoded: Vec<u8> = ids

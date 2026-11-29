@@ -41,7 +41,7 @@ pub mod session;
 // The companion and executable have one native engine source. Without the
 // opt-in feature the executable owns the entry and the library stays portable.
 #[cfg(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))]
-extern crate self as inkling;
+extern crate self as inkspren;
 #[cfg(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))]
 mod assets;
 #[cfg(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))]

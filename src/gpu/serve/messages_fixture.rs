@@ -454,7 +454,7 @@ fn attach_prefix_events(
 ) {
     let mut logged: HashMap<&str, Value> = HashMap::new();
     for line in captured.lines() {
-        let Some(fields) = line.strip_prefix("[inkling] Messages prefix: ") else {
+        let Some(fields) = line.strip_prefix("[inkspren] Messages prefix: ") else {
             continue;
         };
         let fields: HashMap<&str, &str> = fields
@@ -506,7 +506,7 @@ fn write_results(script: &Path, records: &[StepRecord]) -> Result<()> {
         .map_err(|error| format!("writing {}: {error}", path.display()))?;
         writeln!(out).map_err(|error| format!("writing {}: {error}", path.display()))?;
     }
-    eprintln!("[inkling] fixture results: {}", path.display());
+    eprintln!("[inkspren] fixture results: {}", path.display());
     Ok(())
 }
 
@@ -689,8 +689,8 @@ fn frozen_fixture_parses_and_substitutes_actual_assistant_content() -> Result<()
 
 #[test]
 fn prefix_log_lines_join_their_request_ids() {
-    let captured = "[inkling] Messages prefix: outcome=miss logical=120 processed=120 request=req_aaaa restored=0 captured=1\n\
-                    [inkling] Messages prefix: outcome=ram logical=137 processed=17 request=req_bbbb restored=40 captured=0\n";
+    let captured = "[inkspren] Messages prefix: outcome=miss logical=120 processed=120 request=req_aaaa restored=0 captured=1\n\
+                    [inkspren] Messages prefix: outcome=ram logical=137 processed=17 request=req_bbbb restored=40 captured=0\n";
     let observed = HashMap::from([
         ("req_aaaa".to_owned(), false),
         ("req_bbbb".to_owned(), true),

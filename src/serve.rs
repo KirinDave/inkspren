@@ -373,7 +373,7 @@ impl Worker {
 /// Exit without dropping GPU owners: a poisoned context may hang in teardown.
 /// The managed unit restarts this exit status, not ordinary startup errors.
 pub(crate) fn worker_failed(error: impl std::fmt::Display) -> ! {
-    eprintln!("[inkling] fatal Messages worker failure: {error}");
+    eprintln!("[inkspren] fatal Messages worker failure: {error}");
     // SAFETY: _exit terminates every thread without running Rust or driver cleanup.
     unsafe { libc::_exit(70) }
 }
@@ -447,7 +447,7 @@ fn spawn_http(
                     let listener = tokio::net::TcpListener::from_std(listener)?;
                     let addr = listener.local_addr()?;
                     let app = router_with_limits(sender, limits, wake, sampling);
-                    eprintln!("[inkling] Messages ready at http://{addr}/v1/messages");
+                    eprintln!("[inkspren] Messages ready at http://{addr}/v1/messages");
                     let serve = axum::serve(listener, app).into_future();
                     match select(pin!(serve), stopped).await {
                         Either::Left((result, _)) => result,
@@ -984,7 +984,7 @@ impl From<Failure> for ApiError {
                 message,
             ),
             Failure::Internal(details) => {
-                eprintln!("[inkling] inference failed: {details}");
+                eprintln!("[inkspren] inference failed: {details}");
                 Self::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "api_error",

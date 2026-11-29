@@ -21,14 +21,14 @@
 //!   (`recompute_seam`, default 0 tokens/file). Independent file packs strip the canonical sink prefix.
 
 #[cfg(target_os = "macos")]
-use inkling::engine::Engine;
-use inkling::tokenizer::Tokenizer;
+use inkspren::engine::Engine;
+use inkspren::tokenizer::Tokenizer;
 #[cfg(target_os = "macos")]
-use inkling::kv256k::{Kv256kPool, Kv256kSession};
+use inkspren::kv256k::{Kv256kPool, Kv256kSession};
 #[cfg(target_os = "macos")]
-use inkling::sampler::Sampler;
+use inkspren::sampler::Sampler;
 #[cfg(target_os = "macos")]
-use inkling::session::{Renderer, Session};
+use inkspren::session::{Renderer, Session};
 #[cfg(target_os = "macos")]
 use objc2_metal::{MTLBuffer, MTLCommandBuffer};
 use std::fs::File;
@@ -4097,7 +4097,7 @@ mod tests {
     #[test]
     fn file_span_maps_with_real_tokenizer_and_rejects_changed_bytes() {
         // Metadata-only GGUF: GPT-2 byte alphabet and merges for abc, def and ghi.
-        let g = inkling::gguf::Gguf::open(concat!(
+        let g = inkspren::gguf::Gguf::open(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/src/ikv/fixtures/span-tokenizer.gguf"
         ))

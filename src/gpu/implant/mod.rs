@@ -1,4 +1,4 @@
-//! GPU runtime execution layer for the unified [`inkling::implant::PatchPlan`].
+//! GPU runtime execution layer for the unified [`inkspren::implant::PatchPlan`].
 //!
 //! Owned directly by [`crate::gpu::device::Device`] so every implant (including
 //! `loop-escape`, `loopcd`, sparse writers, and custom JSON manifests) executes
@@ -14,11 +14,11 @@ use self::persona::GpuPersona;
 use self::signal_bus::SignalBus;
 use super::driver::{Buffer, Function, LaunchConfig, PushKernelArg, Stream};
 use super::model::{RuntimeModel, E, HD, NH, N_PHYS as NL};
-use inkling::implant::tables::{
+use inkspren::implant::tables::{
     AXIS_U, CHANNELS, COEFFS, EXPERTS, ORTH_V, TAU_ALL, TAU_P3, WSP_K, WSP_WIDTH,
 };
 use super::Result;
-use inkling::implant::{FireTrace, HookMask, HookSite, PatchPlan, PatchSpec, VisitFilter};
+use inkspren::implant::{FireTrace, HookMask, HookSite, PatchPlan, PatchSpec, VisitFilter};
 use std::sync::Arc;
 
 const MAX_AMP_TOKENS: usize = 4096;
@@ -277,7 +277,7 @@ impl GpuPatchStack {
         model: &RuntimeModel,
         pb_live: &mut Buffer<u8>,
         path: String,
-        raw: inkling::multistream_imsa::Adapter,
+        raw: inkspren::multistream_imsa::Adapter,
     ) -> Result<()> {
         let spec = super::multistream::adapter::BoundAdapter::validate(raw, model)?;
         let kernels = super::device::multistream::AdapterKernels::load(stream, &spec.raw.payload)?;
@@ -293,10 +293,10 @@ impl GpuPatchStack {
         self.plan
             .active
             .retain(|b| !b.patches.iter().any(|p| matches!(p, PatchSpec::MultistreamImsa { .. })));
-        self.plan.active.push(inkling::implant::PatchBundle {
+        self.plan.active.push(inkspren::implant::PatchBundle {
             name: "multistream-imsa".to_string(),
-            on_incompatible: inkling::implant::OnIncompatible::Error,
-            compat: inkling::implant::CompatRequirement::default(),
+            on_incompatible: inkspren::implant::OnIncompatible::Error,
+            compat: inkspren::implant::CompatRequirement::default(),
             patches: vec![patch],
         });
         self.hook_mask = self.plan.hook_mask();
@@ -593,7 +593,7 @@ impl GpuPatchStack {
                         let m = model.ok_or(
                             "attaching MultistreamImsa requires a loaded RuntimeModel",
                         )?;
-                        let raw = inkling::multistream_imsa::Adapter::parse(std::fs::read(path)?)?;
+                        let raw = inkspren::multistream_imsa::Adapter::parse(std::fs::read(path)?)?;
                         let spec = super::multistream::adapter::BoundAdapter::validate(raw, m)?;
                         let kernels =
                             super::device::multistream::AdapterKernels::load(stream, &spec.raw.payload)?;

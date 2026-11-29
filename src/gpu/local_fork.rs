@@ -11,7 +11,7 @@ use std::{
     num::NonZeroUsize,
 };
 
-const USAGE: &str = "usage: inkling fork-exact --model PATH --plan FILE";
+const USAGE: &str = "usage: inkspren fork-exact --model PATH --plan FILE";
 const MAX_PLAN: usize = 512 << 10;
 
 struct BranchPlan<'a> {

@@ -1219,7 +1219,7 @@ mod tests {
             let weights = stream.clone_htod(&packed)?;
             let mut implants = crate::gpu::implant::GpuPatchStack::new(
                 &stream,
-                inkling::implant::PatchPlan::default(),
+                inkspren::implant::PatchPlan::default(),
             )?;
             let mut run = |reverse: bool, live: usize| -> Result<_> {
                 let mut act = stream.clone_htod(&arena)?;
