@@ -9,12 +9,11 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Request as HttpRequest, State
 use axum::http::{
     header::{CONTENT_TYPE, HOST},
     uri::Authority,
-    HeaderValue,
-    StatusCode,
+    HeaderValue, StatusCode,
 };
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{
     future::{select, Either},
@@ -490,11 +489,12 @@ fn router(jobs: mpsc::Sender<Job>) -> Router {
 fn router_with_limits(jobs: mpsc::Sender<Job>, limits: QueueLimits, wake: Arc<Wake>) -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
+        .route("/v1/models", get(models))
         .method_not_allowed_fallback(|| async {
             ApiError::new(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "invalid_request_error",
-                "use POST /v1/messages",
+                "method not allowed",
             )
         })
         .fallback(|| async {
@@ -508,6 +508,15 @@ fn router_with_limits(jobs: mpsc::Sender<Job>, limits: QueueLimits, wake: Arc<Wa
             wake,
             output_bytes: limits.output_bytes,
         })
+}
+
+async fn models() -> Json<Value> {
+    Json(json!({
+        "data": [{"id": MODEL, "type": "model", "display_name": "Inkling 2 Mini"}],
+        "first_id": MODEL,
+        "last_id": MODEL,
+        "has_more": false,
+    }))
 }
 
 /// Dropped after the response's receivers; the worker can then observe cancellation.
@@ -1431,6 +1440,51 @@ mod tests {
             "invalid_request_error",
         )
         .await;
+        assert!(worker.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn models_lists_only_the_served_model_without_admitting_inference() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let request = || {
+            HttpRequest::builder()
+                .uri("/v1/models")
+                .header(HOST, "127.0.0.1:8899")
+        };
+        let response = app
+            .clone()
+            .oneshot(request().body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let inventory = json_body(response).await;
+        let data = inventory["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], valid_body()["model"]);
+        assert_eq!(inventory["has_more"], false);
+
+        let response = app
+            .clone()
+            .oneshot(request().method("POST").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_error(
+            response,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "invalid_request_error",
+        )
+        .await;
+        let response = app
+            .oneshot(
+                request()
+                    .header("origin", "http://localhost:8899")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_error(response, StatusCode::FORBIDDEN, "permission_error").await;
         assert!(worker.try_recv().is_err());
     }
 
