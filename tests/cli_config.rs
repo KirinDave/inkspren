@@ -268,9 +268,9 @@ fn serve_settings_and_multistream_scope() {
     ]));
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(stderr(&output).contains(MISSING_MODEL), "{}", stderr(&output));
-    for (flag, long, takes_value) in [
-        ("--system", "--system", true), ("--raw", "--raw", false), ("--prompt", "--prompt", true), ("--file", "--file", true),
-        ("-q", "-q", false), ("--hide-thinking", "--hide-thinking", false), ("--stop", "--stop", true),
+    for (flag, takes_value) in [
+        ("--system", true), ("--raw", false), ("--prompt", true), ("--file", true),
+        ("-q", false), ("--hide-thinking", false), ("--stop", true),
     ] {
         let mut args = vec!["serve", "--model", MISSING_MODEL, flag];
         if takes_value {
@@ -285,4 +285,32 @@ fn serve_settings_and_multistream_scope() {
     assert!(!stderr(&output).contains("not supported by serve"), "{}", stderr(&output));
     let output = run(&mut scratch.inkspren(&["multistream", "--base", "--model", MISSING_MODEL]));
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+}
+
+#[test]
+fn cartridge_actions_report_ignored_settings_by_origin_and_name_the_unreadable_path() {
+    let scratch = Scratch::new("cartridge");
+    let output = run(&mut scratch.inkspren(&["cartridge", "inspect", "/nonexistent/cartridge.ikv", "--temp", "0.7"]));
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(err.contains("[inkspren] --temp (command line) is ignored by cartridge inspect;"), "{err}");
+    assert!(err.contains("/nonexistent/cartridge.ikv") && err.contains("No such file or directory (os error 2)"), "{err}");
+    assert!(stdout(&output).is_empty());
+    let output = run(&mut scratch.inkspren(&["cartridge", "inspect"]).env("INKSPREN__MODEL", "q4"));
+    assert_eq!(output.status.code(), Some(2), "inspect without paths is a usage error");
+    assert!(!stderr(&output).contains("is ignored by cartridge"), "a validation failure comes first: {}", stderr(&output));
+    scratch.config(r#"{"model": "q4", "effort": "low"}"#);
+    let output = run(&mut scratch.inkspren(&["cartridge", "inspect", "/nonexistent/cartridge.ikv"]));
+    let err = stderr(&output);
+    assert!(err.contains("[inkspren] model (config.jsonc) is ignored by cartridge inspect;") && err.contains("[inkspren] effort (config.jsonc) is ignored by cartridge inspect;"), "{err}");
+    let output = run(&mut scratch.inkspren(&["cartridge", "--help"]));
+    assert!(output.status.success());
+    let help = plain(&stdout(&output));
+    for action in ["inspect", "pack", "read", "verify"] {
+        assert!(help.contains(action), "{action}");
+    }
+    assert!(help.contains("task-bench\n            Run the long-context cartridge task benchmark (Metal)."), "actions name their backend: {help}");
+    let output = run(&mut scratch.inkspren(&["cartridge", "task-bench"]));
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stderr(&output).contains("unavailable on this backend"), "{}", stderr(&output));
 }

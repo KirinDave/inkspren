@@ -249,3 +249,21 @@ fn policy_args_need_exactly_one_mode() {
     assert!(args(false, None).validate().is_err());
     assert!(args(true, Some("m.gguf")).validate().is_err());
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
+#[test]
+fn cartridge_warnings_follow_the_action_and_the_origin() {
+    let parsed = layers(&["cartridge", "inspect", "x.ikv", "--temp", "0.7"], &[("INKSPREN__EFFORT", "low")], Some(r#"{"model": "q4"}"#));
+    let startup::Command::Cartridge(args) = &parsed.command else { panic!("cartridge") };
+    let warnings = cartridge_warnings(args, &parsed);
+    assert_eq!(warnings, [
+        "[inkspren] model (config.jsonc) is ignored by cartridge inspect; that action does not use it",
+        "[inkspren] INKSPREN__EFFORT (environment) is ignored by cartridge inspect; that action does not use it",
+        "[inkspren] --temp (command line) is ignored by cartridge inspect; that action does not use it",
+    ]);
+    let settings = cartridge_settings(&parsed);
+    assert_eq!(settings.model.as_deref(), Some("q4"));
+    assert_eq!(settings.temp, Some(0.7));
+    assert_eq!(settings.effort.as_deref(), Some("low"));
+    assert_eq!(settings.ctx, None, "omitted stays omitted");
+}

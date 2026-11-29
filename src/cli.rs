@@ -12,6 +12,8 @@ pub(crate) mod metal_cli;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[path = "metal_release_cli.rs"]
 pub(crate) mod metal_release_cli;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+use metal_startup::ReleaseAction;
 #[cfg(all(
     target_os = "linux",
     target_arch = "x86_64",
@@ -35,6 +37,9 @@ pub(crate) mod multistream_args;
 use crate::serve;
 #[path = "startup.rs"]
 pub(crate) mod startup;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[path = "metal_startup.rs"]
+pub(crate) mod metal_startup;
 #[cfg(test)]
 #[path = "cli_parse_tests.rs"]
 mod parse_tests;
@@ -56,8 +61,6 @@ pub(crate) struct ConcurrencyOptions {
 
 /// The runtime's view of the startup configuration: backend code reads this, never the layers.
 pub(crate) struct Opts {
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    release: Option<metal_release_cli::Options>,
     /// serve / Multi-Stream WebUI port; omitted means 8899 for Messages, 8765 for a WebUI
     pub(crate) port: u16,
     /// whether --port was set by any layer (on Linux multistream it implies the WebUI)
@@ -318,9 +321,6 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")))]
     let (kv4, kv_exact) = (None, false);
     let mut o = Opts {
-        #[cfg(all(target_os = "macos", feature = "metal"))]
-        release: metal_release_cli::supports(command)
-            .then(|| metal_release_cli::Options::from_startup(c.temp.is_some() || c.greedy)),
         port: c.port.unwrap_or(if backend_is_metal() || command == "multistream" { 8765 } else { 8899 }),
         port_configured: c.port.is_some(),
         stop: 1,
@@ -520,16 +520,10 @@ pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
     } else {
         crate::assets::TargetKind::Q4
     };
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    let resolve = options.release.is_none();
-    #[cfg(not(all(target_os = "macos", feature = "metal")))]
-    let resolve = true;
-    if resolve {
-        let choice = target_choice(&options.model, default);
-        options.registered_iq3 = matches!(choice, crate::assets::TargetChoice::Registered(crate::assets::TargetKind::Iq3));
-        options.model = crate::assets::resolve_target(choice)?
-            .into_os_string().into_string().map_err(|_| "target GGUF path is not UTF-8")?;
-    }
+    let choice = target_choice(&options.model, default);
+    options.registered_iq3 = matches!(choice, crate::assets::TargetChoice::Registered(crate::assets::TargetKind::Iq3));
+    options.model = crate::assets::resolve_target(choice)?
+        .into_os_string().into_string().map_err(|_| "target GGUF path is not UTF-8")?;
     Ok(())
 }
 
@@ -540,21 +534,42 @@ pub(crate) fn main() -> Result<()> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|_| "command-line arguments must be valid UTF-8".to_string())?;
     let parsed = parse_layers(argv)?;
-    match parsed.command.clone() {
+    let command = parsed.command.as_str().to_string();
+    let mut options = startup_options(&command, &parsed)?;
+    for warning in ignored_warnings(&command, &parsed) {
+        eprintln!("{warning}");
+    }
+    // Everything that borrows the layers happens before a match arm moves the command away.
+    if let startup::Command::Cartridge(args) = &parsed.command {
+        let settings = cartridge_settings(&parsed);
+        usage(args.validate(&settings))?;
+        for warning in cartridge_warnings(args, &parsed) {
+            eprintln!("{warning}");
+        }
+        let startup::Command::Cartridge(args) = parsed.command else { unreachable!() };
+        return crate::cartridge_cli::run(args, settings);
+    }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    let model_explicit = parsed.origin("model").is_some();
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    let release = release_options(&parsed, &options);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    if let startup::Command::Multistream(args) = &parsed.command {
+        usage(args.validate(&options, &parsed))?;
+    }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    if let startup::Command::Multistream(args) = &parsed.command {
+        usage(args.validate(&options, &parsed))?;
+    }
+    match parsed.command {
         startup::Command::Help => unreachable!("handled by parse_layers"),
         startup::Command::Policy(args) => {
             usage(args.validate())?;
             return policy_cli::run(args);
         }
+        startup::Command::Cartridge(_) => unreachable!("handled above"),
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-        startup::Command::Multistream(args) => {
-            let options = startup_options("multistream", &parsed)?;
-            usage(args.validate(&options, &parsed))?;
-            for warning in ignored_warnings("multistream", &parsed) {
-                eprintln!("{warning}");
-            }
-            return gpu::run_multistream(args, &options);
-        }
+        startup::Command::Multistream(args) => return gpu::run_multistream(args, &options),
         #[cfg(all(
             feature = "serve",
             feature = "rocm-iq3",
@@ -562,26 +577,104 @@ pub(crate) fn main() -> Result<()> {
             target_arch = "x86_64"
         ))]
         startup::Command::ForkExact(args) => return gpu::local_fork::run(args),
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::Multistream(args) => {
+            let release = metal_startup::ReleaseOptions {
+                interrupt: args.interrupt,
+                interrupt_at: args.interrupt_at,
+                peer_kv: args.peer_kv,
+                ..release
+            };
+            return metal_release(ReleaseAction::Multistream, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::Debug(debug) => {
+            usage(debug.action.validate(&options.reference).map_err(str::to_string))?;
+            return metal_cli::diagnostics(debug.action, &options);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::Batch(args) => {
+            let mut release = release;
+            usage(args.apply(&mut release))?;
+            return metal_release(ReleaseAction::Batch, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::BenchBatch(args) => {
+            let mut release = release;
+            usage(args.apply(&mut release))?;
+            return metal_release(ReleaseAction::BenchBatch, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::ProfBatch(args) => {
+            let mut release = release;
+            usage(args.apply(&mut release))?;
+            return metal_release(ReleaseAction::ProfBatch, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::CheckBatch(args) => {
+            let mut release = release;
+            usage(args.apply(&mut release))?;
+            return metal_release(ReleaseAction::CheckBatch, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::BenchMoeOpt(args) => {
+            let mut release = release;
+            usage(args.apply(&mut release))?;
+            return metal_release(ReleaseAction::BenchMoeOpt, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::Kbatch => return metal_release(ReleaseAction::Kbatch, release, &options, model_explicit),
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::KvShareProbe => return metal_release(ReleaseAction::KvShareProbe, release, &options, model_explicit),
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::BenchOffload(args) => {
+            let mut release = release;
+            args.apply(&mut release);
+            return metal_release(ReleaseAction::BenchOffload, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::Bench256k(args) => {
+            let mut release = release;
+            usage(args.apply(&mut release))?;
+            return metal_release(ReleaseAction::Bench256k, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::Needle10m(args) => {
+            let mut release = release;
+            args.apply(&mut release);
+            return metal_release(ReleaseAction::Needle10m, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::KvProbe(args) => {
+            let mut release = release;
+            args.apply(&mut release);
+            return metal_release(ReleaseAction::KvProbe, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::PersonaCheck(args) => {
+            let mut release = release;
+            args.apply(&mut release);
+            return metal_release(ReleaseAction::PersonaCheck, release, &options, model_explicit);
+        }
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        startup::Command::PersonaServe(args) => {
+            let mut release = release;
+            args.apply(&mut release);
+            return metal_release(ReleaseAction::PersonaServe, release, &options, model_explicit);
+        }
         startup::Command::Run
         | startup::Command::Chat
         | startup::Command::Serve
         | startup::Command::Bench
         | startup::Command::Check => {}
-        #[cfg(all(target_os = "macos", feature = "metal"))]
-        _ => {}
-    }
-    let command = parsed.command.as_str().to_string();
-    let mut options = startup_options(&command, &parsed)?;
-    for warning in ignored_warnings(&command, &parsed) {
-        eprintln!("{warning}");
     }
     resolve_startup(&command, &mut options)?;
     #[cfg(all(target_os = "macos", feature = "metal"))]
-    if options.release.is_some() {
-        metal_release_cli::command(&command, &options)?;
-    } else {
-        metal_cli::command(&command, &options)?;
+    if command == "serve" {
+        return metal_release(ReleaseAction::Serve, release_options(&parsed, &options), &options, model_explicit);
     }
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    metal_cli::command(&command, &options)?;
     #[cfg(all(
         target_os = "linux",
         target_arch = "x86_64",
@@ -589,6 +682,77 @@ pub(crate) fn main() -> Result<()> {
     ))]
     gpu::command(&command, &options)?;
     Ok(())
+}
+
+/// The effective explicitly set shared settings a cartridge action may use.
+fn cartridge_settings(parsed: &startup::Parsed) -> crate::cartridge_cli::CartridgeSettings {
+    let c = &parsed.startup;
+    let explicit = |setting: &str| parsed.origin(setting).is_some();
+    crate::cartridge_cli::CartridgeSettings {
+        model: explicit("model").then(|| c.model.clone()),
+        ctx: c.ctx.filter(|_| explicit("ctx")),
+        max_tokens: c.max_tokens,
+        prompt: explicit("prompt").then(|| c.prompt.clone()),
+        file: c.file.clone(),
+        system: explicit("system").then(|| c.system.clone()),
+        temp: (explicit("temp") || explicit("greedy")).then(|| parsed.temperature(1.0)),
+        top_p: explicit("top_p").then_some(c.top_p),
+        effort: explicit("effort").then(|| c.effort.clone()),
+        loopcd: c.loopcd,
+    }
+}
+
+/// Warnings for explicitly set settings the cartridge action does not use.
+fn cartridge_warnings(args: &crate::cartridge_cli::CartridgeArgs, parsed: &startup::Parsed) -> Vec<String> {
+    startup::SETTING_FIELDS
+        .iter()
+        .filter_map(|setting| {
+            let origin = parsed.origin(setting)?;
+            if args.uses_setting(setting) {
+                return None;
+            }
+            Some(warn_cartridge_setting(setting, origin, args.name()))
+        })
+        .collect()
+}
+
+fn warn_cartridge_setting(setting: &str, origin: startup::Origin, action: &str) -> String {
+    let option = match origin {
+        startup::Origin::Cli => format!("--{}", setting.replace('_', "-")),
+        startup::Origin::Env => format!("INKSPREN__{}", setting.to_uppercase()),
+        startup::Origin::File => setting.to_string(),
+    };
+    format!("[inkspren] {option} ({}) is ignored by cartridge {action}; that action does not use it", origin.describe())
+}
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn release_options(parsed: &startup::Parsed, options: &Opts) -> metal_startup::ReleaseOptions {
+    use metal_startup::ReleaseOptions;
+    let c = &parsed.startup;
+    ReleaseOptions {
+        adapter: c.adapter.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        port: options.port,
+        max_kv: options.max_kv,
+        max_ticks: options.max_ticks.unwrap_or(96),
+        silence_penalty: options.silence_penalty,
+        temp_set: parsed.origin("temp").is_some() || parsed.origin("greedy").is_some(),
+        ..Default::default()
+    }
+}
+
+/// A Metal release mode: its own validation runs before anything is resolved or loaded.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn metal_release(
+    action: metal_startup::ReleaseAction,
+    release: metal_startup::ReleaseOptions,
+    options: &Opts,
+    model_explicit: bool,
+) -> Result<()> {
+    if !model_explicit {
+        usage(Err("--model PATH is required by Metal serve and the release modes".to_string()))?;
+    }
+    usage(release.validate(action, &options.reference).map_err(str::to_string))?;
+    metal_release_cli::command(action, options, &release)
 }
 
 #[cfg(not(any(

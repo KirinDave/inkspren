@@ -21,7 +21,7 @@ use inkspren::guidance::Guidance;
 pub(crate) const CONFIG_FILE: &str = "inkspren/config.jsonc";
 const ENV_PREFIX: &str = "INKSPREN";
 
-#[derive(Clone, Debug, Facet)]
+#[derive(Debug, Facet)]
 #[repr(u8)]
 pub(crate) enum Command {
     /// one prompt, streamed. Settings it uses: --model, --prompt/--file, --max-tokens, --ctx,
@@ -58,6 +58,53 @@ pub(crate) enum Command {
         target_arch = "x86_64"
     ))]
     ForkExact(#[facet(flatten)] crate::gpu::local_fork::ForkExactArgs),
+    /// pre-compiled IKV cartridges: inspect, pack, read, verify, check, task-bench, harness
+    Cartridge(#[facet(flatten)] crate::cartridge_cli::CartridgeArgs),
+    /// Metal diagnostics: state, bw, kbench, kgemm, kmode, kmoe, kmoepf, kpeak, ksg, kvdump,
+    /// kvprune, kvscreen, lazytest, prof, prof-pf, qclip, routes, vcost
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    Debug(#[facet(flatten)] super::metal_startup::DebugArgs),
+    /// Metal: shared or independent batch generation
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    Batch(super::metal_startup::BatchRunArgs),
+    /// Metal: batch prefill/decode throughput sweep
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    BenchBatch(super::metal_startup::BatchModeArgs),
+    /// Metal: batch logits against a reference dump
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    CheckBatch(super::metal_startup::BatchArgs),
+    /// Metal: batch GPU profile
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    ProfBatch(super::metal_startup::BatchModeArgs),
+    /// Metal: batch kernel probe
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    Kbatch,
+    /// Metal: offload policy sweep
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    BenchOffload(super::metal_startup::OffloadArgs),
+    /// Metal: MoE GEMM sweep
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    BenchMoeOpt(super::metal_startup::BatchArgs),
+    /// Metal: sparse 256k context benchmark
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[facet(rename = "bench-256k")]
+    Bench256k(super::metal_startup::SparseBenchArgs),
+    /// Metal: needle retrieval over a local corpus
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[facet(rename = "needle-10m")]
+    Needle10m(super::metal_startup::NeedleArgs),
+    /// Metal: KV quantization and pruning ablation
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    KvProbe(super::metal_startup::ProbeArgs),
+    /// Metal: Zero-RoPE paste and KVCOMM probe
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    KvShareProbe,
+    /// Metal: persona archive check
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    PersonaCheck(super::metal_startup::PersonaArgs),
+    /// Metal: persona WebUI
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    PersonaServe(super::metal_startup::PersonaServeArgs),
     /// print this help
     Help,
 }
@@ -83,6 +130,35 @@ impl Command {
                 target_arch = "x86_64"
             ))]
             Self::ForkExact(_) => "fork-exact",
+            Self::Cartridge(args) => args.name(),
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::Debug(_) => "debug",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::Batch(_) => "batch",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::BenchBatch(_) => "bench-batch",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::CheckBatch(_) => "check-batch",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::ProfBatch(_) => "prof-batch",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::Kbatch => "kbatch",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::BenchOffload(_) => "bench-offload",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::BenchMoeOpt(_) => "bench-moe-opt",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::Bench256k(_) => "bench-256k",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::Needle10m(_) => "needle-10m",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::KvProbe(_) => "kv-probe",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::KvShareProbe => "kv-share-probe",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::PersonaCheck(_) => "persona-check",
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::PersonaServe(_) => "persona-serve",
             Self::Help => "help",
         }
     }
