@@ -30,7 +30,7 @@ pub(super) fn prefill(
     let boundary = capture_at.unwrap_or(full.len());
     if plan_wide {
         engine
-            .try_wide_prefill(boundary, boundary - session.pos)
+            .try_wide_prefill(boundary, boundary - session.pos, images.is_empty())
             .map_err(internal)?;
     }
     let (_, width) = engine

@@ -48,6 +48,14 @@ impl GraphBuilder {
         Ok(builder)
     }
 
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn finish_captured(stream: &Arc<Stream>, graph: RawGraph) -> Result<DecodeGraph> {
+        if graph.is_null() {
+            return Err("HIP capture returned no graph".into());
+        }
+        Self::from_graph(stream, graph).finish((0, MoeArgs::default()), 0)
+    }
+
     fn from_graph(stream: &Arc<Stream>, graph: RawGraph) -> Self {
         Self {
             inner: DecodeGraph {

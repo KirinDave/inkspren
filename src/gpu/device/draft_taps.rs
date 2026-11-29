@@ -48,6 +48,9 @@ impl Device {
     pub(in crate::gpu) fn remove_draft_taps(&mut self) -> Result<()> {
         if self.draft_taps.is_some() {
             self.stream.synchronize()?;
+            if let Some(graph) = self.prefill_graph_mut() {
+                graph.invalidate();
+            }
             self.whole_decode.graphs[2..].fill_with(|| None);
             #[cfg(feature = "rocm-iq3")]
             if let Some(v) = &mut self.whole_decode.verify {

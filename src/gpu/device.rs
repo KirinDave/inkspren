@@ -512,6 +512,8 @@ pub(super) struct DecodeBindings {
 }
 
 struct WideScratch {
+    #[cfg(feature = "rocm-iq3")]
+    graph: Option<super::prefill_graph::Cache>,
     arena: Arena,
     width: usize,
     act: DedicatedBuffer<f32>,
@@ -529,6 +531,7 @@ pub(super) struct Device {
     pub(super) whole_decode: whole_decode::WholeDecode,
     #[cfg(feature = "rocm-iq3")]
     pub(super) draft_taps: Option<draft_taps::DraftTaps>,
+    wide: Option<WideScratch>,
     pub(super) implants: super::implant::GpuPatchStack,
     pub stream: Arc<Stream>,
     ctx: Arc<Context>,
@@ -542,7 +545,6 @@ pub(super) struct Device {
     pb: Buffer<u8>,
     pub act: Buffer<f32>,
     pub(super) policy_head: Option<Box<super::policy_head::Head>>,
-    wide: Option<WideScratch>,
     q4_integer: Option<Q4Integer>,
     pub(super) swa: DenseKv,
     pub(super) full: DenseKv,
@@ -1044,6 +1046,8 @@ impl Device {
         }
         let embedding = EmbeddingStage::dedicated(&self.stream, tile_bytes, row_bytes, tile)?;
         self.wide = Some(WideScratch {
+            #[cfg(feature = "rocm-iq3")]
+            graph: None,
             arena,
             width,
             act,
@@ -1078,6 +1082,8 @@ impl Device {
         if fence.is_err() {
             fence_for_drop(&self.stream);
         }
+        #[cfg(feature = "rocm-iq3")]
+        drop(wide.graph);
         let act = wide.act.retire();
         let embed = wide.embedding.retire();
         let q4 = wide.q4_scratch.map(DedicatedBuffer::retire).transpose();
@@ -1493,6 +1499,37 @@ impl Device {
         self.functions.get(KernelId::MvQkWmma).is_some()
     }
 
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn prefill_graph_mut(&mut self) -> Option<&mut super::prefill_graph::Cache> {
+        self.wide.as_mut()?.graph.as_mut()
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn prefill_graph_active(&self) -> bool {
+        self.wide.as_ref().and_then(|wide| wide.graph.as_ref()).is_some_and(|cache| cache.active())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn start_prefill_graphs(&mut self, rows: usize, pager_bytes: usize) -> Result<()> {
+        let width = self.wide.as_ref().unwrap().width;
+        // Tiny requests and small fallback leases stay on the established eager path.
+        if rows < 2048 || width < 1024 || self.remaining_device_budget(pager_bytes).is_some()
+            || !self.implants.plan().is_empty() || self.implants.has_persona() || self.implants.has_imsa()
+            || !matches!(&self.weights, WeightStorage::Iq3 { backend, spill: None, .. } if matches!(backend.mode(), Iq3Mode::Native))
+        {
+            return Ok(());
+        }
+        match super::prefill_graph::Cache::new(&self.stream, width) {
+            Ok(cache) => self.wide.as_mut().unwrap().graph = Some(cache),
+            Err(err) if err.downcast_ref::<crate::gpu::driver::Error>()
+                .is_some_and(|err| err.0 == crate::gpu::driver::OOM_STATUS) => {
+                crate::gpu::driver::acknowledge_oom(&self.ctx)?;
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
     pub(super) fn uses_native_iq3_prefill(&self) -> bool {
         #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
@@ -1810,6 +1847,14 @@ impl Device {
         generation: bool,
         post_rows: usize,
     ) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        if let Some(graph) = self.prefill_graph_mut().filter(|g| g.active()) {
+            assert!(!generation && post.is_none());
+            let command = super::prefill_graph::Command::Experts { layer, slot, rows, post_rows };
+            if graph.command(command, None)?.0 {
+                return Ok(());
+            }
+        }
         let WeightStorage::Iq3 {
             backend,
             sets,
@@ -2213,6 +2258,10 @@ impl Device {
 
     fn has_decode_graphs(&self) -> bool {
         #[cfg(feature = "rocm-iq3")]
+        if self.wide.as_ref().and_then(|wide| wide.graph.as_ref()).is_some_and(|graph| graph.has_variants()) {
+            return true;
+        }
+        #[cfg(feature = "rocm-iq3")]
         if self.whole_decode.graphs.iter().any(Option::is_some) {
             return true;
         }
@@ -2232,6 +2281,10 @@ impl Device {
 
     // Called after the stream fence, before captured KV or token storage is replaced.
     pub(super) fn invalidate_decode_graphs(&mut self) {
+        #[cfg(feature = "rocm-iq3")]
+        if let Some(cache) = self.prefill_graph_mut() {
+            cache.invalidate();
+        }
         #[cfg(feature = "rocm-iq3")]
         {
             self.whole_decode.graphs = std::array::from_fn(|_| None);
@@ -2342,9 +2395,30 @@ impl Device {
         act_range: std::ops::Range<usize>,
         override_kv: Option<&mut Buffer<u16>>,
     ) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        let indirect = if let Some(graph) = self.prefill_graph_mut().filter(|g| g.active()) {
+            debug_assert!(override_kv.is_none());
+            let params = super::prefill_graph::indirect(name).then_some(args);
+            let command = super::prefill_graph::kernel(name, config, weight, sliding, act_range.clone(), args);
+            let (replay, index) = graph.command(command, params)?;
+            if replay { return Ok(()); }
+            index
+        } else {
+            None
+        };
+        #[cfg(feature = "rocm-iq3")]
+        let graph;
         let (embedding, act) = match &mut self.wide {
-            Some(wide) => (&wide.embedding, wide.act.buffer_mut()),
-            None => (&self.embedding, &mut self.act),
+            Some(wide) => {
+                #[cfg(feature = "rocm-iq3")]
+                { graph = wide.graph.as_ref(); }
+                (&wide.embedding, wide.act.buffer_mut())
+            }
+            None => {
+                #[cfg(feature = "rocm-iq3")]
+                { graph = None; }
+                (&self.embedding, &mut self.act)
+            }
         };
         let weights = if weight == EMBED_SET {
             embedding.tile()
@@ -2359,6 +2433,17 @@ impl Device {
             self.full.buffer_mut()
         };
         let mut act = act.slice_mut(act_range);
+        #[cfg(feature = "rocm-iq3")]
+        if let Some(index) = indirect {
+            let graph = graph.unwrap();
+            let params = graph.slab.slice(index..index + 1);
+            let mut call = self.stream.launch_builder(graph.function(name));
+            call.arg(weights).arg(&self.pb).arg(&mut act).arg(kv)
+                .arg(&mut self.cs).arg(&mut self.toks).arg(&params);
+            // Same typed ABI as dispatch below, with a stable device parameter pointer.
+            unsafe { call.launch(config)? };
+            return Ok(());
+        }
         let mut call = self.stream.launch_builder(self.functions.require(name));
         call.arg(weights)
             .arg(&self.pb)

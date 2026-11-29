@@ -129,10 +129,16 @@ static_assert(sizeof(HotArgs<MoeArgs>) == 144 && sizeof(HotArgs<MoeBatchArgs>) =
 
 struct alignas(16) ArgPack { uchar bytes[1024]; };
 
+#ifdef INK_PREFILL_GRAPH
+#define INK_PACK_PARAM [[maybe_unused]] const ArgPack *graph_args
+#define packed_args (*graph_args)
+#else
+#define INK_PACK_PARAM [[maybe_unused]] ArgPack packed_args
+#endif
 #define INK_KERNEL(name) extern "C" __global__ void name( \
     [[maybe_unused]] const uchar *W, [[maybe_unused]] const uchar *PB, \
     [[maybe_unused]] float *A, [[maybe_unused]] half *KV, [[maybe_unused]] float *CS, \
-    [[maybe_unused]] int *toks, [[maybe_unused]] ArgPack packed_args)
+    [[maybe_unused]] int *toks, INK_PACK_PARAM)
 
 // Host layouts contain only 32-bit scalars and arrays of them.
 template <class T>

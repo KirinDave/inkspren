@@ -649,6 +649,108 @@ impl<'a> Step<'a> {
     ) -> Result<()> {
         let positions = start..start + count;
         let first_readout = readout.as_ref().map(|readout| readout.first);
+        #[cfg(feature = "rocm-iq3")]
+        let captured = if images.is_empty() && first_readout.is_none() && self.verify_live.is_none() {
+            self.try_prefill_graph(positions.clone(), cancel)?
+        } else {
+            None
+        };
+        #[cfg(not(feature = "rocm-iq3"))]
+        let captured = None;
+        let (cur, mut blocks) = match captured {
+            Some(result) => result,
+            None => self.prefill_trunk(positions.clone(), first_readout, cancel, images)?,
+        };
+        let last = positions.end - 1;
+        #[cfg(feature = "rocm-iq3")]
+        self.draft_head(cur, &mut blocks)?;
+        #[cfg(feature = "rocm-iq3")]
+        if let Some(live) = self.verify_live {
+            blocks.push(cur);
+            return self.verify_output(live, positions, &blocks);
+        }
+        if let Some(readout) = readout.filter(|r| r.first <= last) {
+            blocks.push(cur);
+            for pos in start.max(readout.first)..=last {
+                self.project_head(last - pos, &blocks)?;
+                readout.read(self.device, self.ar, pos)?;
+            }
+            blocks.pop();
+        }
+        if emit {
+            self.output(last, cur, &mut blocks, true)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    fn try_prefill_graph(
+        &mut self,
+        positions: Range<usize>,
+        cancel: Option<&dyn Fn() -> bool>,
+    ) -> Result<Option<(usize, Blocks)>> {
+        use super::prefill_graph::Shape;
+        let rows = positions.len();
+        if self.pager.is_some() || rows < 512 {
+            return Ok(None);
+        }
+        let stream = self.device.stream.clone();
+        let Some(graph) = self.device.prefill_graph_mut() else { return Ok(None); };
+        let tail = rows % super::prefill::ATTENTION_PREFILL_WIDTH;
+        let last = positions.end;
+        let short = if (1..TENSOR_QUERY_TILE).contains(&tail) {
+            [split_work(last.min(EXT)).1 as u8, split_work(last).1 as u8]
+        } else {
+            [0; 2]
+        };
+        let shape = Shape { rows, caps: self.cache.capacities_now(), short };
+        super::prefill::check_cancelled(cancel)?;
+        graph.begin(&stream, shape)?;
+        let body = self.prefill_trunk(positions, None, cancel, &[]);
+        let graph = self.device.prefill_graph_mut().unwrap();
+        let result = match body {
+            Ok(value) => value,
+            Err(error) => {
+                graph.abort();
+                return Err(error);
+            }
+        };
+        if graph.finish(&stream, cancel)? {
+            Ok(Some(result))
+        } else {
+            // The command check has not submitted any state-changing kernels.
+            self.visit = 0;
+            self.arena_index = 0;
+            self.sliding = true;
+            Ok(None)
+        }
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    fn cut_prefill_graph(&mut self) -> Result<()> {
+        if self.device.prefill_graph_active() {
+            let stream = self.device.stream.clone();
+            self.device.prefill_graph_mut().unwrap().cut(&stream)?;
+        }
+        Ok(())
+    }
+
+    fn prefill_checkpoint(&self, cancel: Option<&dyn Fn() -> bool>) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        if self.device.prefill_graph_active() {
+            // Recording and plan checks have no outstanding launches for this chunk.
+            return super::prefill::check_cancelled(cancel);
+        }
+        super::prefill::checkpoint(&self.device.stream, cancel)
+    }
+
+    fn prefill_trunk(
+        &mut self,
+        positions: Range<usize>,
+        first_readout: Option<usize>,
+        cancel: Option<&dyn Fn() -> bool>,
+        images: &[ImageRows],
+    ) -> Result<(usize, Blocks)> {
         let group_ffn_prep = self.prefill.is_fast();
         let last = positions.end - 1;
         self.reuse_experts = true;
@@ -669,14 +771,15 @@ impl<'a> Step<'a> {
                 self.embed(pos, tile)?;
             }
             if (tile + 1).is_multiple_of(super::prefill::FAST_PREFILL_WIDTH) || pos == last {
-                super::prefill::checkpoint(&self.device.stream, cancel)?;
+                self.prefill_checkpoint(cancel)?;
+                #[cfg(feature = "rocm-iq3")]
+                self.cut_prefill_graph()?;
             }
         }
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let grouped = self.prefill.batches_experts();
         let mut routed = Vec::with_capacity(if grouped && !group_ffn_prep { positions.len() } else { 0 });
-        let (cur, mut blocks) =
-            crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
+        crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
                 #[cfg(feature = "rocm-iq3")]
                 self.draft_enter(visit, cur)?;
                 self.loopcd_before(visit, positions.len(), blocks, cur)?;
@@ -693,7 +796,11 @@ impl<'a> Step<'a> {
                         cancel,
                     )?;
                     self.loopcd_after(visit, positions.len(), blocks, out)?;
-                    super::prefill::checkpoint(&self.device.stream, cancel)?;
+                    self.prefill_checkpoint(cancel)?;
+                    #[cfg(feature = "rocm-iq3")]
+                    if self.visit.is_multiple_of(4) && self.visit < N_SLOT {
+                        self.cut_prefill_graph()?;
+                    }
                     return Ok(out);
                 }
                 let old_visit = self.visit;
@@ -739,26 +846,7 @@ impl<'a> Step<'a> {
                 }
                 self.loopcd_after(visit, positions.len(), blocks, out)?;
                 Ok(out)
-            })?;
-        #[cfg(feature = "rocm-iq3")]
-        self.draft_head(cur, &mut blocks)?;
-        #[cfg(feature = "rocm-iq3")]
-        if let Some(live) = self.verify_live {
-            blocks.push(cur);
-            return self.verify_output(live, positions, &blocks);
-        }
-        if let Some(readout) = readout.filter(|r| r.first <= last) {
-            blocks.push(cur);
-            for pos in start.max(readout.first)..=last {
-                self.project_head(last - pos, &blocks)?;
-                readout.read(self.device, self.ar, pos)?;
-            }
-            blocks.pop();
-        }
-        if emit {
-            self.output(last, cur, &mut blocks, true)?;
-        }
-        Ok(())
+            })
     }
 
     #[cfg(feature = "rocm-iq3")]
@@ -802,7 +890,7 @@ impl<'a> Step<'a> {
             .native_final_post_rows(visit, &positions, first_readout)
             .unwrap_or(tokens);
         self.attention_projections(positions.len(), tokens, visit, xin)?;
-        super::prefill::checkpoint(&self.device.stream, cancel)?;
+        self.prefill_checkpoint(cancel)?;
         let mid = self.attention_output_chunk(
             positions,
             query_start,
@@ -1784,7 +1872,7 @@ impl<'a> Step<'a> {
             }
             // Large histories make attention dominate a visit; bound outstanding tiles too.
             if (tile + 1).is_multiple_of(4) || end == positions.end {
-                super::prefill::checkpoint(&self.device.stream, cancel)?;
+                self.prefill_checkpoint(cancel)?;
             }
         }
         {

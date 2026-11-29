@@ -12,6 +12,13 @@ mod draft_build;
 
 const KERNELS: &[(&str, &str, &[&str])] = &[
     ("state", "state", &[]),
+    ("prefill_graph_state", "state", &["-DINK_PREFILL_GRAPH"]),
+    ("prefill_graph_attention", "attention", &["-DINK_PREFILL_GRAPH"]),
+    ("prefill_graph_combine", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_BATCH_COMBINE_ONLY"]),
+    ("prefill_graph_full", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_FULL_ATTN_ONLY"]),
+    ("prefill_graph_swa", "attention", &["-DINK_PREFILL_GRAPH", "-DINK_SWA_ATTN_ONLY"]),
+    ("prefill_graph_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH"]),
+    ("prefill_graph_swa_tensor", "tensor_attention", &["-DINK_PREFILL_GRAPH", "-DINK_SWA_TENSOR"]),
     ("multistream", "multistream", &[]),
     ("typed_policy", "typed_policy", &[]),
     ("matvec", "matvec", &[]),
@@ -292,7 +299,10 @@ fn main() {
 
     let mut jobs = Vec::new();
     for &(module, stem, defines) in KERNELS {
-        if module == "wht_attention" && !rocm {
+        if (module == "wht_attention" && !rocm)
+            || (module.starts_with("prefill_graph_")
+                && !(rocm && env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some()))
+        {
             continue;
         }
         let source = format!("src/gpu/kernels/{stem}.hip");

@@ -48,6 +48,8 @@ mod paged_attention;
 mod paged_prefix;
 pub(crate) mod policy_head;
 mod prefill;
+#[cfg(feature = "rocm-iq3")]
+mod prefill_graph;
 mod private_chat;
 mod prompt_prefix;
 mod reload;
@@ -699,7 +701,7 @@ impl Engine {
         self.device.read_logits(self.arena, self.model.n_vocab)
     }
 
-    fn try_wide_prefill(&mut self, end: usize, new_ids: usize) -> Result<bool> {
+    fn try_wide_prefill(&mut self, end: usize, new_ids: usize, _text_only: bool) -> Result<bool> {
         #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
         if !mixed_iq_witness::wide_enabled() { return Ok(false); }
         let iq3 = self.model.uses_packed_iq();
@@ -754,12 +756,19 @@ impl Engine {
                 .device
                 .try_wide_prefill(arena(width), width, row_bytes)?
             {
+                #[cfg(feature = "rocm-iq3")]
+                if _text_only && self.pager.is_none() && !self.cache.encoding().is_kv8() {
+                    if let Err(error) = self.device.start_prefill_graphs(new_ids, pager_bytes) {
+                        self.device.finish_wide_prefill(self.arena, false)?;
+                        return Err(error);
+                    }
+                }
                 return Ok(true);
             }
             if self.device.hot_pair_bytes() != 0 {
                 // An actual allocation failure can reveal pressure not captured in the estimate.
                 self.device.release_hot_pairs()?;
-                return self.try_wide_prefill(end, new_ids);
+                return self.try_wide_prefill(end, new_ids, _text_only);
             }
         }
         Ok(false)
@@ -801,7 +810,7 @@ impl Engine {
         if cancelled.is_some_and(|check| check()) {
             return Ok(false);
         }
-        if !self.try_wide_prefill(pos + tokens.len(), tokens.len())? {
+        if !self.try_wide_prefill(pos + tokens.len(), tokens.len(), true)? {
             return self.prefill_range(pos, tokens, emit_last, cancelled, None);
         }
         let result = self.prefill_range(pos, tokens, emit_last, cancelled, None);

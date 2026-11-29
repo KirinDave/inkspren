@@ -299,9 +299,13 @@ pub(super) struct ArgmaxArgs {
 }
 
 #[repr(C, align(16))]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ArgPack([u8; 1024]);
 // The ABI is an array of initialized bytes, aligned like the C++ ArgPack.
 unsafe impl crate::gpu::driver::DeviceRepr for ArgPack {}
+// ArgPack contains only bytes, so zero is a valid initialized value.
+#[cfg(feature = "rocm-iq3")]
+unsafe impl rocmrc::ValidAsZeroBits for ArgPack {}
 
 #[repr(C)]
 #[derive(Clone, Copy)]

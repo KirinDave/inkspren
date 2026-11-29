@@ -96,7 +96,7 @@ pub(super) struct PostOffsets {
 unsafe impl crate::gpu::driver::DeviceRepr for PostOffsets {}
 
 /// F32 element offsets for the oldest token in the native arena.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ExpertRows {
     pub x: usize,
     pub routes: usize,

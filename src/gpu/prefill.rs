@@ -112,17 +112,21 @@ impl std::fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+pub(super) fn check_cancelled(cancel: Option<&dyn Fn() -> bool>) -> crate::Result<()> {
+    if cancel.is_some_and(|cancel| cancel()) {
+        return Err(Cancelled.into());
+    }
+    Ok(())
+}
+
 pub(super) fn checkpoint(
     stream: &crate::gpu::driver::Stream,
     cancel: Option<&dyn Fn() -> bool>,
 ) -> crate::Result<()> {
-    if let Some(cancel) = cancel {
+    if cancel.is_some() {
         stream.synchronize()?;
-        if cancel() {
-            return Err(Cancelled.into());
-        }
     }
-    Ok(())
+    check_cancelled(cancel)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
