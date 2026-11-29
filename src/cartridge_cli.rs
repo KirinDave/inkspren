@@ -26,7 +26,7 @@ pub(crate) struct CartridgeArgs {
 enum Action {
     /// Inspect one or more cartridges without a model (all builds).
     Inspect {
-        #[facet(args::positional)]
+        #[facet(args::positional, default)]
         paths: Vec<String>,
     },
     /// Compile source files behind the canonical sink (ROCm cartridge or Metal).
@@ -135,12 +135,9 @@ struct HarnessArgs {
     /// Disable range slicing but keep whole-file cartridges.
     #[facet(args::named, default)]
     no_slice_ikv: bool,
-    /// Require the Seatbelt sandbox for shell tools.
+    /// Enable shell tools in Seatbelt, or disable them with --no-sandbox.
     #[facet(args::named, default)]
-    sandbox: bool,
-    /// Disable shell tool execution. When enabled, shell tools require the Seatbelt sandbox.
-    #[facet(args::named, default)]
-    no_sandbox: bool,
+    sandbox: Option<bool>,
     /// Also ask approval for read, list, search and delete operations.
     #[facet(args::named, default)]
     strict_edits_only: bool,
@@ -195,6 +192,54 @@ impl CartridgeArgs {
         }
     }
 
+    /// Whether this action consumes or validates an explicitly set shared field.
+    pub(crate) fn uses_setting(&self, setting: &str) -> bool {
+        let metal = cfg!(all(target_os = "macos", feature = "metal"));
+        let native = cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            feature = "cartridge"
+        ));
+        let used = match &self.command {
+            Action::Pack(_) if native => &["model", "ctx", "loopcd"][..],
+            Action::Read(_) if native => &[
+                "model",
+                "ctx",
+                "loopcd",
+                "max_tokens",
+                "prompt",
+                "file",
+                "system",
+                "temp",
+            ],
+            Action::Verify(_) if native => &["model", "ctx", "loopcd", "prompt", "file"],
+            Action::Pack(_) if metal => &["model", "ctx", "loopcd"],
+            Action::Read(_) if metal => &[
+                "model",
+                "ctx",
+                "loopcd",
+                "max_tokens",
+                "prompt",
+                "file",
+                "system",
+                "temp",
+            ],
+            Action::Check if metal => &["model", "ctx", "loopcd", "max_tokens"],
+            Action::TaskBench(_) if metal => &["model", "ctx", "loopcd", "max_tokens", "effort"],
+            Action::Harness(_) | Action::Tui(_) if metal => &[
+                "model",
+                "ctx",
+                "loopcd",
+                "max_tokens",
+                "effort",
+                "temp",
+                "top_p",
+            ],
+            _ => &[],
+        };
+        used.contains(&setting)
+    }
+
     pub(crate) fn validate(&self, settings: &CartridgeSettings) -> Result<(), String> {
         let native = cfg!(all(
             target_os = "linux",
@@ -215,11 +260,13 @@ impl CartridgeArgs {
                 return Err("ROCm cartridge commands require --loopcd hidden".into());
             }
         }
-        if metal
-            && !matches!(&self.command, Action::Inspect { .. })
-            && settings.loopcd == Some(Guidance::Hidden)
-        {
-            return Err("--loopcd hidden is unavailable for Metal cartridge commands".into());
+        if metal && !matches!(&self.command, Action::Inspect { .. }) {
+            if settings.loopcd == Some(Guidance::Hidden) {
+                return Err("--loopcd hidden is unavailable for Metal cartridge commands".into());
+            }
+            if settings.ctx.is_some_and(|ctx| ctx > usize::MAX - 63) {
+                return Err("--ctx is too large to round up to a multiple of 64".into());
+            }
         }
         match &self.command {
             Action::Inspect { paths } if paths.is_empty() => {
@@ -307,9 +354,6 @@ impl CartridgeArgs {
             {
                 Err("--kv-bits expects 3, 4, or 16; --pool-bits expects 3 or 4".into())
             }
-            Action::Harness(args) | Action::Tui(args) if args.sandbox && args.no_sandbox => {
-                Err("--sandbox and --no-sandbox cannot be combined".into())
-            }
             Action::Harness(args) | Action::Tui(args) if args.dense && args.top_k_pages != 0 => {
                 Err("--top-k-pages requires the sparse Metal harness".into())
             }
@@ -337,24 +381,68 @@ fn inspect(paths: Vec<String>) -> crate::Result<()> {
 
 pub(crate) fn run(args: CartridgeArgs, settings: CartridgeSettings) -> crate::Result<()> {
     let action = args.name();
-    match args.command {
-        Action::Inspect { paths } => inspect(paths),
+    match (args.command, settings) {
+        (Action::Inspect { paths }, _) => inspect(paths),
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
-        Action::Pack(args) => native::pack_command(args, settings),
+        (Action::Pack(args), settings) => native::pack_command(args, settings),
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
-        Action::Read(args) => native::read_command(args, settings),
+        (Action::Read(args), settings) => native::read_command(args, settings),
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "cartridge"))]
-        Action::Verify(args) => native::verify_command(args, settings),
+        (Action::Verify(args), settings) => native::verify_command(args, settings),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        Action::Pack(args) => metal::pack(args, settings),
+        (Action::Pack(args), settings) => metal::pack(args, settings),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        Action::Read(args) => metal::read(args, settings),
+        (Action::Read(args), settings) => metal::read(args, settings),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        Action::Check => metal::check(settings),
+        (Action::Check, settings) => metal::check(settings),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        Action::TaskBench(args) => metal::task_bench(args, settings),
+        (Action::TaskBench(args), settings) => metal::task_bench(args, settings),
         #[cfg(all(target_os = "macos", feature = "metal"))]
-        Action::Harness(args) | Action::Tui(args) => metal::harness(args, settings),
+        (Action::Harness(args) | Action::Tui(args), settings) => metal::harness(args, settings),
         _ => Err(format!("cartridge {action} is unavailable on this backend; see cartridge --help for backend requirements").into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_preserves_attachment_order_and_sparse_budget_is_a_distinct_flag() {
+        let args: CartridgeArgs = figue::from_slice(&[
+            "read",
+            "--ikv",
+            "west.ikv",
+            "--ikv",
+            "east.ikv",
+            "--source",
+            "west.txt",
+            "--source",
+            "east.txt",
+            "--import-known-cartridge",
+        ])
+        .unwrap();
+        let Action::Read(args) = args.command else {
+            panic!("expected read")
+        };
+        assert_eq!(args.ikv, ["west.ikv", "east.ikv"]);
+        assert_eq!(args.source, ["west.txt", "east.txt"]);
+        assert!(args.import_known_cartridge);
+        assert!(figue::from_slice::<CartridgeArgs>(&["harness", "--top-k", "20"]).is_err());
+    }
+
+    #[test]
+    fn harness_preserves_explicit_shell_disabling() {
+        for (argv, expected) in [
+            (&["harness"][..], None),
+            (&["harness", "--sandbox"][..], Some(true)),
+            (&["harness", "--no-sandbox"][..], Some(false)),
+        ] {
+            let args: CartridgeArgs = figue::from_slice(argv).unwrap();
+            let Action::Harness(args) = args.command else {
+                panic!("expected harness")
+            };
+            assert_eq!(args.sandbox, expected);
+        }
     }
 }

@@ -89,7 +89,9 @@ pub(super) fn harness(args: HarnessArgs, settings: CartridgeSettings) -> crate::
         temp: harness::resolve_tui_temp(settings.temp.unwrap_or_default(), settings.temp.is_some()),
         top_p: settings.top_p.unwrap_or(harness::INKLING_DEFAULT_TOP_P),
         strict_edits_only: args.strict_edits_only,
-        sandbox: args.sandbox || (!args.no_sandbox && harness::sandbox::sandbox_exec_available()),
+        sandbox: args
+            .sandbox
+            .unwrap_or_else(harness::sandbox::sandbox_exec_available),
         no_tools: args.no_tools,
         no_ikv: args.no_ikv,
         no_slice_ikv: args.no_slice_ikv,

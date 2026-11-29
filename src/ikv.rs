@@ -95,11 +95,9 @@ const MAX_SOURCE_NAME_BYTES: usize = 3800;
 
 /// Canonical ~16-token sink-absorber prefix stripped during prefix-conditioned packing.
 /// Absorbs token-0 attention sink energy and initializes conv state before token 0 of the file.
-#[cfg(any(target_os = "macos", feature = "native", test))]
 const CANONICAL_SINK_PREFIX: &str =
     "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Reference files:\n";
 
-#[cfg(any(target_os = "macos", feature = "native", test))]
 pub fn canonical_file_prefix(tk: &Tokenizer) -> Vec<u32> {
     tk.encode(CANONICAL_SINK_PREFIX, true)
 }
