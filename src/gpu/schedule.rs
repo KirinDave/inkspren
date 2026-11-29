@@ -85,6 +85,8 @@ pub(super) struct Step<'a> {
     verifier_prefix: [u32; 3],
     #[cfg(feature = "rocm-iq3")]
     verify_live: Option<verify_graph::LiveInputs>,
+    #[cfg(feature = "rocm-iq3")]
+    verify_stock_eager: bool,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -126,6 +128,8 @@ impl<'a> Step<'a> {
             verifier_prefix: [0; 3],
             #[cfg(feature = "rocm-iq3")]
             verify_live: None,
+            #[cfg(feature = "rocm-iq3")]
+            verify_stock_eager: false,
             prefill,
             ms_strict_width: None,
             #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -2518,8 +2522,10 @@ impl<'a> Step<'a> {
             post_rows,
         )?;
         #[cfg(feature = "rocm-iq3")]
-        if self.verify_live.is_some_and(|live| live.stock_loop) {
-            self.device.probe_verify_loop(slot, oldest + first.sel_off as usize, -(stride as i32))?;
+        if self.verify_stock_eager || self.verify_live.is_some_and(|live| live.stock_loop) {
+            self.device.probe_verify_loop(
+                slot, oldest + first.sel_off as usize, -(stride as i32), count,
+            )?;
         }
         if post.is_some() {
             return Ok(());

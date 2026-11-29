@@ -143,7 +143,7 @@ extern "C" __global__ __launch_bounds__(64) void k_implant_sparse_probe_w4(
     const uint32_t *channels, const float *coeffs,
     const float *signal_values, const uint32_t *sensor_triggers, uint32_t *trial,
     uint32_t routes_off, int32_t stride, uint32_t signal_slot, uint32_t trigger_slot,
-    float tau, float decay, float gate_gt
+    uint32_t width, float tau, float decay, float gate_gt
 ) {
     __shared__ float partial[64];
     __shared__ uint32_t safe;
@@ -160,6 +160,7 @@ extern "C" __global__ __launch_bounds__(64) void k_implant_sparse_probe_w4(
     }
     #pragma unroll
     for (uint32_t row = 0; row < 4u; ++row) {
+        if (row >= width) break;
         const int64_t routes = int64_t(routes_off) + int64_t(row) * int64_t(stride);
         const float exc = sparse_excitation(
             arena + routes, act_buf + size_t(row) * 8u * 1152u,

@@ -825,7 +825,7 @@ impl GpuPatchStack {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::gpu) fn probe_stock_loop(
         &self, stream: &Arc<Stream>, arena: &Buffer<f32>, act: &Buffer<f32>,
-        receipt: &mut Buffer<u32>, slot: usize, routes: u32, stride: i32,
+        receipt: &mut Buffer<u32>, slot: usize, routes: u32, stride: i32, width: u32,
     ) -> Result<()> {
         let sensor = &self.sensors[0];
         if sensor.slot != slot {
@@ -839,7 +839,7 @@ impl GpuPatchStack {
             stream.launch_builder(&k.probe_w4_fn)
                 .arg(arena).arg(act).arg(&k.experts[li]).arg(&k.channels[li]).arg(&k.coeffs[li])
                 .arg(&self.bus.values).arg(&self.bus.sensor_triggers).arg(&mut trial)
-                .arg(&routes).arg(&stride).arg(&sensor.signal_slot).arg(&sensor.trigger_slot)
+                .arg(&routes).arg(&stride).arg(&sensor.signal_slot).arg(&sensor.trigger_slot).arg(&width)
                 .arg(&sensor.tau).arg(&sensor.decay).arg(&gt)
                 .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (64, 1, 1), shared_mem_bytes: 0 })?;
         }

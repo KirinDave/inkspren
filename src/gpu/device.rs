@@ -1965,11 +1965,11 @@ impl Device {
     }
 
     #[cfg(feature = "rocm-iq3")]
-    pub(super) fn probe_verify_loop(&mut self, slot: usize, routes: usize, stride: i32) -> Result<()> {
+    pub(super) fn probe_verify_loop(&mut self, slot: usize, routes: usize, stride: i32, width: usize) -> Result<()> {
         let WeightStorage::Iq3 { backend, .. } = &mut self.weights else { unreachable!() };
         let native = backend.native().unwrap();
         let receipt = &mut self.whole_decode.verify.as_mut().unwrap().receipt;
-        self.implants.probe_stock_loop(&self.stream, &self.act, native.activations(), receipt, slot, routes as u32, stride)
+        self.implants.probe_stock_loop(&self.stream, &self.act, native.activations(), receipt, slot, routes as u32, stride, width as u32)
     }
 
     #[cfg(feature = "rocm-iq3")]

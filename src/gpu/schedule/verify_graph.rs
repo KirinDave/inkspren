@@ -326,6 +326,7 @@ impl Step<'_> {
 
     fn verify_eager(&mut self, pos: usize, ids: &[u32], key: VerifyKey) -> Result<()> {
         self.verifier_prefix = key.journal;
+        self.verify_stock_eager = key.stock_loop;
         self.device.stream.memcpy_htod(
             &ids.iter().map(|&id| id as i32).collect::<Vec<_>>(),
             &mut self.device.toks.slice_mut(pos..pos + ids.len()),
@@ -837,10 +838,6 @@ impl Verify {
                 Err(error) => return Err(error),
             }
         }
-        // The stock detector's gate and replay are only qualified in a full graph.
-        if stock_loop {
-            return Ok((key.head, 0));
-        }
         let mut step = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill);
         step.use_pager(e.pager.as_mut());
         if tapped {
@@ -852,8 +849,14 @@ impl Verify {
         if !sampled {
             step.verify_collect(pos, width, receipt)?;
         }
+        let gate = if stock_loop {
+            let buffer = &step.device.whole_decode.verify.as_ref().unwrap().receipt;
+            stream.clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
+        } else {
+            width as u32
+        };
         step.device.check_experts()?;
-        Ok((key.head, width as u32))
+        Ok((key.head, gate))
     }
 }
 
