@@ -2,12 +2,7 @@ use super::{Device, RuntimeModel, WeightStorage};
 use crate::gpu::{decode_graph::DecodeGraph, Result};
 
 #[cfg(feature = "rocm-iq3")]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::gpu) struct VerifyKey {
-    pub journal: [u32; 3],
-    pub tapped: bool,
-    pub sampled: bool,
-}
+use crate::gpu::schedule::verify_graph::VerifyKey;
 
 #[cfg(feature = "rocm-iq3")]
 pub(in crate::gpu) struct VerifyBuffers {

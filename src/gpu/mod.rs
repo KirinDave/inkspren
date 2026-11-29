@@ -628,7 +628,11 @@ impl Engine {
     /// Sampled choice: the valid logits row lands in the device's pinned area and is
     /// scanned there, so no owned copy is made per token.
     fn sample(&mut self, sampler: &mut Sampler) -> Result<u32> {
-        let input = device::SelectionInput::Logits { arena: self.arena, count: self.model.n_vocab };
+        self.sample_at(sampler, self.arena.logits)
+    }
+
+    fn sample_at(&mut self, sampler: &mut Sampler, offset: u32) -> Result<u32> {
+        let input = device::SelectionInput::Logits { offset, count: self.model.n_vocab };
         let device::Selected::Logits(logits) = self.device.select(input)? else {
             unreachable!()
         };

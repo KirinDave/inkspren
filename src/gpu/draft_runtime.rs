@@ -376,7 +376,8 @@ impl Session<'_> {
             )
             .ok_or("native drafter returned a null proposal")?;
             let sampled = !sampler.greedy();
-            let receipt = runtime.verify.check(self.engine, pos, root, self.eos, rows, sampled)?;
+            let checked = runtime.verify.check(self.engine, pos, root, self.eos, rows, sampled)?;
+            let receipt = &checked.receipt;
             let valid = receipt[7] as usize;
             assert!((1..=WIDTH).contains(&valid));
             runtime.windows += 1;
@@ -390,13 +391,7 @@ impl Session<'_> {
                 self,
                 &ids[..valid],
                 |session, id, row| session.offer_token(id, remaining - row, on_token),
-                |session, row| {
-                    if sampled {
-                        Verify::sample_row(session.engine, row, sampler)
-                    } else {
-                        Ok(receipt[8 + row])
-                    }
-                },
+                |session, row| checked.predict(session.engine, row, sampler),
             );
             let Walk { keep, next } = match attempted {
                 Ok(walk) => walk,

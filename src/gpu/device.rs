@@ -598,7 +598,7 @@ struct Selection {
 
 pub(super) enum SelectionInput {
     Token(usize),
-    Logits { arena: Arena, count: usize },
+    Logits { offset: u32, count: usize },
 }
 
 pub(super) enum Selected<'a> {
@@ -1411,8 +1411,8 @@ impl Device {
                 &self.toks.slice(pos..pos + 1),
                 &mut HostPrefix(selection.token.as_mut(), 1),
             )?,
-            SelectionInput::Logits { arena, count } => {
-                let start = arena.logits as usize;
+            SelectionInput::Logits { offset, count } => {
+                let start = offset as usize;
                 let act = self.wide.as_ref().map_or(&self.act, |wide| wide.act.buffer());
                 self.stream.memcpy_dtoh(
                     &act.slice(start..start + count),

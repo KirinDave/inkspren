@@ -623,24 +623,10 @@ impl<'a> Step<'a> {
         readout: Option<&mut LogitReadout<'_>>,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<()> {
-        self.prefill_rows(start, ids, emit, readout, cancel, false)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn prefill_rows(
-        &mut self,
-        start: usize,
-        ids: &[u32],
-        emit: bool,
-        readout: Option<&mut LogitReadout<'_>>,
-        cancel: Option<&dyn Fn() -> bool>,
-        all_argmax: bool,
-    ) -> Result<()> {
         self.device.stage_embedding(self.model, ids)?;
-        self.prefill_body(start, ids.len(), emit, readout, cancel, all_argmax)
+        self.prefill_body(start, ids.len(), emit, readout, cancel)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn prefill_body(
         &mut self,
         start: usize,
@@ -648,7 +634,6 @@ impl<'a> Step<'a> {
         emit: bool,
         readout: Option<&mut LogitReadout<'_>>,
         cancel: Option<&dyn Fn() -> bool>,
-        all_argmax: bool,
     ) -> Result<()> {
         let positions = start..start + count;
         let first_readout = readout.as_ref().map(|readout| readout.first);
@@ -739,31 +724,16 @@ impl<'a> Step<'a> {
             })?;
         #[cfg(feature = "rocm-iq3")]
         self.draft_head(cur, &mut blocks)?;
-        if all_argmax || first_readout.is_some_and(|first| first <= last) {
-            let mut readout = readout;
-            let first = if all_argmax {
-                start
-            } else {
-                start.max(first_readout.unwrap())
-            };
+        #[cfg(feature = "rocm-iq3")]
+        if let Some(live) = self.verify_live {
             blocks.push(cur);
-            #[cfg(not(feature = "rocm-iq3"))]
-            let batched = false;
-            #[cfg(feature = "rocm-iq3")]
-            let batched = all_argmax
-                && !emit
-                && readout.is_none()
-                && self.verify_head_batch(positions.clone(), &blocks)?;
-            if !batched {
-                for pos in first..=last {
-                    self.project_head(last - pos, &blocks)?;
-                    if let Some(readout) = readout.as_deref_mut().filter(|r| r.first <= pos) {
-                        readout.read(self.device, self.ar, pos)?;
-                    }
-                    if all_argmax {
-                        self.write_argmax(pos, self.ar.logits)?;
-                    }
-                }
+            return self.verify_output(live, positions, &blocks);
+        }
+        if let Some(readout) = readout.filter(|r| r.first <= last) {
+            blocks.push(cur);
+            for pos in start.max(readout.first)..=last {
+                self.project_head(last - pos, &blocks)?;
+                readout.read(self.device, self.ar, pos)?;
             }
             blocks.pop();
         }
@@ -773,6 +743,7 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
+    #[cfg(feature = "rocm-iq3")]
     fn write_argmax(&mut self, pos: usize, logits_off: u32) -> Result<()> {
         let ar = self.ar;
         let act = 0..ar.allocation_words();
@@ -785,11 +756,7 @@ impl<'a> Step<'a> {
             ..Default::default()
         };
         self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
-        #[cfg(feature = "rocm-iq3")]
-        if let Some(live) = self.verify_live {
-            return self.whole_argmax(am, live.meta_at(pos), act);
-        }
-        self.go_in(KernelId::Argmax2, &am, (1, 1, 1), 32, act, 0)
+        self.whole_argmax(am, self.verify_live.unwrap().meta_at(pos), act)
     }
 
     #[allow(clippy::too_many_arguments)]

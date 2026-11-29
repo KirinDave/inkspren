@@ -9,7 +9,6 @@ use super::{
     SPLIT_TARGET, Visit,
 };
 use crate::gpu::{
-    device::whole_decode::VerifyKey,
     driver::{self, DevicePtr, DevicePtrMut, LaunchConfig, Stream},
     model::{EMBED_SET, EXT, HD},
     Engine, Sampler,
@@ -54,6 +53,7 @@ pub(super) struct LiveInputs {
     metadata: u64,
     proposals: u64,
     table: u64,
+    head: VerifyHead,
 }
 
 impl LiveInputs {
@@ -154,69 +154,142 @@ struct HeadArgs {
 unsafe impl Argument for HeadArgs {}
 const _: () = assert!(size_of::<HeadArgs>() == 40);
 
-// Use only the arena after the four live rows and before the usual logits tail.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HeadLogits {
+    first: u32,
+    extra: u32,
+    rows: u32,
+}
+
+impl HeadLogits {
+    fn new(ar: Arena, rows: u32) -> Option<Self> {
+        // Borrow only the space after the four live activation rows and before
+        // the normal logits tail. This allocation is already owned by the arena.
+        let extra = q5_extra_logits(ar.stride, rows, ar.logits)?;
+        Some(Self { first: ar.logits, extra, rows })
+    }
+
+    fn at(self, chronological_row: usize) -> u32 {
+        match physical_row(chronological_row) {
+            0 => self.first,
+            row => self.extra + (row as u32 - 1) * self.rows,
+        }
+    }
+}
+
 fn q5_extra_logits(stride: u32, rows: u32, tail: u32) -> Option<u32> {
     let extra = stride.checked_mul(WIDTH as u32)?;
     let end = extra.checked_add(rows.checked_mul(WIDTH as u32 - 1)?)?;
     (end <= tail).then_some(extra)
 }
 
-impl Step<'_> {
-    fn verify_head_scratch(&self, width: usize) -> Option<u32> {
-        if self.verify_live.is_none()
-            || width != WIDTH
-            || self.model.output.ty != crate::gguf::T_Q5_K
-            || !self.device.can_capture_whole_decode()
-        {
-            return None;
+fn physical_row(chronological_row: usize) -> usize {
+    WIDTH - 1 - chronological_row
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VerifyHead {
+    Greedy,
+    GreedyBatch(HeadLogits),
+    Sampled,
+    SampledBatch(HeadLogits),
+}
+
+impl VerifyHead {
+    fn new(sampled: bool, q5_logits: Option<HeadLogits>) -> Self {
+        match (sampled, q5_logits) {
+            (false, None) => Self::Greedy,
+            (false, Some(logits)) => Self::GreedyBatch(logits),
+            (true, None) => Self::Sampled,
+            (true, Some(logits)) => Self::SampledBatch(logits),
         }
-        q5_extra_logits(self.ar.stride, self.model.output.rows, self.ar.logits)
     }
 
-    pub(super) fn verify_head_batch(
-        &mut self,
-        positions: Range<usize>,
-        states: &[usize],
-    ) -> Result<bool> {
-        let Some(extra) = self.verify_head_scratch(positions.len()) else {
-            return Ok(false);
-        };
-        // Tapped verification has already mixed the same normalized head inputs.
+    fn sampled(self) -> bool {
+        matches!(self, Self::Sampled | Self::SampledBatch(_))
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Greedy => "scalar",
+            Self::GreedyBatch(_) => "batched-q5",
+            Self::Sampled => "sampled-lazy",
+            Self::SampledBatch(_) => "sampled-batched-q5",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::gpu) struct VerifyKey {
+    journal: [u32; 3],
+    tapped: bool,
+    head: VerifyHead,
+}
+
+impl Step<'_> {
+    fn verify_head_scratch(&self) -> Option<HeadLogits> {
+        if self.model.output.ty != crate::gguf::T_Q5_K {
+            return None;
+        }
+        HeadLogits::new(self.ar, self.model.output.rows)
+    }
+
+    // Tapped verification has already mixed the same normalized head inputs.
+    fn verify_project_logits(&mut self, logits: HeadLogits, states: &[usize]) -> Result<()> {
         if self.draft_rows == 0 {
             self.mix_head(0..WIDTH, states)?;
         }
         let ar = self.ar;
         let head = &self.model.output;
-        let rows = head.rows;
         self.go_in(
             KernelId::VerifyQ5Head,
             &HeadArgs {
                 weight: words(head.off),
                 row_bytes: head.row_bytes,
-                rows,
+                rows: logits.rows,
                 k: head.k,
                 input: ar.fout,
                 stride: ar.stride,
-                logits: ar.logits,
-                extra_logits: extra,
+                logits: logits.first,
+                extra_logits: logits.extra,
                 width: WIDTH as u32,
             },
-            ((rows as usize).div_ceil(8), 1, 1),
+            ((logits.rows as usize).div_ceil(8), 1, 1),
             128,
             0..ar.allocation_words(),
             4 * 256 * 4,
-        )?;
-        let last = positions.end - 1;
-        for pos in positions {
-            let row = (last - pos) as u32;
-            let logits = if row == 0 { ar.logits } else { extra + (row - 1) * rows };
-            self.write_argmax(pos, logits)?;
+        )
+    }
+
+    pub(super) fn verify_output(
+        &mut self,
+        live: LiveInputs,
+        positions: Range<usize>,
+        states: &[usize],
+    ) -> Result<()> {
+        debug_assert_eq!(positions, 0..WIDTH);
+        match live.head {
+            VerifyHead::Sampled => Ok(()),
+            VerifyHead::SampledBatch(logits) => self.verify_project_logits(logits, states),
+            VerifyHead::GreedyBatch(logits) => {
+                self.verify_project_logits(logits, states)?;
+                for pos in positions {
+                    self.write_argmax(pos, logits.at(pos))?;
+                }
+                Ok(())
+            }
+            VerifyHead::Greedy => {
+                for pos in positions {
+                    self.project_head(physical_row(pos), states)?;
+                    self.write_argmax(pos, self.ar.logits)?;
+                }
+                Ok(())
+            }
         }
-        Ok(true)
     }
 
     // Caller has already reserved the physical KV/tape range and saved the transaction.
-    pub(in crate::gpu) fn verify_graph(
+    fn verify_graph(
         &mut self,
         pos: usize,
         rows: NonNull<i32>,
@@ -235,6 +308,7 @@ impl Step<'_> {
                 metadata: driver::address(verify.metadata.device_ptr(&stream).0),
                 proposals: driver::address(verify.proposals.device_ptr(&stream).0),
                 table: driver::address(verify.table.device_ptr(&stream).0),
+                head: key.head,
             };
             self.verify_live = Some(live);
             let receipt = words(driver::address(verify.receipt.device_ptr(&stream).0));
@@ -259,16 +333,9 @@ impl Step<'_> {
             1,
         )?;
         if rebuild {
-            let head = if key.sampled {
-                "sampled-lazy"
-            } else if self.verify_head_scratch(WIDTH).is_some() {
-                "batched-q5"
-            } else {
-                "scalar"
-            };
             let started = Instant::now();
             let captured = GraphBuilder::capture(&stream, || {
-                self.prefill_body(0, WIDTH, false, None, None, !key.sampled)
+                self.prefill_body(0, WIDTH, false, None, None)
             })
             .and_then(|builder| {
                 let nodes = builder.node_count();
@@ -282,8 +349,8 @@ impl Step<'_> {
                     verify.graph = Some((key, graph));
                     verify.builds += 1;
                     eprintln!(
-                        "[inkling] whole W4 HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={head}",
-                        key.tapped, key.sampled, started.elapsed().as_secs_f64() * 1000.
+                        "[inkling] whole W4 HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={}",
+                        key.tapped, key.head.sampled(), started.elapsed().as_secs_f64() * 1000., key.head.label()
                     );
                 }
                 Err(error) => {
@@ -298,7 +365,7 @@ impl Step<'_> {
             verify.graph.as_ref().unwrap().1.launch()?;
             verify.replays += 1;
         }
-        if key.sampled {
+        if key.head.sampled() {
             return Ok(());
         }
         self.go(
@@ -453,6 +520,31 @@ pub(in crate::gpu) struct Verify {
     undo: Undo,
 }
 
+pub(in crate::gpu) struct Checked {
+    pub receipt: [u32; 12],
+    head: VerifyHead,
+}
+
+impl Checked {
+    pub(in crate::gpu) fn predict(&self, e: &mut Engine, row: usize, sampler: &mut Sampler) -> Result<u32> {
+        match self.head {
+            VerifyHead::Greedy | VerifyHead::GreedyBatch(_) => Ok(self.receipt[8 + row]),
+            VerifyHead::SampledBatch(logits) => e.sample_at(sampler, logits.at(row)),
+            VerifyHead::Sampled => {
+                // The tapped trunk left the normalized inputs in their reverse
+                // chronological rows. Project only the row the walk reached.
+                let ar = e.arena;
+                let row = physical_row(row);
+                let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
+                step.weight = super::OUTPUT_SET;
+                step.device.bind(step.model, step.weight)?;
+                step.project_mixed_head(ar.rows(row..row + 1).start as u32 + ar.fout)?;
+                e.sample(sampler)
+            }
+        }
+    }
+}
+
 impl Verify {
     pub(in crate::gpu) fn new(e: &mut Engine) -> Result<Self> {
         // A captured graph bakes the journal row0 pointer of the Verify that
@@ -487,7 +579,7 @@ impl Verify {
         eos: u32,
         rows: NonNull<i32>,
         sampled: bool,
-    ) -> Result<[u32; 12]> {
+    ) -> Result<Checked> {
         guards(e, pos)?;
         self.undo.save(e, pos, WIDTH)?;
         match self.trial(e, pos, root, eos, rows, sampled) {
@@ -499,18 +591,6 @@ impl Verify {
                 Err(error)
             }
         }
-    }
-
-    // The tapped trunk left the exact f32 head inputs in reverse chronological
-    // arena rows. Use the normal output projection, pinned readback and sampler.
-    pub(in crate::gpu) fn sample_row(e: &mut Engine, row: usize, sampler: &mut Sampler) -> Result<u32> {
-        let ar = e.arena;
-        let row = WIDTH - 1 - row;
-        let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
-        step.weight = super::OUTPUT_SET;
-        step.device.bind(step.model, step.weight)?;
-        step.project_mixed_head(ar.rows(row..row + 1).start as u32 + ar.fout)?;
-        e.sample(sampler)
     }
 
     pub(in crate::gpu) fn commit_selected(&mut self, e: &mut Engine, pos: usize, keep: usize, correction: Option<u32>) -> Result<()> {
@@ -538,7 +618,7 @@ impl Verify {
         eos: u32,
         rows: NonNull<i32>,
         sampled: bool,
-    ) -> Result<[u32; 12]> {
+    ) -> Result<Checked> {
         let stream = e.device.stream.clone();
         let (ptr, _write) = self.undo.row0.as_mut().unwrap().device_ptr_mut(&stream);
         let [lo, hi] = pointer_words(ptr as u64);
@@ -549,13 +629,14 @@ impl Verify {
             step.enable_draft_taps(WIDTH);
         }
         assert!(!sampled || tapped);
-        step.verify_graph(pos, rows, root, eos, VerifyKey { journal: [lo, hi, 0], tapped, sampled })?;
+        let head = VerifyHead::new(sampled, step.verify_head_scratch());
+        step.verify_graph(pos, rows, root, eos, VerifyKey { journal: [lo, hi, 0], tapped, head })?;
         let receipt = &e.device.whole_decode.verify.as_ref().unwrap().receipt;
         let words = if sampled { 8 } else { 12 };
         let mut result = [0; 12];
         result[..words].copy_from_slice(&stream.clone_dtoh(&receipt.slice(..words))?);
         e.device.check_experts()?;
-        Ok(result)
+        Ok(Checked { receipt: result, head })
     }
 }
 
@@ -775,4 +856,94 @@ fn q5_logits_fit_between_live_rows_and_the_tail() {
     assert_eq!(q5_extra_logits(stride, rows, end), Some(extra));
     assert_eq!(q5_extra_logits(stride, rows, end - 1), None);
     assert_eq!(q5_extra_logits(u32::MAX, rows, u32::MAX), None);
+    let logits = HeadLogits { first: end, extra, rows };
+    assert_eq!(
+        std::array::from_fn::<_, WIDTH, _>(|row| logits.at(row)),
+        [extra + 2 * rows, extra + rows, extra, end],
+    );
+    assert!(matches!(VerifyHead::new(true, None), VerifyHead::Sampled));
+    assert!(matches!(VerifyHead::new(false, None), VerifyHead::Greedy));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a gfx1201 GPU and INK_TEST_IQ3_MODEL"]
+fn sampled_w4_head_matches_scalar_bits_and_continuation() -> Result<()> {
+    use crate::cli::cli_runtime::InferenceSession;
+    use crate::gpu::{fresh_session, reload, Guidance, Profile, SessionKind, Tokenizer};
+
+    let mut e = Engine::load_with_prefill(
+        &std::env::var("INK_TEST_IQ3_MODEL")?,
+        4096,
+        0,
+        SessionKind::Messages,
+        Guidance::Hidden,
+        Profile::Fast,
+        reload::Placement::Untracked,
+    )?;
+    e.device.whole_decode.enabled = true;
+    let mut verify = Verify::new(&mut e)?;
+    e.device.attach_draft_taps(64, 0, Box::new(|_, _, _, _| Ok(())))?;
+    let eos = Tokenizer::load(&e.model.g).eos;
+    let mut session = fresh_session(&mut e, eos);
+    session.prefill(&[100, 101, 102, 103, 104, 105, 106, 107], true)?;
+    let pos = session.pos;
+    let e = session.engine;
+    let stream = e.device.stream.clone();
+    let proposals = stream.clone_htod(&[108, eos as i32, 110, 111, 112, 113, 114])?;
+    let (ptr, _read) = proposals.device_ptr(&stream);
+    let rows = NonNull::new(ptr.cast::<i32>()).unwrap();
+    let selected = verify.check(e, pos, 99, eos, rows, true)?;
+    assert_eq!(selected.receipt[7], 2);
+    let VerifyHead::SampledBatch(logits) = selected.head else {
+        panic!("stock native IQ3 should qualify for the W4 head");
+    };
+    for row in (0..WIDTH).rev() {
+        let mut src = e.arena;
+        src.logits = logits.at(row);
+        let batch = e.device.read_logits(src, e.model.n_vocab)?;
+        let ar = e.arena;
+        let physical = physical_row(row);
+        let mut step = Step::new(&e.model, &mut e.device, &e.cache, ar, e.prefill);
+        step.weight = super::OUTPUT_SET;
+        step.device.bind(step.model, step.weight)?;
+        step.project_mixed_head(ar.rows(physical..physical + 1).start as u32 + ar.fout)?;
+        let scalar = e.logits()?;
+        assert!(batch.iter().zip(&scalar).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "W4 projection changed f32 logits at row {row}");
+    }
+
+    // Replaying refreshes row zero, whose normal tail the scalar reads borrowed.
+    verify.commit(e, pos, 0)?;
+    let selected = verify.check(e, pos, 99, eos, rows, true)?;
+    let mut batch = Sampler::new(0.81, 64, 0.9, e.model.softcap, 71);
+    let mut scalar = Sampler::new(0.81, 64, 0.9, e.model.softcap, 71);
+    let expected = selected.predict(e, 0, &mut batch)?;
+    verify.commit_selected(e, pos, 1, Some(expected))?;
+    let state = e.device.capture_prefix_state(&e.cache, pos + 1)?;
+    let graphs = e.device.whole_decode.verify.as_ref().unwrap();
+    assert_eq!((graphs.builds, graphs.replays), (1, 2));
+
+    verify.commit(e, pos, 0)?;
+    e.device.release_verify()?;
+    drop(verify);
+    let mut verify = Verify::new(e)?;
+    let mut lazy = verify.check(e, pos, 99, eos, rows, true)?;
+    lazy.head = VerifyHead::Sampled;
+    let actual = lazy.predict(e, 0, &mut scalar)?;
+    assert_eq!(actual, expected);
+    let resume = |rng| {
+        let mut sampler = Sampler::new(1.0, 8, 1.0, 0.0, 0);
+        sampler.set_rng(rng);
+        std::array::from_fn::<_, 32, _>(|_| sampler.sample(&[1.0; 8]))
+    };
+    assert_eq!(resume(batch.rng()), resume(scalar.rng()));
+    verify.commit_selected(e, pos, 1, Some(actual))?;
+    let continuation = e.device.capture_prefix_state(&e.cache, pos + 1)?;
+    assert!(state.exact_words(&continuation));
+    let graphs = e.device.whole_decode.verify.as_ref().unwrap();
+    assert_eq!((graphs.builds, graphs.replays), (1, 1));
+    e.device.release_verify()?;
+    e.device.remove_draft_taps()?;
+    Ok(())
 }
