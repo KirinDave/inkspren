@@ -219,8 +219,8 @@ impl Active {
             }
             Phase::Prefill { capture } => {
                 let capture_at = capture.map(|plan| plan.at);
-                let tool_rows = tool_request || self.used_tool_cut;
-                let plan_wide = solo && !self.solo_prefill_planned && !tool_rows;
+                let plan_wide =
+                    solo && !self.solo_prefill_planned && (!tool_request || self.used_tool_cut);
                 self.solo_prefill_planned = solo;
                 self.width = engine.with_live(&mut self.live, tk.eos, |session| {
                     quantum::prefill(
