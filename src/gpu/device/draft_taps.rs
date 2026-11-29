@@ -1,0 +1,71 @@
+use super::Device;
+use crate::gpu::{driver::{Buffer, DevicePtr, Stream}, model::E, Result};
+use std::sync::Arc;
+
+pub(in crate::gpu) const TAP_ROW_WORDS: usize = 4 * E;
+
+/// Implementations enqueue the complete read on the producer's stream before
+/// returning. The lease is reused there by the next chunk or B1 step.
+pub(in crate::gpu) type Consume = dyn FnMut(&Arc<Stream>, usize, &[u32], &Buffer<u16>) -> Result<()> + Send;
+
+pub(in crate::gpu) struct DraftTaps {
+    rows: Buffer<u16>,
+    next: usize,
+    consume: Box<Consume>,
+}
+
+impl Device {
+    // Experimental attachment seam for a same-stream native drafter. `start`
+    // may be nonzero only when the consumer already owns that exact history.
+    #[allow(dead_code)]
+    pub(in crate::gpu) fn attach_draft_taps(
+        &mut self,
+        capacity: usize,
+        start: usize,
+        consume: Box<Consume>,
+    ) -> Result<()> {
+        let words = capacity.checked_mul(TAP_ROW_WORDS).filter(|&n| n > 0)
+            .ok_or("invalid drafter feature capacity")?;
+        let rows = self.stream.alloc_zeros(words)?;
+        self.remove_draft_taps()?;
+        self.draft_taps = Some(DraftTaps { rows, next: start, consume });
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(in crate::gpu) fn remove_draft_taps(&mut self) -> Result<()> {
+        if self.draft_taps.is_some() {
+            self.stream.synchronize()?;
+            self.whole_decode.graphs[2..].fill_with(|| None);
+            self.draft_taps = None;
+        }
+        Ok(())
+    }
+
+    pub(in crate::gpu) fn draft_capacity(&self) -> Option<usize> {
+        self.draft_taps.as_ref().map(|t| t.rows.len() / TAP_ROW_WORDS)
+    }
+
+    pub(in crate::gpu) fn check_draft_frontier(&self, start: usize) -> Result<()> {
+        if self.draft_taps.as_ref().is_some_and(|t| t.next != start) {
+            return Err("drafter needs the matching accepted history before target reuse".into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::gpu) fn draft_taps_address(&self, rows: usize) -> [u32; 2] {
+        let tap = self.draft_taps.as_ref().unwrap();
+        assert!(rows > 0 && rows <= tap.rows.len() / TAP_ROW_WORDS);
+        let address = crate::gpu::driver::address(tap.rows.device_ptr(&self.stream).0);
+        [address as u32, (address >> 32) as u32]
+    }
+
+    pub(in crate::gpu) fn publish_draft(&mut self, start: usize, ids: &[u32]) -> Result<()> {
+        self.check_draft_frontier(start)?;
+        if let Some(tap) = &mut self.draft_taps {
+            (tap.consume)(&self.stream, start, ids, &tap.rows)?;
+            tap.next += ids.len();
+        }
+        Ok(())
+    }
+}

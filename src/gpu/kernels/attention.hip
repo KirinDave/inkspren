@@ -30,6 +30,7 @@
 //    full cap >= pos + 1). A smaller ring would let the current token's store overwrite values another
 //    split is still reading, with no in-kernel way to observe the ordering.
 #include "decode_common.h"
+#include "whole_decode.h"
 #ifdef INK_KV8
 #include "kv8_device.h"
 #endif
@@ -481,6 +482,28 @@ INK_KERNEL(k_attn) {
     attn_partial<false>(arg<AttnArgs>(packed_args), blockIdx.x, blockIdx.y, PB, A, KV, CS, lds);
 }
 
+#if defined(__HIP_PLATFORM_AMD__) && !defined(INK_KV8)
+struct WholeAttentionArgs { AttnArgs attn; uint meta_lo, meta_hi; };
+static_assert(sizeof(WholeAttentionArgs) == 144);
+
+INK_KERNEL(k_whole_attn) {
+    const auto args = arg<WholeAttentionArgs>(packed_args);
+    auto a = args.attn;
+    const auto &meta = whole_meta(args.meta_lo, args.meta_hi);
+    const auto split = meta.split[a.ring];
+    const uint sp = blockIdx.x;
+    if (sp >= split.count) return;
+    a.pos = meta.pos;
+    a.nkeys = split.keys;
+    a.first_pos = meta.pos + 1 - split.keys;
+    a.tau = a.ring ? 1.0f : meta.full_tau;
+    a.kps = split.key_span;
+    a.nsplit = split.count;
+    __shared__ AttentionLds lds;
+    attn_partial<false>(a, sp, blockIdx.y, PB, A, KV, CS, lds);
+}
+#endif
+
 #if !defined(INK_KV8) && !defined(INK_TENSOR_ATTN_ONLY)
 INK_KERNEL(k_ms_attn) {
     const auto args = arg<MsAttnArgs>(packed_args);
@@ -546,5 +569,17 @@ INK_KERNEL(k_attn_combine_chunk) {
 INK_KERNEL(k_attn_combine) {
     attn_combine(A, arg<CombineArgs>(packed_args), blockIdx.x, threadIdx.x);
 }
+
+#if defined(__HIP_PLATFORM_AMD__) && !defined(INK_KV8)
+struct WholeCombineArgs { CombineArgs combine; uint ring, meta_lo, meta_hi; };
+static_assert(sizeof(WholeCombineArgs) == 28);
+
+INK_KERNEL(k_whole_attn_combine) {
+    const auto args = arg<WholeCombineArgs>(packed_args);
+    auto a = args.combine;
+    a.nsplit = whole_meta(args.meta_lo, args.meta_hi).split[args.ring].count;
+    attn_combine(A, a, blockIdx.x, threadIdx.x);
+}
+#endif
 #endif
 #endif

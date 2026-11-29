@@ -39,6 +39,8 @@ kernels! {
     GatherRoutes => "k_gather_routes",
     Argmax1 => "k_argmax1",
     Argmax2 => "k_argmax2",
+    WholeArgmax2 => "k_whole_argmax2",
+    DraftTap => "k_draft_tap",
 
     // `matvec.module`
     Mv => "k_mv",
@@ -57,6 +59,8 @@ kernels! {
     // `attention.module`
     Attn => "k_attn",
     AttnCombine => "k_attn_combine",
+    WholeAttn => "k_whole_attn",
+    WholeAttnCombine => "k_whole_attn_combine",
     AttnShared => "k_attn_shared",
     MsAttn => "k_ms_attn",
 

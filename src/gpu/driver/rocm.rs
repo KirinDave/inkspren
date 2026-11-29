@@ -232,6 +232,44 @@ pub(in crate::gpu) type RawGraph = sys::hipGraph_t;
 pub(in crate::gpu) type RawGraphExec = sys::hipGraphExec_t;
 pub(in crate::gpu) type RawGraphNode = sys::hipGraphNode_t;
 
+/// Capture only the owning stream. rocmrc otherwise inserts redundant waits
+/// on events recorded before this capture. Existing buffer events keep their
+/// normal lifetimes; no allocations or other streams participate in capture.
+#[cfg(feature = "rocm-iq3")]
+pub(in crate::gpu) fn without_capture_waits<R>(stream: &Stream, f: impl FnOnce() -> R) -> R {
+    struct Restore<'a>(&'a Context);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            // Only settings for future allocations and automatic waits change.
+            unsafe { self.0.enable_event_tracking() };
+        }
+    }
+    let ctx = stream.context();
+    let _restore = ctx.is_event_tracking().then(|| {
+        // All recorded operations read/write buffers owned by this same stream.
+        unsafe { ctx.disable_event_tracking() };
+        Restore(ctx)
+    });
+    f()
+}
+
+#[cfg(feature = "rocm-iq3")]
+pub(in crate::gpu) fn begin_graph_capture(stream: &Stream) -> Result<(), Error> {
+    stream.begin_capture(sys::hipStreamCaptureMode::hipStreamCaptureModeThreadLocal)
+}
+
+#[cfg(feature = "rocm-iq3")]
+pub(in crate::gpu) fn end_graph_capture(stream: &Stream) -> Result<RawGraph, Error> {
+    unsafe { result::stream::end_capture(stream.hip_stream()) }
+}
+
+#[cfg(feature = "rocm-iq3")]
+pub(in crate::gpu) fn graph_nodes(graph: RawGraph) -> Result<usize, Error> {
+    let mut nodes = 0;
+    unsafe { sys::hipGraphGetNodes(graph, std::ptr::null_mut(), &mut nodes).result()? };
+    Ok(nodes)
+}
+
 pub(in crate::gpu) fn new_graph() -> Result<RawGraph, Error> {
     let mut graph = std::ptr::null_mut();
     unsafe {

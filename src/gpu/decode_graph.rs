@@ -27,8 +27,29 @@ pub(super) struct GraphBuilder {
 impl GraphBuilder {
     pub(super) fn new(stream: &Arc<Stream>) -> Result<Self> {
         stream.context().bind_to_thread()?;
-        let graph = driver::new_graph()?;
-        Ok(Self {
+        Ok(Self::from_graph(stream, driver::new_graph()?))
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn capture(stream: &Arc<Stream>, body: impl FnOnce() -> Result<()>) -> Result<Self> {
+        stream.synchronize()?;
+        let (recorded, graph) = driver::without_capture_waits(stream, || -> Result<_> {
+            driver::begin_graph_capture(stream)?;
+            let recorded = body();
+            Ok((recorded, driver::end_graph_capture(stream)?))
+        })?;
+        if graph.is_null() {
+            recorded?;
+            return Err("HIP did not return a captured decode graph".into());
+        }
+        let mut builder = Self::from_graph(stream, graph);
+        recorded?;
+        builder.nodes = driver::graph_nodes(graph)?;
+        Ok(builder)
+    }
+
+    fn from_graph(stream: &Arc<Stream>, graph: RawGraph) -> Self {
+        Self {
             inner: DecodeGraph {
                 graph,
                 exec: ptr::null_mut(),
@@ -38,7 +59,7 @@ impl GraphBuilder {
             },
             tail: None,
             nodes: 0,
-        })
+        }
     }
 
     pub(super) fn add(

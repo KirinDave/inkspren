@@ -6,6 +6,7 @@
 // "simdgroup" = 32 lanes (wave32): sg = threadIdx.x / 32, lane = threadIdx.x % 32.
 
 #include "decode_common.h"
+#include "whole_decode.h"
 #include "dense_dequant.h"
 
 struct EmbedArgs { uint emb_lo, emb_hi, row_bytes, norm_off, out0, out1, tok_index; float eps; };
@@ -286,8 +287,7 @@ INK_KERNEL(k_argmax1) {
     }
 }
 
-INK_KERNEL(k_argmax2) {
-    const ArgmaxArgs a = arg<ArgmaxArgs>(packed_args);
+__device__ __forceinline__ int argmax2(const float *A, ArgmaxArgs a) {
     const uint lane = threadIdx.x;
     float best = -INFINITY; int idx = 0x7fffffff;
     for (uint i = lane; i < a.nparts; i += 32) {
@@ -296,8 +296,37 @@ INK_KERNEL(k_argmax2) {
     }
     const float m = simd_max(best);
     int c = best == m ? idx : 0x7fffffff; c = simd_min(c);
-    if (lane == 0) toks[a.out_index] = c;
+    return c;
 }
+
+INK_KERNEL(k_argmax2) {
+    const ArgmaxArgs a = arg<ArgmaxArgs>(packed_args);
+    const int c = argmax2(A, a);
+    if (threadIdx.x == 0) toks[a.out_index] = c;
+}
+
+#ifdef __HIP_PLATFORM_AMD__
+struct DraftTapArgs { uint src, stride, rows, tap, dst_lo, dst_hi; };
+static_assert(sizeof(DraftTapArgs) == 24);
+
+INK_KERNEL(k_draft_tap) {
+    const auto a = arg<DraftTapArgs>(packed_args);
+    auto *dst = reinterpret_cast<uint16_t *>((uint64_t(a.dst_hi) << 32) | a.dst_lo);
+    const uint row = blockIdx.y, lane = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint bits = as_type<uint>(A[a.src + (a.rows - 1 - row) * a.stride + lane]);
+    const uint rounded = bits + 0x7fffu + ((bits >> 16) & 1u);
+    dst[(row * 4 + a.tap) * E + lane] = static_cast<uint16_t>(rounded >> 16);
+}
+
+struct WholeArgmaxArgs { ArgmaxArgs argmax; uint meta_lo, meta_hi; };
+static_assert(sizeof(WholeArgmaxArgs) == 40);
+
+INK_KERNEL(k_whole_argmax2) {
+    const auto args = arg<WholeArgmaxArgs>(packed_args);
+    const int c = argmax2(A, args.argmax);
+    if (threadIdx.x == 0) toks[whole_meta(args.meta_lo, args.meta_hi).pos + 1] = c;
+}
+#endif
 
 INK_KERNEL(k_gather_routes) {
     const auto args = arg<MoeBatchArgs>(packed_args);

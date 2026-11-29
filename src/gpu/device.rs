@@ -30,6 +30,10 @@ use std::{path::PathBuf, sync::Arc};
 #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
 pub(super) mod multistream;
 mod q4_integer;
+#[cfg(feature = "rocm-iq3")]
+mod whole_decode;
+#[cfg(feature = "rocm-iq3")]
+pub(super) mod draft_taps;
 use q4_integer::{q4_integer_enabled, q4_integer_words, Q4Integer};
 
 const GIB: usize = 1 << 30;
@@ -49,6 +53,10 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             KernelId::GatherRoutes,
             KernelId::Argmax1,
             KernelId::Argmax2,
+            #[cfg(feature = "rocm-iq3")]
+            KernelId::WholeArgmax2,
+            #[cfg(feature = "rocm-iq3")]
+            KernelId::DraftTap,
         ],
     ),
     (
@@ -73,6 +81,10 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
         &[
             KernelId::Attn,
             KernelId::AttnCombine,
+            #[cfg(feature = "rocm-iq3")]
+            KernelId::WholeAttn,
+            #[cfg(feature = "rocm-iq3")]
+            KernelId::WholeAttnCombine,
             #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
             KernelId::AttnShared,
         ],
@@ -511,6 +523,10 @@ struct WideScratch {
 pub(super) struct Device {
     // Drop graph handles before the functions, stream, or captured allocations.
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) whole_decode: whole_decode::WholeDecode,
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) draft_taps: Option<draft_taps::DraftTaps>,
     pub(super) implants: super::implant::GpuPatchStack,
     pub stream: Arc<Stream>,
     ctx: Arc<Context>,
@@ -608,6 +624,14 @@ impl Device {
     pub(super) fn enter_sequence_mode(&mut self) -> Result<()> {
         self.stream.synchronize()?;
         self.release_hot_pairs()?;
+        #[cfg(feature = "rocm-iq3")]
+        {
+            self.clear_whole_decode()?;
+            if self.draft_taps.is_some() {
+                return Err("drafter taps are unsupported with swapped sequences".into());
+            }
+            self.whole_decode.enabled = false;
+        }
         Ok(())
     }
 
@@ -814,6 +838,10 @@ impl Device {
             Ok(Self {
                 decode_graphs: (prefill_width == 256)
                     .then(|| Box::new(std::array::from_fn(|_| None))),
+                #[cfg(feature = "rocm-iq3")]
+                whole_decode: whole_decode::WholeDecode::default(),
+                #[cfg(feature = "rocm-iq3")]
+                draft_taps: None,
                 implants,
                 pb: stream.clone_htod(&model.pb)?,
                 act: stream.alloc_zeros(act)?,
@@ -1425,6 +1453,8 @@ impl Device {
         model: &RuntimeModel,
         plan: inkling::implant::PatchPlan,
     ) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        self.clear_whole_decode()?;
         self.implants.set_plan(&self.stream, Some(model), plan)?;
         self.implants
             .sync_pb(&self.stream, model, &mut self.pb)?;
@@ -1438,6 +1468,8 @@ impl Device {
         path: String,
         raw: inkling::multistream_imsa::Adapter,
     ) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        self.clear_whole_decode()?;
         self.implants
             .attach_imsa_raw(&self.stream, model, &mut self.pb, path, raw)
     }
@@ -1559,6 +1591,8 @@ impl Device {
         key: &str,
         value: f32,
     ) -> Result<bool> {
+        #[cfg(feature = "rocm-iq3")]
+        self.clear_whole_decode()?;
         self.implants.set_param(
             &self.stream,
             Some(model),
@@ -2000,6 +2034,10 @@ impl Device {
     }
 
     fn has_decode_graphs(&self) -> bool {
+        #[cfg(feature = "rocm-iq3")]
+        if self.whole_decode.graphs.iter().any(Option::is_some) {
+            return true;
+        }
         self.decode_graphs
             .as_ref()
             .is_some_and(|graphs| graphs.iter().any(Option::is_some))
@@ -2007,6 +2045,8 @@ impl Device {
 
     // Called after the stream fence, before captured KV or token storage is replaced.
     pub(super) fn invalidate_decode_graphs(&mut self) {
+        #[cfg(feature = "rocm-iq3")]
+        { self.whole_decode.graphs = std::array::from_fn(|_| None); }
         if let Some(graphs) = &mut self.decode_graphs {
             for graph in graphs.iter_mut() {
                 *graph = None;
@@ -2197,6 +2237,15 @@ pub(super) struct PrefixState {
 }
 
 impl PrefixState {
+    #[cfg(all(test, feature = "rocm-iq3"))]
+    pub(super) fn exact_words(&self, other: &Self) -> bool {
+        self.shape.pos == other.shape.pos && self.shape.dense_rows == other.shape.dense_rows
+            && self.shape.layout.encoding == other.shape.layout.encoding && self.shape.cs == other.shape.cs
+            && self.swa == other.swa && self.full == other.full
+            && self.toks == other.toks && self.cs.len() == other.cs.len()
+            && self.cs.iter().zip(&other.cs).all(|(a, b)| a.to_bits() == b.to_bits())
+    }
+
     #[cfg(all(test, feature = "serve", feature = "iq3"))]
     pub(super) fn test_kv_words(&self) -> [&[u16]; 2] {
         [&self.swa, &self.full]

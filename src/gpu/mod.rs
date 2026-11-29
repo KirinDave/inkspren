@@ -497,6 +497,18 @@ impl Engine {
         argmax: bool,
         generation: bool,
     ) -> Result<()> {
+        self.step_with_taps(pos, token, logits, argmax, generation, false)
+    }
+
+    fn step_with_taps(
+        &mut self,
+        pos: usize,
+        token: u32,
+        logits: bool,
+        argmax: bool,
+        generation: bool,
+        _tap: bool,
+    ) -> Result<()> {
         let end = pos.checked_add(1).ok_or("token position overflow")?;
         self.reserve_token_tape(end)?;
         self.prepare_range(pos, end)?;
@@ -512,6 +524,10 @@ impl Engine {
             self.prefill,
         );
         step.use_pager(self.pager.as_mut());
+        #[cfg(feature = "rocm-iq3")]
+        if _tap {
+            step.enable_draft_taps(1);
+        }
         step.decode(pos, token, logits, argmax, generation)
     }
 
@@ -664,22 +680,33 @@ impl Engine {
         let end = pos
             .checked_add(tokens.len())
             .ok_or("token position overflow")?;
+        #[cfg(feature = "rocm-iq3")]
+        self.device.check_draft_frontier(pos)?;
         self.set_tokens(pos, tokens)?;
         let (arena, width) = self.device.prefill_geometry(self.arena, self.prefill_width);
+        #[cfg(feature = "rocm-iq3")]
+        let tap_capacity = self.device.draft_capacity();
+        #[cfg(feature = "rocm-iq3")]
+        let step_width = tap_capacity.map_or(width, |cap| width.min(cap));
+        #[cfg(not(feature = "rocm-iq3"))]
+        let step_width = width;
         let checkpoint = cancelled
             .filter(|_| width > self.prefill_width)
             .map(|check| check as &dyn Fn() -> bool);
-        for start in (pos..end).step_by(width) {
+        for start in (pos..end).step_by(step_width) {
             if cancelled.is_some_and(|check| check()) {
                 return Ok(false);
             }
-            let stop = (start + width).min(end);
+            let stop = (start + step_width).min(end);
             let emit = emit_last && stop == end;
             let ids = &tokens[start - pos..stop - pos];
             #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
             mixed_iq_witness::chunk(start, stop, width);
             if let [id] = ids {
                 let readout = readout.as_mut().filter(|r| start >= r.first);
+                #[cfg(feature = "rocm-iq3")]
+                self.step_with_taps(start, *id, emit || readout.is_some(), emit, false, tap_capacity.is_some())?;
+                #[cfg(not(feature = "rocm-iq3"))]
                 self.step(start, *id, emit || readout.is_some(), emit)?;
                 if let Some(readout) = readout {
                     readout.read(&self.device, arena, start)?;
@@ -694,6 +721,10 @@ impl Engine {
                     self.prefill,
                 );
                 step.use_pager(self.pager.as_mut());
+                #[cfg(feature = "rocm-iq3")]
+                if tap_capacity.is_some() {
+                    step.enable_draft_taps(ids.len());
+                }
                 match step.prefill_chunk(start, ids, emit, readout.as_mut(), checkpoint) {
                     Err(error) if error.is::<prefill::Cancelled>() => return Ok(false),
                     result => result?,
@@ -703,6 +734,13 @@ impl Engine {
             // The final chunk is drained by the host readback.
             if cancelled.is_some() && checkpoint.is_none() && !emit {
                 self.device.stream.synchronize()?;
+            }
+            #[cfg(feature = "rocm-iq3")]
+            if tap_capacity.is_some() {
+                if cancelled.is_some_and(|check| check()) {
+                    return Ok(false);
+                }
+                self.device.publish_draft(start, ids)?;
             }
         }
         Ok(true)
@@ -790,9 +828,20 @@ impl Session<'_> {
         if !greedy {
             self.engine.set_tokens(self.pos, &[token])?;
         }
+        #[cfg(feature = "rocm-iq3")]
+        let tapped = self.engine.device.draft_capacity().is_some();
+        #[cfg(feature = "rocm-iq3")]
+        self.engine.device.check_draft_frontier(self.pos)?;
+        #[cfg(feature = "rocm-iq3")]
+        self.engine.step_with_taps(self.pos, token, true, greedy, true, tapped)?;
+        #[cfg(not(feature = "rocm-iq3"))]
         self.engine.step_inner(self.pos, token, true, greedy, true)?;
         self.pos += 1;
         self.pending = Some(self.choose(sampler)?);
+        #[cfg(feature = "rocm-iq3")]
+        if tapped {
+            self.engine.device.publish_draft(self.pos - 1, &[token])?;
+        }
         Ok(())
     }
 

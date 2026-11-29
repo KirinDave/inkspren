@@ -45,6 +45,8 @@ mod loopcd;
 mod multistream;
 mod packed_dense;
 mod tail;
+#[cfg(feature = "rocm-iq3")]
+mod whole_decode;
 
 use packed_dense::Projection;
 
@@ -69,6 +71,10 @@ pub(super) struct Step<'a> {
     reuse_experts: bool,
     generation: bool,
     recording: Option<(GraphBuilder, DecodeBindings)>,
+    #[cfg(feature = "rocm-iq3")]
+    whole_meta: Option<[u32; 2]>,
+    #[cfg(feature = "rocm-iq3")]
+    draft_rows: usize,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
     #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
@@ -102,6 +108,10 @@ impl<'a> Step<'a> {
             reuse_experts: false,
             generation: false,
             recording: None,
+            #[cfg(feature = "rocm-iq3")]
+            whole_meta: None,
+            #[cfg(feature = "rocm-iq3")]
+            draft_rows: 0,
             prefill,
             ms_strict_width: None,
             #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
@@ -515,11 +525,21 @@ impl<'a> Step<'a> {
         // Recorded graphs launch without rebinding; one bind covers the whole step.
         self.device.stream.context().bind_to_thread()?;
         self.generation = generation;
+        #[cfg(feature = "rocm-iq3")]
+        if logits && generation && self.can_capture_whole() {
+            return self.decode_whole(pos, token, argmax);
+        }
         self.device.stage_embedding(self.model, &[token])?;
+        self.decode_body(pos, logits, argmax)
+    }
+
+    fn decode_body(&mut self, pos: usize, logits: bool, argmax: bool) -> Result<()> {
         self.embed(pos, 0)?;
         let mut va = VecAlloc { next: 1, n: N_VEC };
         let (cur, mut blocks) =
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
+                #[cfg(feature = "rocm-iq3")]
+                self.draft_enter(visit, cur)?;
                 self.loopcd_before(visit, 1, blocks, cur)?;
                 let (out, moe) =
                     self.layer_inputs(pos, visit, cur, blocks, msg, &mut va, pinned)?;
@@ -531,6 +551,8 @@ impl<'a> Step<'a> {
             self.output(pos, cur, &mut blocks, argmax)?;
         } else {
             debug_assert!(!argmax);
+            #[cfg(feature = "rocm-iq3")]
+            self.draft_head(cur, &mut blocks)?;
         }
         Ok(())
     }
@@ -561,6 +583,8 @@ impl<'a> Step<'a> {
         let mut routed = Vec::with_capacity(if grouped && !group_ffn_prep { positions.len() } else { 0 });
         let (cur, mut blocks) =
             crate::traversal::execute(|visit, cur, blocks, msg, pinned| -> Result<usize> {
+                #[cfg(feature = "rocm-iq3")]
+                self.draft_enter(visit, cur)?;
                 self.loopcd_before(visit, positions.len(), blocks, cur)?;
                 if group_ffn_prep {
                     let out = self.grouped_ffn_visit(
@@ -622,6 +646,8 @@ impl<'a> Step<'a> {
                 self.loopcd_after(visit, positions.len(), blocks, out)?;
                 Ok(out)
             })?;
+        #[cfg(feature = "rocm-iq3")]
+        self.draft_head(cur, &mut blocks)?;
         if let Some(readout) = readout.filter(|readout| readout.first <= last) {
             blocks.push(cur);
             for pos in start.max(readout.first)..=last {
@@ -653,6 +679,8 @@ impl<'a> Step<'a> {
         let xin = self.attention_prep(cur, blocks, msg, positions.len())?;
         let query_start = self.final_tail_start(visit, &positions, first_readout);
         let tokens = positions.end - query_start;
+        #[cfg(feature = "rocm-iq3")]
+        let first_readout = if self.draft_rows != 0 { Some(positions.start) } else { first_readout };
         let post_rows = self
             .native_final_post_rows(visit, &positions, first_readout)
             .unwrap_or(tokens);
@@ -712,6 +740,10 @@ impl<'a> Step<'a> {
                 ..Default::default()
             };
             self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
+            #[cfg(feature = "rocm-iq3")]
+            if let Some(meta) = self.whole_meta {
+                return self.whole_argmax(am, meta, act);
+            }
             self.go_in(KernelId::Argmax2, &am, (1, 1, 1), 32, act, 0)?;
         }
         Ok(())
@@ -719,23 +751,36 @@ impl<'a> Step<'a> {
 
     // A selected row supplies the head input, but the logits always go to the
     // shared tail. A caller inspecting several rows must read each result first.
-    fn project_head(&mut self, row: usize, states: &[usize]) -> Result<()> {
+    fn mix_head(&mut self, rows: Range<usize>, states: &[usize]) -> Result<()> {
         debug_assert!(self.recording.is_none());
         let model = self.model;
         let ar = self.ar;
-        let input = ar.rows(row..row + 1);
+        let input = ar.rows(rows.clone());
         debug_assert!(input.end <= ar.logits as usize);
         self.weight = OUTPUT_SET;
         self.device.bind(model, OUTPUT_SET)?;
-        let job = self.mix_job(
+        let mut job = self.mix_job(
             states,
             model.output_res_query as i32,
             1,
             &[ar.fout],
             &[model.output_norm as i32],
         );
-        let fout = input.start as u32 + ar.fout;
-        self.mix_in(KernelId::Mix, &[job], 1, input)?;
+        if rows.len() > 1 {
+            job.tstride = ar.stride;
+        }
+        self.mix_in(KernelId::Mix, &[job], rows.len(), input)
+    }
+
+    fn project_head(&mut self, row: usize, states: &[usize]) -> Result<()> {
+        let model = self.model;
+        let ar = self.ar;
+        let fout = ar.rows(row..row + 1).start as u32 + ar.fout;
+        self.mix_head(row..row + 1, states)?;
+        #[cfg(feature = "rocm-iq3")]
+        if self.draft_rows == 1 {
+            self.draft_tap(3, fout)?;
+        }
         self.device.project_policy(fout as usize)?;
         self.mv_in(
             &[Self::seg(&model.output, fout, ar.logits)],
@@ -1050,6 +1095,8 @@ impl<'a> Step<'a> {
         let recordable = self.generation && self.device.can_record_decode(self.weight);
         #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
         let recordable = recordable && self.shared_history.is_none();
+        #[cfg(feature = "rocm-iq3")]
+        let recordable = recordable && self.whole_meta.is_none();
         let hit = recordable && self.device.decode_graphs().unwrap()[visit.slot].is_some();
         if hit {
             return self.replay_decode_graph(pos, visit, cur, blocks, va);
@@ -1439,6 +1486,10 @@ impl<'a> Step<'a> {
     fn attention_and_combine(&mut self, pos: usize, visit: Visit) -> Result<()> {
         if !self.sliding && self.pager.is_some() {
             return self.paged_attention(visit.slot, self.attention_args(pos, visit), 1, 1);
+        }
+        #[cfg(feature = "rocm-iq3")]
+        if let Some(meta) = self.whole_meta {
+            return self.whole_attention(visit, meta);
         }
         let nsplit = self.attention(pos, visit)?;
         self.attention_combine(nsplit)

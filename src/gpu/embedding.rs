@@ -47,7 +47,8 @@ impl EmbeddingStage {
             Ok(buffer)
         };
         Ok(Self {
-            scalar: pinned(row_bytes)?,
+            scalar: pinned(row_bytes.next_multiple_of(4)
+                + if cfg!(feature = "rocm-iq3") { 32 } else { 0 })?,
             batch: pinned(batch_bytes)?,
             tile: tile()?,
         })
@@ -73,6 +74,30 @@ impl EmbeddingStage {
         model: &RuntimeModel,
         ids: &[u32],
     ) -> Result<()> {
+        self.upload_inner(stream, model, ids, &[]).map(|_| ())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn upload_step(
+        &mut self,
+        stream: &Arc<Stream>,
+        model: &RuntimeModel,
+        token: u32,
+        meta: [u32; 8],
+    ) -> Result<[u32; 2]> {
+        use crate::gpu::driver::DevicePtr;
+        let offset = self.upload_inner(stream, model, &[token], &meta)? as u64;
+        let address = crate::gpu::driver::address(self.tile().device_ptr(stream).0) + offset;
+        Ok([address as u32, (address >> 32) as u32])
+    }
+
+    fn upload_inner(
+        &mut self,
+        stream: &Arc<Stream>,
+        model: &RuntimeModel,
+        ids: &[u32],
+        meta: &[u32],
+    ) -> Result<usize> {
         let stride = model.tok_embd.row_bytes as usize;
         let table = model.weights[EMBED_SET].packed_span(
             &model.g,
@@ -84,14 +109,27 @@ impl EmbeddingStage {
         } else {
             &mut self.batch
         };
-        gather(table, stride, ids, host.as_mut_slice()?);
+        let host_bytes = host.as_mut_slice()?;
+        gather(table, stride, ids, host_bytes);
+        let bytes = ids.len() * stride;
+        let meta_offset = bytes.next_multiple_of(4);
+        let upload_bytes = if meta.is_empty() {
+            bytes
+        } else {
+            assert_eq!(ids.len(), 1);
+            let end = meta_offset + std::mem::size_of_val(meta);
+            for (slot, word) in host_bytes[meta_offset..end].chunks_exact_mut(4).zip(meta) {
+                slot.copy_from_slice(&word.to_le_bytes());
+            }
+            end
+        };
         let tile = match &mut self.tile {
             Tile::Ordinary(tile) => tile,
             Tile::Dedicated(tile) => tile.buffer_mut(),
         };
         // Only the gathered rows travel; no kernel reads the tile past this chunk.
-        stream.memcpy_htod(&HostPrefix(host, ids.len() * stride), tile)?;
-        Ok(())
+        stream.memcpy_htod(&HostPrefix(host, upload_bytes), tile)?;
+        Ok(meta_offset)
     }
 }
 
