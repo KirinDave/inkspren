@@ -7,10 +7,11 @@ Imported from [Eriskii/erisinky](https://github.com/Eriskii/erisinky/tree/4be5be
 | Ordinary `run`, `chat`, `bench`, `check` | Existing native Metal or Linux ROCm/CUDA commands; existing cache and guidance defaults retained. `run` and `chat` still have no configured context cap unless requested. |
 | Typed `policy` | CPU `--reference` on either platform; native model readout on Linux ROCm/CUDA. |
 | `serve` on Linux | Existing opt-in loopback Messages API, built with `--features serve`. |
-| `serve` on macOS | Upstream Multi-Stream WebUI. Use `--adapter PATH`; explicit command only, loopback. `multistream` is the CLI equivalent, also with `--adapter PATH`. |
-| Persona | Apple Metal `persona-check` and opt-in loopback `persona-serve`. Pass `--eris PATH --ziz PATH` (LoRA adapters); the WebUI additionally requires `--webui PATH --contexts PATH`. |
+| `serve` on macOS | Upstream Multi-Stream WebUI. Use `--adapter PATH`; loopback, default port 8765. The browser controls ticks; this is not the Messages API. `multistream` is the prompt-driven CLI runner, also with `--adapter PATH`. |
+| Persona | Apple Metal `persona-check` and opt-in loopback `persona-serve`. Pass `--eris PATH --ziz PATH` (LoRA adapters); the WebUI additionally requires `--webui-dir PATH --contexts PATH`. |
 | Batch and expert offload | Apple Metal `batch`, `bench-batch`, `check-batch`, `prof-batch`, `kbatch`, `bench-offload`, `bench-moe-opt`. |
 | Sparse KV and KV sharing | Apple Metal `bench-256k`, `needle-10m`, `kv-probe`, `kv-share-probe`; library modules `kv256k` and `kv_share`. These do not change the ordinary native default. |
+| Diagnostics | Apple Metal `debug` groups kernel benchmarks, model state/routing inspection, KV dumps and profiling. Use `debug --help` for actions. |
 | Portable library | `gguf`, `tokenizer`, `sampler`, `guidance`, `traversal`; upstream `engine` and other Metal execution modules require macOS and `metal`. Linux native engine integration is independent. |
 
 The Apple release commands retain their historical context sizing when no cap is given. An explicit `--ctx` for a release command is rounded to a multiple of 64; ordinary commands keep their existing handling. No upstream listener starts during model loading or via normal `run`/`chat`.
@@ -83,32 +84,34 @@ cargo build --release
 cargo build --release --manifest-path ../inkling-ikv/Cargo.toml
 ```
 
-### Core Engine (`./target/release/inkling`)
+### Core Engine (`./target/release/inkspren`)
 
 ```sh
 # Interactive dense chat & single-prompt runs
-./target/release/inkling chat                                # multi-turn dense FP16 chat
-./target/release/inkling run -p "Explain NoPE" --effort low
-./target/release/inkling run -f prompt.txt --greedy          # GPU-pipelined greedy decode
-./target/release/inkling bench -f prompt.txt -n 256          # prefill + decode throughput
+./target/release/inkspren chat                                # multi-turn dense FP16 chat
+./target/release/inkspren run --prompt "Explain NoPE" --effort low
+./target/release/inkspren run --file prompt.txt --greedy          # GPU-pipelined greedy decode
+./target/release/inkspren bench --file prompt.txt --max-tokens 256          # prefill + decode throughput
 
 # High-throughput parallel batch generation
-./target/release/inkling batch -b 32 -p "Write a haiku." --shared
-./target/release/inkling bench-batch -b 1,8,32,64 --shared
+./target/release/inkspren batch --batch 32 --prompt "Write a haiku."
+./target/release/inkspren bench-batch --batch 1,8,32,64 --shared
 
 # Sparse 256K / 1M–10M context & multi-agent KV-sharing benchmarks
-./target/release/inkling bench-256k -b 64 -c 262144 --kv-bits 4 --topk-pages 64
-./target/release/inkling needle-10m --subtest 1m             # 1M-token needle retrieval (~3.37 GiB)
-./target/release/inkling needle-10m --subtest 10m            # 10M-token needle retrieval (~5.21 GiB)
-./target/release/inkling kv-share-probe -n 32                # Zero-RoPE paste + TokenDance + KVCOMM probe
-./target/release/inkling kv-probe -n 24                      # KV quantization & pruning ablation probe
+./target/release/inkspren bench-256k --batch 64 --ctx 262144 --kv-bits 4 --topk-pages 64
+./target/release/inkspren needle-10m --input corpus.txt --subtest 1m             # 1M-token needle retrieval (~3.37 GiB)
+./target/release/inkspren needle-10m --input corpus.txt --subtest 10m            # 10M-token needle retrieval (~5.21 GiB)
+./target/release/inkspren kv-share-probe --max-tokens 32                # Zero-RoPE paste + TokenDance + KVCOMM probe
+./target/release/inkspren kv-probe --max-tokens 24                      # KV quantization & pruning ablation probe
 
 # Logit parity against llama.cpp (tools/ref_logits.cpp)
-./target/release/inkling check --ref <dump>
-./target/release/inkling check-batch --ref <dump>
+./target/release/inkspren check --ref <dump>
+./target/release/inkspren check-batch --ref <dump>
+./target/release/inkspren debug prof-pf
+./target/release/inkspren debug kvdump --ref output/kv
 
 # Multi-stream & dual-persona LoRA servers
-./target/release/inkling serve --adapter path/to/adapter.imsa --port 8765
+./target/release/inkspren serve --adapter path/to/adapter.imsa --port 8765
 ```
 
 ### Pre-Compiled `.ikv` Cartridges & Agent Harness ([`Eriskii/inkling-ikv`](https://github.com/Eriskii/inkling-ikv))
@@ -134,23 +137,25 @@ $IKV task-bench --effort 0.1 --with-kv4
 
 Inside `inkling-ikv tui`, use `/shadow` to inspect `.shadow-ikv/` compile status, `/pack-now` to pre-compile queued files, `/mount <path>` to mount a cartridge manually, `/sparse` or `/dense` to toggle live KV backends, and `/tokens` for Dual Token Telemetry.
 
-### Core CLI Options (`inkling`)
+### Core CLI Options (`inkspren`)
 
 | Option | Description |
 |---|---|
-| `-m, --model PATH` | GGUF model path (default: LM Studio's `Inkling-2-Mini-Q4_K_M.gguf`) |
-| `-p, --prompt TEXT` / `-f FILE` | Prompt text or file (`run` / `bench` / `batch`) |
-| `--prompts FILE` | One prompt per line for independent `batch` / `bench-batch` |
-| `-b, --batch N` | Batch size or comma-separated sweep (e.g. `-b 64`, `-b 1,8,32,64`) |
-| `--shared` / `--independent` | Shared-prefix cascade attention vs. independent KV caches (`batch`) |
-| `-n N` | Max generated tokens (default `2048`, `bench` `128`) |
-| `-c, --ctx N` | Max context length (default `16384`; `bench-256k` uses `>= 262144`) |
+| `--model PATH` | GGUF model path (default: LM Studio's `Inkling-2-Mini-Q4_K_M.gguf`) |
+| `--prompt TEXT` / `--file FILE` | Prompt text or file (`run` / `bench` / `batch`) |
+| `--prompts FILE` | One prompt per line for independent `batch` |
+| `--batch N` | Batch size or comma-separated sweep (e.g. `--batch 64`, `--batch 1,8,32,64`) |
+| `--shared` / `--independent` | Shared-prefix cascade attention vs. independent KV caches (`bench-batch`, `prof-batch`) |
+| `--max-tokens N` | Max generated tokens (default `2048`, `bench` `128`) |
+| `--ctx N` | Max context length (default `16384`; `bench-256k` uses `>= 262144`) |
 | `--effort LEVEL` | Reasoning effort: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `0..0.99` |
 | `--temp` / `--top-p` / `--top-k` / `--seed` | Sampling parameters (defaults: `1.0` / `0.95` / `64`; `--temp 0` or `--greedy` is GPU-pipelined) |
 | `--kv-bits 3\|4` / `--topk-pages N` | `Kv256kPool` quantization & Top-K far-page count (`bench-256k`, `needle-10m`) |
 | `--kv8` / `--kv-disk` | Legacy dense cache modes: 8-bit KV (50% RAM, approx) or bit-exact fp16 SSD streaming |
-| `--max-mem GB` | Hard cap on batch working GPU memory in GiB |
+| `--max-mem-gib N` | Cap on batch working GPU memory in GiB |
 | `--system TEXT` / `--hide-thinking` / `--raw` | System prompt / hide reasoning / skip chat template |
+
+`needle-10m --input PATH` reads a UTF-8 haystack corpus with at least 148,480 model tokens. Metal `multistream --max-ticks COUNT` defaults to 96; Linux `--tick-script PATH` does not name a Metal input format.
 
 Environment overrides: `INK_CHUNK=N` (max prefill batch, default `4096`), `INK_NO_HGEMM=1` (disable register-epilogue tensor GEMM), `INK_NO_TENSOR=1` (simdgroup matrices instead of neural accelerators).
 

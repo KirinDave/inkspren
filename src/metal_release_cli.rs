@@ -12,102 +12,11 @@ use inkspren::{kv256k, kv_probe, kv_share, offload, persona, webui};
 use crate::{effort_str, first_turn, softcap, Opts, Result, Tokenizer};
 use inkspren::renderer::Renderer;
 
-pub(super) struct Options {
-    batch: String,
-    prompts_file: String,
-    shared: bool,
-    independent: bool,
-    max_mem: Option<f64>,
-    adapter: String,
-    port: u16,
-    ticks: usize,
-    max_kv: usize,
-    silence_penalty: f32,
-    interrupt: String,
-    interrupt_at: u32,
-    peer_kv: String,
-    pub(super) temp_set: bool,
-    eris: String,
-    ziz: String,
-    webui: String,
-    contexts: String,
-    policy: String,
-    subtest: String,
-    kv_bits: u32,
-    topk_pages: usize,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            batch: "64".into(),
-            prompts_file: String::new(),
-            shared: false,
-            independent: false,
-            max_mem: None,
-            adapter: String::new(),
-            port: 8765,
-            ticks: 96,
-            max_kv: 4096,
-            silence_penalty: 0.0,
-            interrupt: String::new(),
-            interrupt_at: 14,
-            peer_kv: String::new(),
-            temp_set: false,
-            eris: String::new(),
-            ziz: String::new(),
-            webui: String::new(),
-            contexts: String::new(),
-            policy: "sweep".into(),
-            subtest: "all".into(),
-            kv_bits: 4,
-            topk_pages: 64,
-        }
-    }
-}
-
-impl Options {
-    /// The release options as the typed startup layers leave them: only an explicit temperature
-    /// is recorded, since the release modes read everything else from `Opts`.
-    pub(super) fn from_startup(temp_set: bool) -> Self {
-        Self {
-            temp_set,
-            ..Default::default()
-        }
-    }
-
-    pub(super) fn parse(&mut self, flag: &str, mut value: impl FnMut() -> String) -> Result<bool> {
-        match flag {
-            "-a" | "--adapter" => self.adapter = value(),
-            "--eris" => self.eris = value(),
-            "--ziz" => self.ziz = value(),
-            "--webui" => self.webui = value(),
-            "--contexts" => self.contexts = value(),
-            "--policy" => self.policy = value(),
-            "--subtest" => self.subtest = value(),
-            "--kv-bits" => self.kv_bits = value().parse()?,
-            "--topk-pages" => self.topk_pages = value().parse()?,
-            "--port" => self.port = value().parse()?,
-            "--ticks" => self.ticks = value().parse()?,
-            "--max-kv" => self.max_kv = value().parse()?,
-            "--silence-penalty" => self.silence_penalty = value().parse()?,
-            "--interrupt" => self.interrupt = value(),
-            "--interrupt-at" => self.interrupt_at = value().parse()?,
-            "--peer-kv" => self.peer_kv = value(),
-            "--prompts" => self.prompts_file = value(),
-            "-b" | "--batch" => self.batch = value(),
-            "--shared" => self.shared = true,
-            "--independent" => self.independent = true,
-            "--max-mem" => self.max_mem = Some(value().parse()?),
-            _ => return Ok(false),
-        }
-        Ok(true)
-    }
-}
+use super::metal_startup::{ReleaseAction, ReleaseOptions};
 
 struct Invocation<'a> {
     common: &'a Opts,
-    release: &'a Options,
+    release: &'a ReleaseOptions,
     ctx: usize,
 }
 
@@ -118,50 +27,12 @@ impl Deref for Invocation<'_> {
     }
 }
 
-pub(super) fn supports(command: &str) -> bool {
-    matches!(
-        command,
-        "kbatch"
-            | "multistream"
-            | "serve"
-            | "persona-serve"
-            | "persona-check"
-            | "batch"
-            | "bench-batch"
-            | "check-batch"
-            | "prof-batch"
-            | "bench-offload"
-            | "kv-probe"
-            | "bench-moe-opt"
-            | "bench-256k"
-            | "needle-10m"
-            | "kv-share-probe"
-    )
-}
-
-pub(super) fn print_usage(command: &str) {
-    if supports(command) || matches!(command, "help" | "--help" | "-h") {
-        println!("\nApple Metal release modes (see docs/metal-upstream.md):\n  multistream, serve, persona-serve, persona-check\n  batch, bench-batch, check-batch, prof-batch, kbatch\n  bench-offload, bench-moe-opt, bench-256k, needle-10m, kv-probe, kv-share-probe\n  -a, --adapter PATH is required for multistream and serve; both WebUIs bind loopback.");
-    }
-}
-
-pub(super) fn command(command: &str, common: &Opts) -> Result<()> {
-    let release = common
-        .release
-        .as_ref()
-        .expect("selected Metal release command");
-    match command {
-        "multistream" | "serve" if release.adapter.is_empty() => {
-            return Err("--adapter PATH is required".into())
-        }
-        "persona-check" | "persona-serve" if release.eris.is_empty() || release.ziz.is_empty() => {
-            return Err("--eris PATH and --ziz PATH are required".into())
-        }
-        "persona-serve" if release.webui.is_empty() || release.contexts.is_empty() => {
-            return Err("--webui PATH and --contexts PATH are required".into())
-        }
-        _ => {}
-    }
+pub(super) fn command(
+    action: ReleaseAction,
+    common: &Opts,
+    release: &ReleaseOptions,
+) -> Result<()> {
+    use ReleaseAction::*;
     let o = Invocation {
         common,
         release,
@@ -173,58 +44,46 @@ pub(super) fn command(command: &str, common: &Opts) -> Result<()> {
     };
     engine::KV8.store(common.kv8, Ordering::Relaxed);
     engine::KV_DISK.store(common.kv_disk, Ordering::Relaxed);
-    match command {
-        "kbatch" => Engine::load(&o.model, 4096).kbench_batch_probe(),
-        "multistream" => run_multistream(&o),
-        "serve" => run_serve(&o),
-        "persona-serve" => persona::run_persona_serve(
+    match action {
+        Kbatch => Engine::load(&o.model, 4096).kbench_batch_probe(),
+        Multistream => run_multistream(&o),
+        Serve => run_serve(&o),
+        PersonaServe => persona::run_persona_serve(
             &o.model,
             &o.release.eris,
             &o.release.ziz,
-            &o.release.webui,
+            &o.release.webui_dir,
             &o.release.contexts,
             o.release.port,
             o.ctx,
         ),
-        "persona-check" => {
+        PersonaCheck => {
             persona::run_persona_check(&o.model, &o.release.eris, &o.release.ziz, o.ctx)
         }
-        "batch" => run_batch(&o),
-        "bench-batch" => bench_batch(&o),
-        "check-batch" => check_batch(&o),
-        "prof-batch" => prof_batch(&o),
-        "bench-offload" => {
+        Batch => run_batch(&o),
+        BenchBatch => bench_batch(&o),
+        CheckBatch => check_batch(&o),
+        ProfBatch => prof_batch(&o),
+        BenchOffload => {
             let eng = Engine::load(&o.model, o.ctx);
-            offload::run_bench_offload(&eng, &o.release.policy, o.release.max_mem);
+            offload::run_bench_offload(&eng, &o.release.offload_policy, o.release.max_mem_gib);
         }
-        "kv-probe" => {
+        KvProbe => {
             let eng = Engine::load(&o.model, o.ctx);
             let tk = Tokenizer::load(&eng.g);
             let d = if o.n_set { o.n } else { 24 };
             kv_probe::run_kv_probe(&eng, &tk, &o.prompt, d, &o.release.subtest);
         }
-        "bench-moe-opt" => {
+        BenchMoeOpt => {
             let eng = Engine::load(&o.model, o.ctx);
-            let batches: Vec<usize> = o
-                .release
-                .batch
-                .split(',')
-                .map(|s| s.trim().parse().expect("batch"))
-                .collect();
-            kv256k::run_bench_moe_opt(&eng, &batches, o.release.max_mem);
+            let batches = &o.release.batch;
+            kv256k::run_bench_moe_opt(&eng, batches, o.release.max_mem_gib);
         }
-        "bench-256k" => {
+        Bench256k => {
             let ctx = o.ctx.max(262144);
             let eng = Engine::load(&o.model, ctx);
             let tk = Tokenizer::load(&eng.g);
-            let n_inst: usize = o
-                .release
-                .batch
-                .split(',')
-                .next()
-                .unwrap()
-                .parse()
-                .unwrap_or(64);
+            let n_inst = o.release.batch[0];
             kv256k::run_bench_256k(
                 &eng,
                 &tk,
@@ -232,22 +91,35 @@ pub(super) fn command(command: &str, common: &Opts) -> Result<()> {
                 ctx,
                 o.release.topk_pages,
                 o.release.kv_bits,
-                o.release.max_mem,
+                o.release.max_mem_gib,
             );
         }
-        "needle-10m" => {
+        Needle10m => {
+            let input = o
+                .release
+                .input
+                .as_ref()
+                .expect("validated needle corpus path");
+            let corpus = std::fs::read_to_string(input)
+                .map_err(|error| format!("read needle corpus {}: {error}", input.display()))?;
             let eng = Engine::load(&o.model, 8192);
             let tk = Tokenizer::load(&eng.g);
             let eff: f32 = effort_str(&o.effort).parse().unwrap_or(0.0);
-            kv256k::run_needle_1m_10m(&eng, &tk, o.release.topk_pages, eff, &o.release.subtest);
+            kv256k::run_needle_1m_10m(
+                &eng,
+                &tk,
+                &corpus,
+                o.release.topk_pages,
+                eff,
+                &o.release.subtest,
+            )?;
         }
-        "kv-share-probe" => {
+        KvShareProbe => {
             let eng = Engine::load(&o.model, o.ctx);
             let tk = Tokenizer::load(&eng.g);
             let steps = if o.n_set { o.n } else { 32 };
             kv_share::run_kv_share_probe(&eng, &tk, steps);
         }
-        _ => unreachable!("not a Metal release command"),
     }
     Ok(())
 }
@@ -255,16 +127,9 @@ pub(super) fn command(command: &str, common: &Opts) -> Result<()> {
 fn run_batch(o: &Invocation<'_>) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
-    let b: usize = o
-        .release
-        .batch
-        .split(',')
-        .next()
-        .unwrap()
-        .parse()
-        .expect("batch size");
+    let b = o.release.batch[0];
     let n = if o.n_set { o.n } else { 256 };
-    let max_mem = BatchEngine::safe_mem_limit(&eng, o.release.max_mem);
+    let max_mem = BatchEngine::safe_mem_limit(&eng, o.release.max_mem_gib);
     let sample = if o.temp <= 0.0 {
         None
     } else {
@@ -276,8 +141,8 @@ fn run_batch(o: &Invocation<'_>) {
         })
     };
     let need_slice = sample.is_some();
-    let (results, stats) = if !o.release.prompts_file.is_empty() {
-        let lines: Vec<String> = std::fs::read_to_string(&o.release.prompts_file)
+    let (results, stats) = if let Some(path) = &o.release.prompts {
+        let lines: Vec<String> = std::fs::read_to_string(path)
             .expect("read prompts file")
             .lines()
             .map(|l| l.trim().to_string())
@@ -358,19 +223,14 @@ fn bench_batch(o: &Invocation<'_>) {
     let eng = Engine::load(&o.model, o.ctx);
     let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 64 };
-    let max_mem = BatchEngine::safe_mem_limit(&eng, o.release.max_mem);
+    let max_mem = BatchEngine::safe_mem_limit(&eng, o.release.max_mem_gib);
     let text = if o.raw {
         o.prompt.clone()
     } else {
         first_turn(o, &o.prompt)
     };
     let base_toks = tk.encode(&text, true);
-    let sizes: Vec<usize> = o
-        .release
-        .batch
-        .split(',')
-        .map(|s| s.trim().parse().expect("batch size"))
-        .collect();
+    let sizes = &o.release.batch;
     let sample = if o.temp <= 0.0 || !o.release.temp_set {
         None
     } else {
@@ -389,7 +249,7 @@ fn bench_batch(o: &Invocation<'_>) {
              if eng.kv8 { "kv8" } else { "fp16" },
              if sample.is_some() { format!("temp={}", o.temp) } else { "greedy".into() },
              max_mem as f64 / (1u64 << 30) as f64);
-    for &b in &sizes {
+    for &b in sizes {
         let p_len = base_toks.len();
         let (init_swa, init_full) = if shared_mode {
             let pf = n.div_ceil(batch::KV_BLK);
@@ -436,7 +296,7 @@ fn bench_batch(o: &Invocation<'_>) {
 
 fn check_batch(o: &Invocation<'_>) {
     let eng = Engine::load(&o.model, o.ctx);
-    let max_mem = BatchEngine::safe_mem_limit(&eng, o.release.max_mem);
+    let max_mem = BatchEngine::safe_mem_limit(&eng, o.release.max_mem_gib);
     let toks: Vec<u32> = std::fs::read_to_string(format!("{}.tokens", o.reference))
         .unwrap()
         .lines()
@@ -460,15 +320,7 @@ fn check_batch(o: &Invocation<'_>) {
         m + v.iter().map(|x| (x - m).exp()).sum::<f32>().ln()
     };
 
-    let b_test: usize = o
-        .release
-        .batch
-        .split(',')
-        .next()
-        .unwrap()
-        .parse()
-        .unwrap_or(8)
-        .max(4);
+    let b_test = o.release.batch[0].max(4);
     if toks.len() <= 200 {
         println!("=== check-batch Test 1: Independent paged decode (B={b_test}, checking stream 0 & stream {}) ===", b_test - 1);
         let init_p = b_test * toks.len().div_ceil(batch::KV_BLK) + 16;
@@ -722,17 +574,10 @@ fn check_batch(o: &Invocation<'_>) {
 
 fn prof_batch(o: &Invocation<'_>) {
     let eng = Engine::load(&o.model, o.ctx);
-    let b: usize = o
-        .release
-        .batch
-        .split(',')
-        .next()
-        .unwrap()
-        .parse()
-        .expect("batch size");
+    let b = o.release.batch[0];
     let ctx_pos = if o.n_set { o.n } else { 256 };
     let shared = o.release.shared || !o.release.independent;
-    let max_mem = BatchEngine::safe_mem_limit(&eng, o.release.max_mem);
+    let max_mem = BatchEngine::safe_mem_limit(&eng, o.release.max_mem_gib);
     let sample = if o.release.temp_set && o.temp > 0.0 {
         Some(SampleCfg {
             temp: o.temp,
@@ -841,7 +686,7 @@ fn run_multistream(o: &Invocation<'_>) {
     let mut total_ms = 0.0f64;
     let mut ran_ticks = 0usize;
 
-    for tick in 0..o.release.ticks as u32 {
+    for tick in 0..o.release.max_ticks {
         if tick == o.release.interrupt_at {
             if let Some(vt) = int_toks.take() {
                 for t in vt {
@@ -870,8 +715,11 @@ fn run_multistream(o: &Invocation<'_>) {
         // Optional auto-peer response for CLI testing
         if !o.release.peer_kv.is_empty() && res.emitted[2] != sil {
             if res.emitted[2] == eom {
-                let req_bytes: Vec<u8> =
-                    peer_buf.iter().flat_map(|&t| tk.decode_bytes(t)).copied().collect();
+                let req_bytes: Vec<u8> = peer_buf
+                    .iter()
+                    .flat_map(|&t| tk.decode_bytes(t))
+                    .copied()
+                    .collect();
                 let req = String::from_utf8_lossy(&req_bytes).to_ascii_lowercase();
                 let mut reply = String::new();
                 for pair in o.release.peer_kv.split(',') {
@@ -948,7 +796,6 @@ fn run_serve(o: &Invocation<'_>) {
         &o.release.adapter,
         o.release.port,
         o.release.max_kv,
-        temp,
-        o.seed,
+        MsSamplerCfg::new(temp, o.top_k, o.top_p, o.release.silence_penalty, o.seed),
     );
 }

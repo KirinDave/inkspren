@@ -856,7 +856,7 @@ impl MultistreamBackend for crate::multistream::MsEngine<'_> {
     }
 }
 
-/// Metal entrypoint preserving the existing `webui::run_server` signature.
+/// Start the Metal Multi-Stream WebUI with a learned adapter.
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub fn run_server(
     eng: &crate::engine::Engine,
@@ -864,8 +864,7 @@ pub fn run_server(
     adapter_path: &str,
     port: u16,
     max_kv: usize,
-    init_temp: f32,
-    seed: u64,
+    sampler: MsSamplerCfg,
 ) {
     let adapters = discover_adapters(adapter_path);
     assert!(!adapters.is_empty(), "no .imsa adapter found near {adapter_path}");
@@ -873,7 +872,7 @@ pub fn run_server(
     let adapter =
         crate::multistream::MsAdapter::load(eng, &active_path).expect("load .imsa adapter");
     let mut ms = crate::multistream::MsEngine::new(eng, adapter, max_kv);
-    run_server_with(&mut ms, tk, adapters, active_path, port, init_temp, seed);
+    run_server_with(&mut ms, tk, adapters, active_path, port, sampler);
 }
 
 // ----------------------------------------------------------------------------- Main Server Loop (Backend-Neutral!)
@@ -883,8 +882,7 @@ pub fn run_server_with<B: MultistreamBackend>(
     adapters: Vec<AdapterEntry>,
     active_path: String,
     port: u16,
-    init_temp: f32,
-    seed: u64,
+    mut sampler: MsSamplerCfg,
 ) {
     let meta = ms.adapter_meta();
     let eom_id = meta.eom_id;
@@ -911,10 +909,10 @@ pub fn run_server_with<B: MultistreamBackend>(
             pending_reset: false,
             pending_note: None,
             mem_mib,
-            temp: init_temp,
-            top_k: 64,
-            top_p: 0.95,
-            silence_penalty: 0.0,
+            temp: sampler.temp,
+            top_k: sampler.top_k,
+            top_p: sampler.top_p,
+            silence_penalty: sampler.silence_penalty,
             tick_delay_ms: 0,
             auto_pause_idle: true,
             auto_peer: true,
@@ -936,6 +934,7 @@ pub fn run_server_with<B: MultistreamBackend>(
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).unwrap_or_else(|e| panic!("bind {addr}: {e}"));
 
+    let addr = listener.local_addr().expect("bound WebUI address");
     eprintln!("[webui] Inkling 2 Mini 7-Channel Multi-Stream UI ready at http://{addr}/");
     eprintln!(
         "[webui] Adapter: {} (native_framing={}) | GPU working: {:.1} MiB (+ mmapped GGUF)",
@@ -953,7 +952,6 @@ pub fn run_server_with<B: MultistreamBackend>(
         }
     });
 
-    let mut sampler = MsSamplerCfg::new(init_temp, 64, 0.95, 0.0, seed);
     let mut utf8_pending: [Vec<u8>; 7] = Default::default();
     let mut peer_out_buf: Vec<u32> = Vec::new();
     let mut tool_out_buf: Vec<u32> = Vec::new();

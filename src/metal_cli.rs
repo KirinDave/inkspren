@@ -240,28 +240,30 @@ fn vcost(o: &Opts) {
 }
 
 /// Commands that need the Metal engine itself: logit checks, profiling and the kernel benchmarks.
-fn diagnostics(cmd: &str, o: &Opts) {
-    match cmd {
-        "check" => check(&o),
-        "debug" => debug(&o),
-        "prof" => prof(&o),
-        "routes" => routes(&o),
-        "vcost" => vcost(&o),
-        "prof_pf" => prof_pf(&o),
-        "kmoe" => {
+pub(super) fn diagnostics(action: super::metal_startup::DebugAction, o: &Opts) {
+    use super::metal_startup::DebugAction::*;
+    engine::KV8.store(o.kv8, std::sync::atomic::Ordering::Relaxed);
+    engine::KV_DISK.store(o.kv_disk, std::sync::atomic::Ordering::Relaxed);
+    match action {
+        State => debug(o),
+        Prof => prof(o),
+        Routes => routes(o),
+        Vcost => vcost(o),
+        ProfPf => prof_pf(o),
+        Kmoe => {
             let eng = Engine::load(&o.model, 4096);
 
             println!("k_moe_gu   (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_gu", (engine::FF / 4, 8), 128));
             println!("k_moe_down (prod): {:6.1} GB/s", eng.kbench_moe("k_moe_down", (engine::E / 4, 1), 64));
         }
-        "kgemm" => {
+        Kgemm => {
             let eng = Engine::load(&o.model, 4096);
             let t: usize = std::env::var("INK_T").ok().and_then(|v| v.parse().ok()).unwrap_or(512);
             for (n, bm, bn) in [("kgs_64_128_8", 64, 128), ("kgs_64_64_4", 64, 64), ("kgs_64_32_4", 64, 32), ("kgs_64_96_6", 64, 96), ("kgs_64_112_7", 64, 112), ("kgs_64_192_12", 64, 192), ("kgs_64_256_16", 64, 256), ("kgb_64_128_8", 64, 128), ("kgb_64_64_4", 64, 64), ("kg_iso0_3", 64, 64), ("kg_iso2_3", 64, 64)] {
                 println!("{n:>16}: {:5.1} TFLOPs", eng.kbench_gemm(n, bm, bn, t));
             }
         }
-        "kmoepf" => {
+        Kmoepf => {
             // MoE GEMM kernels alone, on the real routing of the prompt's last layer
             let eng = Engine::load(&o.model, o.ctx);
             eng.tail.set(false);
@@ -277,7 +279,7 @@ fn diagnostics(cmd: &str, o: &Opts) {
             let (gu, dn) = eng.kbench_moe_pf(t);
             println!("T={t}: tiles {} x8sg {} x4sg | gate/up {gu:.1} TFLOPs, down {dn:.1} TFLOPs (real flops)", tl[0].len(), tl[1].len());
         }
-        "ksg" => {
+        Ksg => {
             // per-simdgroup tile ops: cost of a tile vs threadgroup size and number of simdgroups that have tokens
             let eng = Engine::load(&o.model, 4096);
             for (name, nsg, nact) in [("kgsg_8", 8, 8), ("kgsgf0_8", 8, 8), ("kgsgf0_8", 8, 6), ("kgsgf0_8", 8, 4), ("kgsgf0_8", 8, 2), ("kgsg_4", 4, 4),
@@ -286,7 +288,7 @@ fn diagnostics(cmd: &str, o: &Opts) {
                 println!("{name:>10} {nsg:2} simdgroups, {nact:2} with tokens: {tf:5.1} TFLOPs -> tile cost {:.2}", (16 * nact) as f64 / tf);
             }
         }
-        "qclip" => {
+        Qclip => {
             // dev: are any key dimensions unused by all three query heads of their group?
             let eng = Engine::load(&o.model, 64);
             let pb = unsafe { std::slice::from_raw_parts(eng.pb.contents().as_ptr() as *const f32, eng.pb.length() / 4) };
@@ -299,7 +301,7 @@ fn diagnostics(cmd: &str, o: &Opts) {
                     l.swa as u8, eff[0], eff[51], eff[256], eff[512], eff[1023]);
             }
         }
-        "lazytest" => {
+        Lazytest => {
             // dev: does a no-copy Metal buffer over anonymous memory commit pages only when they are touched, and what does
             // the GPU's first touch of a page cost?
             let src = "#include <metal_stdlib>\nusing namespace metal;\nkernel void k_w(device uint * B [[buffer(0)]], constant uint2 & a [[buffer(1)]], uint gid [[thread_position_in_grid]]) { B[a.x + gid * a.y] += gid + 1; }\n";
@@ -346,7 +348,7 @@ fn diagnostics(cmd: &str, o: &Opts) {
             step("200 dispatches, one fresh page each", tf);
             println!("per dispatch: fresh page {:.1} us, touched page {:.1} us", tf * 5.0, tw * 5.0);
         }
-        "kvprune" => {
+        Kvprune => {
             // dev: what does evicting far keys of the full-attention layers cost? Prefill the prompt, decode -n tokens with the
             // whole cache (the reference), then decode the same tokens again with only a share of the far keys kept.
             let eng = Engine::load(&o.model, o.ctx);
@@ -399,7 +401,7 @@ fn diagnostics(cmd: &str, o: &Opts) {
             } } }
             *eng.prune.borrow_mut() = None;
         }
-        "kvscreen" => {
+        Kvscreen => {
             let eng = Engine::load(&o.model, o.ctx);
             eng.tail.set(false);
             let tk = Tokenizer::load(&eng.g);
@@ -413,7 +415,7 @@ fn diagnostics(cmd: &str, o: &Opts) {
                 println!("  within {m:4.0} logits (weight > e^-{m:.0}): mean {:6.2}% of keys, worst head {:6.2}%", mean * 100.0, worst * 100.0);
             }
         }
-        "kvdump" => {
+        Kvdump => {
             // dev: prefill the prompt and write the K/V payload to <ref>.swa / <ref>.full (to study its redundancy)
             let eng = Engine::load(&o.model, o.ctx);
             let tk = Tokenizer::load(&eng.g);
@@ -425,21 +427,21 @@ fn diagnostics(cmd: &str, o: &Opts) {
             std::fs::write(format!("{}.full", o.reference), &full).unwrap();
             println!("{} tokens: sliding-window payload {:.1} MiB, full-attention payload {:.1} MiB", pt.len(), swa.len() as f64 / 1048576.0, full.len() as f64 / 1048576.0);
         }
-        "kpeak" => {
+        Kpeak => {
             let eng = Engine::load(&o.model, 4096);
             for (n, nsg) in [("kgpeak_8_0", 8), ("kgpeak_8_576", 8), ("kgpeak_8_128", 8), ("kgpeak_8_32", 8), ("kgpeak_4_0", 4), ("kgpeak_1_0", 1)] {
                 println!("{n:>13}: {:5.1} TFLOPs", eng.kbench_peak(n, nsg, 1024));
             }
         }
-        "kmode" => {
+        Kmode => {
             let eng = Engine::load(&o.model, 4096);
             for n in ["kgmode_0_0", "kgmode_1_0", "kgmode_0_1", "kgmode_1_1"] {
                 let (tf, rel, mx) = eng.kbench_mode(n, 1024);
                 println!("{n}: {tf:5.1} TFLOPs   relative RMS error {rel:.2e}   max error / output RMS {mx:.2e}");
             }
         }
-        "bw" => { let eng = Engine::load(&o.model, 4096); eng.bw_weights(); }
-        "kbench" => {
+        Bw => { let eng = Engine::load(&o.model, 4096); eng.bw_weights(); }
+        Kbench => {
             let eng = Engine::load(&o.model, 4096);
             if std::env::var("INK_KB_Q4").is_ok() { for (n, nr, nsg) in [("kb_dev_2_2", 2, 2), ("kb_dev_2_4", 2, 4), ("kb_dev_4_2", 4, 2),
                                  ("kb_dev_4_4", 4, 4), ("kb_dev_8_2", 8, 2), ("kb_dev_1_4", 1, 4), ("kb_blk_2_4", 2, 4), ("kb_blk_4_4", 4, 4),
@@ -452,7 +454,6 @@ fn diagnostics(cmd: &str, o: &Opts) {
                          eng.kbench_down(n, nr * nsg, 32 * nsg, 8), eng.kbench_down(n, nr * nsg, 32 * nsg, 6));
             }
         }
-        _ => println!("{}", crate::startup::help_text()),
     }
 }
 
@@ -539,6 +540,7 @@ pub(crate) fn command(cmd: &str, o: &Opts) -> crate::Result<()> {
         let mut sess = Session::new(&eng, &tk);
         return crate::cli_runtime::command(cmd, o, &tk, &mut sess);
     }
-    diagnostics(cmd, o);
+    debug_assert_eq!(cmd, "check");
+    check(o);
     Ok(())
 }

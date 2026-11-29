@@ -5766,7 +5766,22 @@ fn clone_sum_page_slot(pool: &Kv256kPool, src_spid: u32, dst_spid: u32) {
 /// - Runs genuine 48-layer `Kv256kPool` GPU decode at the TRUE `pos = 1,049,344` (1M) and `pos = 10,486,528` (10M)
 ///   (scoring ALL 8,190 / 81,918 pages via `k_score_pages_wht2`, retrieving Top-K, and folding ALL remaining centroids with `+ln(128)`
 ///   under Inkling's true `tau = 1 + log_alpha * log(pos / log_floor)`).
-pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effort: f32, subtest: &str) {
+pub fn run_needle_1m_10m(
+    eng: &Engine,
+    tk: &Tokenizer,
+    corpus: &str,
+    top_k_pages: usize,
+    effort: f32,
+    subtest: &str,
+) -> Result<(), String> {
+    let corpus_toks = tk.encode(corpus, false);
+    const MIN_CORPUS_TOKENS: usize = 36 * 4096 + 1024;
+    if corpus_toks.len() < MIN_CORPUS_TOKENS {
+        return Err(format!(
+            "needle corpus needs at least {MIN_CORPUS_TOKENS} tokens (got {})",
+            corpus_toks.len()
+        ));
+    }
     let pt = 128usize;
     let top_k = top_k_pages.clamp(16, 128);
     let use_cot = effort > 0.0;
@@ -5776,32 +5791,6 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
     println!("  INKLING-2-MINI 1M & 10M TOKEN NEEDLE-IN-A-HAYSTACK STRESS TEST (Kv256k-Sparse: WHT-K3V2 + DC + WHT2-Sketch)");
     println!("  Top-K = {top_k} pages ({} sharp far tok) | subtest={subtest} | effort={eff_str} | greedy decode", top_k * pt);
     println!("==========================================================================================================");
-
-    // 1. Gather real diverse source text for 32 unique 4K haystack chunks (131K unique tok = 1,024 unique pages) + 3 needle chunks + 1 tail chunk
-    let src_files = [
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/engine.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/batch.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/kv256k.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/persona.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/offload.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/kv_share.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/kv_probe.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/main.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/gguf.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/session.rs",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/batch_opt.metal",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/kernels.metal",
-        "/Users/eris/Documents/Programming/Projects/inkling-engine/src/prefill.metal",
-    ];
-    let mut corpus = String::new();
-    for path in &src_files {
-        if let Ok(s) = std::fs::read_to_string(path) {
-            corpus.push_str(&format!("\n// === FILE: {path} ===\n"));
-            corpus.push_str(&s);
-        }
-    }
-    let corpus_toks = tk.encode(&corpus, false);
-    assert!(corpus_toks.len() >= 36 * 4096 + 1024, "corpus too small ({} tok)", corpus_toks.len());
 
     let bos_sys = format!(
         "<|message_system|><|content_text|>You are a precise build-system assistant. \
@@ -6219,6 +6208,7 @@ pub fn run_needle_1m_10m(eng: &Engine, tk: &Tokenizer, top_k_pages: usize, effor
 
         drop(pool);
     }
+    Ok(())
 }
 
 #[cfg(test)]

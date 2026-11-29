@@ -139,8 +139,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
             adapters,
             active_path,
             args.port,
-            args.temp,
-            seed,
+            inkspren::multistream_tick::MsSamplerCfg::new(args.temp, 64, 0.95, 0.0, seed),
         );
         return Ok(());
     }
