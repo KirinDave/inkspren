@@ -465,7 +465,50 @@ __device__ __forceinline__ void mv_qk_tile(const Seg &s, uint row0, uint stride,
     }
 }
 
+
+#ifdef INK_ROCM_IQ3
+struct VerifyQ5Head {
+    uint weight_lo, weight_hi, row_bytes, nrows, k;
+    uint input, stride, logits, extra_logits, width;
+};
+static_assert(sizeof(VerifyQ5Head) == 40);
+
+template <int RHS>
+__device__ __forceinline__ void verify_q5_head(VerifyQ5Head a, const uchar *W, float *A, float *tiles) {
+    const uint sg = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const uint first = blockIdx.x * MV_ROWS + sg * MV_NR;
+    const auto *base = W + ((ulong(a.weight_hi) << 32) | a.weight_lo);
+    for (uint row = first; row < min(first + MV_NR, a.nrows); ++row) {
+        float sums[RHS] = {};
+        q5k_rhs(base + ulong(row) * a.row_bytes, a.k / QK_K, A + a.input,
+                a.stride, lane, tiles + sg * QK_K, sums);
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) {
+            const float sum = simd_sum(sums[t]);
+            if (lane == 0) {
+                const uint dst = t == 0 ? a.logits : a.extra_logits + (t - 1) * a.nrows;
+                A[dst + row] = sum;
+            }
+        }
+    }
+}
+#endif
+
 } // namespace
+
+#ifdef INK_ROCM_IQ3
+INK_KERNEL(k_verify_q5_head) {
+    extern __shared__ float tiles[];
+    const auto a = arg<VerifyQ5Head>(packed_args);
+    switch (a.width) {
+        case 4: verify_q5_head<4>(a, W, A, tiles); break;
+        case 5: verify_q5_head<5>(a, W, A, tiles); break;
+        case 6: verify_q5_head<6>(a, W, A, tiles); break;
+        case 7: verify_q5_head<7>(a, W, A, tiles); break;
+        case 8: verify_q5_head<8>(a, W, A, tiles); break;
+    }
+}
+#endif
 
 INK_KERNEL(k_mv_qk_proj) {
     extern __shared__ float quant_tiles[];

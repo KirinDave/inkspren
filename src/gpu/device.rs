@@ -1856,7 +1856,7 @@ impl Device {
             (include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")).as_slice(), &[KernelId::SwaKvPreparePrefix][..]),
             (include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")).as_slice(), &[KernelId::FullKvPreparePrefix][..]),
             (include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.module")).as_slice(), &[KernelId::AttnPostChunkPrefix, KernelId::CommitConvPrefix][..]),
-            (include_bytes!(concat!(env!("OUT_DIR"), "/matvec.module")).as_slice(), &[KernelId::MoePostChunkPrefix][..]),
+            (include_bytes!(concat!(env!("OUT_DIR"), "/matvec.module")).as_slice(), &[KernelId::MoePostChunkPrefix, KernelId::VerifyQ5Head][..]),
         ] {
             let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
             for &name in names {

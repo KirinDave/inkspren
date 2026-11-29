@@ -51,6 +51,7 @@ kernels! {
     MvFfnCtrl => "k_mv_ffn_ctrl",
     MvQ8Proj => "k_mv_q8_proj",
     MvQkProj => "k_mv_qk_proj",
+    VerifyQ5Head => "k_verify_q5_head",
     MoePostChunk => "k_moe_post_chunk",
     MoeGu => "k_moe_gu",
     MoeDown => "k_moe_down",

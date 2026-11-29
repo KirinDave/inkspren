@@ -699,13 +699,22 @@ impl<'a> Step<'a> {
                 start.max(first_readout.unwrap())
             };
             blocks.push(cur);
-            for pos in first..=last {
-                self.project_head(last - pos, &blocks)?;
-                if let Some(readout) = readout.as_deref_mut().filter(|r| r.first <= pos) {
-                    readout.read(self.device, self.ar, pos)?;
-                }
-                if all_argmax {
-                    self.write_argmax(pos)?;
+            #[cfg(not(feature = "rocm-iq3"))]
+            let batched = false;
+            #[cfg(feature = "rocm-iq3")]
+            let batched = all_argmax
+                && !emit
+                && readout.is_none()
+                && self.verify_head_batch(positions.clone(), &blocks)?;
+            if !batched {
+                for pos in first..=last {
+                    self.project_head(last - pos, &blocks)?;
+                    if let Some(readout) = readout.as_deref_mut().filter(|r| r.first <= pos) {
+                        readout.read(self.device, self.ar, pos)?;
+                    }
+                    if all_argmax {
+                        self.write_argmax(pos, self.ar.logits)?;
+                    }
                 }
             }
             blocks.pop();
@@ -716,11 +725,11 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
-    fn write_argmax(&mut self, pos: usize) -> Result<()> {
+    fn write_argmax(&mut self, pos: usize, logits_off: u32) -> Result<()> {
         let ar = self.ar;
         let act = 0..ar.allocation_words();
         let am = ArgmaxArgs {
-            logits_off: ar.logits,
+            logits_off,
             n: self.model.n_vocab as u32,
             part_off: ar.amax,
             nparts: ARGMAX_PARTS as u32,

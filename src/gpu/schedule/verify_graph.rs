@@ -138,7 +138,83 @@ impl From<&FullAttentionArgs> for LiveAttention {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HeadArgs {
+    weight: [u32; 2],
+    row_bytes: u32,
+    rows: u32,
+    k: u32,
+    input: u32,
+    stride: u32,
+    logits: u32,
+    extra_logits: u32,
+    width: u32,
+}
+unsafe impl Argument for HeadArgs {}
+const _: () = assert!(size_of::<HeadArgs>() == 40);
+
+// Use only the arena after the four live rows and before the usual logits tail.
+fn q5_extra_logits(stride: u32, rows: u32, tail: u32) -> Option<u32> {
+    let extra = stride.checked_mul(WIDTH as u32)?;
+    let end = extra.checked_add(rows.checked_mul(WIDTH as u32 - 1)?)?;
+    (end <= tail).then_some(extra)
+}
+
 impl Step<'_> {
+    fn verify_head_scratch(&self, width: usize) -> Option<u32> {
+        if self.verify_live.is_none()
+            || width != WIDTH
+            || self.model.output.ty != crate::gguf::T_Q5_K
+            || !self.device.can_capture_whole_decode()
+        {
+            return None;
+        }
+        q5_extra_logits(self.ar.stride, self.model.output.rows, self.ar.logits)
+    }
+
+    pub(super) fn verify_head_batch(
+        &mut self,
+        positions: Range<usize>,
+        states: &[usize],
+    ) -> Result<bool> {
+        let Some(extra) = self.verify_head_scratch(positions.len()) else {
+            return Ok(false);
+        };
+        // Tapped verification has already mixed the same normalized head inputs.
+        if self.draft_rows == 0 {
+            self.mix_head(0..WIDTH, states)?;
+        }
+        let ar = self.ar;
+        let head = &self.model.output;
+        let rows = head.rows;
+        self.go_in(
+            KernelId::VerifyQ5Head,
+            &HeadArgs {
+                weight: words(head.off),
+                row_bytes: head.row_bytes,
+                rows,
+                k: head.k,
+                input: ar.fout,
+                stride: ar.stride,
+                logits: ar.logits,
+                extra_logits: extra,
+                width: WIDTH as u32,
+            },
+            ((rows as usize).div_ceil(8), 1, 1),
+            128,
+            0..ar.allocation_words(),
+            4 * 256 * 4,
+        )?;
+        let last = positions.end - 1;
+        for pos in positions {
+            let row = (last - pos) as u32;
+            let logits = if row == 0 { ar.logits } else { extra + (row - 1) * rows };
+            self.write_argmax(pos, logits)?;
+        }
+        Ok(true)
+    }
+
     // Caller has already reserved the physical KV/tape range and saved the transaction.
     pub(in crate::gpu) fn verify_graph(
         &mut self,
@@ -183,6 +259,13 @@ impl Step<'_> {
             1,
         )?;
         if rebuild {
+            let head = if key.sampled {
+                "sampled-lazy"
+            } else if self.verify_head_scratch(WIDTH).is_some() {
+                "batched-q5"
+            } else {
+                "scalar"
+            };
             let started = Instant::now();
             let captured = GraphBuilder::capture(&stream, || {
                 self.prefill_body(0, WIDTH, false, None, None, !key.sampled)
@@ -199,7 +282,7 @@ impl Step<'_> {
                     verify.graph = Some((key, graph));
                     verify.builds += 1;
                     eprintln!(
-                        "[inkling] whole W4 HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3}",
+                        "[inkling] whole W4 HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={head}",
                         key.tapped, key.sampled, started.elapsed().as_secs_f64() * 1000.
                     );
                 }
@@ -668,4 +751,16 @@ fn pitched(
         return Err(HipError(status).into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn q5_logits_fit_between_live_rows_and_the_tail() {
+    let stride = 131_072;
+    let rows = 201_024;
+    let extra = stride * WIDTH as u32;
+    let end = extra + rows * (WIDTH as u32 - 1);
+    assert_eq!(q5_extra_logits(stride, rows, end), Some(extra));
+    assert_eq!(q5_extra_logits(stride, rows, end - 1), None);
+    assert_eq!(q5_extra_logits(u32::MAX, rows, u32::MAX), None);
 }
