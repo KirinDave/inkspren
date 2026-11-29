@@ -267,18 +267,6 @@ impl GpuPatchStack {
         }
         Ok(())
     }
-
-    #[cfg(test)]
-    pub(in crate::gpu) fn verify_trace(
-        &self,
-        stream: &Arc<Stream>,
-    ) -> Result<(Vec<f32>, Vec<u32>)> {
-        let tx = self.transaction.as_ref().unwrap();
-        Ok((
-            stream.clone_dtoh(&tx.excitation)?,
-            stream.clone_dtoh(&tx.snapshots)?,
-        ))
-    }
 }
 
 #[cfg(test)]

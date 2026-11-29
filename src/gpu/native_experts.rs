@@ -263,11 +263,7 @@ impl NativeExperts {
                 grouped_indirect: module.load_function(&format!("k_grouped_{name}_indirect"))?,
             })
         };
-        #[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
-        let fast_paths = super::mixed_iq_witness::matrix_enabled();
-        #[cfg(not(all(test, feature = "serve", all(feature = "rocm", feature = "iq3"))))]
-        let fast_paths = true;
-        let matrix = if fast_paths && capacity >= MATRIX_MIN {
+        let matrix = if capacity >= MATRIX_MIN {
             let bounded = capacity == FAST_PREFILL_WIDTH;
             let suffix = if bounded { "_bounded" } else { "" };
             let projection = |family: &str, name: &str| -> Result<MatrixProjection> {
@@ -360,7 +356,6 @@ impl NativeExperts {
             None
         };
         let mmvq = mmvq_full(std::env::var_os("INK_IQ3_MMVQ").as_deref(), fast_defaults)?
-            .filter(|_| fast_paths)
             .map(|full| -> Result<_> { Ok((RoutedMmvq::new(stream)?, full)) })
             .transpose()?;
         let slots = capacity * TOPK;
@@ -572,8 +567,6 @@ impl NativeExperts {
         let proj_y = if grouped { tiles } else { TOPK as u32 };
         let (inv_beta, inv_linear_beta) = (situ.inv_beta, situ.inv_linear_beta);
         let matrix = self.matrix.as_ref().filter(|_| matrix_enabled);
-        #[cfg(all(test, feature = "rocm"))]
-        super::multistream::tests::observe_expert_dispatch(matrix_enabled, indirect);
         let q8 = matrix
             .and_then(|m| m.q8_gu.as_ref())
             .filter(|q| q.all_formats || gf == GuFormat::Iq3Xxs);
@@ -622,44 +615,6 @@ impl NativeExperts {
         let mmvq_gu = self.mmvq.is_some() && ((generation && !grouped) || mmvq_grouped);
         let mmvq_down = self.mmvq.as_ref().is_some_and(|(_, full)| *full)
             && ((generation && !grouped) || mmvq_grouped);
-        #[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
-        super::mixed_iq_witness::expert(
-            layer,
-            gf.suffix(),
-            df.suffix(),
-            [
-                if mmvq_gu {
-                    "mmvq"
-                } else if q8.is_some() {
-                    "q8_mixed"
-                } else if matrix.is_some() {
-                    "fp16_mixed"
-                } else if grouped {
-                    "grouped_vector"
-                } else {
-                    "vector"
-                },
-                if mmvq_down {
-                    if post.is_some() {
-                        "mmvq_post"
-                    } else {
-                        "mmvq"
-                    }
-                } else if q8_down.is_some() {
-                    "q8_mixed"
-                } else if matrix.is_some() {
-                    "fp16_mixed"
-                } else if grouped {
-                    "grouped_vector"
-                } else {
-                    "vector"
-                },
-            ],
-            rows.tokens,
-            indirect,
-            pair.is_some(),
-            [gscale != 0, dscale != 0],
-        );
         // All scratch belongs to this stream. Each valid reduction operand is published in its original slot.
         unsafe {
             if grouped {

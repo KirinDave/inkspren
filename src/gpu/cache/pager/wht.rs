@@ -1,6 +1,6 @@
 pub(in crate::gpu) mod cold;
 #[cfg(test)]
-mod witness;
+mod gpu_tests;
 
 use super::{Device, DevicePage, Result, table_capacity};
 use crate::gpu::abi::Argument;

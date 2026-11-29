@@ -96,8 +96,6 @@ pub(super) struct Step<'a> {
     ms_rows: Option<&'a [inkspren::multistream_tick::Row]>,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
     ms_visit: Option<Visit>,
-    #[cfg(all(test, any(feature = "rocm", all(feature = "cuda", feature = "iq3"))))]
-    pub(super) prefix_trace: Option<super::multistream::prefix_trace::PrefixTrace>,
     #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
     shared_history: Option<&'a super::concurrent_state::sharing::Master>,
 }
@@ -151,8 +149,6 @@ impl<'a> Step<'a> {
             ms_rows: None,
             #[cfg(any(feature = "rocm", feature = "cuda"))]
             ms_visit: None,
-            #[cfg(all(test, any(feature = "rocm", all(feature = "cuda", feature = "iq3"))))]
-            prefix_trace: None,
             #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
             shared_history: None,
         }

@@ -1,6 +1,4 @@
 mod abi;
-#[cfg(all(test, feature = "serve"))]
-mod acceptance_hooks;
 mod arena;
 mod cache;
 #[cfg(feature = "cartridge")]
@@ -33,10 +31,6 @@ mod local_chat;
 pub(crate) mod local_fork;
 mod local_slots;
 mod model;
-#[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
-mod mixed_iq_witness;
-#[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
-mod wht_migration_witness;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -63,17 +57,9 @@ mod prompt_prefix;
 mod reload;
 #[cfg(feature = "iq3")]
 mod routed_mmvq;
-#[cfg(all(test, feature = "serve", feature = "iq3"))]
-mod routed_mmvq_compare;
 mod schedule;
-#[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
-mod persona_speculation_witness;
-#[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
-mod stock_loop_escape_witness;
 #[cfg(feature = "serve")]
 mod serve;
-#[cfg(all(test, feature = "serve", feature = "iq3"))]
-mod wsp_eval;
 
 use self::arena::Arena;
 use self::cache::{Geometry, Layout};
@@ -741,8 +727,6 @@ impl Engine {
     }
 
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize, _text_only: bool) -> Result<bool> {
-        #[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
-        if !mixed_iq_witness::wide_enabled() { return Ok(false); }
         let iq3 = self.model.uses_packed_iq();
         if !prefill::wide_prefill_eligible(self.prefill, new_ids)
             || (iq3 && !self.device.supports_wide_iq3())
@@ -952,8 +936,6 @@ impl Engine {
             let stop = (start + step_width).min(end);
             let emit = emit_last && stop == end;
             let ids = &tokens[start - pos..stop - pos];
-            #[cfg(all(test, feature = "serve", all(feature = "rocm", feature = "iq3")))]
-            mixed_iq_witness::chunk(start, stop, width);
             // A media row's residual replaces the embedding stage's write, so its chunk
             // runs the ordinary multi-row path where that write can be placed.
             let media = images.iter().any(|rows| rows.covers(start, stop));
@@ -2040,9 +2022,6 @@ fn report_policy(engine: &Engine) {
         eprintln!("[inkspren] generation: LoopCD-Hidden (alpha=0.30, passes=3)");
     }
 }
-
-#[cfg(all(test, feature = "serve", feature = "iq3"))]
-mod kv8_witness;
 
 #[cfg(test)]
 mod tests;

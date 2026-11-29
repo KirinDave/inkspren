@@ -2700,11 +2700,6 @@ impl PrefixState {
             && self.cs.iter().zip(&other.cs).all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
-    #[cfg(all(test, feature = "serve", feature = "iq3"))]
-    pub(super) fn test_kv_words(&self) -> [&[u16]; 2] {
-        [&self.swa, &self.full]
-    }
-
     pub(super) fn pos(&self) -> usize {
         self.shape.pos
     }

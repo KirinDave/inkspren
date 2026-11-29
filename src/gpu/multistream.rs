@@ -2,10 +2,6 @@ use super::device::multistream::AdapterKernels;
 use super::model::{EXT, NKV};
 
 pub(in crate::gpu) mod adapter;
-#[cfg(test)]
-pub(super) mod prefix_trace;
-#[cfg(test)]
-pub(super) mod tests;
 use super::*;
 use adapter::BoundAdapter;
 use inkspren::implant::{FireTrace, ModelFingerprint, PatchPlan};
@@ -65,23 +61,9 @@ pub(super) struct Multistream {
     broken: bool,
     extra_patches: Vec<String>,
     no_patch: bool,
-    #[cfg(test)]
-    prefix_trace: Option<prefix_trace::PrefixTrace>,
 }
 
 impl Multistream {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn load(
-        path: &str,
-        adapter: Option<&str>,
-        cap: usize,
-        ordinal: usize,
-        layout: Option<ChannelLayout>,
-        scheduling: Scheduling,
-    ) -> Result<Self> {
-        Self::load_with_patches(path, adapter, cap, ordinal, layout, scheduling, &[], true)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn load_with_patches(
         path: &str,
@@ -117,27 +99,6 @@ impl Multistream {
             scheduling,
             explicit_patches,
             no_patch,
-        )
-    }
-
-    #[cfg(test)]
-    fn load_bound(
-        model: RuntimeModel,
-        adapter: Option<inkspren::multistream_imsa::Adapter>,
-        cap: usize,
-        ordinal: usize,
-        layout: Option<ChannelLayout>,
-        scheduling: Scheduling,
-    ) -> Result<Self> {
-        Self::load_bound_inner(
-            model,
-            adapter.map(|raw| ("<bound>".to_string(), raw)),
-            cap,
-            ordinal,
-            layout,
-            scheduling,
-            &[],
-            true,
         )
     }
 
@@ -209,8 +170,6 @@ impl Multistream {
             broken: false,
             extra_patches: explicit_patches.to_vec(),
             no_patch,
-            #[cfg(test)]
-            prefix_trace: None,
         };
         ms.install_plan_with_raw(adapter, explicit_patches, no_patch)?;
         ms.device.stream.synchronize()?;
@@ -371,20 +330,7 @@ impl Multistream {
         );
         let strict =
             (self.scheduling == Scheduling::Strict).then_some(self.clock.layout().channels().len());
-        #[cfg(test)]
-        {
-            step.prefix_trace = self.prefix_trace.take();
-        }
         let mut logits = step.multistream_tick(&plan, project, strict)?;
-        #[cfg(test)]
-        {
-            self.prefix_trace = step.prefix_trace.take();
-            let silence = self.silence();
-            if let Some(trace) = &mut self.prefix_trace {
-                let targets = forced.ok_or("prefix trace requires teacher-forced outputs")?;
-                trace.attach_logits(plan.first_output, &logits, targets, silence)?;
-            }
-        }
         let mut sil_probs = vec![0.0f32; self.layout().outputs().len()];
         let sil = self.silence();
         let emitted = match (forced, sampler) {

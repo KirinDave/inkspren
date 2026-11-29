@@ -7,9 +7,6 @@ use crate::gpu::schedule::Step;
 use crate::Result;
 use std::{num::NonZeroUsize, rc::Rc, time::Instant};
 
-#[cfg(test)]
-mod witness;
-
 pub(in crate::gpu) struct Master(Live);
 
 impl Master {

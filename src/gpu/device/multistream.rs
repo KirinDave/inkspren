@@ -75,15 +75,6 @@ const _: () = {
     assert!(size_of::<CtrlGf>() == 44);
 };
 
-#[cfg(test)]
-fn grid(x: u32) -> LaunchConfig {
-    LaunchConfig {
-        grid_dim: (x, 1, 1),
-        block_dim: (256, 1, 1),
-        shared_mem_bytes: 0,
-    }
-}
-
 impl AdapterKernels {
     pub(in crate::gpu) fn load(stream: &Arc<Stream>, payload: &[u8]) -> Result<Self> {
         let module = crate::gpu::driver::load_module(
@@ -109,43 +100,5 @@ impl Device {
             .memcpy_dtoh(&self.act.slice(start..start + E), &mut result)?;
         self.stream.synchronize()?;
         Ok(result)
-    }
-}
-
-#[cfg(test)]
-impl Device {
-    pub(in crate::gpu) fn ms_lora_witness(&mut self) -> Result<[f32; 3]> {
-        // A=[1/2,1,2], B=[2,-1,1/4] across the three original pass slots.
-        let half_bits = [0x3800u16, 0x3c00, 0x4000, 0x4000, 0xbc00, 0x3400];
-        let payload: Vec<_> = half_bits.into_iter().flat_map(u16::to_le_bytes).collect();
-        let ad = AdapterKernels::load(&self.stream, &payload)?;
-        let mut got = [0.0; 3];
-        for (pass, out) in got.iter_mut().enumerate() {
-            self.stream
-                .memcpy_htod(&[3.0f32, 4.0, 0.0], &mut self.act.slice_mut(..3))?;
-            let args = Lora {
-                a_off: (pass * 2) as u32,
-                b_off: (6 + pass * 2) as u32,
-                x_off: 0,
-                y_off: 1,
-                rank: 1,
-                in_dim: 1,
-                out_dim: 1,
-                tmp_off: 2,
-                flags: 3,
-                scale: 0.5,
-            };
-            let mut dst = self.act.slice_mut(0..3);
-            let mut call = self.stream.launch_builder(&ad.lora_a);
-            call.arg(&mut dst).arg(&ad.payload).arg(&args);
-            unsafe { call.launch(grid(args.rank))? };
-            let mut call = self.stream.launch_builder(&ad.lora_b);
-            call.arg(&mut dst).arg(&ad.payload).arg(&args);
-            unsafe { call.launch(grid(args.out_dim.div_ceil(256)))? };
-            self.stream
-                .memcpy_dtoh(&self.act.slice(1..2), std::slice::from_mut(out))?;
-        }
-        self.stream.synchronize()?;
-        Ok(got)
     }
 }

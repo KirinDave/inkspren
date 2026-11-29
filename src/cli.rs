@@ -420,18 +420,6 @@ pub(crate) fn usage<E: Into<startup::UsageError>>(result: std::result::Result<()
     }
 }
 
-/// Parse the command line the way the executable does: help prints and exits 0, an invalid
-/// invocation reports and exits 2, anything else becomes the command's [`Opts`].
-#[cfg(test)]
-pub(crate) fn parse_args(
-    argv: impl IntoIterator<Item = String>,
-) -> Result<(String, Opts)> {
-    let parsed = parse_layers(argv)?;
-    let command = parsed.command.as_str().to_string();
-    let options = startup_options(&command, &parsed)?;
-    Ok((command, options))
-}
-
 /// The layers and their validation, with the executable's exit codes. `help` prints and exits.
 fn parse_layers(argv: impl IntoIterator<Item = String>) -> Result<startup::Parsed> {
     let parsed = startup::parse(argv, None, startup::xdg_config_home()).and_then(|parsed| match parsed.command {

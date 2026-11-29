@@ -19,11 +19,6 @@ impl SequenceBuffers {
         &self.toks
     }
 
-    #[cfg(test)]
-    pub(in crate::gpu) fn history_conv(&self) -> &Buffer<f32> {
-        &self.cs
-    }
-
     pub(in crate::gpu) fn seed_history_branch(
         &mut self,
         device: &Device,

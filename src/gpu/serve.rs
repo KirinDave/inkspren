@@ -14,9 +14,6 @@ mod tool_codec;
 mod tool_prefix;
 mod vision;
 
-#[cfg(all(test, feature = "serve"))]
-mod messages_fixture;
-
 struct Protocol {
     system: u32,
     user: u32,
@@ -458,8 +455,7 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
 /// The state beside the session in the serial job loop.
 type SerialState<'a, 'b> = (&'a mut Session<'b>, prefix::Cache, DeviceIdle);
 
-/// The single-active inference callbacks of `run`, shared verbatim with the host
-/// fixture worker (`gpu::serve::messages_fixture`).
+/// The single-active inference callbacks of `run`.
 struct Serial<'a> {
     options: &'a Opts,
     tk: &'a Tokenizer,

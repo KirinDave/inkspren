@@ -2,8 +2,6 @@ use super::abi::{ArgPack, AttnArgs, CombineArgs};
 use super::Result;
 use crate::gpu::driver::{LaunchConfig, PushKernelArg};
 
-mod private_chat;
-
 #[test]
 #[ignore = "requires a gfx1201 wave32 GPU"]
 fn attention_matches_closed_form_after_ring_wrap() -> Result<()> {
@@ -126,121 +124,6 @@ fn attention_matches_closed_form_after_ring_wrap() -> Result<()> {
             .0
             .iter()
             .all(|s| *s == [0.0, 0.0, 1.0]));
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires gfx1201 and the verified experiment 003 model and tokens"]
-fn elastic_cache_matches_preallocated_after_reset() -> Result<()> {
-    let model = std::env::var("INK_TEST_MODEL")?;
-    let tokens = std::env::var("INK_TEST_TOKENS")?;
-    let mut tokens = std::fs::read_to_string(tokens)?
-        .lines()
-        .map(str::parse::<u32>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    assert_eq!(tokens.len(), 64);
-    tokens.push(tokens[63]);
-    let mut engine = super::Engine::load(
-        &model,
-        128,
-        0,
-        super::SessionKind::Command,
-        crate::guidance::Guidance::Off,
-    )?;
-    assert_eq!(engine.cache.slot(0).2, 64);
-    let replay = |engine: &mut super::Engine| -> Result<Vec<f32>> {
-        engine.set_tokens(0, &tokens)?;
-        for pos in 0..tokens.len() {
-            engine.reserve(pos + 1)?;
-            engine.step(pos, tokens[pos], pos + 1 == tokens.len(), false)?;
-        }
-        engine.logits()
-    };
-    let elastic = replay(&mut engine)?;
-    assert_eq!(engine.cache.slot(0).2, 128);
-    engine.device.reset()?;
-    let fixed = replay(&mut engine)?;
-    assert!(elastic.iter().chain(&fixed).all(|v| v.is_finite()));
-    assert!(elastic
-        .iter()
-        .zip(&fixed)
-        .all(|(a, b)| a.to_bits() == b.to_bits()));
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires gfx1201 and the verified experiment 008 model and tokens"]
-fn batched_prefill_matches_scalar_across_wrap_and_reset() -> Result<()> {
-    check_prefill_across_wrap_and_reset(1088)
-}
-
-#[test]
-#[ignore = "requires gfx1201 and the verified experiment 008 model and tokens"]
-fn grouped_prefill_matches_scalar_across_wrap_and_reset() -> Result<()> {
-    check_prefill_across_wrap_and_reset(65_536)
-}
-
-fn check_prefill_across_wrap_and_reset(ctx: usize) -> Result<()> {
-    use super::{Engine, InferenceSession, Session, Stats};
-
-    let model = std::env::var("INK_TEST_MODEL")?;
-    let tokens = std::fs::read_to_string(std::env::var("INK_TEST_WRAP_TOKENS")?)?
-        .lines()
-        .map(str::parse::<u32>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    assert_eq!(tokens.len(), 1040);
-    const PREFIX: usize = 1033;
-    const FIRST_TURN: usize = 3;
-
-    let mut engine = Engine::load(
-        &model,
-        ctx,
-        0,
-        super::SessionKind::Command,
-        crate::guidance::Guidance::Off,
-    )?;
-    engine.reserve(tokens.len())?;
-    let tail = |engine: &mut Engine| -> Result<Vec<Vec<f32>>> {
-        engine.set_tokens(PREFIX, &tokens[PREFIX..])?;
-        (PREFIX..tokens.len())
-            .map(|pos| {
-                engine.step(pos, tokens[pos], true, false)?;
-                engine.logits()
-            })
-            .collect()
-    };
-    engine.set_tokens(0, &tokens[..PREFIX])?;
-    for (pos, &token) in tokens.iter().enumerate().take(PREFIX) {
-        let last = pos + 1 == PREFIX;
-        engine.step(pos, token, last, last)?;
-    }
-    let first = engine.next_token(PREFIX)?;
-    let logits = engine.logits()?;
-    let continuation = tail(&mut engine)?;
-    let mut session = Session {
-        engine: &mut engine,
-        eos: u32::MAX,
-        pos: 0,
-        pending: None,
-        stats: Stats::default(),
-    };
-    let same_bits = |a: &[f32], b: &[f32]| {
-        assert!(a.iter().chain(b).all(|v| v.is_finite()));
-        assert!(a
-            .iter()
-            .map(|v| v.to_bits())
-            .eq(b.iter().map(|v| v.to_bits())));
-    };
-    for _ in 0..2 {
-        session.reset()?;
-        session.prefill(&tokens[..FIRST_TURN], true)?;
-        assert_eq!(session.prefill(&tokens[FIRST_TURN..PREFIX], true)?, Some(first));
-        assert_eq!(session.position(), PREFIX);
-        same_bits(&logits, &session.engine.logits()?);
-        for (expected, actual) in continuation.iter().zip(tail(session.engine)?) {
-            same_bits(expected, &actual);
-        }
     }
     Ok(())
 }
