@@ -187,8 +187,8 @@ impl<'a> Decoder<'a> {
             Frame::Header {
                 explicit: true,
                 name,
-            } if !name.is_empty() => {
-                return Err(invalid_call("named assistant header without invocation"));
+            } if !name.is_empty() && token != protocol.text && token != protocol.thinking => {
+                return Err(invalid_call("invalid content marker after named assistant header"));
             }
             _ if token == protocol.model => Frame::Header {
                 explicit: true,
@@ -380,6 +380,7 @@ mod tests {
     fn natural_stop_does_not_accept_malformed_or_incomplete_calls() {
         for events in [
             &[Id(MODEL), Bytes(b"lookup"), Id(EOS)][..],
+            &[Id(MODEL), Bytes(b"lookup"), Id(END), Id(EOS)],
             &[
                 Id(INVOKE),
                 Bytes(br#"{"name":"lookup","args":{}}"#),
@@ -433,6 +434,31 @@ mod tests {
             ));
             assert!(streamed.is_empty());
         }
+    }
+
+    #[test]
+    fn named_assistant_text_and_thinking_are_not_tool_calls() {
+        let mut streamed = String::new();
+        let (text, calls) = generated(
+            &[
+                Id(MODEL),
+                Bytes(b"lookup"),
+                Id(THINKING),
+                Bytes(b"hidden deliberation"),
+                Id(END),
+                Id(MODEL),
+                Bytes(b"lookup"),
+                Id(TEXT),
+                Bytes(b"After the tool response"),
+                Id(END),
+                Id(EOS),
+            ],
+            &mut streamed,
+        )
+        .unwrap_or_else(|_| panic!("named assistant content rejected"));
+        assert_eq!(streamed, "After the tool response");
+        assert_eq!(text, streamed);
+        assert!(calls.is_empty());
     }
 
     #[test]
