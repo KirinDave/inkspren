@@ -31,6 +31,7 @@
 //    even), so the ushort casts of the reference remain. Q8_0 / Q5_0 payload quads sit at 2-mod-4
 //    offsets inside their 34/22-byte blocks and are read as bytes.
 #include "dense_dequant.h"
+#include "verifier_prefix.h"
 #include "routed_q4_scratch.h"
 
 namespace {
@@ -613,8 +614,9 @@ INK_KERNEL(k_moe_post_batch) {
 }
 
 // A thread owns one channel, keeping its oldest-to-newest taps through the whole chunk.
-INK_KERNEL(k_moe_post_chunk) {
-    const MoeBatchArgs batch = arg<MoeBatchArgs>(packed_args);
+template<bool Prefix>
+__device__ __forceinline__ void moe_post_chunk(const MoeBatchArgs &batch, const uchar *PB,
+                                              float *A, float *CS, VerifierPrefix prefix = {}) {
     const MoeArgs &a = batch.moe;
     const uint row = blockIdx.x * blockDim.x + threadIdx.x;
     float *h = CS + a.cs_off + row * 3;
@@ -625,7 +627,17 @@ INK_KERNEL(k_moe_post_chunk) {
         const float y = arena[batch.sum_off + row];
         const float conv = moe_post_conv(w, h0, h1, h2, y);
         h0 = h1; h1 = h2; h2 = y;
+        if constexpr (Prefix) {
+            if (prefix && token == 0) prefix.first(a.cs_off / 3 + row, y);
+            if (token + 1 == prefix.keep) { h[0] = h0; h[1] = h1; h[2] = h2; }
+        }
         arena[a.out_off + row] = moe_post_output(arena[a.res_off + row], y, conv);
     }
-    h[0] = h0; h[1] = h1; h[2] = h2;
+    if (!Prefix || !prefix.keep) { h[0] = h0; h[1] = h1; h[2] = h2; }
+}
+INK_KERNEL(k_moe_post_chunk) {
+    moe_post_chunk<false>(arg<MoeBatchArgs>(packed_args), PB, A, CS);
+}
+INK_KERNEL(k_moe_post_chunk_prefix) {
+    moe_post_chunk<true>(arg<MoeBatchArgs>(packed_args), PB, A, CS, VerifierPrefix::read(packed_args));
 }

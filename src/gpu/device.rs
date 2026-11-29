@@ -31,7 +31,7 @@ use std::{path::PathBuf, sync::Arc};
 pub(super) mod multistream;
 mod q4_integer;
 #[cfg(feature = "rocm-iq3")]
-mod whole_decode;
+pub(super) mod whole_decode;
 #[cfg(feature = "rocm-iq3")]
 pub(super) mod draft_taps;
 use q4_integer::{q4_integer_enabled, q4_integer_words, Q4Integer};
@@ -1844,6 +1844,73 @@ impl Device {
         (ids, resident, stage, self.embedding.tile().len())
     }
 
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn speculation_cs(&mut self) -> &mut Buffer<f32> {
+        &mut self.cs
+    }
+
+    // Journal (prefix) and partial-commit kernels for the dense W4 verifier.
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn load_speculation(&mut self) -> Result<()> {
+        for (bytes, names) in [
+            (include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")).as_slice(), &[KernelId::SwaKvPreparePrefix][..]),
+            (include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")).as_slice(), &[KernelId::FullKvPreparePrefix][..]),
+            (include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.module")).as_slice(), &[KernelId::AttnPostChunkPrefix, KernelId::CommitConvPrefix][..]),
+            (include_bytes!(concat!(env!("OUT_DIR"), "/matvec.module")).as_slice(), &[KernelId::MoePostChunkPrefix][..]),
+        ] {
+            let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
+            for &name in names {
+                self.functions.bind(name, module.load_function(name.name())?);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn load_verify_graph(&mut self, model: &RuntimeModel, width: usize) -> Result<()> {
+        assert_eq!(model.tok_embd.ty, crate::gguf::T_Q4_K);
+        assert_eq!(width, 4);
+        if self.whole_decode.verify.is_some() {
+            return Ok(());
+        }
+        for (bytes, names) in [
+            (include_bytes!(concat!(env!("OUT_DIR"), "/state.module")).as_slice(), &[KernelId::VerifyEmbed, KernelId::VerifyPack, KernelId::VerifyCollect][..]),
+            (include_bytes!(concat!(env!("OUT_DIR"), "/full_attention.module")).as_slice(), &[KernelId::VerifyFullKvPrepare, KernelId::VerifyFullAttn][..]),
+            (include_bytes!(concat!(env!("OUT_DIR"), "/sliding_attention.module")).as_slice(), &[KernelId::VerifySwaKvPrepare, KernelId::VerifySwaAttn, KernelId::VerifySwaKvCommit][..]),
+            (include_bytes!(concat!(env!("OUT_DIR"), "/attn_combine.module")).as_slice(), &[KernelId::VerifyAttnCombine][..]),
+        ] {
+            let module = crate::gpu::driver::load_module(&self.ctx, bytes)?;
+            for &name in names {
+                self.functions.bind(name, module.load_function(name.name())?);
+            }
+        }
+        let embed = &model.tok_embd;
+        let table = model.weights[crate::gpu::model::EMBED_SET].packed_span(&model.g, embed.off as usize,
+            embed.rows as usize * embed.row_bytes as usize);
+        self.whole_decode.verify = Some(whole_decode::VerifyBuffers {
+            graph: None, table: self.stream.clone_htod(table)?,
+            proposals: self.stream.alloc_zeros(width)?, metadata: self.stream.alloc_zeros(8 * width)?,
+            receipt: self.stream.alloc_zeros(8 + width)?,
+            builds: 0, replays: 0,
+        });
+        self.stream.synchronize()?;
+        Ok(())
+    }
+
+    // Pointer into the resident IQ3 output head at `w`; the drafter owns the
+    // lifetime by keeping the weights resident.
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn resident_draft_head(&self, w: super::model::QW) -> Result<*const u8> {
+        let WeightStorage::Iq3 { sets, .. } = &self.weights else {
+            return Err("draft head requires the resident IQ3 backend".into());
+        };
+        let head = sets[super::model::OUTPUT_SET].as_ref().ok_or("draft head is not resident")?;
+        let start = w.off as usize;
+        assert!(start + w.rows as usize * w.row_bytes as usize <= head.len());
+        let (ptr, _guard) = head.device_ptr(&self.stream);
+        Ok(unsafe { (ptr as *const u8).add(start) })
+    }
+
     #[cfg(feature = "rocm")]
     pub(super) fn load_wht(&mut self) -> Result<()> {
         if !self.functions.get(KernelId::WhtAppendChunk).is_some() {
@@ -2038,6 +2105,15 @@ impl Device {
         if self.whole_decode.graphs.iter().any(Option::is_some) {
             return true;
         }
+        #[cfg(feature = "rocm-iq3")]
+        if self
+            .whole_decode
+            .verify
+            .as_ref()
+            .is_some_and(|v| v.graph.is_some())
+        {
+            return true;
+        }
         self.decode_graphs
             .as_ref()
             .is_some_and(|graphs| graphs.iter().any(Option::is_some))
@@ -2046,7 +2122,12 @@ impl Device {
     // Called after the stream fence, before captured KV or token storage is replaced.
     pub(super) fn invalidate_decode_graphs(&mut self) {
         #[cfg(feature = "rocm-iq3")]
-        { self.whole_decode.graphs = std::array::from_fn(|_| None); }
+        {
+            self.whole_decode.graphs = std::array::from_fn(|_| None);
+            if let Some(v) = &mut self.whole_decode.verify {
+                v.graph = None;
+            }
+        }
         if let Some(graphs) = &mut self.decode_graphs {
             for graph in graphs.iter_mut() {
                 *graph = None;

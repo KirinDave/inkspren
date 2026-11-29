@@ -1655,10 +1655,10 @@ fn run_worker_thread(
                                                     format!("// === FILE: {rel_path} ===\n").len();
                                                 let m = map_byte_span_to_tokens(
                                                     &tokens,
+                                                    &tk,
                                                     hdr_len + byte_start,
                                                     hdr_len + byte_end,
                                                     &raw_fallback,
-                                                    |t| tk.decode_bytes(t),
                                                 )?;
                                                 if m.t_end <= m.t_start {
                                                     return None;

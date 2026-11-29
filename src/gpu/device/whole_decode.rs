@@ -1,16 +1,37 @@
 use super::{Device, RuntimeModel, WeightStorage};
 use crate::gpu::{decode_graph::DecodeGraph, Result};
 
+#[cfg(feature = "rocm-iq3")]
+pub(in crate::gpu) struct VerifyBuffers {
+    // Drop the executable before it can lose any of its operands.
+    pub graph: Option<([u32; 3], bool, DecodeGraph)>,
+    pub table: crate::gpu::driver::Buffer<u8>,
+    pub proposals: crate::gpu::driver::Buffer<u32>,
+    pub metadata: crate::gpu::driver::Buffer<u32>,
+    pub receipt: crate::gpu::driver::Buffer<u32>,
+    pub builds: u64,
+    pub replays: u64,
+}
+
 pub(in crate::gpu) struct WholeDecode {
     pub(in crate::gpu) graphs: [Option<DecodeGraph>; 4],
     pub(in crate::gpu) enabled: bool,
     pub(in crate::gpu) builds: u64,
     pub(in crate::gpu) replays: u64,
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) verify: Option<VerifyBuffers>,
 }
 
 impl Default for WholeDecode {
     fn default() -> Self {
-        Self { graphs: std::array::from_fn(|_| None), enabled: false, builds: 0, replays: 0 }
+        Self {
+            graphs: std::array::from_fn(|_| None),
+            enabled: false,
+            builds: 0,
+            replays: 0,
+            #[cfg(feature = "rocm-iq3")]
+            verify: None,
+        }
     }
 }
 
@@ -35,9 +56,64 @@ impl Device {
     }
 
     pub(in crate::gpu) fn clear_whole_decode(&mut self) -> Result<()> {
-        if self.whole_decode.graphs.iter().any(Option::is_some) {
+        let has_graph = self.whole_decode.graphs.iter().any(Option::is_some);
+        #[cfg(feature = "rocm-iq3")]
+        let has_graph = has_graph
+            || self
+                .whole_decode
+                .verify
+                .as_ref()
+                .is_some_and(|v| v.graph.is_some());
+        if has_graph {
             self.stream.synchronize()?;
             self.whole_decode.graphs = std::array::from_fn(|_| None);
+            #[cfg(feature = "rocm-iq3")]
+            if let Some(v) = &mut self.whole_decode.verify {
+                v.graph = None;
+            }
+        }
+        Ok(())
+    }
+
+    // Invalidate a possibly-stale captured verify graph: its pack bakes the
+    // journal row0 pointer of the Verify that captured it.
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) fn drop_verify_graph(&mut self) -> Result<()> {
+        if self
+            .whole_decode
+            .verify
+            .as_ref()
+            .is_some_and(|v| v.graph.is_some())
+        {
+            self.stream.synchronize()?;
+            if let Some(v) = &mut self.whole_decode.verify {
+                v.graph = None;
+            }
+        }
+        Ok(())
+    }
+
+    // Capture instantiate failed before any launch: drain captured state and
+    // fall back to the eager body until the device can capture again.
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) fn drain_whole_decode(&mut self) -> Result<()> {
+        self.stream.synchronize()?;
+        self.whole_decode.graphs = std::array::from_fn(|_| None);
+        if let Some(v) = &mut self.whole_decode.verify {
+            v.graph = None;
+        }
+        self.whole_decode.enabled = false;
+        Ok(())
+    }
+
+    // Drain in-flight verify replays and readbacks, then drop the executable
+    // and its buffers. Call before dropping the Undo journal whose row0
+    // pointer the captured graph baked in.
+    #[cfg(feature = "rocm-iq3")]
+    pub(in crate::gpu) fn release_verify(&mut self) -> Result<()> {
+        if self.whole_decode.verify.is_some() {
+            self.stream.synchronize()?;
+            self.whole_decode.verify = None;
         }
         Ok(())
     }

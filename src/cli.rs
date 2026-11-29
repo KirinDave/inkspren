@@ -33,7 +33,34 @@ pub(crate) use tokenizer::Tokenizer;
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-const DEFAULT_MODEL: &str = "~/.lmstudio/models/lmstudio-community/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_K_M.gguf";
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DrafterChoice {
+    #[default]
+    Auto,
+    DSpark,
+    DFlash2,
+    Off,
+}
+
+impl DrafterChoice {
+    pub(crate) fn explicit(self) -> bool {
+        matches!(self, Self::DSpark | Self::DFlash2)
+    }
+}
+
+impl std::str::FromStr for DrafterChoice {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "auto" => Ok(Self::Auto),
+            "dspark" => Ok(Self::DSpark),
+            "dflash2" => Ok(Self::DFlash2),
+            "off" => Ok(Self::Off),
+            _ => Err("--drafter must be auto, dspark, dflash2, or off"),
+        }
+    }
+}
 
 pub(crate) const USAGE: &str = "inkling - a native inference engine for Thinking Machines Inkling 2 Mini
 
@@ -48,7 +75,8 @@ commands:
   policy            typed policy JSONL (see inkling policy --help)
 
 options:
-  -m, --model PATH  GGUF file (default: LM Studio's Inkling-2-Mini Q4_K_M)
+  -m, --model MODEL  named quant or local GGUF (default: auto)
+      --drafter MODE  auto (default), dspark, dflash2, or off
   -p, --prompt TEXT prompt text (run/bench)      -f FILE  read the prompt from a file
   -n N              max new tokens (default 2048, bench 128)
   -c, --ctx N       logical context cap (default: no configured cap)
@@ -109,6 +137,8 @@ pub(crate) struct Opts {
     pub(crate) gpu_profile: Option<gpu::Profile>,
     pub(crate) patches: Vec<String>,
     pub(crate) no_patch: bool,
+    pub(crate) drafter: DrafterChoice,
+    pub(crate) registered_iq3: bool,
     pub(crate) model: String, pub(crate) prompt: String, pub(crate) n: usize, pub(crate) ctx: Option<usize>, pub(crate) raw: bool, pub(crate) effort: String, pub(crate) reference: String, pub(crate) quiet: bool, pub(crate) stop: usize,
     pub(crate) system: String, pub(crate) temp: f32, pub(crate) top_p: f32, pub(crate) top_k: usize, pub(crate) seed: u64, pub(crate) hide_thinking: bool, pub(crate) n_set: bool,
 }
@@ -170,10 +200,8 @@ fn print_usage(command: &str) {
     }
 }
 
-fn parse() -> (String, Opts) {
-    let mut args = std::env::args().skip(1);
+pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opts) {
     let cmd = args.next().unwrap_or_else(|| "help".into());
-    let home = std::env::var("HOME").unwrap_or_default();
     let mut guidance = None;
     let mut o = Opts {
         #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -206,7 +234,7 @@ fn parse() -> (String, Opts) {
         kv_v8_on_spill: false,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         kv4: None,
-        kv8: false, kv_disk: false, patches: Vec::new(), no_patch: false, model: DEFAULT_MODEL.replace('~', &home), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
+        kv8: false, kv_disk: false, patches: Vec::new(), no_patch: false, drafter: DrafterChoice::Auto, registered_iq3: false, model: "auto".into(), prompt: "Write a haiku about the ocean.".into(), n: 2048, ctx: None,
                        raw: false, effort: "high".into(), reference: String::new(), quiet: false, stop: 1, system: String::new(),
                        temp: 1.0, top_p: 0.95, top_k: 64, seed: 0, hide_thinking: false, n_set: false };
     while let Some(a) = args.next() {
@@ -257,6 +285,10 @@ fn parse() -> (String, Opts) {
             }
             "--patch" => o.patches.push(v()),
             "--no-patch" => o.no_patch = true,
+            "--drafter" => o.drafter = v().parse().unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }),
             "--raw" => o.raw = true,
             #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
             "--port" if cmd == "serve" => o.port = v().parse().unwrap_or_else(|_| { eprintln!("--port expects an integer from 0 to 65535"); std::process::exit(2) }),
@@ -436,6 +468,63 @@ pub(crate) fn first_turn(o: &Opts, user: &str) -> String {
 
 pub(crate) fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
+fn target_choice(value: &str, default: crate::assets::TargetKind) -> crate::assets::TargetChoice {
+    use crate::assets::{TargetChoice, TargetKind};
+    let named = match value {
+        "auto" => default,
+        "iq3" | "IQ3_XXS" | "UD-IQ3_XXS" => TargetKind::Iq3,
+        "iq2" | "IQ2_XXS" | "UD-IQ2_XXS" => TargetKind::Iq2,
+        "q4" | "Q4_K_M" => TargetKind::Q4,
+        _ => return TargetChoice::Local(value.into()),
+    };
+    TargetChoice::Registered(named)
+}
+
+pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
+    if !matches!(command, "run" | "chat" | "serve" | "bench" | "check") {
+        return Err(format!("unknown command {command:?}; use inkling help").into());
+    }
+    #[cfg(all(target_os = "linux", not(feature = "serve")))]
+    if command == "serve" {
+        return Err("serve requires building with the serve feature".into());
+    }
+    if options.drafter.explicit() {
+        if !cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm-iq3")) {
+            return Err("a native drafter requires an x86_64 Linux ROCm IQ3 build; use --drafter off".into());
+        }
+        if !matches!(command, "run" | "chat" | "serve") {
+            return Err("native drafters are available for run, chat, and serve".into());
+        }
+        if !(options.temp <= 0.0) {
+            return Err("native drafters require --temp 0; use --drafter off to keep sampling".into());
+        }
+        #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+        if command == "serve" && options.concurrency.active_requests != 1 {
+            return Err("native drafters require --active-requests 1; use --drafter off to retain concurrent serve".into());
+        }
+    }
+    if options.kv8 && options.kv_disk {
+        return Err("--kv8 and --kv-disk are mutually exclusive".into());
+    }
+    let default = if matches!(command, "run" | "chat" | "serve")
+        && cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm-iq3")) {
+        crate::assets::TargetKind::Iq3
+    } else {
+        crate::assets::TargetKind::Q4
+    };
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    let resolve = options.release.is_none();
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    let resolve = true;
+    if resolve {
+        let choice = target_choice(&options.model, default);
+        options.registered_iq3 = matches!(choice, crate::assets::TargetChoice::Registered(crate::assets::TargetKind::Iq3));
+        options.model = crate::assets::resolve_target(choice)?
+            .into_os_string().into_string().map_err(|_| "target GGUF path is not UTF-8")?;
+    }
+    Ok(())
+}
+
 pub(crate) fn main() -> Result<()> {
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     {
@@ -456,14 +545,12 @@ pub(crate) fn main() -> Result<()> {
         Some("fork-exact") => return gpu::local_fork::run(args),
         _ => {}
     }
-    let (command, options) = parse();
+    let (command, mut options) = parse_args(std::env::args().skip(1));
     if matches!(command.as_str(), "help" | "--help" | "-h") {
         print_usage(&command);
         return Ok(());
     }
-    if options.kv8 && options.kv_disk {
-        return Err("--kv8 and --kv-disk are mutually exclusive".into());
-    }
+    resolve_startup(&command, &mut options)?;
     #[cfg(all(target_os = "macos", feature = "metal"))]
     if options.release.is_some() {
         metal_release_cli::command(&command, &options)?;
@@ -490,3 +577,23 @@ pub(crate) fn main() -> Result<()> {
 compile_error!(
     "inkling requires the metal feature on macOS or the rocm/cuda feature on x86_64 Linux"
 );
+
+#[cfg(test)]
+mod drafter_options_tests {
+    use super::*;
+    use crate::assets::{TargetChoice, TargetKind};
+
+    #[test]
+    fn options_keep_existing_sampling_seed_and_unmapped_local_model() {
+        let args = ["chat", "--drafter", "dflash2", "--temp", "0.6", "--seed", "41", "--model", "./q4"];
+        let (command, mut opts) = parse_args(args.into_iter().map(String::from));
+        assert_eq!(command, "chat");
+        assert_eq!(opts.temp, 0.6);
+        assert_eq!(opts.seed, 41);
+        assert_eq!(opts.drafter, DrafterChoice::DFlash2);
+        assert!(resolve_startup(&command, &mut opts).is_err());
+        assert!(matches!(target_choice("./q4", TargetKind::Iq3), TargetChoice::Local(path) if path == std::path::PathBuf::from("./q4")));
+        assert!(matches!(target_choice("UD-IQ2_XXS", TargetKind::Iq3), TargetChoice::Registered(TargetKind::Iq2)));
+        assert!("unknown".parse::<DrafterChoice>().is_err());
+    }
+}

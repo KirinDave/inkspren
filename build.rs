@@ -7,6 +7,9 @@ use std::{
     thread,
 };
 
+#[path = "src/gpu/native_draft/build.rs"]
+mod draft_build;
+
 const KERNELS: &[(&str, &str, &[&str])] = &[
     ("state", "state", &[]),
     ("multistream", "multistream", &[]),
@@ -264,6 +267,9 @@ fn main() {
     });
 
     if rocm {
+        if env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some() {
+            draft_build::compile(&compiler, &out);
+        }
         if let Some(path) = env::var_os("ROCM_PATH") {
             let lib = PathBuf::from(path).join("lib");
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());

@@ -330,6 +330,26 @@ arguments!(AttnPostArgs:24, CombineChunkArgs:532, FullAttentionArgs:916, Sliding
 arguments!(SharedAttentionArgs:152);
 
 impl ArgPack {
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn with_prefix<T: Argument>(arg: &T, prefix: [u32; 3]) -> Self {
+        assert!(size_of::<T>() <= 1008);
+        let mut pack = Self::new(std::slice::from_ref(arg));
+        for (slot, word) in pack.0[1008..1020].chunks_exact_mut(4).zip(prefix) {
+            slot.copy_from_slice(&word.to_ne_bytes());
+        }
+        pack
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn with_verify<T: Argument>(arg: &T, meta: [u32; 2], ring: bool, prefix: [u32; 3]) -> Self {
+        assert!(size_of::<T>() <= 984);
+        let mut pack = Self::with_prefix(arg, prefix);
+        for (slot, word) in pack.0[984..996].chunks_exact_mut(4).zip(meta.into_iter().chain([u32::from(ring)])) {
+            slot.copy_from_slice(&word.to_ne_bytes());
+        }
+        pack
+    }
+
     pub(super) fn new<T: Argument>(values: &[T]) -> Self {
         let len = std::mem::size_of_val(values);
         let mut packed = Self([0; 1024]);

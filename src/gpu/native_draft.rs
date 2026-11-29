@@ -1,0 +1,214 @@
+//! ROCm producers with stream-ordered proposal and committed-feature borrowing.
+
+use super::{driver, model::E, Engine, Result};
+use crate::assets::{DraftAssets, DraftKind};
+use crate::gguf::{T_F32, T_Q4_K, T_Q5_K};
+use driver::{Buffer, DevicePtr, Stream};
+use std::{
+    ffi::{c_char, c_void, CStr, CString},
+    os::unix::ffi::OsStrExt,
+    ptr::{self, NonNull},
+    sync::Arc,
+};
+
+#[repr(C)]
+struct Config {
+    kind: u32,
+    context: i32,
+    weights_path: *const c_char,
+    shortlist_path: *const c_char,
+    stream: *mut c_void,
+    embedding: *const u8,
+    head: *const u8,
+    norm: *const f32,
+}
+
+unsafe extern "C" {
+    fn ink_draft_open(config: &Config, error: *mut c_char, len: usize) -> *mut c_void;
+    fn ink_draft_close(draft: *mut c_void);
+    fn ink_draft_reset(draft: *mut c_void, error: *mut c_char, len: usize) -> i32;
+    fn ink_draft_commit(
+        draft: *mut c_void,
+        features: *const u16,
+        ids: *const u32,
+        pos: i32,
+        n: i32,
+        error: *mut c_char,
+        len: usize,
+    ) -> i32;
+    fn ink_draft_propose(
+        draft: *mut c_void,
+        anchor: i32,
+        pos: i32,
+        tokens: &mut *const i32,
+        error: *mut c_char,
+        len: usize,
+    ) -> i32;
+    fn ink_draft_bytes(draft: *mut c_void, bytes: &mut [usize; 2]);
+}
+
+#[derive(Debug)]
+struct NativeError {
+    operation: &'static str,
+    detail: String,
+}
+
+impl std::fmt::Display for NativeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "native draft {}: {}", self.operation, self.detail)
+    }
+}
+
+impl std::error::Error for NativeError {}
+
+fn native_error(operation: &'static str, buffer: &[c_char; 512]) -> Box<dyn std::error::Error> {
+    // Native errors are NUL terminated within the supplied buffer.
+    let detail = unsafe { CStr::from_ptr(buffer.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    Box::new(NativeError { operation, detail })
+}
+
+/// A single producer. Consumers enqueue on this stream and use a proposal before reset or reuse.
+pub(in crate::gpu) struct Drafter {
+    handle: NonNull<c_void>,
+    stream: Arc<Stream>,
+}
+
+// Ownership can move, but all submissions go through an exclusive mutable reference and bind the
+// owning HIP context. Both target and producer lifetimes are kept by the engine owner.
+unsafe impl Send for Drafter {}
+
+impl Drafter {
+    /// # Safety
+    /// `e` must keep its stable host embedding mapping and resident head alive until the returned
+    /// producer is dropped. Do not evict or replace those allocations while the producer is live.
+    pub(in crate::gpu) unsafe fn open(
+        e: &Engine,
+        context: usize,
+        paths: &DraftAssets,
+    ) -> Result<Self> {
+        let g = &e.model.g;
+        let emb = g.tensor("token_embd.weight");
+        let head = g.tensor("output.weight");
+        let norm = g.tensor("token_embd_norm.weight");
+        if emb.ne != [E as u64, 201_024]
+            || head.ne != emb.ne
+            || norm.ne != [E as u64]
+            || (emb.ty, head.ty, norm.ty) != (T_Q4_K, T_Q5_K, T_F32)
+            || e.model.n_vocab != 200_058
+        {
+            return Err(
+                "native drafts require the supported IQ3 target embedding, head and norm".into(),
+            );
+        }
+        let weights_path = CString::new(paths.model.as_os_str().as_bytes())?;
+        let shortlist_path = paths
+            .shortlist
+            .as_ref()
+            .map(|path| CString::new(path.as_os_str().as_bytes()))
+            .transpose()?;
+        let stream = Arc::clone(&e.device.stream);
+        driver::bind_stream_device(&stream)?;
+        let config = Config {
+            kind: match paths.kind {
+                DraftKind::DSpark => 1,
+                DraftKind::DFlash2 => 2,
+            },
+            context: context.try_into()?,
+            weights_path: weights_path.as_ptr(),
+            shortlist_path: shortlist_path
+                .as_ref()
+                .map_or(ptr::null(), |path| path.as_ptr()),
+            stream: driver::raw_stream_ptr(&stream),
+            embedding: g.bytes(emb).as_ptr(),
+            head: e.device.resident_draft_head(e.model.output)?,
+            norm: g.bytes(norm).as_ptr().cast(),
+        };
+        let mut error = [0; 512];
+        let handle =
+            NonNull::new(unsafe { ink_draft_open(&config, error.as_mut_ptr(), error.len()) })
+                .ok_or_else(|| native_error("open", &error))?;
+        Ok(Self { handle, stream })
+    }
+
+    pub(in crate::gpu) fn bytes(&self) -> [usize; 2] {
+        let mut bytes = [0; 2];
+        unsafe { ink_draft_bytes(self.handle.as_ptr(), &mut bytes) };
+        bytes
+    }
+
+    pub(in crate::gpu) fn reset(&mut self) -> Result<()> {
+        driver::bind_stream_device(&self.stream)?;
+        let mut error = [0; 512];
+        if unsafe { ink_draft_reset(self.handle.as_ptr(), error.as_mut_ptr(), error.len()) } != 0 {
+            return Err(native_error("reset", &error));
+        }
+        Ok(())
+    }
+
+    /// Commits a contiguous prefix of the current device tap lease, starting at row zero.
+    pub(in crate::gpu) fn commit(
+        &mut self,
+        stream: &Stream,
+        pos: usize,
+        ids: &[u32],
+        buf: &Buffer<u16>,
+    ) -> Result<()> {
+        assert!(ptr::eq(stream, &*self.stream));
+        assert!(!ids.is_empty() && ids.len() <= buf.len() / (4 * E));
+        let end = pos
+            .checked_add(ids.len())
+            .ok_or("draft position overflow")?;
+        i32::try_from(end)?;
+        let pos = i32::try_from(pos)?;
+        let rows = i32::try_from(ids.len())?;
+        driver::bind_stream_device(stream)?;
+        let (features, _guard) = buf.device_ptr(stream);
+        let mut error = [0; 512];
+        let status = unsafe {
+            ink_draft_commit(
+                self.handle.as_ptr(),
+                features as *const u16,
+                ids.as_ptr(),
+                pos,
+                rows,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(native_error("commit", &error));
+        }
+        Ok(())
+    }
+
+    /// Enqueues a full seven-ID proposal; this address is valid on the same stream until reuse.
+    pub(in crate::gpu) fn propose_device(&mut self, root: u32, pos: usize) -> Result<*const i32> {
+        driver::bind_stream_device(&self.stream)?;
+        let mut error = [0; 512];
+        let mut tokens = ptr::null();
+        let status = unsafe {
+            ink_draft_propose(
+                self.handle.as_ptr(),
+                root.try_into()?,
+                pos.try_into()?,
+                &mut tokens,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if status != 0 {
+            return Err(native_error("propose", &error));
+        }
+        Ok(tokens)
+    }
+}
+
+impl Drop for Drafter {
+    fn drop(&mut self) {
+        let _ = driver::bind_stream_device(&self.stream);
+        // Native destruction drains the producer stream before releasing its allocations.
+        unsafe { ink_draft_close(self.handle.as_ptr()) };
+    }
+}

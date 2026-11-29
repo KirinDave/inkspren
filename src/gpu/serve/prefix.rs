@@ -217,6 +217,10 @@ pub(super) fn prefill(
     }) else {
         return Ok(());
     };
+    #[cfg(feature = "rocm-iq3")]
+    if reused != 0 {
+        session.engine.bypass_drafting("restored target-only Messages prefix", false)?;
+    }
     let restored_bytes = bytes - size_of_val(&tokens[..reused]) as u64;
     let restore = if reused == 0 {
         Duration::ZERO

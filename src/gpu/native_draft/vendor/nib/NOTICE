@@ -1,0 +1,8 @@
+This directory contains code derived from Nib by Chromadera and contributors.
+Source: https://github.com/Chromadera/nib/tree/930d82ba93a5419cec05d7fae3d226fa4e19cf26
+Licensed under Apache-2.0 (see LICENSE). The upstream revision has no separate NOTICE.
+The Erisinky distribution combines this code under GPL-3.0-or-later.
+
+Local modifications: retained the draft-only subset; DSpark reads native packed
+embedding/head and an explicitly named shortlist; Q4_K/Q5_K-only dense repack;
+backend failures return through the host boundary. No model assets included.

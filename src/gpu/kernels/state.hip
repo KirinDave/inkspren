@@ -38,11 +38,9 @@ __device__ __forceinline__ void scale_min_k4(int j, const uchar * q, float & sc,
 // ---------------------------------------------------------------------------------------------
 // embedding lookup (Q4_K row) + RMSNorm(token_embd_norm). 256 threads, one TG per token.
 
-INK_KERNEL(k_embed) {
-    const EmbedArgs a = arg<EmbedArgs>(packed_args);
-    const uint tok = blockIdx.x, tid = threadIdx.x, sg = threadIdx.x / 32, lane = threadIdx.x % 32;
-    __shared__ float sh[32];
-    const int t = toks[a.tok_index + tok];
+__device__ __forceinline__ void embed_q4(const EmbedArgs &a, const uchar *W, const uchar *PB,
+                                         float *A, uint tok, int t, float *sh) {
+    const uint tid = threadIdx.x, sg = tid / 32, lane = tid % 32;
     const ulong off = ((ulong) a.emb_hi << 32 | a.emb_lo) + (ulong) t * a.row_bytes;
     const ink_quant::block_q4_K * row = (const ink_quant::block_q4_K *) (W + off);
     float v[9];
@@ -68,6 +66,64 @@ INK_KERNEL(k_embed) {
         A[a.out1 + tok * E + i] = o;
     }
 }
+
+INK_KERNEL(k_embed) {
+    const EmbedArgs a = arg<EmbedArgs>(packed_args);
+    __shared__ float sh[32];
+    const uint tok = blockIdx.x;
+    embed_q4(a, W, PB, A, tok, toks[a.tok_index + tok], sh);
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+struct VerifyEmbed { EmbedArgs embed; uint meta[2], proposals[2], table[2]; };
+static_assert(sizeof(VerifyEmbed) == sizeof(EmbedArgs) + 24);
+
+INK_KERNEL(k_verify_embed) {
+    const auto args = arg<VerifyEmbed>(packed_args);
+    const uint row = args.embed.tok_index;
+    const uint pos = (&whole_meta(args.meta[0], args.meta[1]))[row].pos;
+    const uint64_t proposals = (uint64_t(args.proposals[1]) << 32) | args.proposals[0];
+    const uint64_t table = (uint64_t(args.table[1]) << 32) | args.table[0];
+    const int id = reinterpret_cast<const int *>(proposals)[row];
+    if (threadIdx.x == 0) toks[pos] = id;
+    __shared__ float sh[32];
+    embed_q4(args.embed, reinterpret_cast<const uchar *>(table), PB, A, 0, id, sh);
+}
+struct VerifyProposalArgs { uint source[2], proposals[2], receipt[2], root, eos, width, vocab; };
+static_assert(sizeof(VerifyProposalArgs) == 40);
+
+template<class T> __device__ inline T *verify_ptr(const uint (&address)[2]) {
+    return reinterpret_cast<T *>((uint64_t(address[1]) << 32) | address[0]);
+}
+
+INK_KERNEL(k_verify_pack) {
+    const auto args = arg<VerifyProposalArgs>(packed_args);
+    const auto *source = verify_ptr<const uint>(args.source);
+    auto *out = verify_ptr<uint>(args.proposals);
+    auto *receipt = verify_ptr<uint>(args.receipt);
+    out[0] = args.root;
+    uint valid = args.width;
+    for (uint i = 0; i < 7; ++i) {
+        const uint id = source[i];
+        receipt[i] = id;
+        if (i + 1 < args.width) {
+            if ((id == args.eos || id >= args.vocab) && valid == args.width) valid = i + 1;
+            out[i + 1] = i + 1 < valid ? id : args.root;
+        }
+    }
+    receipt[7] = valid;
+}
+
+struct VerifyCollectArgs { uint receipt[2], pos, width; };
+static_assert(sizeof(VerifyCollectArgs) == 16);
+
+INK_KERNEL(k_verify_collect) {
+    const auto args = arg<VerifyCollectArgs>(packed_args);
+    auto *receipt = verify_ptr<uint>(args.receipt);
+    const uint i = threadIdx.x;
+    if (i < args.width) receipt[8 + i] = toks[args.pos + i + 1];
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------
 INK_KERNEL(k_embed_iq4_xs) {

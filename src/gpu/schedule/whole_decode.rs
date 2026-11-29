@@ -44,7 +44,7 @@ struct DraftTapArgs {
 unsafe impl Argument for DraftTapArgs {}
 const _: () = assert!(size_of::<DraftTapArgs>() == 24);
 
-fn step_meta(pos: usize, tau: f32) -> [u32; 8] {
+pub(super) fn step_meta(pos: usize, tau: f32) -> [u32; 8] {
     let split = |keys| {
         let (span, count) = split_work(keys);
         [keys as u32, span as u32, count as u32]
@@ -72,13 +72,29 @@ impl Step<'_> {
         if self.device.whole_decode.graphs[index].is_none() {
             let stream = self.device.stream.clone();
             let started = std::time::Instant::now();
-            let builder = GraphBuilder::capture(&stream, || self.decode_body(0, true, argmax))?;
-            let nodes = builder.node_count();
-            let graph = builder.finish((0, MoeArgs::default()), 0)?;
-            self.device.whole_decode.graphs[index] = Some(graph);
-            self.device.whole_decode.builds += 1;
-            eprintln!("[inkling] whole B1 HIP graph: argmax={argmax} taps={} nodes={nodes} build_ms={:.3}",
-                self.draft_rows != 0, started.elapsed().as_secs_f64() * 1000.);
+            // Only a pre-launch capture/instantiate failure degrades: drain and
+            // disable, then run this step eagerly. A launch failure of an
+            // already-built graph is a real error and propagates.
+            let captured = GraphBuilder::capture(&stream, || self.decode_body(0, true, argmax))
+                .and_then(|builder| {
+                    let nodes = builder.node_count();
+                    builder
+                        .finish((0, MoeArgs::default()), 0)
+                        .map(|graph| (nodes, graph))
+                });
+            match captured {
+                Ok((nodes, graph)) => {
+                    self.device.whole_decode.graphs[index] = Some(graph);
+                    self.device.whole_decode.builds += 1;
+                    eprintln!("[inkling] whole B1 HIP graph: argmax={argmax} taps={} nodes={nodes} build_ms={:.3}",
+                        self.draft_rows != 0, started.elapsed().as_secs_f64() * 1000.);
+                }
+                Err(error) => {
+                    self.device.drain_whole_decode()?;
+                    eprintln!("[inkling] whole B1 capture failed, disabled: {error}");
+                    return self.decode_body(0, true, argmax);
+                }
+            }
         }
         self.device.whole_decode.graphs[index].as_ref().unwrap().launch()?;
         self.device.whole_decode.replays += 1;

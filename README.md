@@ -62,6 +62,24 @@ spill as usual. Private `/reuse` chat stays dense.
 inkling run -m /path/to/model.gguf --kv-v8-on-spill -f prompt.txt
 ```
 
+### Target models and native drafting
+
+Omit `--model` to use the registered model for the build (IQ3 on ROCm IQ3,
+otherwise Q4). Use `--model iq3|iq2|q4` for a named checkpoint, or `--model
+/path/to/model.gguf` to load a local file without downloading it. Registered
+artifacts are checked against pinned digests and cached on first use.
+`INK_ASSET_CACHE` overrides the cache directory; set `INK_OFFLINE=1` to refuse
+cache misses without downloading.
+
+`--drafter auto` chooses packed DSpark when compatible. `--drafter dspark` and
+`--drafter dflash2` require a compatible resident IQ3 target, Fast/Hidden, dense
+FP16 KV, greedy decoding (`--temp 0`), and no active patches. For Messages this
+requires `--active-requests 1`. The explicit options report unavailable
+configurations; `--drafter off` prevents draft asset resolution, but still
+resolves the target and permits compatible whole-step scalar decode. Ordinary
+sampling and steering settings are never changed. A target-only restored
+prefix continues without a drafter because it lacks committed draft features.
+
 For lossy 8-bit storage of both keys and values from the first token, use
 `--kv8` with ROCm `run`, `chat`, or `serve`. It applies to both sliding-window
 and full attention, including pages that spill. It cannot be combined with

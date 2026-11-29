@@ -8,6 +8,10 @@ pub mod cartridge;
 #[cfg(feature = "serve")]
 mod concurrent_state;
 mod decode_graph;
+#[cfg(feature = "rocm-iq3")]
+mod draft_runtime;
+#[cfg(feature = "rocm-iq3")]
+mod native_draft;
 mod device;
 mod driver;
 mod embedding;
@@ -123,6 +127,8 @@ impl SessionKind {
 }
 
 struct Engine {
+    #[cfg(feature = "rocm-iq3")]
+    draft: Option<draft_runtime::DraftRuntime>,
     model: RuntimeModel,
     device: Device,
     arena: Arena,
@@ -229,6 +235,8 @@ impl Engine {
         );
         Ok(Self {
             model,
+            #[cfg(feature = "rocm-iq3")]
+            draft: None,
             device,
             arena,
             cache,
@@ -329,6 +337,8 @@ impl Engine {
     }
 
     fn start_pager(&mut self, start: usize) -> Result<cache::pager::Pager> {
+        #[cfg(feature = "rocm-iq3")]
+        self.bypass_drafting("paged cache uses the ordinary verifier", true)?;
         let encoding = self.cache.encoding();
         self.device.release_hot_pairs()?;
         self.device
@@ -380,7 +390,10 @@ impl Engine {
             self.pager = None;
         }
         self.device.reset_implants()?;
-        self.device.reset()
+        self.device.reset()?;
+        #[cfg(feature = "rocm-iq3")]
+        self.reset_drafting()?;
+        Ok(())
     }
 
     pub(crate) fn attach_patches(
@@ -516,6 +529,8 @@ impl Engine {
             .device
             .prefill_geometry(self.arena, self.prefill_width)
             .0;
+        #[cfg(feature = "rocm-iq3")]
+        let _tap = _tap && self.device.draft_capacity().is_some();
         let mut step = Step::new(
             &self.model,
             &mut self.device,
@@ -681,7 +696,10 @@ impl Engine {
             .checked_add(tokens.len())
             .ok_or("token position overflow")?;
         #[cfg(feature = "rocm-iq3")]
-        self.device.check_draft_frontier(pos)?;
+        {
+            self.limit_draft_extent(end)?;
+            self.device.check_draft_frontier(pos)?;
+        }
         self.set_tokens(pos, tokens)?;
         let (arena, width) = self.device.prefill_geometry(self.arena, self.prefill_width);
         #[cfg(feature = "rocm-iq3")]
@@ -713,6 +731,8 @@ impl Engine {
                 }
             } else {
                 self.prepare_range(start, stop)?;
+                #[cfg(feature = "rocm-iq3")]
+                let tapped = self.device.draft_capacity().is_some();
                 let mut step = Step::new(
                     &self.model,
                     &mut self.device,
@@ -722,7 +742,7 @@ impl Engine {
                 );
                 step.use_pager(self.pager.as_mut());
                 #[cfg(feature = "rocm-iq3")]
-                if tap_capacity.is_some() {
+                if tapped {
                     step.enable_draft_taps(ids.len());
                 }
                 match step.prefill_chunk(start, ids, emit, readout.as_mut(), checkpoint) {
@@ -736,7 +756,7 @@ impl Engine {
                 self.device.stream.synchronize()?;
             }
             #[cfg(feature = "rocm-iq3")]
-            if tap_capacity.is_some() {
+            if self.device.draft_capacity().is_some() {
                 if cancelled.is_some_and(|check| check()) {
                     return Ok(false);
                 }
@@ -785,16 +805,34 @@ impl Session<'_> {
             Some(token) => token,
             None => self.choose(sampler)?,
         };
-        for i in 0..max {
-            self.stats.gen_tokens += 1;
-            self.pending = Some(token);
-            if token == self.eos || !on_token(token) || i + 1 == max || self.ctx_left() == 0 {
+        let mut emitted = 0;
+        while emitted < max {
+            #[cfg(feature = "rocm-iq3")]
+            if sampler.greedy() && self.engine.draft.is_some() {
+                match self.draft_group(token, max - emitted, &mut on_token)? {
+                    draft_runtime::Group::Progress { consumed, next } => {
+                        emitted += consumed;
+                        token = next;
+                        continue;
+                    }
+                    draft_runtime::Group::Stopped => break,
+                    draft_runtime::Group::Scalar => {}
+                }
+            }
+            if !self.offer_token(token, max - emitted, &mut on_token) {
                 break;
             }
-            self.decode_forward(i == 0, true, sampler)?;
+            self.decode_forward(emitted == 0, true, sampler)?;
+            emitted += 1;
             token = self.pending.expect("decode selects the next id");
         }
         Ok(())
+    }
+
+    fn offer_token(&mut self, token: u32, remaining: usize, on_token: &mut impl FnMut(u32) -> bool) -> bool {
+        self.stats.gen_tokens += 1;
+        self.pending = Some(token);
+        token != self.eos && on_token(token) && remaining > 1 && self.ctx_left() != 0
     }
 
     /// Draws the id that follows the forward at the current position from what is still
@@ -829,6 +867,8 @@ impl Session<'_> {
             self.engine.set_tokens(self.pos, &[token])?;
         }
         #[cfg(feature = "rocm-iq3")]
+        self.engine.limit_draft_extent(self.pos + 1)?;
+        #[cfg(feature = "rocm-iq3")]
         let tapped = self.engine.device.draft_capacity().is_some();
         #[cfg(feature = "rocm-iq3")]
         self.engine.device.check_draft_frontier(self.pos)?;
@@ -839,7 +879,7 @@ impl Session<'_> {
         self.pos += 1;
         self.pending = Some(self.choose(sampler)?);
         #[cfg(feature = "rocm-iq3")]
-        if tapped {
+        if self.engine.device.draft_capacity().is_some() {
             self.engine.device.publish_draft(self.pos - 1, &[token])?;
         }
         Ok(())
@@ -954,13 +994,29 @@ impl InferenceSession for Session<'_> {
             return Ok(());
         }
         let started = Instant::now();
+        #[cfg(feature = "rocm-iq3")]
+        let before_graph = self.engine.device.whole_decode.replays;
+        #[cfg(feature = "rocm-iq3")]
+        let before_draft = self.engine.draft_counts();
+        #[cfg(feature = "rocm-iq3")]
+        let before_pos = self.pos;
         self.engine.device.begin_hot_turn();
         let result = self.generate_turn(first, max, sampler, on_token);
         self.engine
             .device
             .finish_hot_turn(result.is_ok() && self.pending == Some(self.eos));
         result?;
-        self.stats.gen_time += started.elapsed();
+        let elapsed = started.elapsed();
+        self.stats.gen_time += elapsed;
+        #[cfg(feature = "rocm-iq3")]
+        {
+            let graph = self.engine.device.whole_decode.replays - before_graph;
+            let draft = before_draft.zip(self.engine.draft_counts());
+            if graph != 0 || draft.is_some() {
+                let (mode, windows, accepted) = draft.map_or(("off", 0, 0), |((_, w0, a0), (mode, w1, a1))| (mode, w1-w0, a1-a0));
+                eprintln!("[inkling] decode: drafter={mode} W4_windows={windows} W4_kept={accepted} whole_B1={graph} committed={} retained_input_end={before_pos} pending={} decode_ms={:.3}", self.pos-before_pos, self.pending.map_or(0, |id| id), elapsed.as_secs_f64()*1000.);
+            }
+        }
         if !self.engine.device.implants.plan().is_empty() {
             let trace = self.engine.device.read_implant_trace()?;
             if trace.any_fired() {
@@ -1132,19 +1188,7 @@ fn compare(expected: &[f32], actual: &[f32]) -> Result<Scores> {
     })
 }
 
-pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
-    match cmd {
-        "run" | "chat" | "bench" | "check" => {}
-        #[cfg(feature = "serve")]
-        "serve" => {}
-        _ => {
-            return Err(format!(
-                "command {cmd:?} is not available on the {} backend",
-                driver::BACKEND_NAME
-            )
-            .into())
-        }
-    }
+fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)> {
     if options.kv_disk {
         return Err("--kv-disk is a Metal-only option".into());
     }
@@ -1158,9 +1202,6 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         "chat" if options.reuse_prefix_tokens.is_some() => SessionKind::PrivateChat,
         _ => SessionKind::Command,
     };
-    if cmd == "chat" && options.reuse_prefix_tokens.is_none() && !options.local_slots {
-        return ordinary_chat(options, device, profile, encoding);
-    }
     let mut engine = Engine::load_encoded(
         &options.model,
         options.ctx,
@@ -1184,7 +1225,40 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         }
         engine.pager_policy.kv4 = options.kv4;
     }
+    #[cfg(feature = "rocm-iq3")]
+    {
+        #[cfg(feature = "serve")]
+        let exclusive = cmd != "serve" || options.concurrency.active_requests == 1;
+        #[cfg(not(feature = "serve"))]
+        let exclusive = true;
+        engine.configure_decode(options, cmd, exclusive)?;
+    }
     report_policy(&engine);
+    Ok((engine, tk))
+}
+
+pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
+    match cmd {
+        "run" | "chat" | "bench" | "check" => {}
+        #[cfg(feature = "serve")]
+        "serve" => {}
+        _ => {
+            return Err(format!(
+                "command {cmd:?} is not available on the {} backend",
+                driver::BACKEND_NAME
+            )
+            .into())
+        }
+    }
+    if cmd == "chat" && options.reuse_prefix_tokens.is_none() && !options.local_slots {
+        if options.kv_disk { return Err("--kv-disk is a Metal-only option".into()); }
+        let encoding = cache_encoding(cmd, options.kv8, options.kv_v8_on_spill)?;
+        let profile = Profile::select(cmd, options.gpu_profile);
+        #[cfg(feature = "rocm")]
+        validate_kv4_options(cmd, options, profile)?;
+        return ordinary_chat(options, driver::device_ordinal()?, profile, encoding);
+    }
+    let (mut engine, tk) = load_command_engine(cmd, options)?;
     if cmd == "check" {
         return check(&mut engine, &options.reference);
     }
@@ -1283,6 +1357,8 @@ fn ordinary_chat(
         engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
         let tk = Tokenizer::load(&engine.model.g);
         engine.attach_patches("chat", &options.patches, options.no_patch, options.quiet, Some(&tk))?;
+        #[cfg(feature = "rocm-iq3")]
+        engine.configure_decode(options, "chat", true)?;
         report_policy(&engine);
         let allow_reload = !engine.model.uses_packed_iq();
         let session = fresh_session(&mut engine, tk.eos);

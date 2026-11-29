@@ -47,6 +47,8 @@ mod packed_dense;
 mod tail;
 #[cfg(feature = "rocm-iq3")]
 mod whole_decode;
+#[cfg(feature = "rocm-iq3")]
+pub(super) mod verify_graph;
 
 use packed_dense::Projection;
 
@@ -75,6 +77,10 @@ pub(super) struct Step<'a> {
     whole_meta: Option<[u32; 2]>,
     #[cfg(feature = "rocm-iq3")]
     draft_rows: usize,
+    #[cfg(feature = "rocm-iq3")]
+    verifier_prefix: [u32; 3],
+    #[cfg(feature = "rocm-iq3")]
+    verify_live: Option<verify_graph::LiveInputs>,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
     #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
@@ -112,6 +118,10 @@ impl<'a> Step<'a> {
             whole_meta: None,
             #[cfg(feature = "rocm-iq3")]
             draft_rows: 0,
+            #[cfg(feature = "rocm-iq3")]
+            verifier_prefix: [0; 3],
+            #[cfg(feature = "rocm-iq3")]
+            verify_live: None,
             prefill,
             ms_strict_width: None,
             #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
@@ -526,7 +536,7 @@ impl<'a> Step<'a> {
         self.device.stream.context().bind_to_thread()?;
         self.generation = generation;
         #[cfg(feature = "rocm-iq3")]
-        if logits && generation && self.can_capture_whole() {
+        if logits && argmax && generation && self.can_capture_whole() {
             return self.decode_whole(pos, token, argmax);
         }
         self.device.stage_embedding(self.model, &[token])?;
@@ -565,14 +575,47 @@ impl<'a> Step<'a> {
         readout: Option<&mut LogitReadout<'_>>,
         cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<()> {
-        let positions = start..start + ids.len();
-        let first_readout = readout.as_ref().map(|readout| readout.first);
+        self.prefill_rows(start, ids, emit, readout, cancel, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_rows(
+        &mut self,
+        start: usize,
+        ids: &[u32],
+        emit: bool,
+        readout: Option<&mut LogitReadout<'_>>,
+        cancel: Option<&dyn Fn() -> bool>,
+        all_argmax: bool,
+    ) -> Result<()> {
         self.device.stage_embedding(self.model, ids)?;
+        self.prefill_body(start, ids.len(), emit, readout, cancel, all_argmax)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_body(
+        &mut self,
+        start: usize,
+        count: usize,
+        emit: bool,
+        readout: Option<&mut LogitReadout<'_>>,
+        cancel: Option<&dyn Fn() -> bool>,
+        all_argmax: bool,
+    ) -> Result<()> {
+        let positions = start..start + count;
+        let first_readout = readout.as_ref().map(|readout| readout.first);
         let group_ffn_prep = self.prefill.is_fast();
         let last = positions.end - 1;
         self.reuse_experts = true;
         for (tile, pos) in positions.clone().enumerate() {
             self.arena_index = last - pos;
+            #[cfg(feature = "rocm-iq3")]
+            if let Some(live) = self.verify_live {
+                self.verify_embed(tile, live)?;
+            } else {
+                self.embed(pos, tile)?;
+            }
+            #[cfg(not(feature = "rocm-iq3"))]
             self.embed(pos, tile)?;
             if (tile + 1).is_multiple_of(super::prefill::FAST_PREFILL_WIDTH) || pos == last {
                 super::prefill::checkpoint(&self.device.stream, cancel)?;
@@ -648,11 +691,22 @@ impl<'a> Step<'a> {
             })?;
         #[cfg(feature = "rocm-iq3")]
         self.draft_head(cur, &mut blocks)?;
-        if let Some(readout) = readout.filter(|readout| readout.first <= last) {
+        if all_argmax || first_readout.is_some_and(|first| first <= last) {
+            let mut readout = readout;
+            let first = if all_argmax {
+                start
+            } else {
+                start.max(first_readout.unwrap())
+            };
             blocks.push(cur);
-            for pos in start.max(readout.first)..=last {
+            for pos in first..=last {
                 self.project_head(last - pos, &blocks)?;
-                readout.read(self.device, self.ar, pos)?;
+                if let Some(readout) = readout.as_deref_mut().filter(|r| r.first <= pos) {
+                    readout.read(self.device, self.ar, pos)?;
+                }
+                if all_argmax {
+                    self.write_argmax(pos)?;
+                }
             }
             blocks.pop();
         }
@@ -660,6 +714,25 @@ impl<'a> Step<'a> {
             self.output(last, cur, &mut blocks, true)?;
         }
         Ok(())
+    }
+
+    fn write_argmax(&mut self, pos: usize) -> Result<()> {
+        let ar = self.ar;
+        let act = 0..ar.allocation_words();
+        let am = ArgmaxArgs {
+            logits_off: ar.logits,
+            n: self.model.n_vocab as u32,
+            part_off: ar.amax,
+            nparts: ARGMAX_PARTS as u32,
+            out_index: pos as u32 + 1,
+            ..Default::default()
+        };
+        self.go_in(KernelId::Argmax1, &am, (ARGMAX_PARTS, 1, 1), 1024, act.clone(), 0)?;
+        #[cfg(feature = "rocm-iq3")]
+        if let Some(live) = self.verify_live {
+            return self.whole_argmax(am, live.meta_at(pos), act);
+        }
+        self.go_in(KernelId::Argmax2, &am, (1, 1, 1), 32, act, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -677,6 +750,8 @@ impl<'a> Step<'a> {
     ) -> Result<usize> {
         self.bind_attention(visit.layer)?;
         let xin = self.attention_prep(cur, blocks, msg, positions.len())?;
+        #[cfg(feature = "rocm-iq3")]
+        let first_readout = if self.draft_rows != 0 { Some(positions.start) } else { first_readout };
         let query_start = self.final_tail_start(visit, &positions, first_readout);
         let tokens = positions.end - query_start;
         #[cfg(feature = "rocm-iq3")]
@@ -798,6 +873,30 @@ impl<'a> Step<'a> {
         threads: u32,
     ) -> Result<()> {
         self.go_in(name, arg, grid, threads, self.act_range(), 0)
+    }
+
+    // Journal-carrying twin of `go_in`: a verifier prefix reroutes the launch
+    // to the prefix kernel so conv taps reach the trial journal as well.
+    #[cfg(feature = "rocm-iq3")]
+    fn go_history<T: Argument>(
+        &mut self,
+        names: [KernelId; 2],
+        args: &T,
+        grid: (usize, usize, usize),
+        threads: u32,
+        act: Range<usize>,
+    ) -> Result<()> {
+        if self.verifier_prefix != [0; 3] {
+            return self.go_packed(
+                names[1],
+                &ArgPack::with_prefix(args, self.verifier_prefix),
+                grid,
+                threads,
+                act,
+                0,
+            );
+        }
+        self.go_in(names[0], args, grid, threads, act, 0)
     }
 
     fn go_in<T: Argument>(
@@ -1681,7 +1780,13 @@ impl<'a> Step<'a> {
             arena_stride,
             tokens: tokens as u32,
         };
-        self.go_in(KernelId::AttnPostChunk, &args, (E / 32, 1, 1), 32, arenas, 0)?;
+        self.go_history(
+            [KernelId::AttnPostChunk, KernelId::AttnPostChunkPrefix],
+            &args,
+            (E / 32, 1, 1),
+            32,
+            arenas,
+        )?;
         Ok(mid)
     }
 
@@ -1698,7 +1803,17 @@ impl<'a> Step<'a> {
             (remaining - 1) as u32 * arena_stride,
             arena_stride,
         );
-        self.go_in(KernelId::FullKvPrepare, &args, (NKV, 1, 1), 128, arenas, 0)
+        #[cfg(feature = "rocm-iq3")]
+        if self.verify_live.is_some() {
+            return self.verify_prepare_full(&args, arenas);
+        }
+        self.go_history(
+            [KernelId::FullKvPrepare, KernelId::FullKvPreparePrefix],
+            &args,
+            (NKV, 1, 1),
+            128,
+            arenas,
+        )
     }
 
     fn attention_chunk(
@@ -1728,6 +1843,11 @@ impl<'a> Step<'a> {
             nsplit: [0; super::prefill::ATTENTION_PREFILL_WIDTH],
         };
         let swa = self.model.layers[visit.layer].swa;
+        #[cfg(feature = "rocm-iq3")]
+        if self.verify_live.is_some() {
+            self.verify_attention(positions, visit, arenas.clone(), &args, swa, kv_prepared)?;
+            return self.verify_combine(&args, tokens, arenas, swa);
+        }
         let cap = self.cache.slot(visit.slot).2 as usize;
         let grouped = tokens > 1
             && if swa {
@@ -1818,13 +1938,12 @@ impl<'a> Step<'a> {
                 kv_stage_off: self.ar.act,
             };
             // Keep the old ring unchanged until all causal readers finish.
-            self.go_in(
-                KernelId::SwaKvPrepare,
+            self.go_history(
+                [KernelId::SwaKvPrepare, KernelId::SwaKvPreparePrefix],
                 &args,
                 (NKV, 1, 1),
                 128,
                 arenas.clone(),
-                0,
             )?;
             if tensor {
                 self.swa_tensor_attention(&args, arenas.clone())?;
@@ -1834,13 +1953,12 @@ impl<'a> Step<'a> {
             self.go_in(KernelId::SwaKvCommit, &args, (tokens, NKV, 1), 128, arenas, 0)
         } else {
             if !kv_prepared {
-                self.go_in(
-                    KernelId::FullKvPrepare,
+                self.go_history(
+                    [KernelId::FullKvPrepare, KernelId::FullKvPreparePrefix],
                     &args,
                     (NKV, 1, 1),
                     128,
                     arenas.clone(),
-                    0,
                 )?;
             }
             if tensor {
@@ -2274,13 +2392,12 @@ impl<'a> Step<'a> {
             return Ok(());
         }
         self.arena_index = 0;
-        self.go_in(
-            KernelId::MoePostChunk,
+        self.go_history(
+            [KernelId::MoePostChunk, KernelId::MoePostChunkPrefix],
             args,
             (E / 32, 1, 1),
             32,
             self.ar.rows(0..args.token_count as usize),
-            0,
         )
     }
 }

@@ -41,6 +41,9 @@ kernels! {
     Argmax2 => "k_argmax2",
     WholeArgmax2 => "k_whole_argmax2",
     DraftTap => "k_draft_tap",
+    VerifyEmbed => "k_verify_embed",
+    VerifyPack => "k_verify_pack",
+    VerifyCollect => "k_verify_collect",
 
     // `matvec.module`
     Mv => "k_mv",
@@ -114,6 +117,19 @@ kernels! {
     PagedSealV8 => "k_paged_seal_v8",
     PagedPublishV8 => "k_paged_publish_v8",
     PagedTensorHistoryV8 => "k_paged_tensor_history_v8",
+
+    // Dense W4 verifier prefix modules
+    AttnPostChunkPrefix => "k_attn_post_chunk_prefix",
+    CommitConvPrefix => "k_commit_conv_prefix",
+    SwaKvPreparePrefix => "k_swa_kv_prepare_prefix",
+    FullKvPreparePrefix => "k_full_kv_prepare_prefix",
+    VerifyFullKvPrepare => "k_verify_full_kv_prepare",
+    VerifyFullAttn => "k_verify_full_attn",
+    VerifySwaKvPrepare => "k_verify_swa_kv_prepare",
+    VerifySwaAttn => "k_verify_swa_attn",
+    VerifySwaKvCommit => "k_verify_swa_kv_commit",
+    VerifyAttnCombine => "k_verify_attn_combine",
+    MoePostChunkPrefix => "k_moe_post_chunk_prefix",
 }
 
 impl KernelId {

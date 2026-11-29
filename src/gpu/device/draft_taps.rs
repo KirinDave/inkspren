@@ -37,7 +37,25 @@ impl Device {
         if self.draft_taps.is_some() {
             self.stream.synchronize()?;
             self.whole_decode.graphs[2..].fill_with(|| None);
+            #[cfg(feature = "rocm-iq3")]
+            if let Some(v) = &mut self.whole_decode.verify {
+                v.graph = None;
+            }
             self.draft_taps = None;
+        }
+        Ok(())
+    }
+
+    // Rewind the retained frontier to zero after a producer reset, keeping the
+    // lease and its consumer. `next` is host-side bookkeeping only: tap
+    // kernels always write lease rows [0..chunk) on this stream and the
+    // consumer reads them there before `next` advances. Captured graphs bake
+    // the unchanged lease address, so no graph is invalidated here.
+    #[allow(dead_code)]
+    pub(in crate::gpu) fn restart_draft_taps(&mut self) -> Result<()> {
+        if let Some(tap) = &mut self.draft_taps {
+            self.stream.synchronize()?;
+            tap.next = 0;
         }
         Ok(())
     }

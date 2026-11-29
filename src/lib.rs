@@ -43,6 +43,8 @@ pub mod session;
 #[cfg(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))]
 extern crate self as inkling;
 #[cfg(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))]
+mod assets;
+#[cfg(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))]
 mod cli;
 #[cfg(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))]
 pub mod gpu;

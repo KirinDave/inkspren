@@ -3,6 +3,11 @@
     not(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))
 ))]
 mod cli;
+#[cfg(any(
+    test,
+    not(all(feature = "cartridge", target_os = "linux", target_arch = "x86_64"))
+))]
+mod assets;
 #[cfg(all(
     any(
         test,

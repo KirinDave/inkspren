@@ -2781,20 +2781,17 @@ pub struct MappedTokenSlice {
     pub trail_text: String, // any partial bytes after t_end (usually empty)
 }
 
-/// Pure CPU mapper: map `[byte_start, byte_end)` inside `tokens` (decoded via `decode_tok`) to
+/// Map `[byte_start, byte_end)` inside decoded `tokens` to
 /// `[t_start, t_end)` plus `lead_text` / `trail_text`, verifying exact byte-for-byte equality
 /// (`lead_text + decoded[t_start..t_end] + trail_text == expected_slice`).
 /// Returns `None` on any mismatch or invalid UTF-8 boundary so callers safely fall back to raw text.
-pub fn map_byte_span_to_tokens<F>(
+pub(crate) fn map_byte_span_to_tokens(
     tokens: &[u32],
+    tk: &Tokenizer,
     byte_start: usize,
     byte_end: usize,
     expected_slice: &str,
-    decode_tok: F,
-) -> Option<MappedTokenSlice>
-where
-    F: Fn(u32) -> Vec<u8>,
-{
+) -> Option<MappedTokenSlice> {
     if byte_start > byte_end || (byte_end - byte_start) != expected_slice.len() {
         return None;
     }
@@ -2812,10 +2809,9 @@ where
     let mut t_end = 0usize;
     let mut lead_bytes: Vec<u8> = Vec::new();
     let mut trail_bytes: Vec<u8> = Vec::new();
-    let mut tok_cache: Vec<Vec<u8>> = Vec::new();
 
     for (idx, &tok) in tokens.iter().enumerate() {
-        let tb = decode_tok(tok);
+        let tb = tk.decode_bytes(tok);
         let tok_start = cur;
         let tok_end = cur + tb.len();
         cur = tok_end;
@@ -2827,7 +2823,14 @@ where
             break;
         }
 
-        if tok_start >= byte_start && tok_end <= byte_end {
+        let start = tok_start.max(byte_start);
+        let end = tok_end.min(byte_end);
+        let overlap = &tb[start - tok_start..end - tok_start];
+        if overlap != &expected_slice.as_bytes()[start - byte_start..end - byte_start] {
+            return None;
+        }
+
+        if tok_start == start && tok_end == end {
             if tb.is_empty() && t_start.is_none() {
                 continue;
             }
@@ -2835,60 +2838,41 @@ where
                 t_start = Some(idx);
             }
             t_end = idx + 1;
-            tok_cache.push(tb);
+        } else if t_start.is_none() {
+            lead_bytes.extend_from_slice(overlap);
         } else {
-            let ov_a = tok_start.max(byte_start) - tok_start;
-            let ov_b = tok_end.min(byte_end) - tok_start;
-            if t_start.is_none() {
-                lead_bytes.extend_from_slice(&tb[ov_a..ov_b]);
-            } else {
-                trail_bytes.extend_from_slice(&tb[ov_a..ov_b]);
-            }
+            trail_bytes.extend_from_slice(overlap);
         }
+    }
+    if cur < byte_end {
+        return None;
     }
 
     let (mut ts, mut te) = match t_start {
         Some(s) => (s, t_end),
         None => (0, 0),
     };
-    let mut cache_lo = 0usize;
-    let mut cache_hi = tok_cache.len();
 
     // Handle byte-level BPE multi-byte UTF-8 splits across straddling boundaries cleanly.
     let mut absorbed = 0usize;
-    while std::str::from_utf8(&lead_bytes).is_err() && cache_lo < cache_hi && absorbed < 4 {
-        lead_bytes.extend_from_slice(&tok_cache[cache_lo]);
-        cache_lo += 1;
+    while std::str::from_utf8(&lead_bytes).is_err() && ts < te && absorbed < 4 {
+        lead_bytes.extend_from_slice(tk.decode_bytes(tokens[ts]));
         ts += 1;
         absorbed += 1;
     }
     absorbed = 0;
-    while std::str::from_utf8(&trail_bytes).is_err() && cache_lo < cache_hi && absorbed < 4 {
-        cache_hi -= 1;
+    while std::str::from_utf8(&trail_bytes).is_err() && ts < te && absorbed < 4 {
         te -= 1;
-        let mut combined = tok_cache[cache_hi].clone();
-        combined.extend_from_slice(&trail_bytes);
-        trail_bytes = combined;
+        trail_bytes.splice(..0, tk.decode_bytes(tokens[te]).iter().copied());
         absorbed += 1;
     }
-    if cache_lo == cache_hi {
+    if ts == te {
         if std::str::from_utf8(&lead_bytes).is_err() || std::str::from_utf8(&trail_bytes).is_err() {
             lead_bytes.extend_from_slice(&trail_bytes);
             trail_bytes.clear();
         }
         ts = 0;
         te = 0;
-    }
-
-    let mut reconstructed = Vec::with_capacity(expected_slice.len());
-    reconstructed.extend_from_slice(&lead_bytes);
-    for tb in &tok_cache[cache_lo..cache_hi] {
-        reconstructed.extend_from_slice(tb);
-    }
-    reconstructed.extend_from_slice(&trail_bytes);
-
-    if reconstructed.as_slice() != expected_slice.as_bytes() {
-        return None;
     }
 
     let lead_text = String::from_utf8(lead_bytes).ok()?;
@@ -2916,10 +2900,10 @@ pub fn map_file_byte_span_in_tokens(
     let hdr_len = format!("// === FILE: {rel_path} ===\n").len();
     map_byte_span_to_tokens(
         tokens,
+        tk,
         hdr_len + byte_start,
         hdr_len + byte_end,
         expected,
-        |t| tk.decode_bytes(t),
     )
 }
 
@@ -3563,7 +3547,10 @@ fn build_realistic_test_file(
 
 #[cfg(target_os = "macos")]
 fn decode_tokens_string(tk: &Tokenizer, toks: &[u32]) -> String {
-    let bytes: Vec<u8> = toks.iter().flat_map(|&t| tk.decode_bytes(t)).collect();
+    let bytes: Vec<u8> = toks
+        .iter()
+        .flat_map(|&t| tk.decode_bytes(t).iter().copied())
+        .collect();
     String::from_utf8_lossy(&bytes).to_string()
 }
 
@@ -4108,105 +4095,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_map_byte_span_to_tokens_exact_and_straddling_newlines() {
-        // Synthetic vocabulary with exact line-aligned tokens, tokens straddling '\n',
-        // and a 3-byte UTF-8 symbol '⚡' (0xE2 0x9A 0xA1) split across two byte-BPE tokens!
-        let vocab: Vec<&[u8]> = vec![
-            b"// === FILE: demo.rs ===\n", // 0: 25 B [0..25)
-            b"fn alpha() {\n",             // 1: 13 B [25..38)
-            b"    let x = 1;\n",           // 2: 15 B [38..53)
-            b"}\nfn beta() {\n",           // 3: 14 B [53..67)  <-- straddles '\n' between line 3 & 4!
-            b"    let y = 2;\n    let ",   // 4: 23 B [67..90)  <-- straddles '\n' between line 5 & 6!
-            b"z = 3;\n",                   // 5:  7 B [90..97)
-            &[b'}', b'\n', 0xE2],          // 6:  3 B [97..100) <-- straddles '\n' AND splits '⚡'!
-            &[0x9A, 0xA1, b' ', b'o', b'k', b'\n'], // 7: 6 B [100..106)
-            b"\n",                         // 8:  1 B [106..107) (format_file_document trailing '\n')
-        ];
-        let tokens: Vec<u32> = (0..vocab.len() as u32).collect();
-        let decode = |t: u32| -> Vec<u8> { vocab[t as usize].to_vec() };
+    fn file_span_maps_with_real_tokenizer_and_rejects_changed_bytes() {
+        // Metadata-only GGUF: GPT-2 byte alphabet and merges for abc, def and ghi.
+        let g = inkling::gguf::Gguf::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/ikv/fixtures/span-tokenizer.gguf"
+        ))
+        .unwrap();
+        let tk = Tokenizer::load(&g);
+        let name = "demo.txt";
+        let text = "abcdefghi\n";
+        let tokens = tk.encode(&format_file_document(name, text), false);
+        let m = map_file_byte_span_in_tokens(&tokens, &tk, name, text, 1, 8).unwrap();
+        assert_eq!(m.lead_text, "bc");
+        assert_eq!(m.trail_text, "gh");
+        assert_eq!(&tokens[m.t_start..m.t_end], tk.encode("def", false));
+        assert!(map_file_byte_span_in_tokens(&tokens, &tk, name, "abcDefghi\n", 1, 8).is_none());
+        assert!(map_file_byte_span_in_tokens(&tokens, &tk, name, text, 1, 50).is_none());
 
-        let mut full_bytes = Vec::new();
-        for &t in &tokens {
-            full_bytes.extend_from_slice(&decode(t));
-        }
-        let full_doc = String::from_utf8(full_bytes).expect("valid UTF-8 doc");
-        let hdr = "// === FILE: demo.rs ===\n";
-        assert!(full_doc.starts_with(hdr));
-        let file_text = &full_doc[hdr.len()..full_doc.len() - 1]; // strip header + extra trailing '\n'
+        let exact = map_file_byte_span_in_tokens(&tokens, &tk, name, text, 0, 6).unwrap();
+        assert!(exact.lead_text.is_empty() && exact.trail_text.is_empty());
+        assert_eq!(
+            &tokens[exact.t_start..exact.t_end],
+            tk.encode("abcdef", false)
+        );
+        let fragments = map_file_byte_span_in_tokens(&tokens, &tk, name, text, 2, 5).unwrap();
+        assert_eq!((fragments.t_start, fragments.t_end), (0, 0));
+        assert_eq!(fragments.lead_text, "cde");
+        assert!(fragments.trail_text.is_empty());
 
-        // Helper verifying exact reconstruction invariant!
-        let verify = |b0: usize, b1: usize| -> MappedTokenSlice {
-            let expected = &file_text[b0..b1];
-            let m = map_byte_span_to_tokens(
-                &tokens,
-                hdr.len() + b0,
-                hdr.len() + b1,
-                expected,
-                decode,
-            )
-            .expect("mapping must succeed");
-            let mut recon = m.lead_text.clone();
-            for &t in &tokens[m.t_start..m.t_end] {
-                recon.push_str(std::str::from_utf8(&decode(t)).unwrap());
-            }
-            recon.push_str(&m.trail_text);
-            assert_eq!(recon, expected, "exact byte reconstruction failed");
-            m
-        };
-
-        // 1. Exact token-aligned slice (lines 1..=2: "fn alpha() {\n    let x = 1;\n")
-        let s1 = "fn alpha() {\n    let x = 1;\n";
-        let m1 = verify(0, s1.len());
-        assert_eq!((m1.t_start, m1.t_end), (1, 3));
-        assert!(m1.lead_text.is_empty());
-        assert!(m1.trail_text.is_empty());
-
-        // 2. Straddling '\n' on two adjacent tokens with zero wholly-contained inner tokens
-        let start_beta = file_text.find("fn beta()").unwrap();
-        let end_line5 = file_text.find("    let z = 3;").unwrap();
-        let m2 = verify(start_beta, end_line5);
-        assert_eq!(m2.lead_text, "fn beta() {\n    let y = 2;\n");
-        assert_eq!((m2.t_start, m2.t_end), (0, 0));
-        assert!(m2.trail_text.is_empty());
-
-        // 2b. Straddling '\n' at BOTH start (tok 3) AND end (tok 6) with wholly-contained inner tokens [4..6)!
-        let start_bolt = file_text.find("⚡").unwrap();
-        let m2b = verify(start_beta, start_bolt);
-        assert_eq!(m2b.lead_text, "fn beta() {\n");
-        assert_eq!((m2b.t_start, m2b.t_end), (4, 6));
-        assert_eq!(m2b.trail_text, "}\n");
-
-        // 3. Straddling '\n' at start + wholly contained inner tokens (lines 4..=6)
-        let end_line6 = file_text.find("}\n⚡").unwrap();
-        let m3 = verify(start_beta, end_line6);
-        assert_eq!(m3.lead_text, "fn beta() {\n");
-        assert_eq!((m3.t_start, m3.t_end), (4, 6));
-        assert!(m3.trail_text.is_empty());
-
-        // 4. Multi-byte UTF-8 '⚡' split across straddling boundary token 6 + token 7!
-        let m4 = verify(start_bolt, file_text.len());
-        assert_eq!(m4.lead_text, "⚡ ok\n");
-        assert_eq!((m4.t_start, m4.t_end), (0, 0));
-
-        // 5. Span covering lines 1..=6 with straddling end at tok 6 ("}\n" before 0xE2)
-        let end_brace = start_bolt;
-        let m5 = verify(0, end_brace);
-        assert_eq!((m5.t_start, m5.t_end), (1, 6));
-        assert!(m5.lead_text.is_empty());
-        assert_eq!(m5.trail_text, "}\n");
-
-        // 6. Mismatched expected_slice MUST return None (safe fallback!)
-        assert!(map_byte_span_to_tokens(
-            &tokens,
-            hdr.len(),
-            hdr.len() + s1.len(),
-            &"X".repeat(s1.len()),
-            decode,
-        )
-        .is_none());
-
-        // 7. Out-of-bounds span MUST return None!
-        assert!(map_byte_span_to_tokens(&tokens, 500, 505, "12345", decode).is_none());
+        // The first byte of ⚡ shares a token with !, outside the requested span.
+        let text = "!⚡ghi\n";
+        assert!(tk
+            .encode(text, false)
+            .iter()
+            .any(|&id| tk.decode_bytes(id) == b"!\xe2"));
+        let tokens = tk.encode(&format_file_document(name, text), false);
+        let unicode = map_file_byte_span_in_tokens(&tokens, &tk, name, text, 1, 7).unwrap();
+        assert_eq!(unicode.lead_text, "⚡");
+        assert_eq!(
+            &tokens[unicode.t_start..unicode.t_end],
+            tk.encode("ghi", false)
+        );
+        assert!(unicode.trail_text.is_empty());
     }
 
     /// Construct a valid spec-compliant `IKV1` cartridge on disk purely on CPU (ZERO GPU!)

@@ -9,6 +9,11 @@
 // ABI (decode_common.h): buffers W, PB, A, KV, CS, toks and an ArgPack. W and toks are unused. ArgPack
 // index 0 carries the dispatch's argument struct, as engine.rs passes one struct per dispatch.
 //
+// The grouped dynamic verify kernels (k_verify_*) replace the chunk kernels of an FP16 verification
+// chunk: they take one WholeDecodeMeta row per token from the ArgPack trailer and select the live
+// rows and splits inside the kernel, so one launch config serves a chunk of any width. Their
+// argument structs are thin, row-independent halves; see "grouped dynamic verify dispatch" below.
+//
 // k_attn: grid (nsplit, NKV), 128 threads (4 waves of 32). Workgroup (sp, g) owns key split sp of kv
 // head g and serves q heads 3g..3g+2: K/V short conv with its state update, K clip, V RMSNorm, Q clip,
 // R clip, log-scale tau, relative-position bias, per-head sink and a partial online softmax, written
@@ -31,11 +36,56 @@
 //    split is still reading, with no in-kernel way to observe the ordering.
 #include "decode_common.h"
 #include "whole_decode.h"
+#include "verifier_prefix.h"
 #ifdef INK_KV8
 #include "kv8_device.h"
 #endif
 
 static constexpr uint PREFILL_WIDTH = 128;
+
+// ---- grouped dynamic verify dispatch
+// One verify dispatch serves a whole FP16 verification chunk: up to W4 tokens today (widen the
+// grid to serve W8), each with its own position, log-scale and key split. The host writes those
+// per-row values into a table of WholeDecodeMeta (whole_decode.h) and points the ArgPack trailer at
+// it, so the kernel decides which rows and splits are live instead of the host packing them into
+// the argument struct. The row-independent half of the arguments still comes from the struct at
+// [0, sizeof(Args)) of the same pack, which stays at or below VERIFY_META_WORD; ordinary kernels
+// never read the trailer.
+//
+// Trailer words:
+//   [VERIFY_META_WORD, VERIFY_RING_WORD)   lo then hi word of the row table's device pointer
+//   [VERIFY_RING_WORD, VERIFY_RING_WORD+4) static ring flag of the dispatch: 0 full, 1 sliding
+//   [1008, 1020)                           VerifierPrefix, read as verifier_prefix.h does
+//
+// A row's split for this dispatch's plane is rows[i].split[ring]: keys (nkeys), key_span (kps) and
+// count (nsplit). Live rows are the chronological prefix [0, live), the rows whose split count is
+// nonzero; row 0 is the oldest token of the chunk and row i sits at rows[i].pos. Prepare and commit
+// walk the chunk from row 0's position, and rows past the last live one are never touched.
+constexpr uint VERIFY_META_WORD = 984;
+constexpr uint VERIFY_RING_WORD = 992;
+static_assert(VERIFY_RING_WORD == VERIFY_META_WORD + 8);
+
+// The row table and attention plane of one verify dispatch.
+struct VerifyRows {
+    const WholeDecodeMeta *rows;
+    uint ring;
+
+    __device__ __forceinline__ static VerifyRows read(const ArgPack &pack) {
+        uint words[3];
+        ink_memcpy(words, pack.bytes + VERIFY_META_WORD, sizeof(words));
+        return {&whole_meta(words[0], words[1]), words[2]};
+    }
+    __device__ __forceinline__ const WholeDecodeMeta::Split &split(uint row) const {
+        return rows[row].split[ring];
+    }
+};
+
+// Live rows of the table, bounded by the dispatch's width (its grid's x extent).
+__device__ __forceinline__ uint verify_live(const VerifyRows &meta) {
+    uint live = 0;
+    while (live < gridDim.x && meta.split(live).count != 0) ++live;
+    return live;
+}
 
 // mirrors abi.rs CombineArgs
 struct alignas(4) CombineArgs { uint part_off, nsplit, gate_off, out_off; };
@@ -158,6 +208,25 @@ static_assert(sizeof(SlidingAttentionArgs) == 920);
 static_assert(__builtin_offsetof(SlidingAttentionArgs, kv_stage_off) == 916);
 #endif
 
+// Mirrors abi.rs VerifyAttnArgs: the row-independent half of a grouped verify dispatch. Position,
+// log-scale, key range and split of a row come from the row table, not from these arguments.
+struct VerifyAttnArgs {
+    AttnArgs attn;
+    uint arena_base, arena_stride;
+};
+static_assert(sizeof(VerifyAttnArgs) == 144);
+static_assert(sizeof(VerifyAttnArgs) <= VERIFY_META_WORD);
+
+#if defined(INK_SWA_ATTN_ONLY)
+// Mirrors abi.rs VerifySlidingArgs. Staging borrows dead expert activation, as in the chunk path.
+struct VerifySlidingArgs {
+    VerifyAttnArgs chunk;
+    uint kv_stage_off;
+};
+static_assert(sizeof(VerifySlidingArgs) == 148);
+static_assert(__builtin_offsetof(VerifySlidingArgs, kv_stage_off) == 144);
+#endif
+
 struct SlidingHistory {
     const float *stage;
     uint start, stride;
@@ -168,24 +237,32 @@ struct SlidingHistory {
 };
 
 #if defined(INK_FULL_ATTN_ONLY) || defined(INK_SWA_ATTN_ONLY)
-// One block per KV head advances raw taps oldest-first. The consumed projection
-// pair becomes that query's FP32 current row. SWA stages FP16 separately until
-// every query has finished reading the old ring.
-template<bool Sliding>
+// One block per KV head walks a chunk's rows oldest-first with the raw taps in registers, so a
+// chunk's rows cannot be spread over blocks that run concurrently. The consumed projection pair
+// becomes that query's FP32 current row. SWA stages FP16 separately until every query has finished
+// reading the old ring.
+template<bool Sliding, bool Prefix = false>
 __device__ __forceinline__ void kv_prepare(
-    const FullAttentionArgs &chunk, uint stage_off, const uchar *PB, float *A, half *KV, float *CS
+    AttnArgs a, uint g, uint arena_base, uint arena_stride, uint tokens, uint stage_off,
+    const uchar *PB, float *A, half *KV, float *CS, VerifierPrefix prefix = {}
 ) {
-    AttnArgs a = chunk.attn;
-    const uint tid = threadIdx.x, g = blockIdx.x, c = g * HD + tid;
+    const uint tid = threadIdx.x, c = g * HD + tid;
     const uint sg = tid >> 5, lane = tid & 31;
     float *kh = CS + a.cs_off + c * 3, *vh = kh + NKV * HD * 3;
     ConvTaps kt = ConvTaps::load(kh), vt = ConvTaps::load(vh);
     __shared__ float red[4][8];
-    for (uint row = 0; row < chunk.tokens; ++row, ++a.pos) {
-        float *arena = chunk.arena(A, row);
+    for (uint row = 0; row < tokens; ++row, ++a.pos) {
+        float *arena = A + (arena_base - row * arena_stride);
         constexpr float scale = Sliding ? 0.4472135954999579f : 1.0f / 3.0f;
         const float kx = conv_kv(arena, PB, a.k_off, a.kconv_w, a.kdyn_off, g, c, scale, kt);
         const float vx = conv_kv(arena, PB, a.v_off, a.vconv_w, a.vdyn_off, g, c, scale, vt);
+        if constexpr (Prefix) {
+            if (prefix && row == 0) {
+                prefix.first(a.cs_off / 3 + c, kt.h2);
+                prefix.first(a.cs_off / 3 + NKV * HD + c, vt.h2);
+            }
+            if (row + 1 == prefix.keep) { kt.store(kh); vt.store(vh); }
+        }
         reduce_kv(kx, vx, red, sg, lane);
         __syncthreads();
         if constexpr (Sliding) {
@@ -203,23 +280,80 @@ __device__ __forceinline__ void kv_prepare(
             stage[NKV * HD + c] = __float2half_rn(v);
 #endif
         } else {
-            store_kv(a, KV, g, tid, kx, vx, red, arena + a.k_off + g * HD, arena + a.v_off + g * HD);
+            if constexpr (Prefix) {
+                if (prefix.keep && row >= prefix.keep) {
+                    const auto [k, v] = normalize_kv(kx, vx, red);
+                    arena[a.k_off + c] = k;
+                    arena[a.v_off + c] = v;
+                } else {
+                    store_kv(a, KV, g, tid, kx, vx, red, arena + a.k_off + g * HD, arena + a.v_off + g * HD);
+                }
+            } else {
+                store_kv(a, KV, g, tid, kx, vx, red, arena + a.k_off + g * HD, arena + a.v_off + g * HD);
+            }
         }
         // No wave may overwrite this row's reduction while another wave reads it.
         __syncthreads();
     }
-    kt.store(kh); vt.store(vh);
+    if (!Prefix || !prefix.keep) { kt.store(kh); vt.store(vh); }
 }
 
 #if defined(INK_FULL_ATTN_ONLY) && !defined(INK_TENSOR_ATTN_ONLY)
 INK_KERNEL(k_full_kv_prepare) {
-    kv_prepare<false>(arg<FullAttentionArgs>(packed_args), 0, PB, A, KV, CS);
+    const auto chunk = arg<FullAttentionArgs>(packed_args);
+    kv_prepare<false>(chunk.attn, blockIdx.x, chunk.arena_base, chunk.arena_stride, chunk.tokens, 0,
+                      PB, A, KV, CS);
 }
+#ifndef INK_KV8
+INK_KERNEL(k_full_kv_prepare_prefix) {
+    const auto chunk = arg<FullAttentionArgs>(packed_args);
+    kv_prepare<false, true>(chunk.attn, blockIdx.x, chunk.arena_base, chunk.arena_stride,
+                            chunk.tokens, 0, PB, A, KV, CS, VerifierPrefix::read(packed_args));
+}
+// Grouped dynamic prepare: grid (width, splits, NKV), and only row 0 with split 0 walks the chunk.
+// The taps advance one row at a time, so this block takes row 0's position from the row table and
+// walks the live rows itself, leaving the taps in CS where the next dispatch picks them up. The
+// eager prefix capture matches the chunk path: row 0's raw projections are recorded, rows at and
+// past prefix.keep stay unnormalized in the arena instead of entering the cache, and the taps are
+// journalled at prefix.keep.
+INK_KERNEL(k_verify_full_kv_prepare) {
+    const auto args = arg<VerifyAttnArgs>(packed_args);
+    if (blockIdx.x != 0 || blockIdx.y != 0) return;
+    const VerifyRows meta = VerifyRows::read(packed_args);
+    AttnArgs a = args.attn;
+    a.pos = meta.rows[0].pos;
+    a.ring = meta.ring;
+    kv_prepare<false, true>(a, blockIdx.z, args.arena_base, args.arena_stride, verify_live(meta), 0,
+                            PB, A, KV, CS, VerifierPrefix::read(packed_args));
+}
+#endif
 #elif defined(INK_SWA_ATTN_ONLY)
 INK_KERNEL(k_swa_kv_prepare) {
     const auto a = arg<SlidingAttentionArgs>(packed_args);
-    kv_prepare<true>(a.chunk, a.kv_stage_off, PB, A, KV, CS);
+    kv_prepare<true>(a.chunk.attn, blockIdx.x, a.chunk.arena_base, a.chunk.arena_stride,
+                     a.chunk.tokens, a.kv_stage_off, PB, A, KV, CS);
 }
+#ifndef INK_KV8
+INK_KERNEL(k_swa_kv_prepare_prefix) {
+    const auto a = arg<SlidingAttentionArgs>(packed_args);
+    kv_prepare<true, true>(a.chunk.attn, blockIdx.x, a.chunk.arena_base, a.chunk.arena_stride,
+                           a.chunk.tokens, a.kv_stage_off, PB, A, KV, CS,
+                           VerifierPrefix::read(packed_args));
+}
+// Grouped dynamic sliding prepare: the full plane's row-table walk, staging each live row's FP16
+// K/V in that row's arena until every query has finished reading the old ring.
+INK_KERNEL(k_verify_swa_kv_prepare) {
+    const auto args = arg<VerifySlidingArgs>(packed_args);
+    if (blockIdx.x != 0 || blockIdx.y != 0) return;
+    const VerifyRows meta = VerifyRows::read(packed_args);
+    AttnArgs a = args.chunk.attn;
+    a.pos = meta.rows[0].pos;
+    a.ring = meta.ring;
+    kv_prepare<true, true>(a, blockIdx.z, args.chunk.arena_base, args.chunk.arena_stride,
+                           verify_live(meta), args.kv_stage_off, PB, A, KV, CS,
+                           VerifierPrefix::read(packed_args));
+}
+#endif
 #endif
 #endif
 
@@ -442,6 +576,30 @@ INK_KERNEL(k_full_attn_chunk) {
     __shared__ AttentionLds lds;
     attn_partial<true>(a, sp, blockIdx.z, PB, chunk.arena(A, row), KV, CS, lds);
 }
+#ifndef INK_KV8
+// Grouped dynamic chunk attention: grid (width, splits, NKV), the shape the whole verify group is
+// dispatched with. Each block takes its position, log-scale, key range and split from its own row
+// of the table; a row past the live width has no split count and returns before touching A, as does
+// a split the row does not use.
+INK_KERNEL(k_verify_full_attn) {
+    const auto args = arg<VerifyAttnArgs>(packed_args);
+    const VerifyRows meta = VerifyRows::read(packed_args);
+    const uint row = blockIdx.x, sp = blockIdx.y;
+    const WholeDecodeMeta::Split &split = meta.split(row);
+    if (sp >= split.count) return;
+    AttnArgs a = args.attn;
+    a.pos = meta.rows[row].pos;
+    a.tau = meta.rows[row].full_tau;
+    a.nkeys = split.keys;
+    a.first_pos = a.pos + 1 - split.keys;
+    a.kps = split.key_span;
+    a.nsplit = split.count;
+    a.ring = meta.ring;
+    __shared__ AttentionLds lds;
+    attn_partial<true>(a, sp, blockIdx.z, PB, A + (args.arena_base - row * args.arena_stride),
+                       KV, CS, lds);
+}
+#endif
 #elif defined(INK_SWA_ATTN_ONLY)
 INK_KERNEL(k_swa_attn_chunk) {
     const auto args = arg<SlidingAttentionArgs>(packed_args);
@@ -461,6 +619,33 @@ INK_KERNEL(k_swa_attn_chunk) {
     __shared__ AttentionLds lds;
     attn_partial<true, true>(a, sp, blockIdx.z, PB, chunk.arena(A, row), KV, CS, lds, history);
 }
+#ifndef INK_KV8
+// Grouped dynamic sliding attention: same grid and row table as the full plane, with the window's
+// staged rows in this chunk's arenas, oldest at live row 0, so every row reads the chunk's own
+// history.
+INK_KERNEL(k_verify_swa_attn) {
+    const auto args = arg<VerifySlidingArgs>(packed_args);
+    const VerifyRows meta = VerifyRows::read(packed_args);
+    const uint row = blockIdx.x, sp = blockIdx.y;
+    const WholeDecodeMeta::Split &split = meta.split(row);
+    if (sp >= split.count) return;
+    const auto &chunk = args.chunk;
+    AttnArgs a = chunk.attn;
+    a.pos = meta.rows[row].pos;
+    a.tau = 1.0f;
+    a.nkeys = split.keys;
+    a.first_pos = a.pos + 1 - split.keys;
+    a.kps = split.key_span;
+    a.nsplit = split.count;
+    a.ring = meta.ring;
+    const SlidingHistory history{A + chunk.arena_base + args.kv_stage_off, meta.rows[0].pos,
+                                 chunk.arena_stride};
+    __shared__ AttentionLds lds;
+    attn_partial<true, true>(a, sp, blockIdx.z,
+                             PB, A + (chunk.arena_base - row * chunk.arena_stride), KV, CS, lds,
+                             history);
+}
+#endif
 
 // Same-stream after the query grid. Each row in this chunk maps to a distinct
 // physical slot; no old reader remains and the next chunk sees all new rows.
@@ -476,6 +661,28 @@ INK_KERNEL(k_swa_kv_commit) {
         KV[a.v_base + KVROW(g, idx) + tid] = stage[(NKV + g) * a.istr + tid];
     }
 }
+#ifndef INK_KV8
+// Grouped dynamic commit: grid rows are chunk rows and only split 0 works. A row past the live
+// width has no staged values and returns, and the eager prefix capture commits only the accepted
+// prefix, which the chunk path did by shrinking this dispatch's token count.
+INK_KERNEL(k_verify_swa_kv_commit) {
+    const auto args = arg<VerifySlidingArgs>(packed_args);
+    if (blockIdx.y != 0) return;
+    const VerifyRows meta = VerifyRows::read(packed_args);
+    const uint row = blockIdx.x, g = blockIdx.z, tid = threadIdx.x;
+    if (meta.split(row).count == 0) return;
+    const VerifierPrefix prefix = VerifierPrefix::read(packed_args);
+    if (prefix.keep && row >= prefix.keep) return;
+    const AttnArgs &a = args.chunk.attn;
+    const uint idx = (meta.rows[0].pos + row) % a.cap;
+    const half *stage = reinterpret_cast<const half *>(
+        A + (args.chunk.arena_base - row * args.chunk.arena_stride) + args.kv_stage_off);
+    if (tid < a.istr) {
+        KV[a.k_base + KVROW(g, idx) + tid] = stage[g * a.istr + tid];
+        KV[a.v_base + KVROW(g, idx) + tid] = stage[(NKV + g) * a.istr + tid];
+    }
+}
+#endif
 #else
 INK_KERNEL(k_attn) {
     __shared__ AttentionLds lds;
@@ -564,6 +771,22 @@ INK_KERNEL(k_attn_combine_chunk) {
     float *arena = A + (a.arena_base - token * a.arena_stride);
     attn_combine(arena, {a.part_off, a.nsplit[token], a.gate_off, a.out_off},
                  blockIdx.x, threadIdx.x);
+}
+
+// Mirrors abi.rs VerifyCombineArgs: a grouped verify combine takes its split count from the row
+// table instead of a packed array, so one dispatch serves every row's partials.
+struct VerifyCombineArgs { uint part_off, gate_off, out_off, arena_base, arena_stride; };
+static_assert(sizeof(VerifyCombineArgs) == 20);
+
+// Grid (width, NH, 1): x is the row, y the query head. A row past the live width has no partials
+// and returns.
+INK_KERNEL(k_verify_attn_combine) {
+    const auto a = arg<VerifyCombineArgs>(packed_args);
+    const VerifyRows meta = VerifyRows::read(packed_args);
+    const uint row = blockIdx.x, nsplit = meta.split(row).count;
+    if (nsplit == 0) return;
+    float *arena = A + (a.arena_base - row * a.arena_stride);
+    attn_combine(arena, {a.part_off, nsplit, a.gate_off, a.out_off}, blockIdx.y, threadIdx.x);
 }
 #else
 INK_KERNEL(k_attn_combine) {

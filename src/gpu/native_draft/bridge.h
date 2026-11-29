@@ -1,0 +1,40 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct InkDraft InkDraft;
+
+enum { INK_DRAFT_DSPARK = 1, INK_DRAFT_DFLASH2 = 2, INK_DRAFT_PROPOSAL = 7 };
+
+typedef struct {
+    uint32_t kind;
+    int32_t context;
+    const char *weights_path;
+    const char *shortlist_path; /* DSpark only. */
+    void *stream;
+    const uint8_t *embedding; /* Host mapped Q4_K rows, 1296 bytes per row. */
+    const uint8_t *head;      /* Resident device Q5_K rows, 1584 bytes per row. */
+    const float *norm;        /* Host F32 token RMSNorm, 2304 values. */
+} InkDraftConfig;
+
+/* All device operations use config.stream. No exception crosses this boundary.
+ * The stream and target operands must outlive the handle. Errors write a diagnostic
+ * into the caller's bounded buffer. No output lease is published on failure. */
+InkDraft *ink_draft_open(const InkDraftConfig *, char *error, size_t error_len);
+void ink_draft_close(InkDraft *);
+int ink_draft_reset(InkDraft *, char *error, size_t error_len);
+int ink_draft_commit(InkDraft *, const uint16_t *features, const int32_t *ids,
+                     int32_t pos, int32_t n, char *error, size_t error_len);
+/* Borrowed device [7]; consume on stream before another draft, reset, or close. */
+int ink_draft_propose(InkDraft *, int32_t root, int32_t pos, const int32_t **tokens,
+                      char *error, size_t error_len);
+void ink_draft_bytes(const InkDraft *, size_t bytes[2]);
+
+#ifdef __cplusplus
+}
+#endif

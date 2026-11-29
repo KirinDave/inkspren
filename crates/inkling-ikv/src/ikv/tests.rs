@@ -132,7 +132,10 @@ fn canonical_file_prefix_preserves_the_upstream_framing() -> StateResult<()> {
     let g = inkling::gguf::Gguf::open(&std::env::var("INK_TEST_MODEL")?)?;
     let tk = Tokenizer::load(&g);
     let ids = canonical_file_prefix(&tk);
-    let decoded: Vec<u8> = ids.iter().flat_map(|&id| tk.decode_bytes(id)).collect();
+    let decoded: Vec<u8> = ids
+        .iter()
+        .flat_map(|&id| tk.decode_bytes(id).iter().copied())
+        .collect();
     assert_eq!(decoded, CANONICAL_SINK_PREFIX.as_bytes());
     assert_eq!(ids.iter().filter(|&&id| tk.is_special(id)).count(), 5);
     println!("canonical sink: {} IDs", ids.len());

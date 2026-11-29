@@ -87,6 +87,8 @@ impl<'a> LocalChat<'a> {
             engine.device.prefix_state_fits(&engine.cache, state)
         });
         let restored = if let Some(index) = hit {
+            #[cfg(feature = "rocm-iq3")]
+            engine.bypass_drafting("restored target-only chat prefix", false)?;
             let image = &self.checkpoints.0[index];
             engine
                 .device
