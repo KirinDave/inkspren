@@ -121,7 +121,11 @@ pub(crate) struct Opts {
         any(feature = "rocm", feature = "cuda")
     ))]
     pub(crate) kv_v8_on_spill: bool,
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    ))]
     pub(crate) kv4: Option<gpu::Kv4Selection>,
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     pub(crate) kv_exact: bool,
@@ -180,9 +184,13 @@ fn print_usage(command: &str) {
             println!("  --profile fast|reference  ROCm/CUDA inference profile (default: fast)");
         }
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    ))]
     if matches!(command, "run" | "help" | "--help" | "-h") {
-        println!("  --kv4 full|sparse    ROCm run: lossy Full-attention K/V, FP16 sliding window");
+        println!("  --kv4 full|sparse    ROCm/CUDA run: lossy Full-attention K/V, FP16 sliding window");
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     if matches!(command, "run" | "chat" | "serve" | "help" | "--help" | "-h") {
@@ -250,7 +258,11 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
             any(feature = "rocm", feature = "cuda")
         ))]
         kv_v8_on_spill: false,
-        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        #[cfg(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            any(feature = "rocm", feature = "cuda")
+        ))]
         kv4: None,
         #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
         kv_exact: false,
@@ -381,7 +393,11 @@ pub(crate) fn parse_args(mut args: impl Iterator<Item = String>) -> (String, Opt
             "--kv-v8-on-spill" if matches!(cmd.as_str(), "run" | "chat" | "serve") => {
                 o.kv_v8_on_spill = true;
             }
-            #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+            #[cfg(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                any(feature = "rocm", feature = "cuda")
+            ))]
             "--kv4" => {
                 if o.kv4.is_some() {
                     eprintln!("--kv4 may be specified only once");

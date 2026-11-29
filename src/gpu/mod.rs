@@ -154,7 +154,6 @@ struct PagerPolicy {
     page_device_cap: Option<usize>,
     contiguous_only: bool,
     v8_on_spill: bool,
-    #[cfg(feature = "rocm")]
     kv4: Option<Kv4Selection>,
     #[cfg(feature = "rocm")]
     auto_sparse: bool,
@@ -351,7 +350,6 @@ impl Engine {
 
     fn reserve(&mut self, n: usize) -> Result<()> {
         self.check_position(n)?;
-        #[cfg(feature = "rocm")]
         if self.pager_policy.kv4.is_some() {
             return self.cache.reserve_swa(n, &mut self.device);
         }
@@ -375,7 +373,6 @@ impl Engine {
 
     fn prepare_range(&mut self, start: usize, end: usize) -> Result<()> {
         self.check_position(end)?;
-        #[cfg(feature = "rocm")]
         if self.pager.is_none() && self.pager_policy.kv4.is_some() {
             assert_eq!(start, 0);
             self.pager = Some(self.start_pager(0)?);
@@ -473,7 +470,6 @@ impl Engine {
             |slot| self.cache.is_full(slot),
             self.pager_policy.page_device_cap,
         )?;
-        #[cfg(feature = "rocm")]
         if let Some(selection) = self.pager_policy.kv4 {
             assert_eq!(start, 0);
             use cache::pager::wht::{Mode, Pool, Selection};
@@ -710,19 +706,12 @@ impl Engine {
         {
             return Ok(false);
         }
-        #[cfg(feature = "rocm")]
         let pager_bytes = if self.pager_policy.kv4.is_some() {
             let Some(bytes) = self.prepare_wht_prefill(end - new_ids, end)? else {
                 return Ok(false);
             };
             bytes
         } else if self.dense_covers(end) {
-            0
-        } else {
-            return Ok(false);
-        };
-        #[cfg(not(feature = "rocm"))]
-        let pager_bytes = if self.dense_covers(end) {
             0
         } else {
             return Ok(false);
@@ -775,7 +764,6 @@ impl Engine {
         Ok(false)
     }
 
-    #[cfg(feature = "rocm")]
     fn prepare_wht_prefill(&mut self, start: usize, end: usize) -> Result<Option<usize>> {
         self.prepare_range(start, end)?;
         self.reserve_token_tape(end)?;
@@ -1280,7 +1268,6 @@ impl InferenceSession for Session<'_> {
         };
         let mut note = format!("K/V cache{encoding} {:.1} MiB dense", mib(bytes));
         if let Some(pager) = &self.engine.pager {
-            #[cfg(feature = "rocm")]
             if let Some(pool) = &pager.wht {
                 let [ram, disk] = pool.backing_bytes();
                 return format!(
@@ -1452,7 +1439,6 @@ fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)>
     }
     let encoding = cache_encoding(cmd, options.kv8, options.kv_v8_on_spill)?;
     let profile = Profile::select(cmd, options.gpu_profile);
-    #[cfg(feature = "rocm")]
     validate_kv4_options(cmd, options, profile)?;
     let device = driver::device_ordinal()?;
     let kind = match cmd {
@@ -1473,7 +1459,6 @@ fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)>
     engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
     let tk = Tokenizer::load(&engine.model.g);
     engine.attach_patches(cmd, &options.patches, options.no_patch, options.quiet, Some(&tk))?;
-    #[cfg(feature = "rocm")]
     if options.kv4.is_some() {
         if engine.model.uses_mixed_iq() {
             return Err("mixed IQ with KV4 is not supported".into());
@@ -1513,7 +1498,6 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
         if options.kv_disk { return Err("--kv-disk is a Metal-only option".into()); }
         let encoding = cache_encoding(cmd, options.kv8, options.kv_v8_on_spill)?;
         let profile = Profile::select(cmd, options.gpu_profile);
-        #[cfg(feature = "rocm")]
         validate_kv4_options(cmd, options, profile)?;
         return ordinary_chat(options, driver::device_ordinal()?, profile, encoding);
     }
@@ -1539,14 +1523,12 @@ pub(crate) fn command(cmd: &str, options: &Opts) -> Result<()> {
     cli_runtime::command(cmd, options, &tk, &mut session)
 }
 
-#[cfg(feature = "rocm")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kv4Selection {
     Full,
     Sparse,
 }
 
-#[cfg(feature = "rocm")]
 impl std::str::FromStr for Kv4Selection {
     type Err = &'static str;
 
@@ -1559,13 +1541,12 @@ impl std::str::FromStr for Kv4Selection {
     }
 }
 
-#[cfg(feature = "rocm")]
 fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<()> {
     if options.kv4.is_none() {
         return Ok(());
     }
     if cmd != "run" || options.local_slots || options.reuse_prefix_tokens.is_some() {
-        return Err("--kv4 is available only for ROCm run without slots or prefix reuse".into());
+        return Err("--kv4 is available only for native GPU run without slots or prefix reuse".into());
     }
     if options.kv8 || options.kv_v8_on_spill {
         return Err("--kv4 is mutually exclusive with --kv8 and --kv-v8-on-spill".into());
@@ -1661,7 +1642,6 @@ fn report_policy(engine: &Engine) {
     if engine.cache.encoding().is_kv8() {
         eprintln!("[inkling] cache: KV8 (keys and values)");
     }
-    #[cfg(feature = "rocm")]
     if let Some(mode) = engine.pager_policy.kv4 {
         let selection = match mode {
             Kv4Selection::Full => "full scan",

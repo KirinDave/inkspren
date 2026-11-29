@@ -11,7 +11,6 @@ mod checkpoint;
 #[cfg(feature = "iq3")]
 mod promotion;
 mod v8;
-#[cfg(feature = "rocm")]
 pub(in crate::gpu) mod wht;
 #[cfg(feature = "serve")]
 pub(in crate::gpu) use v8::V8_WORDS;
@@ -98,7 +97,6 @@ pub(in crate::gpu) struct Pager {
     disk_dir: Option<PathBuf>,
     device_page_cap: Option<usize>,
     v8: v8::Packing,
-    #[cfg(feature = "rocm")]
     pub(in crate::gpu) wht: Option<wht::Pool>,
 }
 
@@ -143,7 +141,6 @@ impl Pager {
             disk_dir: None,
             device_page_cap,
             v8: v8::Packing::default(),
-            #[cfg(feature = "rocm")]
             wht: None,
         })
     }
@@ -196,7 +193,6 @@ impl Pager {
 
     pub(in crate::gpu) fn allocated_device_bytes(&self) -> usize {
         let bytes = self.allocated_workspace().0 + self.device_payload();
-        #[cfg(feature = "rocm")]
         let bytes = bytes + self.wht.as_ref().map_or(0, wht::Pool::allocation);
         bytes
     }

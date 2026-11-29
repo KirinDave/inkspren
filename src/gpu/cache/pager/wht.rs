@@ -1,4 +1,6 @@
 pub(in crate::gpu) mod cold;
+#[cfg(test)]
+mod witness;
 
 use super::{Device, DevicePage, Result, table_capacity};
 use crate::gpu::abi::Argument;
@@ -27,6 +29,7 @@ fn recent_ring_covers_a_full_tile_past_256k() {
     assert!(far_pages(262_145) > 2_000);
 }
 
+#[cfg(any(test, feature = "rocm"))]
 pub(in crate::gpu) const RECENT_ROWS: usize = EXT + 2 * PAGE_ROWS;
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -513,17 +516,18 @@ impl Pool {
                 .sum::<usize>()
     }
 
+    #[cfg(feature = "rocm")]
     pub(in crate::gpu) fn enable_recent(&mut self, device: &Device, overhead: usize) -> Result<()> {
         let words = super::super::super::paged_attention::MAX_QUERIES * PARTIAL_WORDS;
         let bytes = self.mode.page_bytes();
         device.check_required_kv(overhead, words * size_of::<f32>() + bytes + self.cold.staging_pending_bytes())?;
         let scratch = DevicePage::allocate_words(&device.stream, bytes / size_of::<u16>())?
-            .ok_or("HIP could not allocate WHT conversion page")?;
+            .ok_or("GPU could not allocate WHT conversion page")?;
         self.recent = Some(Recent { states: device.stream.alloc_zeros(words)?, scratch });
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "rocm"))]
     pub(in crate::gpu) fn restrict_backing(&mut self, ram: Option<u64>, file: Option<u64>) {
         self.cold.restrict_backing(ram, file);
     }
@@ -585,7 +589,9 @@ impl Pool {
                 self.pages += 1;
                 Page::Device(owner)
             } else {
-                let location = self.cold.spill(device, scratch, charge)?;
+                let location = self.cold.spill(&device.stream, scratch.buffer(), |bytes| {
+                    device.check_required_kv(charge, bytes)
+                })?;
                 assert_eq!(visit.first_device, index);
                 visit.first_device += 1;
                 Page::Backed(location)
@@ -609,7 +615,7 @@ impl Pool {
             )?;
             self.partial = Some(device.stream.alloc_zeros(B1_PARTIAL_WORDS).map_err(|err| {
                 format!(
-                    "HIP WHT B1 partial allocation ({} bytes) failed: {err}",
+                    "GPU WHT B1 partial allocation ({} bytes) failed: {err}",
                     B1_PARTIAL_WORDS * size_of::<f32>()
                 )
             })?);
@@ -655,7 +661,9 @@ impl Pool {
         let Page::Device(owner) = entry else {
             unreachable!("hot range starts here")
         };
-        let location = self.cold.spill(device, owner, charge)?;
+        let location = self.cold.spill(&device.stream, owner.buffer(), |bytes| {
+            device.check_required_kv(charge, bytes)
+        })?;
         let Page::Device(owner) = std::mem::replace(entry, Page::Backed(location)) else {
             unreachable!()
         };
@@ -846,7 +854,7 @@ impl Pool {
                                 &device.stream,
                                 page_words,
                                                             )?
-                            .ok_or("HIP could not allocate a required recent WHT page")?
+                            .ok_or("GPU could not allocate a required recent WHT page")?
                         }
                         None => {
                             return Err("WHT cannot fit its recent and new pages on device".into());

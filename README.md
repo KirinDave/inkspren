@@ -98,7 +98,7 @@ sliding-window KV stay FP16; cold pages use RAM or a private backing file.
 Use `--kv-exact` to keep FP16 storage even when paging. Explicit KV formats,
 slots, private prefix reuse, and Messages serving retain their existing policies.
 
-### ROCm KV4 from the first token (opt-in)
+### ROCm and CUDA KV4 from the first token (opt-in)
 
 ```sh
 inkling run -m /path/to/model.gguf --kv4 full -f prompt.txt
@@ -111,8 +111,8 @@ summaries to select up to 24 older pages per KV head and query group. Recent
 pages are always read. Both modes grow with the input; pass `-c` to set an
 explicit context limit.
 
-KV4 requires native ROCm `run` with the Fast profile. Long prompts use wider
-prefill batches when there is room after allocating the KV cache. Under VRAM
+KV4 requires native ROCm or CUDA `run` with the Fast profile. Long prompts use
+wider prefill batches when there is room after allocating the KV cache. Under VRAM
 pressure, sealed older pages move to RAM, then to a private temporary file in
 the cache directory. `full` streams every backed page; `sparse` fetches only
 selected pages and uses the same summaries for unselected pages. KV4 cannot

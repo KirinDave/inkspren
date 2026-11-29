@@ -173,7 +173,6 @@ impl<'a> Step<'a> {
             *scale = full_tau(self.model, at);
         }
         let args = PagedArgs::new(base, arena_base, arena_stride, &tau[..rows]);
-        #[cfg(feature = "rocm")]
         if self.pager.as_ref().is_some_and(|p| p.wht.is_some()) {
             return self.wht_attention(slot, args, pos, rows, act);
         }
@@ -304,7 +303,6 @@ impl<'a> Step<'a> {
         pager.commit(self.device, slot, pos..pos + rows)
     }
 
-    #[cfg(feature = "rocm")]
     fn wht_attention(
         &mut self,
         slot: usize,
@@ -522,7 +520,7 @@ impl<'a> Step<'a> {
                             places[logical - start] = Some(place);
                         }
                     }
-                    let staged = cold.fetch_batch(device, &places[..stop - start], batch % 2)?;
+                    let staged = cold.fetch_batch(&stream, &places[..stop - start], batch % 2)?;
                     let (ptr, guard) = staged.device_ptr(&stream);
                     fold(device, ptr as usize, start..stop, false)?;
                     drop(guard);

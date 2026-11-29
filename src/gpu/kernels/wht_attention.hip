@@ -434,7 +434,11 @@ __device__ __forceinline__ void dot_kv4_group(
     float (&acc)[3]) {
     const auto *words = reinterpret_cast<const uint *>(kv) + l.word(0, 0, head, false, row);
     const float scale = ink_from_f16(scales(kv, l)[l.scale(0, 0, head, false, row)]);
+#if defined(__CUDACC__)
+    #pragma unroll 1
+#else
     #pragma clang loop unroll(disable)
+#endif
     for (uint i = 0; i < 4; ++i) {
         const uint at = quarter * 8 + i * 2;
         const uint code = words[quarter * 4 + i];

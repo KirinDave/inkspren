@@ -299,9 +299,8 @@ fn main() {
 
     let mut jobs = Vec::new();
     for &(module, stem, defines) in KERNELS {
-        if (module == "wht_attention" && !rocm)
-            || (module.starts_with("prefill_graph_")
-                && !(rocm && env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some()))
+        if module.starts_with("prefill_graph_")
+            && !(rocm && env::var_os("CARGO_FEATURE_ROCM_IQ3").is_some())
         {
             continue;
         }

@@ -1,8 +1,11 @@
 use super::super::{PageBacking, host_fits_page, open_disk};
-use super::{Device, DevicePage, Result};
-use crate::gpu::driver::{Buffer, DevicePtr, HostBuffer, HostPrefix, Stream, alloc_pinned};
+use super::Result;
+use crate::gpu::driver::{
+    Buffer, DevicePtr, DeviceRepr, HostBuffer, HostPrefix, Stream, ValidAsZeroBits, alloc_pinned,
+};
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -120,8 +123,8 @@ struct Stage {
     table: Buffer<u64>,
 }
 
-fn pinned<T: rocmrc::ValidAsZeroBits + rocmrc::DeviceRepr>(
-    stream: &Stream,
+fn pinned<T: ValidAsZeroBits + DeviceRepr>(
+    stream: &Arc<Stream>,
     words: usize,
 ) -> Result<HostBuffer<T>> {
     // SAFETY: the fresh allocation is initialized before exposing a safe slice.
@@ -131,7 +134,7 @@ fn pinned<T: rocmrc::ValidAsZeroBits + rocmrc::DeviceRepr>(
 }
 
 impl Stage {
-    fn new(stream: &std::sync::Arc<Stream>, page_words: usize) -> Result<Self> {
+    fn new(stream: &Arc<Stream>, page_words: usize) -> Result<Self> {
         let words = FETCH_PAGES * page_words;
         Ok(Self {
             host: pinned(stream, words)?,
@@ -144,7 +147,6 @@ impl Stage {
 
 pub(in crate::gpu) struct Cold {
     stages: Option<[Stage; 2]>,
-    spill_words: Vec<u16>,
     backing: Backing,
     pub(in crate::gpu) traffic: Traffic,
 }
@@ -153,7 +155,6 @@ impl Cold {
     pub(super) fn new(backing: Backing) -> Self {
         Self {
             stages: None,
-            spill_words: Vec::new(),
             backing,
             traffic: Traffic::default(),
         }
@@ -163,14 +164,16 @@ impl Cold {
         self.backing.bytes()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "rocm"))]
     pub(super) fn restrict_backing(&mut self, ram: Option<u64>, file: Option<u64>) {
         assert_eq!(self.bytes(), [0, 0]);
         if let Some(bytes) = ram {
             self.backing.ram_limit = bytes;
             self.backing.ram = PageBacking::ram(bytes);
         }
-        if let Some(bytes) = file { self.backing.file_limit = bytes; }
+        if let Some(bytes) = file {
+            self.backing.file_limit = bytes;
+        }
     }
 
     pub(in crate::gpu) fn staging_pending_bytes(&self) -> usize {
@@ -183,7 +186,7 @@ impl Cold {
 
     pub(super) fn workspace(&self) -> [usize; 2] {
         let staged = self.stages.as_ref().map_or(0, |_| self.stage_bytes());
-        [staged, staged + size_of_val(self.spill_words.as_slice())]
+        [staged, staged]
     }
 
     fn stage_bytes(&self) -> usize {
@@ -192,30 +195,26 @@ impl Cold {
 
     pub(super) fn spill(
         &mut self,
-        device: &Device,
-        page: &DevicePage,
-        overhead: usize,
+        stream: &Arc<Stream>,
+        page: &Buffer<u16>,
+        admit_stages: impl FnOnce(usize) -> Result<()>,
     ) -> Result<Location> {
         self.backing.reserve()?;
-        let n = self.backing.page_bytes;
         if self.stages.is_none() {
-            device.check_required_kv(overhead, self.stage_bytes())?;
-            let words = n / size_of::<u16>();
-            self.stages = Some([
-                Stage::new(&device.stream, words)?,
-                Stage::new(&device.stream, words)?,
-            ]);
-            self.spill_words.resize(words, 0);
+            admit_stages(self.stage_bytes())?;
+            let words = self.backing.page_bytes / size_of::<u16>();
+            self.stages = Some([Stage::new(stream, words)?, Stage::new(stream, words)?]);
         }
+        let n = self.backing.page_bytes;
+        let host = &mut self.stages.as_mut().unwrap()[0].host;
+        let words = n / size_of::<u16>();
         let started = Instant::now();
-        device
-            .stream
-            .memcpy_dtoh(page.buffer(), &mut self.spill_words)?;
-        // The pageable copy guard drains the stream and records synchronization errors.
-        device.stream.context().check_err()?;
+        stream.memcpy_dtoh(page, &mut HostPrefix(host, words))?;
+        // Borrowing the pinned buffer waits on its DMA event on either backend.
+        let payload = &host.as_slice()?[..words];
         self.traffic.spill_copy_wait += started.elapsed();
         self.traffic.d2h += n as u64;
-        let place = self.backing.append(&self.spill_words)?;
+        let place = self.backing.append(payload)?;
         if matches!(place, Location::File(_)) {
             self.traffic.disk_written += n as u64;
         }
@@ -223,17 +222,17 @@ impl Cold {
     }
 
     /// Logical entries correspond to the caller's contiguous window; holes remain zero.
-    /// All readers must run on `device.stream` before reusing the same stage.
+    /// All readers must run on `stream` before reusing the same stage.
     pub(in crate::gpu) fn fetch_batch(
         &mut self,
-        device: &Device,
+        stream: &Arc<Stream>,
         places: &[Option<Location>],
         stage: usize,
     ) -> Result<&Buffer<u64>> {
         assert!(!places.is_empty() && places.len() <= FETCH_PAGES);
         let io = &mut self.stages.as_mut().expect("cold pages have staging")[stage];
         let n = self.backing.page_bytes;
-        let (base, access) = io.payload.device_ptr(&device.stream);
+        let (base, access) = io.payload.device_ptr(stream);
         drop(access);
         let started = Instant::now();
         let pointers = io.host_table.as_mut_slice()?;
@@ -250,15 +249,11 @@ impl Cold {
         self.traffic.skipped_cold += (places.len() - count) as u64;
         if count != 0 {
             let words = count * (n / size_of::<u16>());
-            device
-                .stream
-                .memcpy_htod(&HostPrefix(&mut io.host, words), &mut io.payload)?;
+            stream.memcpy_htod(&HostPrefix(&mut io.host, words), &mut io.payload)?;
             self.traffic.h2d += (count * n) as u64;
             self.traffic.h2d_calls += 1;
         }
-        device
-            .stream
-            .memcpy_htod(&HostPrefix(&mut io.host_table, places.len()), &mut io.table)?;
+        stream.memcpy_htod(&HostPrefix(&mut io.host_table, places.len()), &mut io.table)?;
         self.traffic.table_h2d += (places.len() * size_of::<u64>()) as u64;
         self.traffic.table_uploads += 1;
         Ok(&io.table)

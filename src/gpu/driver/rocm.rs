@@ -8,7 +8,7 @@ pub(in crate::gpu) fn address(pointer: sys::hipDeviceptr_t) -> u64 {
 pub(in crate::gpu) use rocmrc::{
     DevicePtr, DevicePtrMut, DeviceRepr, HipContext as Context, HipError as Error,
     HipFunction as Function, HipModule as Module, HipSlice as Buffer, HipStream as Stream,
-    LaunchConfig, PinnedHostSlice as HostBuffer, PushKernelArg,
+    LaunchConfig, PinnedHostSlice as HostBuffer, PushKernelArg, ValidAsZeroBits,
 };
 pub(in crate::gpu) use rocmrc::{HostSlice, SyncOnDrop};
 

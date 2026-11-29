@@ -112,7 +112,6 @@ impl PagedArgs {
         }
     }
 
-    #[cfg(feature = "rocm")]
     pub(super) fn commit_recent(self, tile: HistoryTile) -> Self {
         Self { tile, ..self }
     }

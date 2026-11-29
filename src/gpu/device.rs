@@ -1374,7 +1374,6 @@ impl Device {
         None
     }
 
-    #[cfg(feature = "rocm")]
     pub(super) fn check_required_kv(&self, pager_bytes: usize, additional: usize) -> Result<()> {
         if let Some(remaining) = self.remaining_device_budget(pager_bytes) {
             if additional > remaining {
@@ -2034,7 +2033,6 @@ impl Device {
         Ok(unsafe { (ptr as *const u8).add(start) })
     }
 
-    #[cfg(feature = "rocm")]
     pub(super) fn load_wht(&mut self) -> Result<()> {
         if !self.functions.get(KernelId::WhtAppendChunk).is_some() {
             let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/wht_attention.module"));
@@ -2059,7 +2057,6 @@ impl Device {
         Ok(())
     }
 
-    #[cfg(feature = "rocm")]
     pub(in crate::gpu) fn import_wht_page(
         &self,
         target: &mut Buffer<u16>,
@@ -2107,7 +2104,6 @@ impl Device {
         ] {
             self.functions.bind(id, module.load_function(id.name())?);
         }
-        #[cfg(feature = "rocm")]
         if !encoding.is_kv8() {
             let id = KernelId::PagedKvCommitRecent;
             self.functions.bind(id, module.load_function(id.name())?);

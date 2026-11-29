@@ -7,8 +7,8 @@ pub(in crate::gpu) fn address(pointer: u64) -> u64 {
 }
 pub(in crate::gpu) use cudarc::driver::{
     CudaContext as Context, CudaFunction as Function, CudaModule as Module, CudaSlice as Buffer,
-    CudaStream as Stream, DevicePtr, DeviceRepr, DriverError as Error, LaunchConfig,
-    PinnedHostSlice as HostBuffer, PushKernelArg,
+    CudaStream as Stream, DevicePtr, DevicePtrMut, DeviceRepr, DriverError as Error, LaunchConfig,
+    PinnedHostSlice as HostBuffer, PushKernelArg, ValidAsZeroBits,
 };
 pub(in crate::gpu) use cudarc::driver::{HostSlice, SyncOnDrop};
 pub(in crate::gpu) struct ReadBack<T> {
