@@ -13,12 +13,29 @@ pub(in crate::gpu) struct VerifyKey {
 pub(in crate::gpu) struct VerifyBuffers {
     // Drop the executable before it can lose any of its operands.
     pub graph: Option<(VerifyKey, DecodeGraph)>,
-    pub table: crate::gpu::driver::Buffer<u8>,
+    pub table: std::sync::Arc<crate::gpu::driver::Buffer<u8>>,
     pub proposals: crate::gpu::driver::Buffer<u32>,
     pub metadata: crate::gpu::driver::Buffer<u32>,
     pub receipt: crate::gpu::driver::Buffer<u32>,
     pub builds: u64,
     pub replays: u64,
+}
+
+#[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+impl VerifyBuffers {
+    pub(in crate::gpu) const DEVICE_BYTES: usize = (4 + 8 * 4 + 8 + 4) * size_of::<u32>();
+
+    pub(in crate::gpu) fn for_sequence(&self, stream: &std::sync::Arc<crate::gpu::driver::Stream>) -> Result<Self> {
+        Ok(Self {
+            graph: None,
+            table: self.table.clone(),
+            proposals: stream.alloc_zeros(4)?,
+            metadata: stream.alloc_zeros(8 * 4)?,
+            receipt: stream.alloc_zeros(8 + 4)?,
+            builds: 0,
+            replays: 0,
+        })
+    }
 }
 
 pub(in crate::gpu) struct WholeDecode {

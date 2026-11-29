@@ -73,9 +73,8 @@ cache misses without downloading.
 
 `--drafter auto` chooses packed DSpark when compatible. `--drafter dspark` and
 `--drafter dflash2` require a compatible resident IQ3 target, Fast/Hidden, dense
-FP16 KV and no active patches. Sampled decoding uses the ordinary target sampler
-for each consumed row; a draft token is only an offer. For Messages this
-requires `--active-requests 1`. The explicit options report unavailable
+FP16 KV and no active patches. Sampled decode uses the ordinary target sampler;
+draft tokens are only offers. The explicit options report unavailable
 configurations; `--drafter off` prevents draft asset resolution, but still
 resolves the target and permits compatible whole-step scalar decode. Ordinary
 sampling and steering settings are never changed. A target-only restored
@@ -228,13 +227,14 @@ restore cannot place them, the server prefills again. In serial mode,
 state when the request ends. Model weights stay loaded.
 
 The server interleaves up to three live requests on one model by default.
-It keeps wide prefill and eligible decode graphs when uncontended; peers
-join at chunk/token boundaries. With peers active it uses smaller prefill
-chunks and scalar decode, not batched decode. Pass `--active-requests 1`
-to use the serial path.
+Peers join at prompt chunk or decode-window boundaries. With peers active,
+prefill uses smaller chunks. Each decode turn advances at most one native
+W4 window or one scalar token for one request; requests do not share history.
+Pass `--active-requests 1` to use the serial path.
 
 - `--active-kv-mib` limits the combined reservation for overlapping requests
-  (default 2048 MiB). A larger request may use the device alone.
+  (default 2048 MiB), including each native draft context when enabled. A
+   larger nondrafting request may use the device alone.
   `--active-device-kv-mib` can additionally cap live device state; without it,
   device placement uses available VRAM. Active histories can spill separately
   from the completed checkpoint store.

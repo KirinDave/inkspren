@@ -63,6 +63,8 @@ public:
 
     // Empty draft context (rings invalidated, length 0, no context tokens).
     void reset();
+    void fork_context(const DSparkDrafter &owner);
+    size_t context_bytes() const { return context_bytes_; }
 
     // Committed target rows: taps bf16 [n, 4, N_EMBD] on the device at positions
     // start..start+n-1 become draft context.  n <= 8 replays the small commit;
@@ -96,6 +98,8 @@ public:
     bool restore_checkpoint(const Checkpoint & ckpt);
 
 private:
+    void allocate_context();
+    size_t context_bytes_ = 0;
     size_t checkpoint_blob_bytes(int pos) const;
 
     struct Layer {

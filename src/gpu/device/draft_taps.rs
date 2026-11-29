@@ -19,6 +19,15 @@ pub(in crate::gpu) struct DraftTaps {
     consume: Box<Consume>,
 }
 
+impl DraftTaps {
+    pub(in crate::gpu) fn new(stream: &Arc<Stream>, capacity: usize, start: usize, consume: Box<Consume>) -> Result<Self> {
+        let words = capacity.checked_mul(TAP_ROW_WORDS).filter(|&n| n > 0)
+            .ok_or("invalid drafter feature capacity")?;
+        let rows = stream.alloc_zeros(words)?;
+        Ok(Self { rows, next: start, consume })
+    }
+}
+
 impl Device {
     // Experimental attachment seam for a same-stream native drafter. `start`
     // may be nonzero only when the consumer already owns that exact history.
@@ -29,17 +38,9 @@ impl Device {
         start: usize,
         consume: Box<Consume>,
     ) -> Result<()> {
-        let words = capacity
-            .checked_mul(TAP_ROW_WORDS)
-            .filter(|&n| n > 0)
-            .ok_or("invalid drafter feature capacity")?;
-        let rows = self.stream.alloc_zeros(words)?;
+        let taps = DraftTaps::new(&self.stream, capacity, start, consume)?;
         self.remove_draft_taps()?;
-        self.draft_taps = Some(DraftTaps {
-            rows,
-            next: start,
-            consume,
-        });
+        self.draft_taps = Some(taps);
         Ok(())
     }
 

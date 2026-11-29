@@ -129,6 +129,8 @@ impl SessionKind {
 struct Engine {
     #[cfg(feature = "rocm-iq3")]
     draft: Option<draft_runtime::DraftRuntime>,
+    #[cfg(all(feature = "rocm-iq3", feature = "serve"))]
+    draft_source: Option<draft_runtime::DraftSource>,
     model: RuntimeModel,
     device: Device,
     arena: Arena,
@@ -237,6 +239,8 @@ impl Engine {
             model,
             #[cfg(feature = "rocm-iq3")]
             draft: None,
+            #[cfg(all(feature = "rocm-iq3", feature = "serve"))]
+            draft_source: None,
             device,
             arena,
             cache,
@@ -805,32 +809,62 @@ impl Session<'_> {
         if max == 0 || self.pos >= self.engine.position_limit() {
             return Ok(());
         }
-        let mut token = match first {
+        self.pending = Some(match first {
             Some(token) => token,
             None => self.choose(sampler)?,
-        };
-        let mut emitted = 0;
-        while emitted < max {
-            #[cfg(feature = "rocm-iq3")]
-            if self.engine.draft.is_some() {
-                match self.draft_group(token, max - emitted, sampler, &mut on_token)? {
-                    draft_runtime::Group::Progress { consumed, next } => {
-                        emitted += consumed;
-                        token = next;
-                        continue;
-                    }
-                    draft_runtime::Group::Stopped => break,
-                    draft_runtime::Group::Scalar => {}
-                }
-            }
-            if !self.offer_token(token, max - emitted, &mut on_token) {
-                break;
-            }
-            self.decode_forward(emitted == 0, true, sampler)?;
-            emitted += 1;
-            token = self.pending.expect("decode selects the next id");
+        });
+        let maximum = self.stats.gen_tokens + max;
+        let mut first = true;
+        while !self.advance_decode(maximum, first, true, sampler, &mut on_token)? {
+            first = false;
         }
         Ok(())
+    }
+
+    fn advance_decode(
+        &mut self,
+        maximum: usize,
+        first: bool,
+        hot_pairs: bool,
+        sampler: &mut Sampler,
+        on_token: &mut impl FnMut(u32) -> bool,
+    ) -> Result<bool> {
+        let started = Instant::now();
+        let result = self.advance_body(maximum, first, hot_pairs, sampler, on_token);
+        self.stats.gen_time += started.elapsed();
+        result
+    }
+
+    fn advance_body(
+        &mut self,
+        maximum: usize,
+        first: bool,
+        hot_pairs: bool,
+        sampler: &mut Sampler,
+        on_token: &mut impl FnMut(u32) -> bool,
+    ) -> Result<bool> {
+        let remaining = maximum.saturating_sub(self.stats.gen_tokens);
+        if remaining == 0 {
+            return Ok(true);
+        }
+        let token = self.pending.expect("prefill or previous decode selected a token");
+        #[cfg(feature = "rocm-iq3")]
+        if self.engine.draft.is_some() {
+            match self.draft_group(token, remaining, sampler, on_token)? {
+                draft_runtime::Group::Progress { consumed, next } => {
+                    debug_assert!(consumed > 0);
+                    self.pending = Some(next);
+                    return Ok(false);
+                }
+                draft_runtime::Group::Stopped => return Ok(true),
+                draft_runtime::Group::Scalar => {}
+            }
+        }
+        if !self.offer_token(token, remaining, on_token) {
+            return Ok(true);
+        }
+        self.decode_forward(first, hot_pairs, sampler)?;
+        Ok(false)
     }
 
     fn offer_token(&mut self, token: u32, remaining: usize, on_token: &mut impl FnMut(u32) -> bool) -> bool {
@@ -1011,6 +1045,7 @@ impl InferenceSession for Session<'_> {
         if max == 0 {
             return Ok(());
         }
+        #[cfg(feature = "rocm-iq3")]
         let started = Instant::now();
         #[cfg(feature = "rocm-iq3")]
         let before_graph = self.engine.device.whole_decode.replays;
@@ -1024,8 +1059,8 @@ impl InferenceSession for Session<'_> {
             .device
             .finish_hot_turn(result.is_ok() && self.pending == Some(self.eos));
         result?;
+        #[cfg(feature = "rocm-iq3")]
         let elapsed = started.elapsed();
-        self.stats.gen_time += elapsed;
         #[cfg(feature = "rocm-iq3")]
         {
             let graph = self.engine.device.whole_decode.replays - before_graph;

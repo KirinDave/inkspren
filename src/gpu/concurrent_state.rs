@@ -12,6 +12,9 @@ pub(super) struct Live {
     cache: Geometry,
     pub(super) pager: Option<Pager>,
     buffers: SequenceBuffers,
+    #[cfg(feature = "rocm-iq3")]
+    draft: Option<super::draft_runtime::DraftRuntime>,
+    draft_charge: usize,
     pub pos: usize,
     pub pending: Option<u32>,
     pub stats: Stats,
@@ -22,6 +25,11 @@ impl Live {
         self.buffers.graph_count()
     }
 
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn draft_counts(&self) -> Option<(&'static str, u64, u64)> {
+        self.draft.as_ref().map(super::draft_runtime::DraftRuntime::counts)
+    }
+
     pub(super) fn bytes(&self) -> (usize, usize) {
         let (device, host) = self.pager.as_ref().map_or((0, 0), |pager| {
             (
@@ -29,35 +37,63 @@ impl Live {
                 pager.allocated_workspace().1 + pager.serving_memory().1,
             )
         });
-        (self.buffers.bytes() + device, host)
+        (self.buffers.bytes() + device + self.draft_charge, host)
     }
 }
 
 impl Engine {
+    pub(super) fn draft_charge(&self, extent: usize) -> usize {
+        #[cfg(feature = "rocm-iq3")]
+        if let Some(source) = &self.draft_source {
+            return source.charge(extent);
+        }
+        let _ = extent;
+        0
+    }
+
+    fn live_geometry(&self, extent: usize) -> Geometry {
+        #[cfg(feature = "rocm-iq3")]
+        if self.draft_charge(extent) != 0 {
+            return self.cache.private_tail_geometry(extent);
+        }
+        self.cache.initial_sequence(extent)
+    }
+
     pub(super) fn sequence_charge(&self, extent: usize) -> usize {
         self.cache.sequence_charge(extent, self.position_limit())
             + N_SLOT * NCH * 3 * size_of::<f32>()
             + Self::pager_workspace(self.prefill_width, self.cache.encoding())
+            + self.draft_charge(extent)
     }
 
     pub(super) fn live_device_minimum(&self, extent: usize) -> usize {
-        self.cache
-            .initial_sequence(extent)
+        self.live_geometry(extent)
             .allocation()
             .iter()
             .sum::<usize>()
             * size_of::<u16>()
             + self.device.sequence_fixed_bytes(extent + 1)
             + Self::pager_workspace(self.prefill_width, self.cache.encoding())
+            + self.draft_charge(extent)
     }
 
     pub(super) fn new_live(&self, extent: usize) -> Result<Live> {
-        let cache = self.cache.initial_sequence(extent);
-        let buffers = self.device.new_sequence(cache.allocation(), extent + 1)?;
+        let draft_charge = self.draft_charge(extent);
+        let cache = self.live_geometry(extent);
+        let mut buffers = self.device.new_sequence(cache.allocation(), extent + 1)?;
+        #[cfg(feature = "rocm-iq3")]
+        let draft = if draft_charge != 0 {
+            Some(self.draft_source.as_ref().unwrap().attach(self, &cache, &mut buffers)?)
+        } else { None };
+        #[cfg(not(feature = "rocm-iq3"))]
+        let _ = &mut buffers;
         Ok(Live {
             cache,
             pager: None,
             buffers,
+            #[cfg(feature = "rocm-iq3")]
+            draft,
+            draft_charge,
             pos: 0,
             pending: None,
             stats: Stats::default(),
@@ -88,6 +124,8 @@ impl Engine {
 
     fn swap_live(&mut self, live: &mut Live) {
         self.device.swap_sequence(&mut live.buffers);
+        #[cfg(feature = "rocm-iq3")]
+        std::mem::swap(&mut self.draft, &mut live.draft);
         std::mem::swap(&mut self.pager, &mut live.pager);
         std::mem::swap(&mut self.cache, &mut live.cache);
     }
@@ -116,6 +154,10 @@ impl ActiveBudget {
             active: 0,
             bytes: 0,
         }
+    }
+
+    pub(super) fn fits_empty(&self, charge: usize) -> bool {
+        charge <= self.max_bytes
     }
 
     pub(super) fn check(&self, charge: usize) -> Capacity {

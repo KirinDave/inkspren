@@ -46,9 +46,14 @@ struct InkDraft {
     explicit InkDraft(const InkDraftConfig &config)
         : stream(static_cast<hipStream_t>(config.stream)), embedding(config.embedding) {}
 
+    explicit InkDraft(const InkDraft &owner)
+        : stream(owner.stream), embedding(owner.embedding), packed_row(owner.packed_row),
+          owns_operands(false) {}
+
     ~InkDraft() {
         (void)hipStreamSynchronize(stream);
         producer.emplace<std::monostate>();
+        if (!owns_operands) return;
         if (packed_row) (void)hipFree(packed_row);
         if (weights.tok_embd.qs) (void)hipFree(weights.tok_embd.qs);
         if (weights.tok_embd.d) (void)hipFree(weights.tok_embd.d);
@@ -125,6 +130,12 @@ struct InkDraft {
     std::variant<std::monostate, DSparkDrafter, DFlash2Drafter> producer;
     uint8_t *packed_row = nullptr;
     size_t operand_bytes = 0;
+    bool owns_operands = true;
+
+    size_t context_bytes() const {
+        if (const auto *d = std::get_if<DSparkDrafter>(&producer)) return d->context_bytes();
+        return std::get<DFlash2Drafter>(producer).context_bytes();
+    }
 
 private:
     template <typename F>
@@ -177,6 +188,23 @@ extern "C" InkDraft *ink_draft_open(const InkDraftConfig *config, char *error, s
         draft->open(*config);
     });
     return status == 0 ? draft.release() : nullptr;
+}
+
+extern "C" InkDraft *ink_draft_fork_context(const InkDraft *owner, char *error, size_t len) {
+    std::unique_ptr<InkDraft> draft;
+    const int status = guard(error, len, [&] {
+        draft = std::make_unique<InkDraft>(*owner);
+        if (const auto *d = std::get_if<DSparkDrafter>(&owner->producer)) {
+            draft->producer.emplace<DSparkDrafter>().fork_context(*d);
+        } else {
+            draft->producer.emplace<DFlash2Drafter>().fork_context(std::get<DFlash2Drafter>(owner->producer));
+        }
+    });
+    return status == 0 ? draft.release() : nullptr;
+}
+
+extern "C" size_t ink_draft_context_bytes(const InkDraft *draft) {
+    return draft->context_bytes();
 }
 
 extern "C" void ink_draft_close(InkDraft *draft) { delete draft; }

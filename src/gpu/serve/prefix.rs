@@ -464,6 +464,7 @@ pub(super) fn prepare_claim(
     mut claim: Option<&mut RequestClaim>,
     tokens: &[u32],
     bounds: &Boundaries,
+    request_id: &str,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<PlannedPrefix>> {
     if cancelled() {
@@ -489,6 +490,14 @@ pub(super) fn prepare_claim(
     if cancelled() {
         return Ok(None);
     }
+    #[cfg(feature = "rocm-iq3")]
+    if reused != 0 {
+        let paired = claim.as_ref().and_then(|claim| claim.checkpoint())
+            .and_then(|(meta, _)| meta.draft.as_ref());
+        resume_draft(session.engine, reused, paired, request_id)?;
+    }
+    #[cfg(not(feature = "rocm-iq3"))]
+    let _ = request_id;
     session.engine.reserve(tokens.len())?;
     let capture = claim.and_then(|claim| {
         let plan = plan_capture(
@@ -514,13 +523,14 @@ pub(super) fn capture_claim(
     claim: &mut RequestClaim,
     tokens: &[u32],
     capture: Capture,
+    request_id: &str,
     cancelled: &impl Fn() -> bool,
 ) -> Result<bool> {
     let end = capture.at;
     let token_bytes = size_of_val(&tokens[..end]) as u64;
     let payload = session.engine.checkpoint_size(end) as u64;
     let mode = session.engine.guidance();
-    claim.capture(parking, token_bytes, payload, || -> Result<_> {
+    let captured = claim.capture(parking, token_bytes, payload, || -> Result<_> {
         let Some((shape, state)) = session.engine.capture_checkpoint(end, cancelled)? else {
             return Ok(None);
         };
@@ -536,7 +546,14 @@ pub(super) fn capture_claim(
             },
             state,
         )))
-    })
+    })?;
+    #[cfg(feature = "rocm-iq3")]
+    if captured && !cancelled() {
+        capture_draft(session.engine, claim, parking, end, request_id)?;
+    }
+    #[cfg(not(feature = "rocm-iq3"))]
+    let _ = request_id;
+    Ok(captured)
 }
 
 pub(super) fn claim(

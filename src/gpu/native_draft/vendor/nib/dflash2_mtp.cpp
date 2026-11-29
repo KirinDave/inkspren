@@ -430,11 +430,6 @@ bool DFlash2Drafter::init(const std::string & mtp_path, const ModelWeights & w, 
 
             L.w_down = repack_matrix(src(p + "mlp.down_proj.weight", {N_EMBD, INTER_D}), N_EMBD, INTER_D);
 
-            // Sliding-window BF16 KV ring: [WINDOW + BLOCK, 8, 128]
-            const size_t kv_bytes = (size_t)(WINDOW + BLOCK) * KV_DIM_D * 2;
-            L.k_ctx   = static_cast<uint16_t *>(df2_alloc(allocs_, kv_bytes, vram_bytes_, stream_));
-            L.v_ctx   = static_cast<uint16_t *>(df2_alloc(allocs_, kv_bytes, vram_bytes_, stream_));
-            L.ctx_pos = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)WINDOW * 4, vram_bytes_, stream_));
         }
 
         // 3. Candidate Path Selector weights
@@ -455,33 +450,7 @@ bool DFlash2Drafter::init(const std::string & mtp_path, const ModelWeights & w, 
         (void)hipFree(stage_bf16);
         stage_bf16 = nullptr;
 
-        // 4. Per-call scratch buffers
-        res_        = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
-        xn_         = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
-        xconv_      = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
-        conv_coeff_ = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * CONV_PROJ * 4, vram_bytes_, stream_));
-        qkv_out_    = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * QKV_DIM_D * 4, vram_bytes_, stream_));
-        q_          = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * Q_DIM_D * 2, vram_bytes_, stream_));
-        attn_o_     = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * Q_DIM_D * 2, vram_bytes_, stream_));
-        delta_      = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 4, vram_bytes_, stream_));
-        gu_out_     = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * 2 * INTER_D * 4, vram_bytes_, stream_));
-        act_        = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * INTER_D * 2, vram_bytes_, stream_));
-        h_final_bf_ = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)GAMMA * N_EMBD * 2, vram_bytes_, stream_));
-        h_final_f32_= static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * N_EMBD * 4, vram_bytes_, stream_));
-        logits_     = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * vocab_ * 4, vram_bytes_, stream_));
-        sel_h_      = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * SEL_RANK * 4, vram_bytes_, stream_));
-        topk_pv_    = static_cast<float *>(df2_alloc(allocs_, (size_t)dflash2_topk16_part_elems() * 4, vram_bytes_, stream_));
-        topk_pi_    = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)dflash2_topk16_part_elems() * 4, vram_bytes_, stream_));
-        cand_val_   = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * SEL_TOP_K * 4, vram_bytes_, stream_));
-        cand_idx_   = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)GAMMA * SEL_TOP_K * 4, vram_bytes_, stream_));
-        tokens_     = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)GAMMA * 4, vram_bytes_, stream_));
-        conf_       = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * 4, vram_bytes_, stream_));
-        attn_ws_    = static_cast<float *>(df2_alloc(allocs_, (size_t)dflash2_attention_ws_floats() * 4, vram_bytes_, stream_));
-        ctx_proj_   = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 4, vram_bytes_, stream_));
-        ctx_h_      = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
-        kv_commit_  = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * 2 * KV_DIM_D * 4, vram_bytes_, stream_));
-        d_dp_       = static_cast<DFlash2DraftParams *>(df2_alloc(allocs_, sizeof(DFlash2DraftParams), vram_bytes_, stream_));
-
+        allocate_context();
         reset();
         step7j_prime_occupancy();
         if (hipStreamSynchronize(stream_) != hipSuccess) {
@@ -501,6 +470,65 @@ bool DFlash2Drafter::init(const std::string & mtp_path, const ModelWeights & w, 
                 (double)vram_bytes_ / (1024.0 * 1024.0));
     std::fflush(stdout);
     return true;
+}
+
+void DFlash2Drafter::allocate_context() {
+    const size_t before = vram_bytes_;
+    for (auto &L : layers_) {
+        // Sliding-window BF16 KV ring: [WINDOW + BLOCK, 8, 128]
+        const size_t kv_bytes = (size_t)(WINDOW + BLOCK) * KV_DIM_D * 2;
+        L.k_ctx   = static_cast<uint16_t *>(df2_alloc(allocs_, kv_bytes, vram_bytes_, stream_));
+        L.v_ctx   = static_cast<uint16_t *>(df2_alloc(allocs_, kv_bytes, vram_bytes_, stream_));
+        L.ctx_pos = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)WINDOW * 4, vram_bytes_, stream_));
+    }
+    // 4. Per-call scratch buffers
+    res_        = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
+    xn_         = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
+    xconv_      = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
+    conv_coeff_ = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * CONV_PROJ * 4, vram_bytes_, stream_));
+    qkv_out_    = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * QKV_DIM_D * 4, vram_bytes_, stream_));
+    q_          = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * Q_DIM_D * 2, vram_bytes_, stream_));
+    attn_o_     = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * Q_DIM_D * 2, vram_bytes_, stream_));
+    delta_      = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 4, vram_bytes_, stream_));
+    gu_out_     = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * 2 * INTER_D * 4, vram_bytes_, stream_));
+    act_        = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * INTER_D * 2, vram_bytes_, stream_));
+    h_final_bf_ = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)GAMMA * N_EMBD * 2, vram_bytes_, stream_));
+    h_final_f32_= static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * N_EMBD * 4, vram_bytes_, stream_));
+    logits_     = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * vocab_ * 4, vram_bytes_, stream_));
+    sel_h_      = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * SEL_RANK * 4, vram_bytes_, stream_));
+    topk_pv_    = static_cast<float *>(df2_alloc(allocs_, (size_t)dflash2_topk16_part_elems() * 4, vram_bytes_, stream_));
+    topk_pi_    = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)dflash2_topk16_part_elems() * 4, vram_bytes_, stream_));
+    cand_val_   = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * SEL_TOP_K * 4, vram_bytes_, stream_));
+    cand_idx_   = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)GAMMA * SEL_TOP_K * 4, vram_bytes_, stream_));
+    tokens_     = static_cast<int32_t *>(df2_alloc(allocs_, (size_t)GAMMA * 4, vram_bytes_, stream_));
+    conf_       = static_cast<float *>(df2_alloc(allocs_, (size_t)GAMMA * 4, vram_bytes_, stream_));
+    attn_ws_    = static_cast<float *>(df2_alloc(allocs_, (size_t)dflash2_attention_ws_floats() * 4, vram_bytes_, stream_));
+    ctx_proj_   = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 4, vram_bytes_, stream_));
+    ctx_h_      = static_cast<uint16_t *>(df2_alloc(allocs_, (size_t)BLOCK * N_EMBD * 2, vram_bytes_, stream_));
+    kv_commit_  = static_cast<float *>(df2_alloc(allocs_, (size_t)BLOCK * 2 * KV_DIM_D * 4, vram_bytes_, stream_));
+    d_dp_       = static_cast<DFlash2DraftParams *>(df2_alloc(allocs_, sizeof(DFlash2DraftParams), vram_bytes_, stream_));
+
+    context_bytes_ = vram_bytes_ - before;
+}
+
+void DFlash2Drafter::fork_context(const DFlash2Drafter &owner) {
+    w_ = owner.w_;
+    stream_ = owner.stream_;
+    vocab_ = owner.vocab_;
+    fc_ = owner.fc_;
+    hidden_norm_ = owner.hidden_norm_;
+    final_norm_ = owner.final_norm_;
+    mask_embed_ = owner.mask_embed_;
+    std::copy_n(owner.layers_, N_LAYERS, layers_);
+    sel_hidden_proj_ = owner.sel_hidden_proj_;
+    sel_pred_cb_ = owner.sel_pred_cb_;
+    sel_succ_cb_ = owner.sel_succ_cb_;
+    allocate_context();
+    reset();
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        throw std::runtime_error("DFlash2 context reset failed");
+    }
+    if (std::getenv("INKLING_MTP_NO_GRAPH") == nullptr) capture_draft_graph();
 }
 
 void DFlash2Drafter::reset() {

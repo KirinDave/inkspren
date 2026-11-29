@@ -1,5 +1,4 @@
 use super::super::{Sampler, Session};
-use crate::cli_runtime::InferenceSession;
 use crate::serve::Failure;
 use std::{ops::Range, time::Instant};
 
@@ -67,24 +66,22 @@ pub(super) fn decode(
     sampler: &mut Sampler,
     mut emit: impl FnMut(u32) -> Result<(), Failure>,
 ) -> Result<bool, Failure> {
-    let started = Instant::now();
-    let token = session
-        .pending
-        .expect("prefill or previous decode selected a token");
-    session.stats.gen_tokens += 1;
-    emit(token)?;
-    if token == session.eos || session.stats.gen_tokens == maximum || session.ctx_left() == 0 {
-        session.stats.gen_time += started.elapsed();
-        return Ok(true);
-    }
     if begin_solo {
         session.engine.device.begin_hot_turn();
     }
-    session
-        .decode_forward(session.stats.gen_tokens == 1, begin_solo, sampler)
-        .map_err(internal)?;
-    session.stats.gen_time += started.elapsed();
-    Ok(false)
+    let mut failure = None;
+    let first = session.stats.gen_tokens == 0;
+    let done = session.advance_decode(maximum, first, begin_solo, sampler, &mut |token| {
+        match emit(token) {
+            Ok(()) => true,
+            Err(error) => { failure = Some(error); false }
+        }
+    }).map_err(internal)?;
+    // The common advance treats EOS as a stop rather than a visible output.
+    if done && session.pending == Some(session.eos) {
+        emit(session.eos)?;
+    }
+    failure.map_or(Ok(done), Err)
 }
 
 #[cfg(test)]

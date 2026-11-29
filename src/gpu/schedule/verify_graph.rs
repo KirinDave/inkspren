@@ -461,8 +461,22 @@ impl Verify {
         e.device.drop_verify_graph()?;
         e.device.load_speculation()?;
         e.device.load_verify_graph(&e.model, WIDTH)?;
-        let undo = Undo::new(e)?;
+        let cs_words = e.device.speculation_cs().len();
+        let undo = Undo::new(&e.device.stream, &e.cache, cs_words)?;
         Ok(Self { undo })
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::gpu) fn for_sequence(e: &Engine, cache: &super::super::Geometry) -> Result<Self> {
+        Ok(Self { undo: Undo::new(&e.device.stream, cache, e.device.sequence_fixed_bytes(0) / size_of::<f32>())? })
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::gpu) fn sequence_bytes(e: &Engine) -> usize {
+        let [swa, full] = e.cache.prefix_planes(0, 0);
+        let cs = e.device.sequence_fixed_bytes(0);
+        (swa.heads + full.heads) * WIDTH * HD * size_of::<u16>() + cs + cs / 3
+            + (WIDTH + 1) * size_of::<i32>()
     }
 
     pub(in crate::gpu) fn check(
@@ -574,10 +588,8 @@ struct Undo {
 }
 
 impl Undo {
-    fn new(e: &mut Engine) -> Result<Self> {
-        let stream = e.device.stream.clone();
-        let [swa, full] = e.cache.prefix_planes(0, 0);
-        let cs_words = e.device.speculation_cs().len();
+    fn new(stream: &std::sync::Arc<driver::Stream>, cache: &super::super::Geometry, cs_words: usize) -> Result<Self> {
+        let [swa, full] = cache.prefix_planes(0, 0);
         Ok(Self {
             swa: stream.alloc_zeros(swa.heads * WIDTH * HD)?,
             full: Some(stream.alloc_zeros(full.heads * WIDTH * HD)?),

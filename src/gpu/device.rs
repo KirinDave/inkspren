@@ -556,6 +556,10 @@ pub(super) struct Device {
 #[cfg(feature = "serve")]
 pub(super) struct SequenceBuffers {
     decode_graphs: Option<Box<[Option<DecodeGraph>; N_SLOT]>>,
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) whole: whole_decode::WholeDecode,
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) taps: Option<draft_taps::DraftTaps>,
     swa: DenseKv,
     full: DenseKv,
     cs: Buffer<f32>,
@@ -614,6 +618,10 @@ impl Device {
                 .decode_graphs
                 .as_ref()
                 .map(|_| Box::new(std::array::from_fn(|_| None))),
+            #[cfg(feature = "rocm-iq3")]
+            whole: whole_decode::WholeDecode::default(),
+            #[cfg(feature = "rocm-iq3")]
+            taps: None,
             swa: DenseKv::allocate(&self.stream, kv[0])?.ok_or("allocate sequence SWA KV")?,
             full: DenseKv::allocate(&self.stream, kv[1])?.ok_or("allocate sequence full KV")?,
             cs: self.stream.alloc_zeros(self.cs.len())?,
@@ -653,6 +661,11 @@ impl Device {
 
     pub(super) fn swap_sequence(&mut self, buffers: &mut SequenceBuffers) {
         std::mem::swap(&mut self.decode_graphs, &mut buffers.decode_graphs);
+        #[cfg(feature = "rocm-iq3")]
+        {
+            std::mem::swap(&mut self.whole_decode, &mut buffers.whole);
+            std::mem::swap(&mut self.draft_taps, &mut buffers.taps);
+        }
         std::mem::swap(&mut self.swa, &mut buffers.swa);
         std::mem::swap(&mut self.full, &mut buffers.full);
         std::mem::swap(&mut self.cs, &mut buffers.cs);
@@ -1888,7 +1901,7 @@ impl Device {
         let table = model.weights[crate::gpu::model::EMBED_SET].packed_span(&model.g, embed.off as usize,
             embed.rows as usize * embed.row_bytes as usize);
         self.whole_decode.verify = Some(whole_decode::VerifyBuffers {
-            graph: None, table: self.stream.clone_htod(table)?,
+            graph: None, table: Arc::new(self.stream.clone_htod(table)?),
             proposals: self.stream.alloc_zeros(width)?, metadata: self.stream.alloc_zeros(8 * width)?,
             receipt: self.stream.alloc_zeros(8 + width)?,
             builds: 0, replays: 0,

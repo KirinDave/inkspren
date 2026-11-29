@@ -372,23 +372,6 @@ bool DSparkDrafter::init(const std::string & mtp_path, const std::string &shortl
             (void)hipMemsetAsync(fold_w_, 0, (size_t)vocab_ * RANK * 2, stream_);
         }
 
-        // ---- draft context caches ------------------------------------------
-        for (int l = 0; l < 3; ++l) {
-            Layer & L = layers_[l];
-            if (L.local) {
-                const size_t slots = (size_t)WINDOW + BLOCK;
-                L.k_ctx = static_cast<int8_t *>(dsg_alloc(allocs_, slots * N_KV * 2, vram_bytes_, stream_));
-                L.v_ctx = static_cast<int8_t *>(dsg_alloc(allocs_, slots * N_KV * 2, vram_bytes_, stream_));
-                L.ctx_pos = static_cast<int32_t *>(dsg_alloc(allocs_, (size_t)WINDOW * 4, vram_bytes_, stream_));
-            } else {
-                const size_t slots = (size_t)ctx_;
-                L.k_ctx = static_cast<int8_t *>(dsg_alloc(allocs_, slots * N_KV, vram_bytes_, stream_));
-                L.d_ctx = static_cast<__half *>(dsg_alloc(allocs_, slots * N_HEAD_KV * 4 * 2, vram_bytes_, stream_));
-                L.v_ctx = static_cast<int8_t *>(dsg_alloc(allocs_, slots * N_KV, vram_bytes_, stream_));
-                L.vd_ctx = static_cast<__half *>(dsg_alloc(allocs_, slots * N_HEAD_KV * 4 * 2, vram_bytes_, stream_));
-            }
-        }
-
         // ---- shortlist head -------------------------------------------------
         {
             std::vector<uint32_t> ranks(65536);
@@ -413,71 +396,9 @@ bool DSparkDrafter::init(const std::string & mtp_path, const std::string &shortl
             }
             short_K_ = (int)list.size();
             short_base_list_ = list;
-            const int rows = short_K_ + MAX_CTX_ROWS;
-            short_head_.rows = rows;
-            short_head_.K = N_EMBD;
-            if (!w.lm_head.packed) {
-                short_head_.qs = static_cast<int8_t *>(dsg_alloc(allocs_, (size_t)rows * N_EMBD, vram_bytes_, stream_));
-                short_head_.d  = static_cast<__half *>(dsg_alloc(allocs_, (size_t)rows * (N_EMBD / 32) * 2, vram_bytes_, stream_));
-            }
-            short_map_ = static_cast<int32_t *>(dsg_alloc(allocs_, (size_t)rows * 4, vram_bytes_, stream_));
-            short_ids_ = static_cast<int32_t *>(dsg_alloc(allocs_, (size_t)rows * 4, vram_bytes_, stream_));
-            short_head_.packed = w.lm_head.packed;
-            short_head_.row_ids = short_map_;
-            if (hipMemsetAsync(short_map_, 0, (size_t)rows * 4, stream_) != hipSuccess) {
-                throw std::runtime_error("mtp: short map memset failed");
-            }
-            if (hipMemcpyAsync(short_ids_, list.data(), list.size() * 4, hipMemcpyHostToDevice, stream_) != hipSuccess) {
-                throw std::runtime_error("mtp: short ids upload failed");
-            }
-            launch_dspark_gather_q8(w.lm_head, short_ids_, short_K_, short_head_.qs, short_head_.d,
-                                    0, short_map_, stream_);
-            base_ = static_cast<float *>(dsg_alloc(allocs_, (size_t)GAMMA * rows * 4, vram_bytes_, stream_));
-            launch_dspark_fill(base_, (int64_t)GAMMA * rows, -INFINITY, stream_);
         }
 
-        // ---- per-call scratch ----------------------------------------------
-        auto raw = [&](size_t bytes) { return dsg_alloc(allocs_, bytes, vram_bytes_, stream_); };
-        res_      = static_cast<uint16_t *>(raw((size_t)BLOCK * H * 2));
-        xn_       = static_cast<uint16_t *>(raw((size_t)BLOCK * H * 2));
-        q_        = static_cast<uint16_t *>(raw((size_t)BLOCK * N_Q * 2));
-        attn_o_   = static_cast<uint16_t *>(raw((size_t)BLOCK * N_Q * 2));
-        delta_    = static_cast<float *>(raw((size_t)BLOCK * H * 4));
-        act_      = static_cast<uint16_t *>(raw((size_t)BLOCK * inter_ * 2));
-        qkv_out_  = static_cast<float *>(raw((size_t)BLOCK * (N_Q + 2 * N_KV) * 4));
-        gu_out_   = static_cast<float *>(raw((size_t)BLOCK * 2 * inter_ * 4));
-        f_rnn_    = static_cast<uint16_t *>(raw((size_t)H * 2));
-        xin_      = static_cast<uint16_t *>(raw((size_t)BLOCK * H * 2));
-        kv_commit_= static_cast<float *>(raw((size_t)BLOCK * 2 * N_KV * 4));
-        cand_val_ = static_cast<float *>(raw((size_t)GAMMA * 1024 * 4));
-        cand_idx_ = static_cast<int32_t *>(raw((size_t)GAMMA * 1024 * 4));
-        cand_logits_ = static_cast<float *>(raw((size_t)GAMMA * 1024 * 4));
-        state_    = static_cast<uint16_t *>(raw((size_t)(GAMMA + 1) * RANK * 2));
-        latent_   = static_cast<uint16_t *>(raw((size_t)RANK * 2));
-        picks_    = static_cast<uint64_t *>(raw((size_t)GAMMA * 8));
-        part_     = static_cast<float *>(raw((size_t)GAMMA * 3 * RANK * 4));
-        tokens_   = static_cast<int32_t *>(raw((size_t)GAMMA * 4));
-        conf_     = static_cast<float *>(raw((size_t)GAMMA * 4));
-        const int64_t ws_local = dspark_attention_ws_floats(WINDOW + BLOCK);
-        const int64_t ws_global = dspark_attention_ws_floats(ctx_);
-        attn_ws_  = static_cast<float *>(raw((size_t)std::max(ws_local, ws_global) * 4));
-        topk_ws_  = static_cast<float *>(raw(256));
-
-        if (hipMemsetAsync(state_, 0, (size_t)(GAMMA + 1) * RANK * 2, stream_) != hipSuccess) {
-            throw std::runtime_error("mtp: state init failed");
-        }
-        if (hipMemsetAsync(f_rnn_, 0, (size_t)H * 2, stream_) != hipSuccess) {
-            throw std::runtime_error("mtp: f_rnn init failed");
-        }
-        // Step 8B: pinned + device param struct for the captured graphs
-        if (hipHostMalloc(reinterpret_cast<void **>(&h_dp_), sizeof(DSparkDraftParams)) != hipSuccess) {
-            throw std::runtime_error("mtp: dp host alloc failed");
-        }
-        std::memset(h_dp_, 0, sizeof(DSparkDraftParams));
-        d_dp_ = static_cast<DSparkDraftParams *>(dsg_alloc(allocs_, sizeof(DSparkDraftParams), vram_bytes_, stream_));
-        if (hipStreamSynchronize(stream_) != hipSuccess) {
-            throw std::runtime_error("mtp: init stream sync failed");
-        }
+        allocate_context();
     } catch (const std::exception & e) {
         std::fprintf(stderr, "[dspark] init failed: %s\n", e.what());
         return false;
@@ -492,6 +413,120 @@ bool DSparkDrafter::init(const std::string & mtp_path, const std::string &shortl
                 inter_, ctx_, short_K_, vocab_, (double)vram_bytes_ / 1048576.0);
     std::fflush(stdout);
     return true;
+}
+
+void DSparkDrafter::allocate_context() {
+    constexpr int H = N_EMBD;
+    const size_t before = vram_bytes_;
+    // ---- draft context caches ------------------------------------------
+    for (int l = 0; l < 3; ++l) {
+        Layer & L = layers_[l];
+        if (L.local) {
+            const size_t slots = (size_t)WINDOW + BLOCK;
+            L.k_ctx = static_cast<int8_t *>(dsg_alloc(allocs_, slots * N_KV * 2, vram_bytes_, stream_));
+            L.v_ctx = static_cast<int8_t *>(dsg_alloc(allocs_, slots * N_KV * 2, vram_bytes_, stream_));
+            L.ctx_pos = static_cast<int32_t *>(dsg_alloc(allocs_, (size_t)WINDOW * 4, vram_bytes_, stream_));
+        } else {
+            const size_t slots = (size_t)ctx_;
+            L.k_ctx = static_cast<int8_t *>(dsg_alloc(allocs_, slots * N_KV, vram_bytes_, stream_));
+            L.d_ctx = static_cast<__half *>(dsg_alloc(allocs_, slots * N_HEAD_KV * 4 * 2, vram_bytes_, stream_));
+            L.v_ctx = static_cast<int8_t *>(dsg_alloc(allocs_, slots * N_KV, vram_bytes_, stream_));
+            L.vd_ctx = static_cast<__half *>(dsg_alloc(allocs_, slots * N_HEAD_KV * 4 * 2, vram_bytes_, stream_));
+        }
+    }
+
+    const int rows = short_K_ + MAX_CTX_ROWS;
+    short_head_.rows = rows;
+    short_head_.K = N_EMBD;
+    if (!w_->lm_head.packed) {
+        short_head_.qs = static_cast<int8_t *>(dsg_alloc(allocs_, (size_t)rows * N_EMBD, vram_bytes_, stream_));
+        short_head_.d  = static_cast<__half *>(dsg_alloc(allocs_, (size_t)rows * (N_EMBD / 32) * 2, vram_bytes_, stream_));
+    }
+    short_map_ = static_cast<int32_t *>(dsg_alloc(allocs_, (size_t)rows * 4, vram_bytes_, stream_));
+    short_ids_ = static_cast<int32_t *>(dsg_alloc(allocs_, (size_t)rows * 4, vram_bytes_, stream_));
+    short_head_.packed = w_->lm_head.packed;
+    short_head_.row_ids = short_map_;
+    if (hipMemsetAsync(short_map_, 0, (size_t)rows * 4, stream_) != hipSuccess) {
+        throw std::runtime_error("mtp: short map memset failed");
+    }
+    if (hipMemcpyAsync(short_ids_, short_base_list_.data(), short_base_list_.size() * 4, hipMemcpyHostToDevice, stream_) != hipSuccess) {
+        throw std::runtime_error("mtp: short ids upload failed");
+    }
+    launch_dspark_gather_q8(w_->lm_head, short_ids_, short_K_, short_head_.qs, short_head_.d,
+                            0, short_map_, stream_);
+    base_ = static_cast<float *>(dsg_alloc(allocs_, (size_t)GAMMA * rows * 4, vram_bytes_, stream_));
+    launch_dspark_fill(base_, (int64_t)GAMMA * rows, -INFINITY, stream_);
+    // ---- per-call scratch ----------------------------------------------
+    auto raw = [&](size_t bytes) { return dsg_alloc(allocs_, bytes, vram_bytes_, stream_); };
+    res_      = static_cast<uint16_t *>(raw((size_t)BLOCK * H * 2));
+    xn_       = static_cast<uint16_t *>(raw((size_t)BLOCK * H * 2));
+    q_        = static_cast<uint16_t *>(raw((size_t)BLOCK * N_Q * 2));
+    attn_o_   = static_cast<uint16_t *>(raw((size_t)BLOCK * N_Q * 2));
+    delta_    = static_cast<float *>(raw((size_t)BLOCK * H * 4));
+    act_      = static_cast<uint16_t *>(raw((size_t)BLOCK * inter_ * 2));
+    qkv_out_  = static_cast<float *>(raw((size_t)BLOCK * (N_Q + 2 * N_KV) * 4));
+    gu_out_   = static_cast<float *>(raw((size_t)BLOCK * 2 * inter_ * 4));
+    f_rnn_    = static_cast<uint16_t *>(raw((size_t)H * 2));
+    xin_      = static_cast<uint16_t *>(raw((size_t)BLOCK * H * 2));
+    kv_commit_= static_cast<float *>(raw((size_t)BLOCK * 2 * N_KV * 4));
+    cand_val_ = static_cast<float *>(raw((size_t)GAMMA * 1024 * 4));
+    cand_idx_ = static_cast<int32_t *>(raw((size_t)GAMMA * 1024 * 4));
+    cand_logits_ = static_cast<float *>(raw((size_t)GAMMA * 1024 * 4));
+    state_    = static_cast<uint16_t *>(raw((size_t)(GAMMA + 1) * RANK * 2));
+    latent_   = static_cast<uint16_t *>(raw((size_t)RANK * 2));
+    picks_    = static_cast<uint64_t *>(raw((size_t)GAMMA * 8));
+    part_     = static_cast<float *>(raw((size_t)GAMMA * 3 * RANK * 4));
+    tokens_   = static_cast<int32_t *>(raw((size_t)GAMMA * 4));
+    conf_     = static_cast<float *>(raw((size_t)GAMMA * 4));
+    const int64_t ws_local = dspark_attention_ws_floats(WINDOW + BLOCK);
+    const int64_t ws_global = dspark_attention_ws_floats(ctx_);
+    attn_ws_  = static_cast<float *>(raw((size_t)std::max(ws_local, ws_global) * 4));
+    topk_ws_  = static_cast<float *>(raw(256));
+
+    if (hipMemsetAsync(state_, 0, (size_t)(GAMMA + 1) * RANK * 2, stream_) != hipSuccess) {
+        throw std::runtime_error("mtp: state init failed");
+    }
+    if (hipMemsetAsync(f_rnn_, 0, (size_t)H * 2, stream_) != hipSuccess) {
+        throw std::runtime_error("mtp: f_rnn init failed");
+    }
+    // Step 8B: pinned + device param struct for the captured graphs
+    if (hipHostMalloc(reinterpret_cast<void **>(&h_dp_), sizeof(DSparkDraftParams)) != hipSuccess) {
+        throw std::runtime_error("mtp: dp host alloc failed");
+    }
+    std::memset(h_dp_, 0, sizeof(DSparkDraftParams));
+    d_dp_ = static_cast<DSparkDraftParams *>(dsg_alloc(allocs_, sizeof(DSparkDraftParams), vram_bytes_, stream_));
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        throw std::runtime_error("mtp: init stream sync failed");
+    }
+    context_bytes_ = vram_bytes_ - before;
+}
+
+void DSparkDrafter::fork_context(const DSparkDrafter &owner) {
+    w_ = owner.w_;
+    stream_ = owner.stream_;
+    ctx_ = owner.ctx_;
+    vocab_ = owner.vocab_;
+    inter_ = owner.inter_;
+    std::copy_n(owner.layers_, 3, layers_);
+    alpha_ = owner.alpha_;
+    final_norm_ = owner.final_norm_;
+    mask_embed_ = owner.mask_embed_;
+    f_norm_ = owner.f_norm_;
+    w1_ = owner.w1_;
+    rnn_w_ = owner.rnn_w_;
+    rnn_b_ = owner.rnn_b_;
+    fold_w_ = owner.fold_w_;
+    fold_b_ = owner.fold_b_;
+    short_K_ = owner.short_K_;
+    short_base_list_ = owner.short_base_list_;
+    short_in_.assign((size_t)vocab_, 0);
+    for (int32_t token : short_base_list_) short_in_[token] = 1;
+    allocate_context();
+    reset();
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+        throw std::runtime_error("DSpark context reset failed");
+    }
+    if (std::getenv("INKLING_MTP_NO_GRAPH") == nullptr) capture_draft_graphs();
 }
 
 void DSparkDrafter::reset() {

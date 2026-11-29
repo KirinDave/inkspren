@@ -103,6 +103,7 @@ impl Waiting {
             solo_prefill_planned: false,
             solo_decode_started: false,
             width: 0,
+            drafted: None,
         })
     }
 }
@@ -137,6 +138,7 @@ struct Active {
     solo_prefill_planned: bool,
     solo_decode_started: bool,
     width: usize,
+    drafted: Option<(&'static str, u64, u64)>,
 }
 
 impl Active {
@@ -173,6 +175,7 @@ impl Active {
                             self.claim.as_mut(),
                             tokens,
                             bounds,
+                            completion.request_id(),
                             &cancel,
                         )
                     })
@@ -216,6 +219,7 @@ impl Active {
                             self.claim.as_mut().unwrap(),
                             tokens,
                             capture,
+                            completion.request_id(),
                             &cancel,
                         )
                     })
@@ -314,8 +318,10 @@ impl Active {
             Err(_) => "error",
         };
         let pos = live.pos;
+        let stats = live.stats;
+        let (drafter, windows, kept) = self.drafted.unwrap_or(("off", 0, 0));
         drop(live);
-        eprintln!("[concurrency] event=retire request={} active={active} outcome={outcome} pos={pos} total_charge_bytes={charged} token_digest={token_digest:016x}", completion.request_id());
+        eprintln!("[concurrency] event=retire request={} active={active} outcome={outcome} pos={pos} total_charge_bytes={charged} token_digest={token_digest:016x} drafter={drafter} W4_windows={windows} W4_kept={kept} gen_tokens={} decode_us={} request_us={}", completion.request_id(), stats.gen_tokens, stats.gen_time.as_micros(), waiting.queued_at.elapsed().as_micros());
         completion.finish(output, result);
     }
 }
@@ -372,14 +378,18 @@ impl Scheduler<'_> {
             .iter()
             .map(|request| request.live.bytes().0)
             .sum();
-        let capacity = match self.budget.check(waiting.charge) {
+        let capacity = if self.engine.draft_charge(waiting.tokens.len() + waiting.max_tokens) != 0
+            && !self.budget.fits_empty(waiting.charge)
+        {
+            Capacity::TooLarge
+        } else { match self.budget.check(waiting.charge) {
             Capacity::Available => match self.device_cap {
                 Some(cap) if device_minimum > cap => Capacity::TooLarge,
                 Some(cap) if device_minimum > cap.saturating_sub(device_used) => Capacity::Wait,
                 _ => Capacity::Available,
             },
             other => other,
-        };
+        }};
         match capacity {
             Capacity::Available => {
                 if let Some(incumbent) = self
@@ -455,7 +465,7 @@ impl Scheduler<'_> {
                         self.requests.iter().map(|other| other.live.bytes().0).sum();
                     self.engine
                         .device
-                        .set_live_device_capacity(self.device_cap, other_device);
+                        .set_live_device_capacity(self.device_cap, other_device + self.engine.draft_charge(request.waiting.tokens.len() + request.waiting.max_tokens));
                     let step = request.step(
                         self.engine,
                         &mut self.cache,
@@ -465,6 +475,16 @@ impl Scheduler<'_> {
                         solo,
                     );
                     self.engine.device.set_live_device_capacity(None, 0);
+                    #[cfg(feature = "rocm-iq3")]
+                    let (drafter, windows, kept, delta) = {
+                        let updated = request.live.draft_counts().or(request.drafted);
+                        let delta = updated.map_or(0, |(_, w, _)| w - request.drafted.map_or(0, |(_, w, _)| w));
+                        request.drafted = updated;
+                        let (drafter, windows, kept) = updated.unwrap_or(("off", 0, 0));
+                        (drafter, windows, kept, delta)
+                    };
+                    #[cfg(not(feature = "rocm-iq3"))]
+                    let (drafter, windows, kept, delta) = ("off", 0, 0, 0);
                     if self.trace {
                         let (device, host) = request.live.bytes();
                         let (total_device, total_host) = self
@@ -520,7 +540,7 @@ impl Scheduler<'_> {
                             (self.cache.ram_bytes(), self.cache.disk_bytes());
                         let width = request.width;
                         let graphs = request.live.graph_count();
-                        eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk} width={width} solo={} graphs={graphs}",
+                        eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} drafter={drafter} W4_windows={windows} W4_kept={kept} W4_delta={delta} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk} width={width} solo={} graphs={graphs}",
                             request.request(), self.budget.active, request.live.pos, started.elapsed().as_micros(), self.origin.elapsed().as_micros(), usize::from(phase == "decode" && request.live.pos > before), usize::from(solo));
                     }
                     match step {

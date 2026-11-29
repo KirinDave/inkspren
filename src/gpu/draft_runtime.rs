@@ -23,21 +23,23 @@ pub(super) struct DraftRuntime {
 }
 
 impl DraftRuntime {
-    fn bind(&self, e: &mut Engine, start: usize) -> Result<()> {
+    pub(super) fn counts(&self) -> (&'static str, u64, u64) {
+        (self.mode, self.windows, self.accepted)
+    }
+
+    fn tap_rows(context: usize) -> usize {
+        context.min(super::prefill::MAX_IQ3_WIDE).max(WIDTH)
+    }
+
+    fn consumer(&self) -> Box<super::device::draft_taps::Consume> {
         let producer = Arc::downgrade(&self.producer);
-        let rows = self.context.min(super::prefill::MAX_IQ3_WIDE).max(WIDTH);
-        e.device.attach_draft_taps(
-            rows,
-            start,
-            Box::new(move |stream, pos, ids, buf| {
-                producer
-                    .upgrade()
-                    .expect("bound drafter")
-                    .lock()
-                    .unwrap()
-                    .commit(stream, pos, ids, buf)
-            }),
-        )
+        Box::new(move |stream, pos, ids, buf| {
+            producer.upgrade().expect("bound drafter").lock().unwrap().commit(stream, pos, ids, buf)
+        })
+    }
+
+    fn bind(&self, e: &mut Engine, start: usize) -> Result<()> {
+        e.device.attach_draft_taps(Self::tap_rows(self.context), start, self.consumer())
     }
 
     fn open(e: &mut Engine, kind: DraftKind, model: &Path, registered: bool) -> Result<Self> {
@@ -74,6 +76,56 @@ impl DraftRuntime {
     }
 }
 
+#[cfg(feature = "serve")]
+pub(super) struct DraftSource {
+    producer: Arc<Mutex<Drafter>>,
+    context: usize,
+    mode: &'static str,
+    charge: usize,
+}
+
+#[cfg(feature = "serve")]
+impl DraftSource {
+    fn open(e: &mut Engine, kind: DraftKind, model: &Path, registered: bool) -> Result<Self> {
+        if !registered && !assets::is_draft_target(model)? {
+            return Err("the packaged draft models require the registered Inkling-2-Mini UD-IQ3_XXS target; use --model iq3".into());
+        }
+        let paths = assets::resolve_draft(kind)?;
+        let context = e.position_limit().min(DRAFT_CONTEXT);
+        let producer = unsafe { Drafter::open(e, context, &paths)? };
+        e.device.load_speculation()?;
+        e.device.load_verify_graph(&e.model, WIDTH)?;
+        let mode = match kind { DraftKind::DSpark => "dspark", DraftKind::DFlash2 => "dflash2" };
+        let charge = producer.context_bytes() + Verify::sequence_bytes(e)
+            + super::device::whole_decode::VerifyBuffers::DEVICE_BYTES
+            + DraftRuntime::tap_rows(context) * super::device::draft_taps::TAP_ROW_WORDS * size_of::<u16>();
+        let [native, operands] = producer.bytes();
+        eprintln!("[concurrency] event=drafter-owner drafter={mode} owners=1 native_bytes={native} operands_bytes={operands} sequence_draft_device_bytes={charge}");
+        Ok(Self { producer: Arc::new(Mutex::new(producer)), context, mode, charge })
+    }
+
+    pub(super) fn charge(&self, extent: usize) -> usize {
+        if extent <= self.context { self.charge } else { 0 }
+    }
+
+    pub(super) fn attach(&self, e: &Engine, cache: &super::Geometry, buffers: &mut super::device::SequenceBuffers) -> Result<DraftRuntime> {
+        let producer = Drafter::fork_context(&self.producer)?;
+        let runtime = DraftRuntime {
+            verify: Verify::for_sequence(e, cache)?,
+            producer: Arc::new(Mutex::new(producer)),
+            context: self.context,
+            windows: 0,
+            accepted: 0,
+            mode: self.mode,
+        };
+        let stream = &e.device.stream;
+        buffers.whole.verify = Some(e.device.whole_decode.verify.as_ref().expect("shared verifier table").for_sequence(stream)?);
+        buffers.whole.enabled = true;
+        buffers.taps = Some(super::device::draft_taps::DraftTaps::new(stream, DraftRuntime::tap_rows(self.context), 0, runtime.consumer())?);
+        Ok(runtime)
+    }
+}
+
 impl Engine {
     pub(super) fn configure_decode(
         &mut self,
@@ -83,11 +135,10 @@ impl Engine {
     ) -> Result<()> {
         let valid_command = matches!(command, "run" | "chat" | "serve");
         let blocked = if !valid_command
-            || !exclusive
             || opts.local_slots
             || opts.reuse_prefix_tokens.is_some()
         {
-            Some("drafting requires an exclusive run/chat or serve --active-requests 1 session")
+            Some("drafting requires run, chat, or serve without local slot reuse")
         } else if !self.prefill.is_fast() || self.guidance() != Guidance::Hidden {
             Some("drafting requires the Fast GPU profile and Hidden guidance")
         } else if opts.kv4.is_some() || opts.kv8 || opts.kv_v8_on_spill {
@@ -130,6 +181,21 @@ impl Engine {
         } else {
             DraftKind::DSpark
         };
+        #[cfg(feature = "serve")]
+        if !exclusive {
+            match DraftSource::open(self, kind, Path::new(&opts.model), opts.registered_iq3) {
+                Ok(source) => self.draft_source = Some(source),
+                Err(error) if !opts.drafter.explicit() => {
+                    super::reload::drain(&self.device.stream)?;
+                    self.device.release_verify()?;
+                    eprintln!("[inkling] drafter auto: ordinary decode ({error})");
+                }
+                Err(error) => return Err(error),
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "serve"))]
+        let _ = exclusive;
         match DraftRuntime::open(self, kind, Path::new(&opts.model), opts.registered_iq3) {
             Ok(runtime) => self.draft = Some(runtime),
             Err(error) if !opts.drafter.explicit() => {
@@ -246,7 +312,7 @@ impl Engine {
     }
 
     pub(super) fn draft_counts(&self) -> Option<(&'static str, u64, u64)> {
-        self.draft.as_ref().map(|d| (d.mode, d.windows, d.accepted))
+        self.draft.as_ref().map(DraftRuntime::counts)
     }
 }
 

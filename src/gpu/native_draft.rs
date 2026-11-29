@@ -28,6 +28,10 @@ struct Config {
 
 unsafe extern "C" {
     fn ink_draft_open(config: &Config, error: *mut c_char, len: usize) -> *mut c_void;
+    #[cfg(feature = "serve")]
+    fn ink_draft_fork_context(draft: *const c_void, error: *mut c_char, len: usize) -> *mut c_void;
+    #[cfg(feature = "serve")]
+    fn ink_draft_context_bytes(draft: *const c_void) -> usize;
     fn ink_draft_close(draft: *mut c_void);
     fn ink_draft_reset(draft: *mut c_void, error: *mut c_char, len: usize) -> i32;
     fn ink_draft_commit(
@@ -98,6 +102,8 @@ pub(in crate::gpu) struct Drafter {
     identity: Arc<()>,
     #[cfg(feature = "serve")]
     aligned: Option<Weak<()>>,
+    #[cfg(feature = "serve")]
+    _weight_owner: Option<Arc<std::sync::Mutex<Self>>>,
 }
 
 // Ownership can move, but all submissions go through an exclusive mutable reference and bind the
@@ -161,7 +167,26 @@ impl Drafter {
             identity: Arc::new(()),
             #[cfg(feature = "serve")]
             aligned: None,
+            #[cfg(feature = "serve")]
+            _weight_owner: None,
         })
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::gpu) fn fork_context(owner: &Arc<std::sync::Mutex<Self>>) -> Result<Self> {
+        let parent = owner.lock().unwrap();
+        let stream = Arc::clone(&parent.stream);
+        driver::bind_stream_device(&stream)?;
+        let mut error = [0; 512];
+        let handle = NonNull::new(unsafe {
+            ink_draft_fork_context(parent.handle.as_ptr(), error.as_mut_ptr(), error.len())
+        }).ok_or_else(|| native_error("allocate context", &error))?;
+        Ok(Self { handle, stream, identity: Arc::clone(&parent.identity), aligned: None, _weight_owner: Some(Arc::clone(owner)) })
+    }
+
+    #[cfg(feature = "serve")]
+    pub(in crate::gpu) fn context_bytes(&self) -> usize {
+        unsafe { ink_draft_context_bytes(self.handle.as_ptr()) }
     }
 
     pub(in crate::gpu) fn bytes(&self) -> [usize; 2] {

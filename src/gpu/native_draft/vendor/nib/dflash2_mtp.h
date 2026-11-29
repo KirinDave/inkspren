@@ -64,6 +64,8 @@ public:
               int vocab, hipStream_t stream, int draft_ctx_cap = 0);
 
     void reset();
+    void fork_context(const DFlash2Drafter &owner);
+    size_t context_bytes() const { return context_bytes_; }
     void commit(const uint16_t * d_feats, int n, int start);
     void note_tokens(const int32_t * ids, int n) { (void)ids; (void)n; }
     DSparkDraft draft(int32_t anchor, int P);
@@ -89,6 +91,8 @@ public:
     void debug_base_copy(float * host_out) const;
 
 private:
+    void allocate_context();
+    size_t context_bytes_ = 0;
     struct Layer {
         const uint16_t * in_norm        = nullptr; // [2304]
         const uint16_t * post_norm      = nullptr; // [2304]
