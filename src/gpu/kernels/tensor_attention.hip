@@ -138,6 +138,14 @@ __device__ __forceinline__ unsigned stored_code_i8x8(const I8x8 &q) {
          | ((hi & 1u) << 3) | (((hi >> 8) & 1u) << 2) | (((hi >> 16) & 1u) << 1) | ((hi >> 24) & 1u);
 }
 
+__device__ __forceinline__ int32_t pack_q8_4(float a, float b, float c, float d, float inv_d) {
+    const uint32_t b0 = uint32_t(uint8_t(int8_t(rintf(a * inv_d))));
+    const uint32_t b1 = uint32_t(uint8_t(int8_t(rintf(b * inv_d))));
+    const uint32_t b2 = uint32_t(uint8_t(int8_t(rintf(c * inv_d))));
+    const uint32_t b3 = uint32_t(uint8_t(int8_t(rintf(d * inv_d))));
+    return int32_t(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
 __device__ __forceinline__ uint4 dequant_kv8_wave(const I8x8 &q, bool valid, uint c, uint lane) {
     const float s = (c == 0u && valid) ? ink_kv8::scale(stored_code_i8x8(q)) : 0.0f;
     const ink_f16 sh = ink_to_f16(ink_shfl32(s, int(lane & 16u)));
@@ -200,9 +208,17 @@ __device__ __forceinline__ void tensor_attention(
 
     __shared__ __align__(16) _Float16 KV_lds[BN * HD];
     __shared__ __align__(16) float rel_lds[BM][NREL];
+#ifdef INK_KV8
+    __shared__ float k_scales[BN];
+#endif
 
     const float *query = chunk.arena(A, q_tok);
+#ifdef INK_KV8
+    I32x2 Q_i8[ND];
+    float q_scale = 0.0f;
+#else
     F16x8 Q_reg[ND];
+#endif
     float sink = 0.0f;
     if (valid_q) {
         const float tau = Sliding
@@ -212,6 +228,9 @@ __device__ __forceinline__ void tensor_attention(
         const float *qp = query + a.q_off + head * HD;
         const float *qclip = reinterpret_cast<const float *>(PB + a.qclip_w) + head * HD;
         float norm2 = 0.0f;
+#ifdef INK_KV8
+        float q_amax = 0.0f;
+#endif
 #pragma unroll
         for (uint kt = 0; kt < ND; ++kt) {
             const uint d = kt * 16u + hi * 8u;
@@ -222,10 +241,31 @@ __device__ __forceinline__ void tensor_attention(
             const float v0 = q0.x * c0.x, v1 = q0.y * c0.y, v2 = q0.z * c0.z, v3 = q0.w * c0.w;
             const float v4 = q1.x * c1.x, v5 = q1.y * c1.y, v6 = q1.z * c1.z, v7 = q1.w * c1.w;
             norm2 += v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3 + v4 * v4 + v5 * v5 + v6 * v6 + v7 * v7;
+#ifdef INK_KV8
+            q_amax = fmaxf(q_amax, fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+            q_amax = fmaxf(q_amax, fmaxf(fmaxf(fabsf(v4), fabsf(v5)), fmaxf(fabsf(v6), fabsf(v7))));
+#endif
         }
         norm2 += ink_shfl_xor32(norm2, 16);
         const float factor = clamp(QK_CLIP / (sqrtf(norm2) + 1e-6f), 0.0f, 1.0f)
                              * tau * kInvSqrt128 * kLog2E;
+#ifdef INK_KV8
+        q_amax = fmaxf(q_amax, ink_shfl_xor32(q_amax, 16));
+        q_scale = (q_amax * (1.0f / 127.0f)) * factor;
+        const float q_inv = q_amax > 0.0f ? (127.0f / q_amax) : 0.0f;
+#pragma unroll
+        for (uint kt = 0; kt < ND; ++kt) {
+            const uint d = kt * 16u + hi * 8u;
+            const float4 q0 = *reinterpret_cast<const float4 *>(qp + d);
+            const float4 q1 = *reinterpret_cast<const float4 *>(qp + d + 4u);
+            const float4 c0 = *reinterpret_cast<const float4 *>(qclip + d);
+            const float4 c1 = *reinterpret_cast<const float4 *>(qclip + d + 4u);
+            Q_i8[kt] = I32x2{
+                pack_q8_4(q0.x * c0.x, q0.y * c0.y, q0.z * c0.z, q0.w * c0.w, q_inv),
+                pack_q8_4(q1.x * c1.x, q1.y * c1.y, q1.z * c1.z, q1.w * c1.w, q_inv),
+            };
+        }
+#else
 #pragma unroll
         for (uint kt = 0; kt < ND; ++kt) {
             const uint d = kt * 16u + hi * 8u;
@@ -240,6 +280,7 @@ __device__ __forceinline__ void tensor_attention(
                 pack_f16x2(q1.z * c1.z * factor, q1.w * c1.w * factor));
             Q_reg[kt] = __builtin_bit_cast(F16x8, qu);
         }
+#endif
 
         // Clip relative query (16 elements split 8+8 across hi=0,1) and premultiply by tau*kLog2E.
         const float *rp = query + a.r_off + head * NREL + hi * 8u;
@@ -261,7 +302,11 @@ __device__ __forceinline__ void tensor_attention(
     } else {
 #pragma unroll
         for (uint kt = 0; kt < ND; ++kt) {
+#ifdef INK_KV8
+            Q_i8[kt] = I32x2{0, 0};
+#else
             Q_reg[kt] = F16x8{};
+#endif
         }
     }
 
@@ -278,7 +323,7 @@ __device__ __forceinline__ void tensor_attention(
     float l_sum = 1.0f;
 
     for (uint kb = tile_k_begin; kb < tile_k_end; kb += BN) {
-        // 1. Load K[kb .. kb+31] into XOR-swizzled KV_lds[32][128]
+        // 1. Load K[kb .. kb+31] into XOR-swizzled KV_lds
         {
             const uint ki0 = tid >> 4;         // 0..15
             const uint ki1 = ki0 + 16u;        // 16..31
@@ -288,22 +333,55 @@ __device__ __forceinline__ void tensor_attention(
             const half *kr0 = kp0 < tile_k_end ? history.template row<false>(kp0) : nullptr;
             const half *kr1 = kp1 < tile_k_end ? history.template row<false>(kp1) : nullptr;
 #ifdef INK_KV8
-            // Issue both 128-byte row loads in parallel; extract scale directly from lane c==0's register.
+            // Zero-dequant raw int8 K load into 4 KB XOR-swizzled LDS + 32-float scale array.
             const I8x8 q0 = load_kv8_raw(kr0, c);
             const I8x8 q1 = load_kv8_raw(kr1, c);
-            const uint4 v0 = dequant_kv8_wave(q0, kr0 != nullptr, c, lane);
-            const uint4 v1 = dequant_kv8_wave(q1, kr1 != nullptr, c, lane);
+            if (c == 0u) {
+                k_scales[ki0] = kr0 ? ink_kv8::scale(stored_code_i8x8(q0)) : 0.0f;
+                k_scales[ki1] = kr1 ? ink_kv8::scale(stored_code_i8x8(q1)) : 0.0f;
+            }
+            uint2 *K_lds = reinterpret_cast<uint2 *>(KV_lds);
+            K_lds[ki0 * 16u + k_swiz(ki0, c)] = __builtin_bit_cast(uint2, q0);
+            K_lds[ki1 * 16u + k_swiz(ki1, c)] = __builtin_bit_cast(uint2, q1);
 #else
             const uint4 v0 = kr0 ? *reinterpret_cast<const uint4 *>(kr0 + c * 8u) : make_uint4(0u, 0u, 0u, 0u);
             const uint4 v1 = kr1 ? *reinterpret_cast<const uint4 *>(kr1 + c * 8u) : make_uint4(0u, 0u, 0u, 0u);
-#endif
             *reinterpret_cast<uint4 *>(KV_lds + ki0 * HD + k_swiz(ki0, c) * 8u) = v0;
             *reinterpret_cast<uint4 *>(KV_lds + ki1 * HD + k_swiz(ki1, c) * 8u) = v1;
+#endif
         }
         __syncthreads();
 
-        // 2. S = K * Q^T via Wave32 WMMA
+        // 2. S = K * Q^T via Wave32 WMMA (2x-rate INT8 WMMA for KV8, FP16 WMMA for FP16)
         F32x8 S[NT];
+#ifdef INK_KV8
+        {
+            const uint2 *K_lds = reinterpret_cast<const uint2 *>(KV_lds);
+            I32x8 S_i32[NT];
+            S_i32[0] = I32x8{};
+            S_i32[1] = I32x8{};
+#pragma unroll
+            for (uint kt = 0; kt < ND; ++kt) {
+                const I32x2 qb = Q_i8[kt];
+                const uint c_raw = kt * 2u + hi;
+#pragma unroll
+                for (uint t = 0; t < NT; ++t) {
+                    const uint ki = t * 16u + r;
+                    const uint sc = k_swiz(ki, c_raw);
+                    const uint2 ku = K_lds[ki * 16u + sc];
+                    S_i32[t] = ink_wmma_i32_16x16x16_s8(__builtin_bit_cast(I32x2, ku), qb, S_i32[t]);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
+#pragma unroll
+            for (uint t = 0; t < NT; ++t) {
+#pragma unroll
+                for (uint e = 0; e < 8u; ++e) {
+                    S[t][e] = float(S_i32[t][e]) * (q_scale * k_scales[t * 16u + hi * 8u + e]);
+                }
+            }
+        }
+#else
         S[0] = F32x8{};
         S[1] = F32x8{};
 #pragma unroll
@@ -319,6 +397,7 @@ __device__ __forceinline__ void tensor_attention(
             }
             __builtin_amdgcn_sched_barrier(0);
         }
+#endif
 
         // 3. Causal + SWA mask + inline relative-position bias (fast-skipped when dist >= EXT)
         const bool tile_has_rel = Sliding || (tile_pos_min < kb + (BN - 1u) + (uint)EXT);

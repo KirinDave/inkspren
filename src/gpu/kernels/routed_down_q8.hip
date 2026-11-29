@@ -169,66 +169,120 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
     }
 #endif
 }
-template <Down F, bool Indirect>
-__device__ __forceinline__ void project_pair(const uint8_t *stack, const ExpertAddress *addresses,
-    const Q8Group *q8, float *out, const uint32_t *perm, Tile left, Tile right) {
+template <Down F, bool Indirect, uint32_t NT>
+__device__ __forceinline__ void project_multi(const uint8_t *stack, const ExpertAddress *addresses,
+    const Q8Group *q8, float *out, const uint32_t *perm, const Tile *matrix, uint32_t base_tile,
+    Q8Group (&staged)[4][4][matrix_width]) {
 #if defined(INK_CUDA_ROUTED_S8)
-    const Tile tiles[2]{left, right};
-    project_cuda<F, Indirect>(stack, addresses, q8, out, perm, tiles);
+    (void)staged;
+    if constexpr (NT == 2) {
+        const Tile tiles[2]{matrix[base_tile], matrix[base_tile + 1]};
+        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, tiles);
+    } else if constexpr (NT == 3) {
+        const Tile pair[2]{matrix[base_tile], matrix[base_tile + 1]};
+        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, pair);
+        const Tile rem[1]{matrix[base_tile + 2]};
+        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, rem);
+    } else {
+        const Tile pair0[2]{matrix[base_tile], matrix[base_tile + 1]};
+        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, pair0);
+        const Tile pair1[2]{matrix[base_tile + 2], matrix[base_tile + 3]};
+        project_cuda<F, Indirect>(stack, addresses, q8, out, perm, pair1);
+    }
 #else
-    const uint32_t lane = threadIdx.x % 32;
-    const uint32_t column = lane % matrix_width;
-    const uint32_t plane = lane / matrix_width;
-    const uint32_t first_row = (blockIdx.x * waves + threadIdx.x / 32) * matrix_width;
-    const uint32_t assignments[2]{perm[left.first + column], perm[right.first + column]};
+    static_assert(NT >= 2 && NT <= 4 && q8_groups % 4 == 0);
+    const Tile first_tile = matrix[base_tile];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t column = lane & 15u;
+    const uint32_t plane = lane >> 4;
+    const uint32_t first_row = (blockIdx.x * waves + (tid >> 5)) * matrix_width;
     const auto *base = Indirect
-        ? reinterpret_cast<const uint8_t *>(addresses[left.expert].down)
-        : stack + left.expert * width * down_row_bytes<F>;
-    float values[2][8]{};
+        ? reinterpret_cast<const uint8_t *>(addresses[first_tile.expert].down)
+        : stack + first_tile.expert * width * down_row_bytes<F>;
+
+    uint32_t assignments[NT];
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; ++t) {
+        assignments[t] = perm[first_tile.first + t * matrix_width + column];
+    }
+
+    float values[NT][8]{};
     if (base) {
         const auto *w = base + (first_row + column) * down_row_bytes<F>;
-        for (uint32_t k = 0; k < q8_groups; ++k) {
-            const Q8Group &x0 = q8[assignments[0] * q8_groups + k];
-            const Q8Group &x1 = q8[assignments[1] * q8_groups + k];
-            constexpr uint32_t bytes = down_block_bytes<F>;
-            if constexpr (F != Down::nvfp4) {
-                constexpr uint32_t groups_per_block = down_block_cols<F> / q8_group_width;
-                const auto *block = w + (k / groups_per_block) * bytes;
-                const uint32_t word = (k % groups_per_block) * 8 + plane * 2;
-                const auto a0 = down_fragment<F>(block, word);
-                const auto a1 = down_fragment<F>(block, word + 4);
-                const auto dots0 = integer_wmma(a1, q8_words(x0, 2 + plane),
-                    integer_wmma(a0, q8_words(x0, plane), I32x8{}));
-                const auto dots1 = integer_wmma(a1, q8_words(x1, 2 + plane),
-                    integer_wmma(a0, q8_words(x1, plane), I32x8{}));
-                const float my_dw = __half2float(__ushort_as_half(uint16_t(le16(block))));
-                #pragma unroll
-                for (uint32_t i = 0; i < 8; ++i) {
-                    const float dw = ink_shfl32(my_dw, int(plane * 8 + i));
-                    values[0][i] += (float(dots0[i]) * dw) * x0.d;
-                    values[1][i] += (float(dots1[i]) * dw) * x1.d;
+        const uint32_t load_tok = tid & 15u;
+        const uint32_t load_slot = tid >> 4; // 0..7
+        const uint32_t load_kg = load_slot & 3u;
+        const uint32_t load_t0 = load_slot >> 2; // 0..1
+        const uint32_t load_a0 = perm[first_tile.first + load_t0 * matrix_width + load_tok];
+        const uint32_t load_a1 = (NT == 4 || (NT == 3 && load_t0 == 0))
+            ? perm[first_tile.first + (load_t0 + 2u) * matrix_width + load_tok]
+            : 0u;
+
+        constexpr uint32_t bytes = down_block_bytes<F>;
+        for (uint32_t k_base = 0; k_base < q8_groups; k_base += 4u) {
+            staged[load_kg][load_t0][load_tok] = q8[load_a0 * q8_groups + k_base + load_kg];
+            if constexpr (NT == 4) {
+                staged[load_kg][load_t0 + 2u][load_tok] = q8[load_a1 * q8_groups + k_base + load_kg];
+            } else if constexpr (NT == 3) {
+                if (load_t0 == 0) {
+                    staged[load_kg][2u][load_tok] = q8[load_a1 * q8_groups + k_base + load_kg];
                 }
-            } else {
-                const auto *block = w + (k / 2) * bytes;
-                #pragma unroll
-                for (uint32_t half = 0; half < 2; ++half) {
-                    const uint32_t sub = (k % 2) * 2 + half;
-                    const auto a = down_fragment<F>(block, sub * 4 + plane * 2);
-                    const auto dots0 = integer_wmma(a, q8_words(x0, half * 2 + plane), I32x8{});
-                    const auto dots1 = integer_wmma(a, q8_words(x1, half * 2 + plane), I32x8{});
-                    const float my_dw = nvfp4_scale(block[sub]);
+            }
+            __syncthreads();
+
+            #pragma unroll 1
+            for (uint32_t kg = 0; kg < 4u; ++kg) {
+                const uint32_t k = k_base + kg;
+                if constexpr (F != Down::nvfp4) {
+                    constexpr uint32_t groups_per_block = down_block_cols<F> / q8_group_width;
+                    const auto *block = w + (k / groups_per_block) * bytes;
+                    const uint32_t word = (k % groups_per_block) * 8 + plane * 2;
+                    const auto a0 = down_fragment<F>(block, word);
+                    const auto a1 = down_fragment<F>(block, word + 4);
+                    const float my_dw = __half2float(__ushort_as_half(uint16_t(le16(block))));
+                    float dw[8];
                     #pragma unroll
-                    for (uint32_t i = 0; i < 8; ++i) {
-                        const float dw = ink_shfl32(my_dw, int(plane * 8 + i));
-                        values[0][i] += (float(dots0[i]) * dw) * x0.d;
-                        values[1][i] += (float(dots1[i]) * dw) * x1.d;
+                    for (uint32_t i = 0; i < 8; ++i) dw[i] = ink_shfl32(my_dw, int(plane * 8 + i));
+                    #pragma unroll
+                    for (uint32_t t = 0; t < NT; ++t) {
+                        const Q8Group &xt = staged[kg][t][column];
+                        const auto dots = integer_wmma(a1, q8_words(xt, 2 + plane),
+                            integer_wmma(a0, q8_words(xt, plane), I32x8{}));
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 8; ++i) {
+                            values[t][i] = fmaf(float(dots[i]) * dw[i], xt.d, values[t][i]);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                } else {
+                    const auto *block = w + (k / 2) * bytes;
+                    #pragma unroll 1
+                    for (uint32_t half = 0; half < 2; ++half) {
+                        const uint32_t sub = (k % 2) * 2 + half;
+                        const auto a = down_fragment<F>(block, sub * 4 + plane * 2);
+                        const float my_dw = nvfp4_scale(block[sub]);
+                        float dw[8];
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 8; ++i) dw[i] = ink_shfl32(my_dw, int(plane * 8 + i));
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            const Q8Group &xt = staged[kg][t][column];
+                            const auto dots = integer_wmma(a, q8_words(xt, half * 2 + plane), I32x8{});
+                            #pragma unroll
+                            for (uint32_t i = 0; i < 8; ++i) {
+                                values[t][i] = fmaf(float(dots[i]) * dw[i], xt.d, values[t][i]);
+                            }
+                            __builtin_amdgcn_sched_barrier(0);
+                        }
                     }
                 }
             }
+            __syncthreads();
         }
     }
     #pragma unroll
-    for (uint32_t rhs = 0; rhs < 2; ++rhs) {
+    for (uint32_t rhs = 0; rhs < NT; ++rhs) {
         #pragma unroll
         for (uint32_t i = 0; i < 8; ++i) {
             out[assignments[rhs] * width + first_row + plane * 8 + i] =
@@ -277,15 +331,19 @@ DOWN_MMQ(q2_0, indirect, true)
         const uint8_t *stack, const ExpertAddress *addresses, const Q8Group *q8, float *out, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity, \
         uint32_t matrix_capacity) { \
+        __shared__ Q8Group staged[4][4][matrix_width]; \
         const auto *matrix = tiles + sparse_capacity; \
         const auto *queue = reinterpret_cast<const uint32_t *>(matrix + matrix_capacity); \
         for (uint32_t y = blockIdx.y; y < counts[2]; y += gridDim.y) { \
             const uint32_t job = queue[y]; \
-            const auto tile = matrix[job >> 1]; \
-            if (job & 1) \
-                project_pair<Down::format, indirect>(stack, addresses, q8, out, perm, tile, matrix[(job >> 1) + 1]); \
+            const uint32_t base_tile = job >> 2; \
+            const uint32_t take = (job & 3u) + 1u; \
+            if (take == 4u) \
+                project_multi<Down::format, indirect, 4>(stack, addresses, q8, out, perm, matrix, base_tile, staged); \
+            else if (take == 2u) \
+                project_multi<Down::format, indirect, 2>(stack, addresses, q8, out, perm, matrix, base_tile, staged); \
             else \
-                project<Down::format, indirect>(stack, addresses, q8, out, perm, tile); \
+                project<Down::format, indirect>(stack, addresses, q8, out, perm, matrix[base_tile]); \
         } \
     }
 DOWN_PAIR(iq4_nl, direct, false)

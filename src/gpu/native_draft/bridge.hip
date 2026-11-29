@@ -9,16 +9,9 @@
 #include <stdexcept>
 #include <variant>
 
-namespace inkling::detail {
-void repack_dense_to_soa_q8(uint32_t, const void *, int8_t *, __half *, int, int,
-                            int, hipStream_t);
-}
-
 namespace {
 using namespace inkling;
 constexpr int embedding_bytes = 1296;
-constexpr int head_bytes = 1584;
-constexpr uint32_t q4_k = 12, q5_k = 13;
 
 void check(hipError_t code) {
     if (code != hipSuccess) throw std::runtime_error(hipGetErrorString(code));
@@ -67,21 +60,22 @@ struct InkDraft {
         operand_bytes += N_EMBD * sizeof(float);
         check(hipMemcpyAsync(weights.tok_norm, config.norm, N_EMBD * sizeof(float),
                              hipMemcpyHostToDevice, stream));
+        check(hipMalloc(&packed_row, embedding_bytes));
+        operand_bytes += embedding_bytes;
+        weights.tok_embd.rows = weights.lm_head.rows = VOCAB_UNPADDED;
+        weights.tok_embd.K = weights.lm_head.K = N_EMBD;
+        weights.tok_embd.packed = packed_row;
+        weights.lm_head.packed = config.head;
         if (config.kind == INK_DRAFT_DSPARK) {
-            check(hipMalloc(&packed_row, embedding_bytes));
-            operand_bytes += embedding_bytes;
-            weights.tok_embd.rows = weights.lm_head.rows = VOCAB_UNPADDED;
-            weights.tok_embd.K = weights.lm_head.K = N_EMBD;
-            weights.tok_embd.packed = packed_row;
-            weights.lm_head.packed = config.head;
             auto &d = producer.emplace<DSparkDrafter>();
             if (!d.init(config.weights_path, config.shortlist_path, weights,
                         config.target_extent, VOCAB_UNPADDED, stream)) {
                 throw std::runtime_error("could not initialise DSpark weights, shortlist, or HIP state");
             }
         } else {
-            repack(weights.tok_embd, config.embedding, q4_k, embedding_bytes, true);
-            repack(weights.lm_head, config.head, q5_k, head_bytes, false);
+            check(hipMemcpyAsync(packed_row,
+                                 config.embedding + size_t(DFlash2Drafter::MASK_TOK_ID) * embedding_bytes,
+                                 embedding_bytes, hipMemcpyHostToDevice, stream));
             auto &d = producer.emplace<DFlash2Drafter>();
             if (!d.init(config.weights_path, weights, config.target_extent, VOCAB_UNPADDED, stream)) {
                 throw std::runtime_error("could not initialise DFlash2 weights or HIP state");
@@ -142,38 +136,6 @@ private:
     auto ds_or_df(F f) -> decltype(f(std::declval<DSparkDrafter &>())) {
         if (auto *d = std::get_if<DSparkDrafter>(&producer)) return f(*d);
         return f(std::get<DFlash2Drafter>(producer));
-    }
-
-    void repack(SoaQ8Matrix &matrix, const uint8_t *input, uint32_t type,
-                size_t row_bytes, bool host) {
-        const size_t words = size_t(VOCAB_UNPADDED) * N_EMBD;
-        matrix.rows = VOCAB_UNPADDED;
-        matrix.K = N_EMBD;
-        check(hipMalloc(&matrix.qs, words));
-        check(hipMalloc(&matrix.d, words / 16));
-        operand_bytes += words + words / 16;
-        constexpr int batch = 4096;
-        uint8_t *staging = nullptr;
-        if (host) check(hipMalloc(&staging, batch * row_bytes));
-        try {
-            for (int offset = 0; offset < VOCAB_UNPADDED; offset += batch) {
-                const int rows = std::min(batch, VOCAB_UNPADDED - offset);
-                const auto *source = input + offset * row_bytes;
-                if (staging) {
-                    check(hipMemcpyAsync(staging, source, rows * row_bytes,
-                                         hipMemcpyHostToDevice, stream));
-                    source = staging;
-                }
-                detail::repack_dense_to_soa_q8(type, source, matrix.qs, matrix.d,
-                                               rows, N_EMBD, offset, stream);
-                check(hipGetLastError());
-            }
-            check(hipStreamSynchronize(stream));
-        } catch (...) {
-            if (staging) (void)hipFree(staging);
-            throw;
-        }
-        if (staging) check(hipFree(staging));
     }
 };
 

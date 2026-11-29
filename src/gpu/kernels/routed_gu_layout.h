@@ -33,11 +33,23 @@ INK_LAYOUT uint32_t row_offset(uint32_t expert, uint32_t row) {
 }
 
 INK_LAYOUT uint32_t le16(const uint8_t *p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint16_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return uint32_t(v);
+#else
     return uint32_t(p[0]) | uint32_t(p[1]) << 8;
+#endif
 }
 
 INK_LAYOUT uint32_t le32(const uint8_t *p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    uint32_t v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+#else
     return le16(p) | le16(p + 2) << 16;
+#endif
 }
 
 INK_LAYOUT uint32_t signed_octet_mask(uint32_t bits) {

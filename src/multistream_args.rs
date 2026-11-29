@@ -10,39 +10,39 @@ use facet::Facet;
 
 #[derive(Clone, Debug, Facet)]
 pub(crate) struct MultistreamArgs {
-    /// tick script, one JSON object per line ('-' reads stdin); Linux
+    /// Path to a JSONL tick script, one JSON object per line, or `-` for stdin (Linux).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[facet(args::named, default)]
     pub(crate) tick_script: Option<PathBuf>,
-    /// no learned deltas, exclusive with --adapter; Linux
+    /// Run the base model without an adapter; cannot be combined with --adapter (Linux).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[facet(args::named, default)]
     pub(crate) base: bool,
-    /// ordered channel JSON array for --base (default: legacy seven); Linux
+    /// Path to a JSON array declaring custom channels for --base (defaults to the 7-channel layout; Linux).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[facet(args::named, default)]
     pub(crate) layout: Option<PathBuf>,
-    /// adaptive (default) or strict per-row arithmetic; Linux
+    /// Projection scheduling policy: adaptive (default) or strict per-row arithmetic (Linux).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[facet(args::named, default)]
     pub(crate) scheduling: Option<crate::gpu::Scheduling>,
-    /// GPU ordinal (default 0); Linux
+    /// GPU device index, defaulting to 0 (Linux).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[facet(args::named, default)]
     pub(crate) device: Option<usize>,
-    /// launch the 7-channel Multi-Stream HTTP+SSE WebUI on 127.0.0.1 (--port implies it); Linux
+    /// Start the 7-channel Multi-Stream HTTP+SSE WebUI on 127.0.0.1; implied by --port (Linux).
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[facet(args::named, default)]
     pub(crate) webui: bool,
-    /// text queued as the peer's reply at --interrupt-at ticks (default none); Metal
+    /// Text queued as the peer's reply at --interrupt-at ticks (Metal).
     #[cfg(all(target_os = "macos", feature = "metal"))]
     #[facet(args::named, default)]
     pub(crate) interrupt: String,
-    /// tick at which --interrupt is injected (default 14); Metal
+    /// Tick number at which to inject --interrupt; defaults to 14 (Metal).
     #[cfg(all(target_os = "macos", feature = "metal"))]
     #[facet(args::named, default = 14)]
     pub(crate) interrupt_at: u32,
-    /// peer KV snapshot pasted before the ticks (default none); Metal
+    /// Peer KV snapshot pasted before ticks begin (Metal).
     #[cfg(all(target_os = "macos", feature = "metal"))]
     #[facet(args::named, default)]
     pub(crate) peer_kv: String,

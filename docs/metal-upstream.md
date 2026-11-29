@@ -1,24 +1,26 @@
 # Upstream Metal release
 
-Imported from [Eriskii/erisinky](https://github.com/Eriskii/erisinky/tree/4be5bed685e937e4cb6f0143bb17afa5cb51a763) at `4be5bed685e937e4cb6f0143bb17afa5cb51a763` as a second merge parent. All eleven upstream commits retain Eris’s author attribution. Engine code and the original report are GPL-3.0-or-later; see [LICENSE](../LICENSE). Model weights, adapters and the companion are separate from the engine source. The pinned companion reference is [`ab18bc6d7a9e3e7bb5f237dd9853fc71407801ae`](https://github.com/Eriskii/inkling-ikv/tree/ab18bc6d7a9e3e7bb5f237dd9853fc71407801ae); cartridge integration is not part of this engine merge.
+This backend was merged from [Eriskii/erisinky](https://github.com/Eriskii/erisinky/tree/4be5bed685e937e4cb6f0143bb17afa5cb51a763) at commit `4be5bed685e937e4cb6f0143bb17afa5cb51a763` as a second merge parent, preserving Eris's author attribution on all eleven upstream commits. The engine source and the original technical report are licensed under GPL-3.0-or-later (see [LICENSE](../LICENSE)). Model weights, adapters, and the companion cartridge crate are separate from the engine source; the pinned companion reference is [`ab18bc6d7a9e3e7bb5f237dd9853fc71407801ae`](https://github.com/Eriskii/inkling-ikv/tree/ab18bc6d7a9e3e7bb5f237dd9853fc71407801ae), and cartridge integration was not part of that merge.
 
-| Surface | Backend / entry point |
+## Backend and command map
+
+| Surface | Where and how it runs |
 | --- | --- |
-| Ordinary `run`, `chat`, `bench`, `check` | Existing native Metal or Linux ROCm/CUDA commands; existing cache and guidance defaults retained. `run` and `chat` still have no configured context cap unless requested. |
-| Typed `policy` | CPU `--reference` on either platform; native model readout on Linux ROCm/CUDA. |
-| `serve` on Linux | Existing opt-in loopback Messages API, built with `--features serve`. |
-| `serve` on macOS | Upstream Multi-Stream WebUI. Use `--adapter PATH`; loopback, default port 8765. The browser controls ticks; this is not the Messages API. `multistream` is the prompt-driven CLI runner, also with `--adapter PATH`. |
-| Persona | Apple Metal `persona-check` and opt-in loopback `persona-serve`. Pass `--eris PATH --ziz PATH` (LoRA adapters); the WebUI additionally requires `--webui-dir PATH --contexts PATH`. |
-| Batch and expert offload | Apple Metal `batch`, `bench-batch`, `check-batch`, `prof-batch`, `kbatch`, `bench-offload`, `bench-moe-opt`. |
-| Sparse KV and KV sharing | Apple Metal `bench-256k`, `needle-10m`, `kv-probe`, `kv-share-probe`; library modules `kv256k` and `kv_share`. These do not change the ordinary native default. |
-| Diagnostics | Apple Metal `debug` groups kernel benchmarks, model state/routing inspection, KV dumps and profiling. Use `debug --help` for actions. |
-| Portable library | `gguf`, `tokenizer`, `sampler`, `guidance`, `traversal`; upstream `engine` and other Metal execution modules require macOS and `metal`. Linux native engine integration is independent. |
+| `run`, `chat`, `bench`, `check` | Native Metal on macOS or native ROCm/CUDA on Linux, keeping each backend's existing cache and guidance defaults. `run` and `chat` don't cap context unless you pass `--ctx`. |
+| `policy` | CPU `--reference` interpreter on either platform, or native model readout on Linux ROCm/CUDA. |
+| `serve` on Linux | Opt-in loopback Messages HTTP API (build with `--features serve`). |
+| `serve` on macOS | Upstream loopback Multi-Stream WebUI on port `8765` by default (requires `--adapter PATH`). The browser drives ticks; this isn't the Messages API. `multistream` is the matching prompt-driven CLI runner (also requires `--adapter PATH`). |
+| Persona modes | Apple Metal `persona-check` and opt-in loopback `persona-serve`. Pass `--eris PATH --ziz PATH` for the LoRA adapters; `persona-serve` also requires `--webui-dir PATH --contexts PATH`. |
+| Batching and expert offload | Apple Metal `batch`, `bench-batch`, `check-batch`, `prof-batch`, `kbatch`, `bench-offload`, and `bench-moe-opt`. |
+| Sparse KV and KV sharing | Apple Metal `bench-256k`, `needle-10m`, `kv-probe`, and `kv-share-probe`, backed by `kv256k` and `kv_share`. These don't change the standard native defaults. |
+| Diagnostics | Apple Metal `debug` groups kernel benchmarks, model state and routing inspection, KV dumps, and profiling. Run `inkspren debug --help` to see all actions. |
+| Portable library modules | `gguf`, `tokenizer`, `sampler`, `guidance`, and `traversal` build on any platform. The upstream `engine` and other Metal modules require macOS with `metal`; the Linux native engine is separate. |
 
-The Apple release commands retain their historical context sizing when no cap is given. An explicit `--ctx` for a release command is rounded to a multiple of 64; ordinary commands keep their existing handling. No upstream listener starts during model loading or via normal `run`/`chat`.
+The Apple release modes keep their historical context sizing when you omit `--ctx`, and round an explicit `--ctx` to a multiple of 64 (standard commands keep their normal handling). Neither model loading nor standard `run`/`chat` starts any upstream HTTP listener.
 
 ## Original release notes
 
-The benchmarks below and in the [technical report](technical_report.html) are upstream Apple Silicon measurements, not new measurements of this merge or evidence for ROCm/CUDA. The report and its assets are retained as published. Use explicit adapter/persona paths as above instead of upstream machine-local defaults.
+The benchmarks below and in [technical_report.html](technical_report.html) are Eris's upstream Apple Silicon measurements, not new measurements of this merge or results for ROCm/CUDA. The report and its release notes are preserved as published. Pass explicit adapter and persona paths as shown above instead of relying on upstream machine-local defaults.
 
 # erisinky (`inkling`)
 

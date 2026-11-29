@@ -6,16 +6,16 @@ description = "Native inference engine for Thinking Machines Inkling 2 Mini (ink
 license = "GPL-3.0-or-later"
 
 [features]
-default = ["metal", "rocm"]
+default = ["metal", "rocm-iq3", "serve", "cartridge"]
 metal = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "dep:block2"]
-rocm = ["dep:rocmrc"]
-cuda = ["dep:cudarc"]
+rocm = ["dep:rocmrc", "iq3"]
+cuda = ["dep:cudarc", "iq3"]
 iq3 = []
 cartridge = ["rocm"]
 rocm-iq3 = ["rocm", "iq3"]
 cuda-iq3 = ["cuda", "iq3"]
-serve = ["dep:axum", "dep:futures-util", "dep:tokio"]
-vision = ["serve", "dep:gemm", "dep:half", "dep:image", "dep:libm", "dep:rayon"]
+serve = ["vision", "dep:axum", "dep:futures-util", "dep:tokio"]
+vision = ["dep:gemm", "dep:half", "dep:image", "dep:libm", "dep:rayon"]
 
 [dependencies]
 base64 = "0.23.1"

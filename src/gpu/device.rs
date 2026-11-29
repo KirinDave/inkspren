@@ -72,6 +72,8 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             KernelId::MvFfnCtrl,
             KernelId::MvQ8Proj,
             KernelId::MvQkProj,
+            #[cfg(feature = "rocm-iq3")]
+            KernelId::VerifyQ5Head,
             KernelId::MoePostChunk,
             KernelId::MoePostPar,
             KernelId::MoePostCs,
@@ -143,7 +145,7 @@ const FAST_MODULES: &[(&[u8], &[KernelId])] = &[
     ),
     (
         include_bytes!(concat!(env!("OUT_DIR"), "/q8_wmma.module")),
-        &[KernelId::MvQ8Wmma],
+        &[KernelId::MvQ8Wmma, KernelId::QuantX8],
     ),
 ];
 

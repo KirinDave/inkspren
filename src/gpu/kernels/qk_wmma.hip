@@ -84,95 +84,129 @@ __device__ __forceinline__ U8x8 bytes(const uchar *p) {
     return result;
 }
 
-template<uint K16>
-__device__ __forceinline__ F16x8 fragment(const ink_quant::block_q4_K &b, uint frag, float d, float dm) {
-    constexpr uint j = K16 / 2;
+__device__ __forceinline__ F16x8 fragment(const ink_quant::block_q4_K &b, uint k16, uint frag, float d, float dm) {
+    const uint j = k16 >> 1;
     const auto sm = ink_quant::q4k_scale_min(b, j, d, dm);
-    const uint l = K16 % 2 * 16 + frag;
-    const U8x8 q = (bytes(b.qs + j / 2 * 32 + l) >> (j % 2 * 4)) & 15;
+    const uint l = (k16 & 1u) * 16u + frag;
+    const U8x8 q = (bytes(b.qs + (j >> 1) * 32u + l) >> ((j & 1u) * 4u)) & 15;
     const F32x8 fq = ink_u8x8_to_f32x8(q);
     return ink_f32x8_to_f16x8(fq * sm.scale - sm.min);
 }
 
 // Within a K block all eight lanes' values belong to the same scale group.
-template<uint K16>
-__device__ __forceinline__ F16x8 fragment(const ink_quant::block_q5_K &b, uint frag, float d, float dm) {
-    constexpr uint j = K16 / 2;
+__device__ __forceinline__ F16x8 fragment(const ink_quant::block_q5_K &b, uint k16, uint frag, float d, float dm) {
+    const uint j = k16 >> 1;
     const auto sm = ink_quant::q5k_scale_min(b, j, d, dm);
-    const uint l = K16 % 2 * 16 + frag;
-    const U8x8 lo = bytes(b.qs + j / 2 * 32 + l), hi = bytes(b.qh + l);
-    const U8x8 q = ((lo >> (j % 2 * 4)) & 15) | (((hi >> j) & 1) << 4);
+    const uint l = (k16 & 1u) * 16u + frag;
+    const U8x8 lo = bytes(b.qs + (j >> 1) * 32u + l), hi = bytes(b.qh + l);
+    const U8x8 q = ((lo >> ((j & 1u) * 4u)) & 15) | (((hi >> j) & 1) << 4);
     const F32x8 fq = ink_u8x8_to_f32x8(q);
     return ink_f32x8_to_f16x8(fq * sm.scale - sm.min);
 }
 
-template<uint K16>
-__device__ __forceinline__ F16x8 fragment(const ink_quant::block_q6_K &b, uint frag, float d, float) {
-    constexpr uint n = K16 / 8, g = K16 / 2 % 4, l0 = K16 % 2 * 16;
+__device__ __forceinline__ F16x8 fragment(const ink_quant::block_q6_K &b, uint k16, uint frag, float d, float) {
+    const uint n = k16 >> 3, g = (k16 >> 1) & 3u, l0 = (k16 & 1u) * 16u;
     const uint l = l0 + frag;
-    const U8x8 lo = bytes(b.ql + 64 * n + (g & 1) * 32 + l), hi = bytes(b.qh + 32 * n + l);
-    const U8x8 q = ((lo >> (g / 2 * 4)) & 15) | (((hi >> (g * 2)) & 3) << 4);
+    const U8x8 lo = bytes(b.ql + 64u * n + (g & 1u) * 32u + l), hi = bytes(b.qh + 32u * n + l);
+    const U8x8 q = ((lo >> ((g >> 1) * 4u)) & 15) | (((hi >> (g * 2u)) & 3) << 4);
     const F32x8 fq = ink_u8x8_to_f32x8(q) - 32.0f;
-    const float scale = d * float(b.scales[8 * n + 2 * g + l0 / 16]);
+    const float scale = d * float(b.scales[8u * n + 2u * g + (l0 >> 4)]);
     return ink_f32x8_to_f16x8(fq * scale);
 }
 
-template<uint K16, class Block>
-__device__ __forceinline__ F16x8 fragment(const Block &b, uint frag, float d, float) {
+template<class Block>
+__device__ __forceinline__ F16x8 fragment(const Block &b, uint k16, uint frag, float d, float) {
     float w[8];
-    ink_quant::lowbit_weights(b, K16 * 16 + frag, d, w);
+    ink_quant::lowbit_weights(b, k16 * 16u + frag, d, w);
     F32x8 v;
     #pragma unroll
-    for (uint i = 0; i < 8; ++i) v[i] = w[i];
+    for (uint i = 0; i < 8u; ++i) v[i] = w[i];
     return ink_f32x8_to_f16x8(v);
 }
 
-__device__ __forceinline__ F16x8 activation(const float *x) {
+__device__ __forceinline__ uint4 activation_u4(const float *x) {
     const auto *p = reinterpret_cast<const float4 *>(x);
     const float4 lo = p[0], hi = p[1];
     F32x8 v;
     v[0] = lo.x; v[1] = lo.y; v[2] = lo.z; v[3] = lo.w;
     v[4] = hi.x; v[5] = hi.y; v[6] = hi.z; v[7] = hi.w;
-    return ink_f32x8_to_f16x8(v);
+    return __builtin_bit_cast(uint4, ink_f32x8_to_f16x8(v));
 }
 
-template<uint K16, bool TwoTiles, class Block>
-__device__ __forceinline__ void accumulate(const Block &b, uint frag, float d, float dm,
-                                           const float *x, const float *x2, F32x8 &c, F32x8 &c2) {
-    const F16x8 w = fragment<K16>(b, frag, d, dm);
-    c = ink_wmma_f32_16x16x16_f16(w, activation(x + K16 * 16), c);
-    if constexpr (TwoTiles) c2 = ink_wmma_f32_16x16x16_f16(w, activation(x2 + K16 * 16), c2);
-    if constexpr (K16 < 15) accumulate<K16 + 1, TwoTiles>(b, frag, d, dm, x, x2, c, c2);
-}
+// 4-tile (up to 64 tokens/CTA) LDS-staged FP16 WMMA on RDNA4:
+// stages 4 K16 sub-blocks (64 cols) x NT tiles in 8 KB LDS so all 4 waves reuse FP16
+// activations and every weight row is read half as often with ~100 VGPRs instead of 184.
+template<uint NT, class Block>
+__device__ __forceinline__ void project_lds(
+    const Seg &s, uint stride, uint row0, uint token0, uint lane,
+    const uchar *base, float *A, uint4 (&x_lds)[4][4][2][16]
+) {
+    const uint tid = threadIdx.x;
+    const uint col = lane & 15u, plane = lane >> 4, frag = plane * 8u;
+    const uint load_tok = tid >> 3;     // 0..15
+    const uint load_kc = tid & 7u;      // 0..7 (4 k16 x 2 planes = 64 floats)
+    const uint load_kl = load_kc >> 1;  // 0..3
+    const uint load_pl = load_kc & 1u;  // 0..1
 
-// Matches Q8 WMMA's lane-to-token/row mapping and raw FP32 store contract.
-template<bool TwoTiles, class Block>
-__device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, uint token,
-                                       uint lane, const uchar *base, float *A) {
-    const uint col = lane % 16, frag = lane / 16 * 8;
     const auto *w = reinterpret_cast<const Block *>(base + (row0 + col) * s.row_bytes);
-    const float *x = A + (token + col) * stride + s.in_off + frag;
-    const float *x2 = x + (TwoTiles ? 16 * stride : 0);
-    F32x8 c{}, c2{};
-    for (uint k = 0; k < s.K; k += 256, ++w) {
+    F32x8 c[NT]{};
+
+    for (uint k = 0; k < s.K; k += 256u, ++w) {
         const float d = __half2float(w->d);
-        float dm = 0;
-        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K> || std::is_same_v<Block, ink_quant::block_q4_K>) dm = __half2float(w->dmin);
-        accumulate<0, TwoTiles>(*w, frag, d, dm, x + k, x2 + k, c, c2);
+        float dm = 0.0f;
+        if constexpr (std::is_same_v<Block, ink_quant::block_q5_K> || std::is_same_v<Block, ink_quant::block_q4_K>) {
+            dm = __half2float(w->dmin);
+        }
+        #pragma unroll 1
+        for (uint k_base = 0; k_base < 16u; k_base += 4u) {
+            const float *xp = A + (token0 + load_tok) * stride + s.in_off + k + k_base * 16u + load_kc * 8u;
+            #pragma unroll
+            for (uint t = 0; t < NT; ++t) {
+                x_lds[load_kl][t][load_pl][load_tok] = activation_u4(xp + t * 16u * stride);
+            }
+            __syncthreads();
+
+            #pragma unroll 1
+            for (uint kl = 0; kl < 4u; ++kl) {
+                const F16x8 wf = fragment(*w, k_base + kl, frag, d, dm);
+                #pragma unroll
+                for (uint t = 0; t < NT; ++t) {
+                    const F16x8 xf = __builtin_bit_cast(F16x8, x_lds[kl][t][plane][col]);
+                    c[t] = ink_wmma_f32_16x16x16_f16(wf, xf, c[t]);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+            __syncthreads();
+        }
     }
-    float *y = A + (token + col) * stride + s.out_off + row0 + frag;
-    ink_memcpy(y, &c, sizeof(c));
-    if constexpr (TwoTiles) ink_memcpy(y + 16 * stride, &c2, sizeof(c2));
+
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
+        float *y = A + (token0 + t * 16u + col) * stride + s.out_off + row0 + frag;
+        ink_memcpy(y, &c[t], sizeof(c[t]));
+    }
 }
 
+template<class Block>
+__device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, uint token,
+                                       uint lane, uint tokens, const uchar *base, float *A,
+                                       uint4 (&x_lds)[4][4][2][16]) {
+    const uint rem = tokens - token;
+    if (rem >= 64u) project_lds<4, Block>(s, stride, row0, token, lane, base, A, x_lds);
+    else if (rem >= 48u) project_lds<3, Block>(s, stride, row0, token, lane, base, A, x_lds);
+    else if (rem >= 32u) project_lds<2, Block>(s, stride, row0, token, lane, base, A, x_lds);
+    else project_lds<1, Block>(s, stride, row0, token, lane, base, A, x_lds);
+}
 #endif
 
+#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
 template<class Block>
 __device__ __forceinline__ void project(const Seg &s, uint stride, uint row0, uint token,
                                        uint lane, uint tokens, const uchar *base, float *A) {
     if (token + 32 <= tokens) project<true, Block>(s, stride, row0, token, lane, base, A);
     else project<false, Block>(s, stride, row0, token, lane, base, A);
 }
+#endif
 } // namespace
 
 INK_KERNEL(k_mv_qk_wmma) {
@@ -184,10 +218,21 @@ INK_KERNEL(k_mv_qk_wmma) {
     const Seg &s = args.seg[si];
     const uint row0 = (blockIdx.x - s.tg_start) * 64 + threadIdx.x / 32 * 16;
     const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
-    const uint token = blockIdx.y * 32, lane = threadIdx.x % 32;
+    const uint lane = threadIdx.x % 32;
+#if defined(__CUDACC__) && !defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+    const uint token = blockIdx.y * 32;
     if (s.wtype == 12) project<ink_quant::block_q4_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
     else if (s.wtype == 13) project<ink_quant::block_q5_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
     else if (s.wtype == 18) project<ink_quant::block_iq3_xxs>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
     else if (s.wtype == 23) project<ink_quant::block_iq4_xs>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
     else project<ink_quant::block_q6_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A);
+#else
+    __shared__ uint4 x_lds[4][4][2][16];
+    const uint token = blockIdx.y * 64u;
+    if (s.wtype == 12) project<ink_quant::block_q4_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A, x_lds);
+    else if (s.wtype == 13) project<ink_quant::block_q5_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A, x_lds);
+    else if (s.wtype == 18) project<ink_quant::block_iq3_xxs>(s, args.tstride, row0, token, lane, batch.tokens, base, A, x_lds);
+    else if (s.wtype == 23) project<ink_quant::block_iq4_xs>(s, args.tstride, row0, token, lane, batch.tokens, base, A, x_lds);
+    else project<ink_quant::block_q6_K>(s, args.tstride, row0, token, lane, batch.tokens, base, A, x_lds);
+#endif
 }

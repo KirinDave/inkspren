@@ -1,6 +1,6 @@
-# CUDA dense FP16 projection differential
+# CUDA dense FP16 projection differential test
 
-Run on the board matching `sm_75` (T4) or `sm_89` (L4):
+Compile and run this test on a GPU matching `sm_75` (T4) or `sm_89` (L4):
 
 ```sh
 nvcc -arch=sm_75 -std=c++17 -O3 --fmad=false -Isrc/gpu/kernels \
@@ -8,6 +8,6 @@ nvcc -arch=sm_75 -std=c++17 -O3 --fmad=false -Isrc/gpu/kernels \
 /tmp/cuda-dense-fp16
 ```
 
-The test compares the actual CUDA projection kernels using the native lane layout and the prior GFX12 adapter against an independent scalar oracle. It covers Q8_0, Q5_K and Q6_K; K512, 128 output channels, 16/32/48 tokens; both weight pointers; and input/output offsets and untouched guards. Dyadic inputs make this an exact test, without assuming arbitrary FP16 matrix products are exact against a scalar reduction. No GGUF file or inference session is needed.
+This binary compares the production CUDA projection kernels (both the native lane layout and the earlier GFX12 adapter) against an independent scalar oracle. It exercises `Q8_0`, `Q5_K`, and `Q6_K` weights across `K=512`, 128 output channels, and batch sizes of 16, 32, and 48 tokens, checking both weight pointers, input/output offsets, and untouched guard values. Because it uses dyadic inputs, the check is exact without assuming arbitrary FP16 matrix products match a scalar reduction. You don't need a GGUF file or an inference session to run it.
 
-For a comparison binary, compile both `q8_wmma.hip` and `qk_wmma.hip` with `-DINK_CUDA_DENSE_GFX12_LAYOUT`. Changing only the outer Rust environment without forwarding that define to the compiler does not select the adapter. The symbol names and dispatcher are identical. HIP always uses its original path. This test covers projections, not attention, routed experts, or single-token decode.
+To build a comparison binary using the older layout, compile both `src/gpu/kernels/q8_wmma.hip` and `src/gpu/kernels/qk_wmma.hip` with `-DINK_CUDA_DENSE_GFX12_LAYOUT`. Setting a Rust environment variable without forwarding that define to the C++/CUDA compiler won't switch adapters, since the symbol names and dispatcher are identical. HIP always uses its original path. Note that this test only covers dense projections—not attention, routed experts, or single-token decode.

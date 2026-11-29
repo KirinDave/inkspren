@@ -144,16 +144,16 @@ impl From<&FullAttentionArgs> for LiveAttention {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct HeadArgs {
-    weight: [u32; 2],
-    row_bytes: u32,
-    rows: u32,
-    k: u32,
-    input: u32,
-    stride: u32,
-    logits: u32,
-    extra_logits: u32,
-    width: u32,
+pub(super) struct HeadArgs {
+    pub(super) weight: [u32; 2],
+    pub(super) row_bytes: u32,
+    pub(super) rows: u32,
+    pub(super) k: u32,
+    pub(super) input: u32,
+    pub(super) stride: u32,
+    pub(super) logits: u32,
+    pub(super) extra_logits: u32,
+    pub(super) width: u32,
 }
 unsafe impl Argument for HeadArgs {}
 const _: () = assert!(size_of::<HeadArgs>() == 40);

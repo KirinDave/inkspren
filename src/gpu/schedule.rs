@@ -103,6 +103,17 @@ pub(super) struct Step<'a> {
 }
 
 impl<'a> Step<'a> {
+    fn is_verify_live(&self) -> bool {
+        #[cfg(feature = "rocm-iq3")]
+        {
+            self.verify_live.is_some()
+        }
+        #[cfg(not(feature = "rocm-iq3"))]
+        {
+            false
+        }
+    }
+
     pub(super) fn new(
         model: &'a RuntimeModel,
         device: &'a mut Device,
@@ -1072,6 +1083,28 @@ impl<'a> Step<'a> {
         let model = self.model;
         let ar = self.ar;
         self.device.project_policy(fout as usize)?;
+        #[cfg(feature = "rocm-iq3")]
+        if model.output.ty == crate::gguf::T_Q5_K {
+            let head = &model.output;
+            return self.go_in(
+                KernelId::VerifyQ5Head,
+                &verify_graph::HeadArgs {
+                    weight: [head.off as u32, (head.off >> 32) as u32],
+                    row_bytes: head.row_bytes,
+                    rows: head.rows as u32,
+                    k: head.k as u32,
+                    input: fout,
+                    stride: ar.stride,
+                    logits: ar.logits,
+                    extra_logits: ar.logits,
+                    width: 1,
+                },
+                ((head.rows as usize).div_ceil(8), 1, 1),
+                128,
+                0..ar.allocation_words(),
+                0,
+            );
+        }
         self.mv_in(
             &[Self::seg(&model.output, fout, ar.logits)],
             1,
@@ -1263,7 +1296,7 @@ impl<'a> Step<'a> {
             kernel,
             &ArgPack::new(jobs),
             (jobs.len(), tokens, 1),
-            768,
+            192,
             arenas,
             0,
         )
@@ -1306,7 +1339,7 @@ impl<'a> Step<'a> {
             .enumerate()
             .map(|(c, j)| Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[first + c], j.out_off))
             .collect();
-        if self.prefill.is_fast() && tokens >= 2 {
+        if self.prefill.is_fast() && (tokens >= 2 || cfg!(feature = "rocm")) {
             self.mv_q8_projection(&segs, tokens)
         } else {
             self.mv_rows(&segs, tokens)
@@ -1747,7 +1780,65 @@ impl<'a> Step<'a> {
             &split_segs
         };
         let split = arenas.start + covered * stride as usize;
-        self.mv_matrix_in(KernelId::MvQ8Wmma, segs, covered, arenas.start..split, stride)?;
+        // Pre-quantize unique large-K inputs ONCE into dead ar.act (9 words/32 floats, 4x
+        // smaller & MALL-resident) so all row-blocks skip redundant f32 reads + quantization.
+        let act_limit = (super::model::TOPK * super::model::FF) as u32;
+        let act_end = self.ar.act + act_limit;
+        let disjoint_act = |off: u32, len: u32| off + len <= self.ar.act || off >= act_end;
+        let total_nrows: u32 = segs.iter().map(|s| s.nrows).sum();
+        let can_prequant = cfg!(feature = "rocm")
+            && covered >= 64
+            && total_nrows >= 512
+            && segs.iter().all(|s| {
+                s.k >= 256 && disjoint_act(s.in_off, s.k) && disjoint_act(s.out_off, s.nrows)
+            });
+        let mut q_segs: ArrayVec<Seg, 8> = ArrayVec::new();
+        let mut unique_q: ArrayVec<Seg, 8> = ArrayVec::new();
+        let mut q_cursor = 0u32;
+        if can_prequant {
+            let mut ok = true;
+            for &s in segs {
+                let found = unique_q
+                    .iter()
+                    .find(|u| u.in_off == s.in_off && u.k == s.k)
+                    .map(|u| u.in2_off);
+                let slot = if let Some(off) = found {
+                    off
+                } else {
+                    let words = (s.k / 32) * 9;
+                    if q_cursor + words > act_limit {
+                        ok = false;
+                        break;
+                    }
+                    let off = (self.ar.act + q_cursor) as i32;
+                    q_cursor += words;
+                    unique_q.push(Seg { in2_off: off, ..s });
+                    off
+                };
+                q_segs.push(Seg { in2_off: slot, ..s });
+            }
+            if ok && !unique_q.is_empty() {
+                let (mv, _) = self.mv_args(&unique_q, stride, 64);
+                let max_groups = unique_q.iter().map(|s| (s.k / 32) as usize).max().unwrap_or(0);
+                let qargs = MvQ8Args {
+                    mv,
+                    tokens: covered as u32,
+                };
+                self.go_in(
+                    KernelId::QuantX8,
+                    &qargs,
+                    (max_groups.div_ceil(64), covered, unique_q.len()),
+                    256,
+                    arenas.start..split,
+                    0,
+                )?;
+                self.mv_matrix_in(KernelId::MvQ8Wmma, &q_segs, covered, arenas.start..split, stride)?;
+            } else {
+                self.mv_matrix_in(KernelId::MvQ8Wmma, segs, covered, arenas.start..split, stride)?;
+            }
+        } else {
+            self.mv_matrix_in(KernelId::MvQ8Wmma, segs, covered, arenas.start..split, stride)?;
+        }
         if covered != tokens {
             // Advance from the lowest physical address, not the oldest logical token.
             let tail = tokens - covered;
@@ -1781,7 +1872,9 @@ impl<'a> Step<'a> {
             mv,
             tokens: tokens as u32,
         };
-        let token_tile = if cfg!(feature = "rocm") && matches!(kernel, KernelId::MvQ8Wmma) {
+        let token_tile = if cfg!(feature = "rocm")
+            && matches!(kernel, KernelId::MvQ8Wmma | KernelId::MvQkWmma)
+        {
             64
         } else {
             32
@@ -2017,7 +2110,7 @@ impl<'a> Step<'a> {
         let width = {
             let swa = self.model.layers[visit.layer].swa;
             let cap = self.cache.slot(visit.slot).2 as usize;
-            let tensor_wide = self.verify_live.is_none()
+            let tensor_wide = !self.is_verify_live()
                 && (swa || self.pager.is_none())
                 && positions.len() >= TENSOR_QUERY_TILE
                 && if swa {

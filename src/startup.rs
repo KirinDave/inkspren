@@ -25,33 +25,35 @@ const ENV_PREFIX: &str = "INKSPREN";
 #[derive(Debug, Facet)]
 #[repr(u8)]
 pub(crate) enum Command {
-    /// one prompt, streamed. Settings it uses: --model, --prompt/--file, --max-tokens, --ctx,
-    /// --effort, --system, sampling (--temp/--greedy/--top-p/--top-k/--seed), --patch,
-    /// --drafter, the cache options, --loopcd and --profile (GPU). `inkspren --help` lists them.
+    /// Stream a single prompt. Uses --model, --prompt/--file, --max-tokens, --ctx, --effort,
+    /// --system, sampling options, --patch, --drafter, cache options, and --loopcd/--profile on
+    /// GPU. Run `inkspren --help` for the full list.
     Run,
-    /// interactive multi-turn chat (KV cache reused across turns). As `run`, plus --local-slots
-    /// and --reuse-prefix-tokens (GPU); `/reset` clears the context.
+    /// Start an interactive multi-turn chat that keeps KV state between turns. Uses the same
+    /// options as `run`, plus --local-slots and --reuse-prefix-tokens on GPU. Type `/reset` to
+    /// clear the conversation.
     Chat,
-    /// loopback service: Messages on Linux (port, --parking-*, --active-*, --admitted-requests,
-    /// --output-buffer-kib, --tool-prefix-file), the Multi-Stream WebUI on Metal (--adapter
-    /// required, --port, --max-kv, --temp, --seed, --top-k, --top-p, --silence-penalty).
+    /// Start the loopback HTTP server: the Messages API on Linux (--port, --parking-*, --active-*,
+    /// --admitted-requests, --output-buffer-kib, --tool-prefix-file), or the Multi-Stream WebUI on
+    /// Metal (requires --adapter, plus --port, --max-kv, --temp, --seed, --top-k, --top-p,
+    /// --silence-penalty).
     Serve,
-    /// greedy prefill + decode benchmark (--prompt/--file, --max-tokens defaults to 128, --ctx,
-    /// --patch, cache options, --loopcd, --profile).
+    /// Run a greedy prefill and decode benchmark (--prompt/--file, --max-tokens defaults to 128,
+    /// --ctx, --patch, cache options, --loopcd, --profile).
     Bench,
-    /// compare logits against a llama.cpp reference dump (--reference PREFIX, --model, --patch).
+    /// Compare logits against a llama.cpp reference dump (--reference PREFIX, --model, --patch).
     Check,
-    /// typed policy JSONL (see `inkspren policy --help`)
+    /// Evaluate a typed policy against JSONL input (see `inkspren policy --help`).
     Policy(#[facet(flatten)] PolicyArgs),
-    /// Multi-Stream ticks: a tick script on Linux (--tick-script, --base or --adapter), a
-    /// decorated transcript on Metal (--adapter required). Shared settings: --adapter, --port and
-    /// --webui (Linux), --max-kv, --max-ticks, --temp, --seed, --patch; `inkspren --help` lists them.
+    /// Run Multi-Stream ticks: a JSONL tick script or WebUI on Linux (--tick-script, --base or
+    /// --adapter, --webui), or a transcript runner on Metal (requires --adapter). Shared options:
+    /// --adapter, --port, --max-kv, --max-ticks, --temp, --seed, --patch.
     #[cfg(any(
         all(target_os = "linux", target_arch = "x86_64", feature = "rocm"),
         all(target_os = "macos", feature = "metal")
     ))]
     Multistream(#[facet(flatten)] MultistreamArgs),
-    /// local shared-FP16 fork (see `inkspren fork-exact --help`)
+    /// Run two local continuations from one shared FP16 prefix (see `inkspren fork-exact --help`).
     #[cfg(all(
         feature = "serve",
         feature = "rocm-iq3",
@@ -59,54 +61,55 @@ pub(crate) enum Command {
         target_arch = "x86_64"
     ))]
     ForkExact(#[facet(flatten)] crate::gpu::local_fork::ForkExactArgs),
-    /// pre-compiled IKV cartridges: inspect, pack, read, verify, check, task-bench, harness
+    /// Work with pre-compiled IKV cartridges: inspect, pack, read, verify, check, task-bench,
+    /// harness.
     Cartridge(#[facet(flatten)] crate::cartridge_cli::CartridgeArgs),
-    /// Metal diagnostics: state, bw, kbench, kgemm, kmode, kmoe, kmoepf, kpeak, ksg, kvdump,
-    /// kvprune, kvscreen, lazytest, prof, prof-pf, qclip, routes, vcost
+    /// Run Metal diagnostics: state, bw, kbench, kgemm, kmode, kmoe, kmoepf, kpeak, ksg, kvdump,
+    /// kvprune, kvscreen, lazytest, prof, prof-pf, qclip, routes, vcost.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     Debug(#[facet(flatten)] super::metal_startup::DebugArgs),
-    /// Metal: shared or independent batch generation
+    /// Metal: run shared or independent batch generation.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     Batch(super::metal_startup::BatchRunArgs),
-    /// Metal: batch prefill/decode throughput sweep
+    /// Metal: sweep batch prefill and decode throughput.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     BenchBatch(super::metal_startup::BatchModeArgs),
-    /// Metal: batch logits against a reference dump
+    /// Metal: compare batch logits against a reference dump.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     CheckBatch(super::metal_startup::BatchArgs),
-    /// Metal: batch GPU profile
+    /// Metal: profile batch execution on the GPU.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     ProfBatch(super::metal_startup::BatchModeArgs),
-    /// Metal: batch kernel probe
+    /// Metal: run the batch kernel probe.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     Kbatch,
-    /// Metal: offload policy sweep
+    /// Metal: sweep SSD expert-offload policies.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     BenchOffload(super::metal_startup::OffloadArgs),
-    /// Metal: MoE GEMM sweep
+    /// Metal: sweep MoE GEMM kernels.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     BenchMoeOpt(super::metal_startup::BatchArgs),
-    /// Metal: sparse 256k context benchmark
+    /// Metal: benchmark sparse 256K context paging.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     #[facet(rename = "bench-256k")]
     Bench256k(super::metal_startup::SparseBenchArgs),
-    /// Metal: needle retrieval over a local corpus
+    /// Metal: run needle retrieval over a local text corpus.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     #[facet(rename = "needle-10m")]
     Needle10m(super::metal_startup::NeedleArgs),
-    /// Metal: KV quantization and pruning ablation
+    /// Metal: run KV quantization and pruning ablations.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     KvProbe(super::metal_startup::ProbeArgs),
-    /// Metal: Zero-RoPE paste and KVCOMM probe
+    /// Metal: run the Zero-RoPE paste and KVCOMM sharing probe.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     KvShareProbe,
-    /// Metal: persona archive check
+    /// Metal: check a persona adapter archive.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     PersonaCheck(super::metal_startup::PersonaArgs),
-    /// Metal: persona WebUI
+    /// Metal: start the persona WebUI.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     PersonaServe(super::metal_startup::PersonaServeArgs),
-    /// print this help
+    /// Print this help message and exit.
     Help,
 }
 
@@ -208,149 +211,152 @@ pub(crate) enum Kv4 {
 /// are the lowest layer. Backend-specific meaning is decided by [`policy`], never by omission.
 #[derive(Debug, Facet)]
 pub(crate) struct Settings {
-    /// named quant (auto, iq3, iq2, q4) or local GGUF path
+    /// Named checkpoint (auto, iq3, iq2, q4) or path to a local GGUF file. `auto` picks by free
+    /// VRAM plus KV headroom (>=20 GiB: q4, >=13 GiB: iq3, >=10 GiB: iq2; below 10 GiB or unknown
+    /// falls back to iq3 on IQ3 builds because iq3 currently has cold-bank staging, drafting, and
+    /// growing KV4 while iq2 does not yet).
     #[facet(default = "auto")]
     pub(crate) model: String,
-    /// prompt text for run/bench
+    /// Prompt text for run and bench.
     #[facet(default = "Write a haiku about the ocean.")]
     pub(crate) prompt: String,
-    /// read the prompt from this file instead
+    /// Read the prompt from a file instead of --prompt.
     #[facet(default)]
     pub(crate) file: Option<PathBuf>,
-    /// max new tokens; omitted means the command's own default (2048, bench 128, serve: request)
+    /// Maximum new tokens to generate (omitted uses each command's default: 2048, bench 128, serve: request).
     #[facet(default)]
     pub(crate) max_tokens: Option<usize>,
-    /// logical context cap, at least 64; omitted means no configured cap
+    /// Context limit in tokens (at least 64; omitted means no configured cap).
     #[facet(default)]
     pub(crate) ctx: Option<usize>,
-    /// reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99>
+    /// Reasoning effort: none, minimal, low, medium, high, xhigh, or a number in 0..0.99.
     #[facet(default = "high")]
     pub(crate) effort: String,
-    /// system prompt
+    /// System prompt text.
     #[facet(default)]
     pub(crate) system: String,
-    /// temperature; omitted means 0.7, 0 means greedy
+    /// Sampling temperature (omitted defaults to 0.7; 0 selects greedy decoding).
     #[facet(default)]
     pub(crate) temp: Option<f32>,
-    /// same as --temp 0
+    /// Use greedy decoding (equivalent to --temp 0).
     #[facet(default)]
     pub(crate) greedy: bool,
-    /// nucleus sampling threshold
+    /// Nucleus sampling probability threshold (top-p).
     #[facet(default = 0.95f32)]
     pub(crate) top_p: f32,
-    /// nucleus sampling candidate count
+    /// Maximum candidate tokens considered during sampling (top-k).
     #[facet(default = 64)]
     pub(crate) top_k: usize,
-    /// sampling seed; 0 (the default) draws one from the clock
+    /// Random seed for sampling (0 draws a seed from the system clock).
     #[facet(default)]
     pub(crate) seed: u64,
-    /// do not print the reasoning stream
+    /// Hide the model's reasoning stream from output.
     #[facet(default)]
     pub(crate) hide_thinking: bool,
-    /// do not apply the chat template; print special tokens
+    /// Skip the chat template and print special tokens verbatim.
     #[facet(default)]
     pub(crate) raw: bool,
-    /// suppress token output
+    /// Suppress generated token output.
     #[facet(default)]
     pub(crate) quiet: bool,
-    /// llama.cpp reference dump prefix for check
+    /// Path prefix for a llama.cpp reference logit dump (used by `check`).
     #[facet(default)]
     pub(crate) reference: String,
-    /// native drafter: auto, dspark, dflash2, or off (dspark/dflash2 need the ROCm IQ3 backend)
+    /// Speculative drafter: auto, dspark, dflash2, or off (dspark/dflash2 need the ROCm IQ3 backend).
     #[facet(default)]
     pub(crate) drafter: DrafterChoice,
-    /// 8-bit K/V cache: half the cache memory, NOT exact
+    /// Use a lossy 8-bit KV cache from token zero (halves KV memory, not exact).
     #[facet(default)]
     pub(crate) kv8: bool,
-    /// (Metal) keep half of the exact K/V cache in memory and the older half in a temporary file
+    /// Keep half of the exact KV cache in RAM and the older half in a temporary file (Metal).
     #[facet(default)]
     pub(crate) kv_disk: bool,
-    /// generation guidance: hidden or off (GPU backends)
+    /// Generation guidance mode: hidden or off (GPU backends).
     #[facet(default)]
     pub(crate) loopcd: Option<Guidance>,
-    /// GPU execution profile (GPU backends)
+    /// Execution profile: fast or reference (GPU backends).
     #[facet(default)]
     pub(crate) profile: Option<Profile>,
-    /// GPU run/chat/serve: allow lossy V8 on old GPU pages before spill
+    /// Allow compressing older GPU value pages to lossy 8-bit before spilling to RAM (GPU run/chat/serve).
     #[facet(default)]
     pub(crate) kv_v8_on_spill: bool,
-    /// ROCm native IQ3 run: lossy Full-attention K/V, FP16 sliding window
+    /// Use lossy 4-bit full-attention KV from token zero while keeping sliding-window KV in FP16 (ROCm IQ3 run).
     #[facet(default)]
     pub(crate) kv4: Option<Kv4>,
-    /// ROCm: keep FP16 KV at all context lengths (may page to RAM/file)
+    /// Keep exact FP16 KV storage at all context lengths, even when paging to RAM or disk (ROCm).
     #[facet(default)]
     pub(crate) kv_exact: bool,
-    /// up to four private RAM-backed chats (GPU chat)
+    /// Enable up to four named, RAM-backed chat slots (GPU chat).
     #[facet(default)]
     pub(crate) local_slots: bool,
-    /// keep this many tokens' state across /reuse (GPU chat; positive multiple of 16)
+    /// Save this many prefix tokens across /reuse calls; must be a positive multiple of 16 (GPU chat).
     #[facet(default)]
     pub(crate) reuse_prefix_tokens: Option<usize>,
-    /// serve port, 0 selects a free one; omitted means 8899 (Messages) or 8765 (WebUI)
+    /// TCP port to listen on; 0 picks a free port (omitted defaults to 8899 for Messages or 8765 for a WebUI).
     #[facet(default)]
     pub(crate) port: Option<u16>,
-    /// Multi-Stream adapter (.imsa); required by serve and multistream on Metal
+    /// Path to a Multi-Stream adapter (.imsa); required by `serve` and `multistream` on Metal.
     #[facet(default)]
     pub(crate) adapter: Option<PathBuf>,
-    /// Multi-Stream shared KV capacity in keys
+    /// Maximum non-silent keys in the shared Multi-Stream KV cache.
     #[facet(default = 4096)]
     pub(crate) max_kv: usize,
-    /// Multi-Stream tick count: a script's limit on Linux, the WebUI's run length on Metal
+    /// Maximum Multi-Stream ticks (script limit on Linux, WebUI run length on Metal).
     #[facet(default)]
     pub(crate) max_ticks: Option<u32>,
-    /// Multi-Stream WebUI silence penalty
+    /// Penalty applied to silence tokens in the Multi-Stream WebUI.
     #[facet(default = 0.0f32)]
     pub(crate) silence_penalty: f32,
-    /// total host checkpoint budget in MiB (Linux serve; 0 disables)
+    /// Total host RAM budget for saved checkpoints in MiB; 0 disables reuse (Linux serve).
     #[facet(default = 512)]
     pub(crate) parking_ram_mib: u64,
-    /// retained checkpoint count (Linux serve; at most 64)
+    /// Maximum saved checkpoints to keep, up to 64 (Linux serve).
     #[facet(default = 8)]
     pub(crate) parking_sessions: usize,
-    /// release idle device KV after this many seconds (Linux serve; 0 disables)
+    /// Release idle GPU KV memory after this many seconds; 0 keeps it allocated (Linux serve).
     #[facet(default = 60)]
     pub(crate) parking_device_after: u64,
-    /// opt in to anonymous temporary checkpoints in this directory (Linux serve)
+    /// Directory for anonymous temporary checkpoints on disk (Linux serve).
     #[facet(default)]
     pub(crate) parking_disk: Option<PathBuf>,
-    /// total temporary checkpoint budget in MiB (Linux serve)
+    /// Total disk budget for temporary checkpoints in MiB (Linux serve).
     #[facet(default = 2048)]
     pub(crate) parking_disk_mib: u64,
-    /// demote after this many seconds idle, or under RAM pressure (Linux serve)
+    /// Move checkpoints to disk after this many idle seconds, or under RAM pressure (Linux serve).
     #[facet(default = 900)]
     pub(crate) parking_disk_after: u64,
-    /// maximum live requests (Linux serve; 1 selects serial)
+    /// Maximum concurrent live requests; 1 selects serial mode (Linux serve).
     #[facet(default = 3)]
     pub(crate) active_requests: usize,
-    /// charged KV/state budget for overlapping requests in MiB (Linux serve)
+    /// Combined KV and state budget for overlapping requests in MiB (Linux serve).
     #[facet(default = 2048)]
     pub(crate) active_kv_mib: usize,
-    /// cap aggregate live device KV/state in MiB (Linux serve; default: device headroom)
+    /// Cap total live GPU KV and state in MiB; defaults to available VRAM headroom (Linux serve).
     #[facet(default)]
     pub(crate) active_device_kv_mib: Option<usize>,
-    /// total active and waiting HTTP requests in concurrent mode (Linux serve)
+    /// Maximum total active plus waiting HTTP requests in concurrent mode (Linux serve).
     #[facet(default = 8)]
     pub(crate) admitted_requests: usize,
-    /// per-response queued text bytes in concurrent mode (Linux serve), in KiB
+    /// Maximum queued response text per request in KiB in concurrent mode (Linux serve).
     #[facet(default = 64)]
     pub(crate) output_buffer_kib: usize,
 }
 
-/// a native inference engine for Thinking Machines Inkling 2 Mini
+/// Native inference engine for Thinking Machines' Inkling 2 Mini.
 #[derive(Debug, Facet)]
 pub(crate) struct Cli {
-    /// print this help and exit
+    /// Print this help message and exit.
     #[facet(args::named, args::short = 'h', args::help, default)]
     help: bool,
     #[facet(args::subcommand)]
     command: Command,
-    /// attach a runtime implant/patch (repeatable: loop-escape, loopcd, policy:<path>, off, ...)
+    /// Attach a runtime patch or implant (repeatable: loop-escape, loopcd, policy:<path>, off, ...).
     #[facet(args::named, default)]
     pub(crate) patch: Vec<String>,
-    /// disable default runtime implants (e.g. loop-escape)
+    /// Disable default runtime patches such as loop-escape.
     #[facet(args::named, default)]
     pub(crate) no_patch: bool,
-    /// authorize one file snapshot for idle tool-prefix preparation (Linux serve; repeatable)
+    /// Register a file snapshot for idle tool-prefix checkpoint preparation (Linux serve, repeatable).
     #[facet(args::named, default)]
     pub(crate) tool_prefix_file: Vec<PathBuf>,
     #[facet(args::config, args::env_prefix = "INKSPREN")]
@@ -778,13 +784,13 @@ pub(crate) fn xdg_config_home() -> Option<PathBuf> {
 }
 
 /// How the layers and the backend policy behave, shown under every help.
-const DESCRIPTION: &str = "Settings come from four layers, highest first: this command line; \
-     INKSPREN__<FIELD> environment variables in SCREAMING_SNAKE_CASE (escape a comma inside a text \
-     value as `\\,`); --cfg FILE or $XDG_CONFIG_HOME/inkspren/config.jsonc (JSON with comments); then \
-     the defaults shown. A missing --cfg file is an error and the XDG file is optional. A value \
-     replaces a lower one as a whole. An option a backend has no use for is reported once on \
-     stderr with the fallback that applies; an option that would change exactness is an error \
-     there instead.";
+const DESCRIPTION: &str = "Options come from four layers, highest priority first: command-line \
+     flags, INKSPREN__<FIELD> environment variables in SCREAMING_SNAKE_CASE (escape a literal \
+     comma as `\\,`), a JSONC config file (--cfg FILE or $XDG_CONFIG_HOME/inkspren/config.jsonc), \
+     and the built-in defaults below. Passing a missing --cfg file is an error, while the default \
+     XDG file is optional. Higher layers replace lower values as a whole. If you set an option \
+     that the current backend does not use, inkspren warns once on stderr with the fallback it \
+     chose; if an option would change numerical exactness, inkspren exits with an error instead.";
 
 /// Help for the whole command line, rendered from the same schema that parses it.
 pub(crate) fn help_text() -> String {

@@ -485,6 +485,49 @@ pub(crate) fn first_turn(o: &Opts, user: &str) -> String {
 
 pub(crate) fn softcap(x: f32, c: f32) -> f32 { if c > 0.0 { c * (x / c).tanh() } else { x } }
 
+const GIB: u64 = 1024 * 1024 * 1024;
+// Weight sizes plus ~2-3.5 GiB headroom for KV cache and scratch:
+// Q4_K_M is ~16.3 GiB, IQ3_XXS is ~10.9 GiB, IQ2_XXS is ~7.9 GiB.
+const Q4_VRAM_THRESHOLD: u64 = 20 * GIB;
+const IQ3_VRAM_THRESHOLD: u64 = 13 * GIB;
+const IQ2_VRAM_THRESHOLD: u64 = 10 * GIB;
+
+fn auto_target_for_vram(available_vram: Option<u64>, has_iq3: bool) -> crate::assets::TargetKind {
+    use crate::assets::TargetKind;
+    if !has_iq3 {
+        return TargetKind::Q4;
+    }
+    match available_vram {
+        Some(vram) if vram >= Q4_VRAM_THRESHOLD => TargetKind::Q4,
+        Some(vram) if vram >= IQ3_VRAM_THRESHOLD => TargetKind::Iq3,
+        Some(vram) if vram >= IQ2_VRAM_THRESHOLD => TargetKind::Iq2,
+        // When no model fits cleanly in VRAM + KV headroom (or VRAM cannot be queried),
+        // fall back to IQ3 rather than IQ2 for now: IQ3 currently has cold expert bank
+        // staging, speculative drafting, and growing KV4, while IQ2 does not yet.
+        // Switch this fallback to IQ2 once IQ2 has parity with the IQ3 optimizations.
+        _ => TargetKind::Iq3,
+    }
+}
+
+fn available_vram_bytes() -> Option<u64> {
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    ))]
+    {
+        gpu::available_vram_bytes()
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "rocm", feature = "cuda")
+    )))]
+    {
+        None
+    }
+}
+
 fn target_choice(value: &str, default: crate::assets::TargetKind) -> crate::assets::TargetChoice {
     use crate::assets::{TargetChoice, TargetKind};
     let named = match value {
@@ -516,8 +559,14 @@ pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
     if options.kv8 && options.kv_disk {
         return Err("--kv8 and --kv-disk are mutually exclusive".into());
     }
-    let default = if matches!(command, "run" | "chat" | "serve")
-        && cfg!(all(target_os = "linux", target_arch = "x86_64", feature = "rocm-iq3")) {
+    let has_iq3 = cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        any(feature = "iq3", feature = "rocm-iq3", feature = "cuda-iq3")
+    ));
+    let default = if options.model == "auto" {
+        auto_target_for_vram(available_vram_bytes(), has_iq3)
+    } else if has_iq3 {
         crate::assets::TargetKind::Iq3
     } else {
         crate::assets::TargetKind::Q4
@@ -764,3 +813,25 @@ fn metal_release(
 compile_error!(
     "inkspren requires the metal feature on macOS or the rocm/cuda feature on x86_64 Linux"
 );
+
+#[cfg(test)]
+mod auto_model_tests {
+    use super::{auto_target_for_vram, GIB};
+    use crate::assets::TargetKind;
+
+    #[test]
+    fn auto_target_selects_by_vram() {
+        // 24 GiB GPU (~22 GiB free) -> Q4
+        assert_eq!(auto_target_for_vram(Some(22 * GIB), true), TargetKind::Q4);
+        // 16 GiB GPU (~14.2 GiB free with desktop usage) -> IQ3
+        assert_eq!(auto_target_for_vram(Some(14 * GIB), true), TargetKind::Iq3);
+        // 12 GiB GPU (~11 GiB free) -> IQ2
+        assert_eq!(auto_target_for_vram(Some(11 * GIB), true), TargetKind::Iq2);
+        // Below 10 GiB or unknown VRAM -> falls back to IQ3 until IQ2 has parity
+        assert_eq!(auto_target_for_vram(Some(8 * GIB), true), TargetKind::Iq3);
+        assert_eq!(auto_target_for_vram(None, true), TargetKind::Iq3);
+        // Non-IQ3 builds (e.g. Metal) always default to Q4
+        assert_eq!(auto_target_for_vram(Some(14 * GIB), false), TargetKind::Q4);
+        assert_eq!(auto_target_for_vram(None, false), TargetKind::Q4);
+    }
+}

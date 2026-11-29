@@ -113,10 +113,10 @@ fn canonical_suffix(
 /// `inkspren fork-exact`: two greedy local continuations from one branch plan, no service.
 #[derive(Clone, Debug, Facet)]
 pub(crate) struct ForkExactArgs {
-    /// native ROCm IQ3 model (Fast/Hidden, FP16)
+    /// Path to a native ROCm IQ3 model (runs in Fast/Hidden FP16 mode).
     #[facet(args::named, args::short = 'm')]
     pub(crate) model: PathBuf,
-    /// branch plan JSON (at most 512 KiB; see README.md for the format)
+    /// Path to the branch plan JSON file (up to 512 KiB; see README.md for the schema).
     #[facet(args::named)]
     pub(crate) plan: PathBuf,
 }

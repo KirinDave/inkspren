@@ -186,40 +186,59 @@ impl Engine {
             eprintln!("[inkspren] drafter auto: {fallback} ({reason})");
             return Ok(());
         }
-        let kind = if opts.drafter == DrafterChoice::DFlash2 {
-            DraftKind::DFlash2
-        } else {
-            DraftKind::DSpark
+        let candidates: &[DraftKind] = match opts.drafter {
+            DrafterChoice::Auto => &[DraftKind::DFlash2, DraftKind::DSpark],
+            DrafterChoice::DFlash2 => &[DraftKind::DFlash2],
+            DrafterChoice::DSpark => &[DraftKind::DSpark],
+            DrafterChoice::Off => unreachable!(),
         };
         #[cfg(feature = "serve")]
         if !exclusive {
-            match DraftSource::open(self, kind, Path::new(&opts.model), opts.registered_iq3) {
-                Ok(source) => self.draft_source = Some(source),
-                Err(error) if !opts.drafter.explicit() => {
-                    super::reload::drain(&self.device.stream)?;
-                    self.device.release_verify()?;
-                    eprintln!("[inkspren] drafter auto: ordinary decode ({error})");
+            let mut last_error = None;
+            for &kind in candidates {
+                match DraftSource::open(self, kind, Path::new(&opts.model), opts.registered_iq3) {
+                    Ok(source) => {
+                        self.draft_source = Some(source);
+                        return Ok(());
+                    }
+                    Err(error) if !opts.drafter.explicit() => {
+                        super::reload::drain(&self.device.stream)?;
+                        self.device.release_verify()?;
+                        last_error = Some(error);
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
+            }
+            if let Some(error) = last_error {
+                eprintln!("[inkspren] drafter auto: ordinary decode ({error})");
             }
             return Ok(());
         }
         #[cfg(not(feature = "serve"))]
         let _ = exclusive;
-        match DraftRuntime::open(self, kind, Path::new(&opts.model), opts.registered_iq3) {
-            Ok(runtime) => self.draft = Some(runtime),
-            Err(error) if !opts.drafter.explicit() => {
-                // No target work was submitted. Only continue if the stream remains usable.
-                super::reload::drain(&self.device.stream)?;
-                self.device.release_verify()?;
-                eprintln!("[inkspren] drafter auto: whole B1 ({error})");
+        let mut last_error = None;
+        for &kind in candidates {
+            match DraftRuntime::open(self, kind, Path::new(&opts.model), opts.registered_iq3) {
+                Ok(runtime) => {
+                    self.draft = Some(runtime);
+                    return Ok(());
+                }
+                Err(error) if !opts.drafter.explicit() => {
+                    // No target work was submitted. Only continue if the stream remains usable.
+                    super::reload::drain(&self.device.stream)?;
+                    self.device.release_verify()?;
+                    last_error = Some(error);
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot open requested drafter: {error}; use --drafter off for ordinary decode"
+                    )
+                    .into());
+                }
             }
-            Err(error) => {
-                return Err(format!(
-                    "cannot open requested drafter: {error}; use --drafter off for ordinary decode"
-                )
-                .into());
-            }
+        }
+        if let Some(error) = last_error {
+            eprintln!("[inkspren] drafter auto: whole B1 ({error})");
         }
         Ok(())
     }

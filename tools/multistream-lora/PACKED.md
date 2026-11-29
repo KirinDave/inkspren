@@ -1,10 +1,15 @@
 # Packed frozen weights on CUDA and ROCm
 
-`train.py --weight-store packed --packed-module PATH --device cuda:N` keeps the shared differentiable suffix and FP32 LoRA optimizer. It reads packed tensor or expert ranges from the GGUF, uploads only the requested packed bytes, decodes FP32 on the active Torch stream, and runs native GPU projections `Y = X Wᵀ` and `dX = dY W`. A/B and the rest of the suffix use the existing autograd graph. These operators consume arbitrary activation rows and have no channel or visit semantics. This is not a complete native model backward pass.
+Running `train.py --weight-store packed --packed-module PATH --device cuda:N` keeps the shared differentiable suffix and FP32 LoRA optimizer while reading frozen model weights directly in their packed GGUF layout. Instead of dequantizing on the CPU, it uploads only the requested packed tensor or expert slices, decodes them to FP32 on the active PyTorch stream, and runs native GPU projections (`Y = X Wᵀ` and `dX = dY W`). The LoRA `A`/`B` matrices and the rest of the suffix still use the standard PyTorch autograd graph. These operators take arbitrary activation rows with no channel or visit semantics, and they aren't a full native model backward pass.
 
-`--packed-projection fused` selects on-the-fly packed projections. Routed experts can independently use `--routed-dispatch serial`, `grouped`, or `auto`. Grouped banks use the same packed cache budget; unavailable banks use selected per-expert slices. `auto` promotes only reused banks that fit without evicting unrelated weights. It is the default for fused packed training with `--device-budget-mib` and a nonzero cache; other configurations default to serial.
+Two flags control how packed projections execute:
 
-Build from the repo root. Only the resulting device module is loaded: CUDA uses `libcuda`, while ROCm loads symbols from Torch’s own installed HIP runtime. No separate linked GPU runtime is carried in the module.
+- `--packed-projection fused` runs on-the-fly packed projections without materializing decoded matrices.
+- `--routed-dispatch serial|grouped|auto` controls routed experts independently. Grouped expert banks share the same packed cache budget, falling back to per-expert slices when a bank isn't resident. `auto` promotes only reused banks that fit without evicting unrelated weights, and is the default for fused packed training when `--device-budget-mib` and a nonzero cache are set (other setups default to `serial`).
+
+## Building the GPU module
+
+Compile from the repository root. Only the resulting device module is loaded at runtime—CUDA loads symbols through `libcuda`, and ROCm loads them from PyTorch's installed HIP runtime, so the module doesn't bundle a separate GPU runtime:
 
 ```sh
 src=tools/multistream-lora/packed_decode.cu
@@ -19,7 +24,11 @@ clang-offload-bundler -unbundle -type=o -targets=hipv4-amdgcn-amd-amdhsa--gfx120
   -input=packed.bundle -output=packed.hsaco
 ```
 
-On the approved device, start with `check_packed.py --model MODEL --packed-module MODULE --ggml-library ABS_LIB --ggml-sha256 SHA`; this uses an independent CPU decoder for the reference only. It exercises real model slices, Q5_K head row order, noncontiguous inputs and actual input gradients. Then use the exact Work161 saved prefix (`episode.jsonl`, `trace/`, `readout.imsa`) and canonical GGUF for all arms:
+## Validating and training
+
+Start with `check_packed.py --model MODEL --packed-module MODULE --ggml-library ABS_LIB --ggml-sha256 SHA`. It uses the independent CPU decoder solely as a numerical reference, testing real model slices, `Q5_K` output-head row order, noncontiguous inputs, and input gradients.
+
+Next, run both the CPU reference and the packed GPU arm on the same saved prefix (`episode.jsonl`, `trace/`, `readout.imsa`) and canonical GGUF:
 
 ```sh
 common=(--model "$MODEL" --episode "$INPUT/episode.jsonl" --trace "$INPUT/trace" --readout "$INPUT/readout.imsa")
@@ -29,9 +38,11 @@ python tools/multistream-lora/train.py "${common[@]}" --device cuda:0 \
   --weight-store packed --packed-module "$MODULE" --cache-gib 4 --out packed-device
 ```
 
-The packed arm refuses CPU dequant library arguments and unsupported packed types; no silent fallback. The byte budget bounds persistent packed caching; decoded scratch contains at most one active matrix and two pinned upload slots are fenced before reuse. Scratch, cache, actual packed H2D bytes and wait counts are separate in `phases.jsonl`. Compare against the CPU run at the same seed, rank and 21 ticks: zero-LoRA gate, full-vocabulary loss, full A/B gradients and updates (`step-*.pt`), and native IMSA export. Hash the selected module and inputs with results. Do not infer GPU performance or parity from module compilation alone.
+The packed arm refuses CPU dequantization library flags and unsupported packed types rather than silently falling back. `--cache-gib` caps persistent packed caching, decoded scratch holds at most one active matrix at a time, and two pinned upload slots are fenced before reuse. `phases.jsonl` tracks scratch, cache, actual packed host-to-device bytes, and wait counts separately.
 
-For the portable input packet use the same preflight and receipt wrapper for both arms:
+Compare the packed run against the CPU reference using the same seed, rank, and 21 ticks—checking the zero-LoRA gate, full-vocabulary loss, full `A`/`B` gradients and updates (`step-*.pt`), and native IMSA export. Record the SHA-256 of the module and all inputs alongside your results, and don't infer GPU performance or numerical parity just from a successful compile.
+
+For the portable input bundle, use the same `colab.py` preflight and receipt wrapper for both arms:
 
 ```sh
 TOOL=tools/multistream-lora
@@ -43,8 +54,10 @@ python "$TOOL/colab.py" "$INPUT" --model "$MODEL" --device cuda:0 \
 python "$TOOL/compare_runs.py" cpu-reference packed-device "$INPUT/readout.imsa"
 ```
 
-### Multiple episodes
+## Training across multiple episodes
 
-Repeat `--episode` and `--trace` in the same order. A single `--steps N` applies to every episode (default 2); repeat it once per episode for different counts. For example, add `--episode A.jsonl --trace trace-A --steps 1 --episode B.jsonl --trace trace-B --steps 2` to train A/B/B. Both traces must match the same `--readout` and native Fast/Hidden contract. Each trace is loaded and checked in order; the model and Store, LoRA module and AdamW state stay live across transitions. The trainer exports one `trained.imsa` after the final episode.
+To train across several episodes in sequence, repeat `--episode` and `--trace` in matching order. A single `--steps N` applies to every episode (default `2`), or you can repeat `--steps` once per episode for different step counts—for example, `--episode A.jsonl --trace trace-A --steps 1 --episode B.jsonl --trace trace-B --steps 2` trains on A once and B twice.
 
-`phases.jsonl` separates runtime initialisation, model mmap, Store creation, optimiser setup, each episode's load/upload and zero-LoRA check, and each step's forward/backward/update/record costs. Step snapshots keep their global zero-based numbering; settings record the ordered episode identities. Measure command wall time separately for process start and teardown.
+Every trace must match the same `--readout` and native Fast/Hidden contract. The trainer loads and validates each trace in order while keeping the model, weight store, LoRA module, and AdamW optimizer state alive across episode transitions, then writes a single `trained.imsa` after the final episode.
+
+`phases.jsonl` breaks down runtime initialization, model `mmap`, store creation, optimizer setup, each episode's load/upload and zero-LoRA check, and each step's forward, backward, update, and recording costs. Step snapshots keep global zero-based numbering, and `settings.json` records the ordered episode identities. Measure overall command wall time separately to account for process startup and teardown.

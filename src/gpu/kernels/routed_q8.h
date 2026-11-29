@@ -17,14 +17,10 @@ __host__ __device__ __forceinline__
 inline
 #endif
 uint32_t signed_codebook_word(uint32_t word, uint32_t signs) {
-    uint32_t mask = 0, add = 0;
-    #pragma unroll
-    for (uint32_t i = 0; i < 4; ++i) {
-        const uint32_t bit = (signs >> i) & 1;
-        mask |= (255u * bit) << (8 * i);
-        add |= bit << (8 * i);
-    }
-    // Positive magnitude bytes ensure that adding a sign bit cannot carry.
+    // Expand the 4 low sign bits into byte lanes 0, 8, 16, 24 with zero inter-byte carry,
+    // then negate flagged positive magnitude bytes in two's complement without carry.
+    const uint32_t add = ((signs & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint32_t mask = add * 0xFFu;
     return (word ^ mask) + add;
 }
 

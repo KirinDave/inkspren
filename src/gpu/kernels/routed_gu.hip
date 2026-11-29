@@ -398,7 +398,10 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
                     matrix_jobs += matrix_tiles;
                     if constexpr (Pair) {
                         pair_begin[e] = gu_jobs;
-                        gu_jobs += matrix_tiles - count / (2 * tensor_width);
+                        const uint32_t full = count / tensor_width;
+                        const uint32_t rem = (count % tensor_width) != 0 ? 1u : 0u;
+                        const uint32_t tail = full & 3u;
+                        gu_jobs += (full >> 2) + (tail >> 1) + (tail & 1u) + rem;
                     }
                 } else jobs += (count + tile_width - 1) / tile_width;
             } else {
@@ -430,14 +433,29 @@ __device__ __forceinline__ void group(const float *arena, Rows rows,
         }
         if constexpr (Pair) {
             if (counts[lane] >= tensor_min) {
-                // Keep the original N16 descriptors for quantization. The paired queue names
-                // one descriptor or two consecutive, full descriptors of this expert.
+                // Keep the original N16 descriptors for quantization. The grouped queue packs
+                // up to 4 consecutive full descriptors (job = (tile << 2) | (take - 1)) or
+                // one trailing partial descriptor (take = 1).
                 auto *gu = reinterpret_cast<uint32_t *>(tiles + sparse_capacity + matrix_capacity);
                 uint32_t j = 0, tile = tensor_begin[lane];
-                for (; j < count / (2 * tensor_width); ++j, tile += 2)
-                    gu[pair_begin[lane] + j] = (tile << 1) | 1;
-                for (; tile < tensor_begin[lane] + (count + tensor_width - 1) / tensor_width; ++j, ++tile)
-                    gu[pair_begin[lane] + j] = tile << 1;
+                uint32_t full = count / tensor_width;
+                while (full >= 4u) {
+                    gu[pair_begin[lane] + j++] = (tile << 2) | 3u;
+                    tile += 4u;
+                    full -= 4u;
+                }
+                if (full >= 2u) {
+                    gu[pair_begin[lane] + j++] = (tile << 2) | 1u;
+                    tile += 2u;
+                    full -= 2u;
+                }
+                if (full == 1u) {
+                    gu[pair_begin[lane] + j++] = tile << 2;
+                    tile += 1u;
+                }
+                if (count % tensor_width != 0) {
+                    gu[pair_begin[lane] + j++] = tile << 2;
+                }
             }
         }
         for (uint32_t i = used; i < count; i += tile_width) {
@@ -758,85 +776,133 @@ __device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertA
     }
 #endif
 }
-template <Format F, bool Indirect>
-__device__ __forceinline__ void tensor_gu_q8_pair(const uint8_t *stack, const ExpertAddress *addresses,
+template <Format F, bool Indirect, uint32_t NT>
+__device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const ExpertAddress *addresses,
     const float *scales, const Q8Group *quant, float *act, const uint32_t *perm,
     Tile tile, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta,
-    Q8Group (&staged)[2][groups_per_block][tensor_width]) {
+    Q8Group (&staged)[4][4][tensor_width]) {
 #if defined(INK_CUDA_ROUTED_S8)
-    tensor_gu_q8_cuda<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, tile,
-        first, beta, lbeta, inv_beta, inv_lbeta, staged);
+    (void)staged;
+    __shared__ Q8Group cuda_staged[2][groups_per_block][tensor_width];
+    if constexpr (NT == 2) {
+        tensor_gu_q8_cuda<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, tile,
+            first, beta, lbeta, inv_beta, inv_lbeta, cuda_staged);
+    } else {
+        tensor_gu_q8_cuda<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, tile,
+            first, beta, lbeta, inv_beta, inv_lbeta, cuda_staged);
+        Tile t2{tile.expert, tile.first + 2u * tensor_width, tensor_width};
+        tensor_gu_q8_cuda<F, Indirect, 2>(stack, addresses, scales, quant, act, perm, t2,
+            first, beta, lbeta, inv_beta, inv_lbeta, cuda_staged);
+    }
 #else
+    static_assert(NT == 2 || NT == 4);
     constexpr bool iq3 = F == Format::iq3_xxs;
-    const uint32_t lane = threadIdx.x & 31;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31;
     const uint32_t token = lane % tensor_width;
     const uint32_t half = lane / tensor_width;
     const uint32_t frag = half * 8;
-    const uint32_t output = (blockIdx.x * waves + threadIdx.x / 32) * tensor_width;
+    const uint32_t output = (blockIdx.x * waves + tid / 32) * tensor_width;
     const auto *base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<F>);
-    const uint32_t a0 = perm[tile.first + token];
-    const uint32_t a1 = perm[tile.first + tensor_width + token];
-    F32x8 gate[2]{}, up[2]{};
+    uint32_t assign[NT];
+    #pragma unroll
+    for (uint32_t t = 0; t < NT; ++t) {
+        assign[t] = perm[tile.first + t * tensor_width + token];
+    }
+    F32x8 gate[NT]{}, up[NT]{};
     if (base) {
         const auto *w = base + (output + token) * row_bytes<F>;
-        const uint32_t load_token = threadIdx.x % tensor_width;
-        const uint32_t load_group = threadIdx.x / tensor_width;
-        static_assert(groups_per_block * tensor_width == 128);
-        const uint32_t load0 = perm[tile.first + load_token] / slots - first;
-        const uint32_t load1 = perm[tile.first + tensor_width + load_token] / slots - first;
+        // 128 threads = 16 tokens x 4 groups x 2 tiles -> loads 9.2 KB LDS in 1-2 loads/thread.
+        const uint32_t load_tok = tid & 15u;
+        const uint32_t load_slot = tid >> 4; // 0..7
+        const uint32_t load_g = load_slot & 3u;
+        const uint32_t load_t0 = load_slot >> 2; // 0..1
+        const uint32_t load_row0 = perm[tile.first + load_t0 * tensor_width + load_tok] / slots - first;
+        const uint32_t load_row1 = NT == 4
+            ? perm[tile.first + (load_t0 + 2u) * tensor_width + load_tok] / slots - first
+            : 0u;
         for (uint32_t b = 0; b < width / block_cols; ++b) {
-            staged[0][load_group][load_token] = quant[load0 * q8_groups + b * groups_per_block + load_group];
-            staged[1][load_group][load_token] = quant[load1 * q8_groups + b * groups_per_block + load_group];
-            __syncthreads();
             const auto *wg = w + b * block_bytes<F>;
             const auto *wu = wg + hidden * row_bytes<F>;
             const float dg = __half2float(__ushort_as_half(uint16_t(le16(wg))));
             const float du = __half2float(__ushort_as_half(uint16_t(le16(wu))));
-            for (uint32_t g = 0; g < groups_per_block; ++g) {
-                const uint32_t mg = iq3 ? le32(wg + 66 + 4 * g) : 0;
-                const uint32_t mu = iq3 ? le32(wu + 66 + 4 * g) : 0;
-                const Q8Group &x0 = staged[0][g][token];
-                const Q8Group &x1 = staged[1][g][token];
-                constexpr uint32_t steps = iq2_q8_scale_cols<F> == 16 && !iq3 ? 1 : 2;
-                #pragma unroll
-                for (uint32_t first_step = 0; first_step < 2; first_step += steps) {
-                    I32x8 ng[2]{}, nu[2]{};
-                    #pragma unroll
-                    for (uint32_t step = first_step; step < first_step + steps; ++step) {
-                        const uint32_t octet = half + 2 * step;
-                        const auto wg_i8 = quant_words<F>(wg, g, octet, mg);
-                        const auto wu_i8 = quant_words<F>(wu, g, octet, mu);
-                        const auto v0 = q8_words(x0, octet);
-                        const auto v1 = q8_words(x1, octet);
-                        ng[0] = integer_wmma(wg_i8, v0, ng[0]);
-                        ng[1] = integer_wmma(wg_i8, v1, ng[1]);
-                        nu[0] = integer_wmma(wu_i8, v0, nu[0]);
-                        nu[1] = integer_wmma(wu_i8, v1, nu[1]);
-                    }
-                    const uint32_t octet = g * 4 + 2 * first_step;
-                    const float sg = quant_scale<F>(wg, octet, mg, dg);
-                    const float su = quant_scale<F>(wu, octet, mu, du);
-                    #pragma unroll
-                    for (uint32_t i = 0; i < 8; ++i) {
-                        const float gscale = ink_shfl32(sg, int(frag + i));
-                        const float uscale = ink_shfl32(su, int(frag + i));
-                        gate[0][i] = fmaf(gscale * x0.d, float(ng[0][i]), gate[0][i]);
-                        gate[1][i] = fmaf(gscale * x1.d, float(ng[1][i]), gate[1][i]);
-                        up[0][i] = fmaf(uscale * x0.d, float(nu[0][i]), up[0][i]);
-                        up[1][i] = fmaf(uscale * x1.d, float(nu[1][i]), up[1][i]);
+            #pragma unroll 1
+            for (uint32_t g_base = 0; g_base < groups_per_block; g_base += 4u) {
+                staged[load_t0][load_g][load_tok] = quant[load_row0 * q8_groups + b * groups_per_block + g_base + load_g];
+                if constexpr (NT == 4) {
+                    staged[load_t0 + 2u][load_g][load_tok] = quant[load_row1 * q8_groups + b * groups_per_block + g_base + load_g];
+                }
+                __syncthreads();
+                #pragma unroll 1
+                for (uint32_t gl = 0; gl < 4u; ++gl) {
+                    const uint32_t g = g_base + gl;
+                    const uint32_t mg = iq3 ? le32(wg + 66 + 4 * g) : 0;
+                    const uint32_t mu = iq3 ? le32(wu + 66 + 4 * g) : 0;
+                    constexpr uint32_t steps = iq2_q8_scale_cols<F> == 16 && !iq3 ? 1 : 2;
+                    #pragma unroll 1
+                    for (uint32_t first_step = 0; first_step < 2; first_step += steps) {
+                        const uint32_t octet_base = g * 4 + 2 * first_step;
+                        I32x2 wg_i8[steps];
+                        #pragma unroll
+                        for (uint32_t s = 0; s < steps; ++s) {
+                            wg_i8[s] = quant_words<F>(wg, g, half + 2 * (first_step + s), mg);
+                        }
+                        const float sg = quant_scale<F>(wg, octet_base, mg, dg);
+                        float gscale[8];
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 8; ++i) gscale[i] = ink_shfl32(sg, int(frag + i));
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            const Q8Group &xt = staged[t][gl][token];
+                            I32x8 ng{};
+                            #pragma unroll
+                            for (uint32_t s = 0; s < steps; ++s) {
+                                ng = integer_wmma(wg_i8[s], q8_words(xt, half + 2 * (first_step + s)), ng);
+                            }
+                            #pragma unroll
+                            for (uint32_t i = 0; i < 8; ++i) {
+                                gate[t][i] = fmaf(gscale[i] * xt.d, float(ng[i]), gate[t][i]);
+                            }
+                            __builtin_amdgcn_sched_barrier(0);
+                        }
+
+                        I32x2 wu_i8[steps];
+                        #pragma unroll
+                        for (uint32_t s = 0; s < steps; ++s) {
+                            wu_i8[s] = quant_words<F>(wu, g, half + 2 * (first_step + s), mu);
+                        }
+                        const float su = quant_scale<F>(wu, octet_base, mu, du);
+                        float uscale[8];
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 8; ++i) uscale[i] = ink_shfl32(su, int(frag + i));
+                        #pragma unroll
+                        for (uint32_t t = 0; t < NT; ++t) {
+                            const Q8Group &xt = staged[t][gl][token];
+                            I32x8 nu{};
+                            #pragma unroll
+                            for (uint32_t s = 0; s < steps; ++s) {
+                                nu = integer_wmma(wu_i8[s], q8_words(xt, half + 2 * (first_step + s)), nu);
+                            }
+                            #pragma unroll
+                            for (uint32_t i = 0; i < 8; ++i) {
+                                up[t][i] = fmaf(uscale[i] * xt.d, float(nu[i]), up[t][i]);
+                            }
+                            __builtin_amdgcn_sched_barrier(0);
+                        }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
         }
     }
     const float scale = scales ? scales[tile.expert] : 1.0f;
     #pragma unroll
-    for (uint32_t i = 0; i < 8; ++i) {
-        act[a0 * hidden + output + frag + i] = base
-            ? situ(gate[0][i], up[0][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
-        act[a1 * hidden + output + frag + i] = base
-            ? situ(gate[1][i], up[1][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+    for (uint32_t t = 0; t < NT; ++t) {
+        #pragma unroll
+        for (uint32_t i = 0; i < 8; ++i) {
+            act[assign[t] * hidden + output + frag + i] = base
+                ? situ(gate[t][i], up[t][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+        }
     }
 #endif
 }
@@ -881,17 +947,26 @@ MATRIX_Q8_FORMAT(iq1_s)
         const uint8_t *stack, const ExpertAddress *addresses, const float *scales, \
         const Q8Group *quant, float *act, uint32_t first, float beta, float lbeta, float inv_beta, float inv_lbeta, \
         const uint32_t *perm, const Tile *tiles, const uint32_t *counts, uint32_t sparse_capacity, uint32_t matrix_capacity) { \
-        __shared__ Q8Group staged[2][groups_per_block][tensor_width]; \
+        union SharedQ8 { \
+            Q8Group multi[4][4][tensor_width]; \
+            Q8Group single[groups_per_block][tensor_width]; \
+        }; \
+        __shared__ SharedQ8 staged; \
         const auto *m = tiles + sparse_capacity; \
         const auto *gu = reinterpret_cast<const uint32_t *>(m + matrix_capacity); \
         launch_tiles<true>(counts[2], [&](uint32_t y) { \
             const uint32_t job = gu[y]; \
-            if (job & 1) \
-                tensor_gu_q8_pair<Format::format, indirect>(stack, addresses, scales, quant, act, perm, m[job >> 1], \
-                    first, beta, lbeta, inv_beta, inv_lbeta, staged); \
+            const uint32_t base_tile = job >> 2; \
+            const uint32_t take = (job & 3u) + 1u; \
+            if (take == 4u) \
+                tensor_gu_q8_multi<Format::format, indirect, 4>(stack, addresses, scales, quant, act, perm, m[base_tile], \
+                    first, beta, lbeta, inv_beta, inv_lbeta, staged.multi); \
+            else if (take == 2u) \
+                tensor_gu_q8_multi<Format::format, indirect, 2>(stack, addresses, scales, quant, act, perm, m[base_tile], \
+                    first, beta, lbeta, inv_beta, inv_lbeta, staged.multi); \
             else \
-                tensor_gu_q8<Format::format, indirect>(stack, addresses, scales, quant, act, perm, m[job >> 1], \
-                    first, beta, lbeta, inv_beta, inv_lbeta, staged[0]); \
+                tensor_gu_q8<Format::format, indirect>(stack, addresses, scales, quant, act, perm, m[base_tile], \
+                    first, beta, lbeta, inv_beta, inv_lbeta, staged.single); \
         }); \
     }
 #define MATRIX_Q8_PAIR_FORMAT(format) \

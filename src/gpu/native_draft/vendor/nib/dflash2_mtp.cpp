@@ -512,10 +512,9 @@ bool DFlash2Drafter::init(const std::string & mtp_path, const ModelWeights & w, 
         return false;
     }
 
-    std::printf("[dflash2] loaded %s (5 layers, SWA=%d, vocab=%d, selector rank=%d top_k=%d, %.1f MiB VRAM)\n",
-                mtp_path.c_str(), WINDOW, vocab_, SEL_RANK, SEL_TOP_K,
-                (double)vram_bytes_ / (1024.0 * 1024.0));
-    std::fflush(stdout);
+    std::fprintf(stderr, "[dflash2] loaded %s (5 layers, SWA=%d, vocab=%d, selector rank=%d top_k=%d, %.1f MiB VRAM)\n",
+                 mtp_path.c_str(), WINDOW, vocab_, SEL_RANK, SEL_TOP_K,
+                 (double)vram_bytes_ / (1024.0 * 1024.0));
     return true;
 }
 
@@ -781,10 +780,15 @@ void DFlash2Drafter::run_draft_body(const DFlash2DraftParams * dp, int anchor, i
     // 3. Final RMSNorm on prediction rows 1..7 -> BF16 (selector) + FP32 (target lm_head)
     launch_dflash2_final_norm_pred(res_, final_norm_, h_final_bf_, h_final_f32_, stream_);
 
-    // 4. Full-vocabulary raw logits [7, VOCAB_UNPADDED] via engine's audited fdot2 m-row lm_head GEMV
-    SoaQ8Matrix head = w_->lm_head;
-    head.rows = vocab_;
-    launch_soa_q8_gemv_fdot2_mrows(head, h_final_f32_, logits_, GAMMA, stream_, 0);
+    // 4. Full-vocabulary raw logits [7, VOCAB_UNPADDED] directly over resident Q5_K head
+    //    (or SoA Q8_0 fdot2 fallback when running against an unpacked Q8_0 target head).
+    if (w_->lm_head.packed != nullptr) {
+        launch_dflash2_lm_head_q5k(w_->lm_head.packed, vocab_, h_final_f32_, logits_, stream_);
+    } else {
+        SoaQ8Matrix head = w_->lm_head;
+        head.rows = vocab_;
+        launch_soa_q8_gemv_fdot2_mrows(head, h_final_f32_, logits_, GAMMA, stream_, 0);
+    }
 
     // 5. Exact 2-stage Top-16 over [7, vocab_]
     launch_dflash2_topk16(logits_, vocab_, topk_pv_, topk_pi_, cand_val_, cand_idx_, stream_);
@@ -816,8 +820,7 @@ void DFlash2Drafter::capture_draft_graph() {
     }
     (void)hipGraphDestroy(g);
     if (draft_graph_exec_ != nullptr) {
-        std::printf("[dflash2] captured 1 static draft HIP graph (O(1) SWA=%d)\n", WINDOW);
-        std::fflush(stdout);
+        std::fprintf(stderr, "[dflash2] captured 1 static draft HIP graph (O(1) SWA=%d)\n", WINDOW);
     }
 }
 

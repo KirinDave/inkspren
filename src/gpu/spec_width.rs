@@ -228,16 +228,26 @@ impl AdaptiveSpecWidth {
         if best_w > MIN_WIDTH && table.entries[best_w - 1].mean().is_none() && self.steps == 3 {
             return best_w - 1;
         }
-        if best_w < cap
-            && self.steps > 0
-            && (self.steps.is_multiple_of(PROBE_INTERVAL)
-                || (self.last_keep == self.last_width
-                    && self.last_width == best_w
-                    && self.steps.is_multiple_of(7)))
-        {
+        if best_w < cap && self.steps > 0 {
+            let next_w = best_w + 1;
+            let unmeasured = table.entries[next_w].mean().is_none();
             let tail_d = (best_w - 2).min(MAX_DRAFTS - 1);
-            if self.depth_prob(tail_d) >= 0.55 {
-                return best_w + 1;
+            let want_probe = if unmeasured {
+                // Probe an unmeasured wider width once when tail acceptance is genuinely high.
+                self.last_keep == self.last_width
+                    && self.last_width == best_w
+                    && self.steps >= 5
+                    && self.depth_prob(tail_d) >= 0.68
+            } else {
+                // Only re-probe an already-measured wider width rarely, and never if its
+                // measured throughput is clearly worse than best_w.
+                let cand_tps = self.expected_keep(next_w) / table.estimate(next_w, !paged).max(0.1);
+                self.steps.is_multiple_of(PROBE_INTERVAL * 3)
+                    && self.depth_prob(tail_d) >= 0.65
+                    && cand_tps >= best_tps * 0.92
+            };
+            if want_probe {
+                return next_w;
             }
         }
         best_w

@@ -28,6 +28,10 @@ impl Step<'_> {
     }
 
     fn final_dense_fast(&self, visit: Visit, end: usize) -> bool {
+        #[cfg(feature = "rocm-iq3")]
+        if self.verifier_prefix != [0; 3] {
+            return false;
+        }
         self.prefill.is_fast()
             && visit.layer == N_PHYS - 1
             && visit.slot == N_PHYS - 1

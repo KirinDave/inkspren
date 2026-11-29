@@ -95,6 +95,7 @@ kernels! {
     FullAttnTensor => "k_full_attn_tensor",
     SwaAttnTensor => "k_swa_attn_tensor",
     MvQ8Wmma => "k_mv_q8_wmma",
+    QuantX8 => "k_quant_x_q8",
     MvQkWmma => "k_mv_qk_wmma",
     MixB1Attn => "k_mix_b1_attn",
     LoopcdReference => "k_loopcd_reference",

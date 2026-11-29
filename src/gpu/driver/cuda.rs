@@ -166,6 +166,13 @@ pub(in crate::gpu) fn device_free(ctx: &Context, _sysfs: &Path) -> crate::Result
     Ok((free, free))
 }
 
+pub(in crate::gpu) fn available_vram_bytes() -> Option<u64> {
+    let ordinal = device_ordinal().ok()?;
+    let ctx = Context::new(ordinal).ok()?;
+    let (free, _) = ctx.mem_get_info().ok()?;
+    Some(free as u64)
+}
+
 #[cfg(test)]
 pub(in crate::gpu) fn event_is_complete(event: &Event) -> std::result::Result<bool, Error> {
     event.try_is_complete()

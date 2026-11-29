@@ -11,16 +11,16 @@ use std::path::PathBuf;
 
 const MAX_ROW_BYTES: usize = 256 * 1024;
 
-/// `inkspren policy`: typed policy rows in, decisions out.
+/// `inkspren policy`: evaluate typed policy rows and emit decisions.
 #[derive(Clone, Debug, Facet)]
 pub(crate) struct PolicyArgs {
-    /// typed {state, observation, prompt} policy JSONL file
+    /// Path to the JSON policy definition file.
     #[facet(args::named)]
     pub(crate) policy: PathBuf,
-    /// evaluate on the CPU reference interpreter (no model)
+    /// Evaluate on the CPU reference interpreter without loading a model.
     #[facet(args::named, default)]
     pub(crate) reference: bool,
-    /// native Linux GPU inference with this model
+    /// Run native Linux GPU inference with this model.
     #[facet(args::named, args::short = 'm', default)]
     pub(crate) model: Option<String>,
 }

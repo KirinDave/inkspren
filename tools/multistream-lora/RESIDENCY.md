@@ -1,9 +1,23 @@
-# Packed trainer residency
+# Packed trainer memory residency
 
-Use `--device-budget-mib N` (packed GPU Store only) to target live PyTorch allocator bytes. `--cache-gib` still caps packed weight residency. The Store keeps recent packed operands and reads misses from the GGUF mmap through its existing two fenced upload slots; no decoded model cache. The budget is not a hard per-process or device-wide peak: required tensors, allocator reservation, driver workspaces and physical device occupancy can exceed it. Known projection outputs/contiguous inputs, decoded and packed scratch, saved-tensor reloads and AdamW allocations can evict cache entries but are still attempted. A head loss may use `store.residency.try_retain(bytes)` for optional state: allocate immediately on the same device, keep the returned lease with the graph, and rematerialize exactly on a miss. The allocator, not a second sum of lease sizes, determines fit.
+This note explains how the packed GPU weight store manages VRAM, host offloading, and out-of-memory retries during LoRA training.
 
-`--saved-host-mib M` caps live saved-tensor payload copied to pageable CPU memory while the device target is under pressure. Existing detached-prefix, forward, gradient and optimizer semantics stay the same. This follows PyTorch `save_on_cpu`'s exact-value copies, but caps payload and chooses which saves to offload. It is not checkpointing: checkpointing reruns forward regions and owns its own nested hooks. The cap excludes mmap page cache and bounded pinned upload slots. If saved host capacity is full, the graph keeps the tensor on the device and records the refused bytes. No timing guarantee under pressure.
+## Device budget and packed cache
 
-Only `torch.OutOfMemoryError` during an uncommitted forward/backward attempt may be replayed. The planner drops partial gradients, evicts packed weights, releases inactive scratch, lowers optional admission to zero, and restores host and device RNG for one retry. The optimizer is outside that boundary. A failed optimizer phase is terminal, never replayed; earlier committed updates and exported files are not overwritten. Output records include the actual phase and whether it completed. Backends must pass detached results out of the retry closure and keep reports/updates out of it. No model-wide CPU fallback.
+Pass `--device-budget-mib N` (packed GPU store only) to set a soft target for live PyTorch allocator bytes, while `--cache-gib` continues to cap packed weight residency. The store caches recently used packed operands and reads misses from the memory-mapped GGUF through its two fenced upload slots—it never caches decoded FP32 matrices.
 
-`check_cpu_projection.py` compares fresh packed upload, retained packed operands, and CPU BLAS on the same GGUF slices. CPU timings include mmap/decode reload, activation or cotangent D2H, and result H2D. Expert BLAS accumulates in FP64 and returns FP32 to preserve accuracy on high-cancellation weights. None of the tested forward/adjoint pairs beat cold GPU, so the trainer does not route projections to CPU.
+Treat `--device-budget-mib` as a target, not a hard per-process or device-wide ceiling: required tensors, allocator reservations, driver workspaces, and other GPU occupancy can still exceed it. Required allocations (projection outputs, contiguous inputs, decoded and packed scratch, reloaded saved tensors, and AdamW state) can evict cached packed weights and will still be attempted. For optional state, a head loss can call `store.residency.try_retain(bytes)`, which allocates immediately on the same device, attaches the lease to the autograd graph, and rematerializes the tensor cleanly on a miss. Actual allocator headroom—not a separate sum of lease sizes—decides what fits.
+
+## Host offloading for saved tensors
+
+Pass `--saved-host-mib M` to cap how many bytes of saved autograd tensors can be copied to pageable host RAM when the GPU is under memory pressure. Detached-prefix, forward, gradient, and optimizer semantics don't change. This works like PyTorch's `save_on_cpu` exact-value copies, except it enforces a byte cap and picks which tensors to offload (and it isn't activation checkpointing, which recomputes forward regions and owns its own nested hooks). The cap excludes the GGUF `mmap` page cache and the bounded pinned upload slots. If host offload capacity fills up, the graph keeps the tensor on the GPU and logs the refused bytes. Under memory pressure, there are no timing guarantees.
+
+## Out-of-memory retries
+
+Only `torch.OutOfMemoryError` thrown during an uncommitted forward or backward pass can trigger a retry. When that happens, the planner drops partial gradients, evicts cached packed weights, frees inactive scratch, sets optional retention to zero, restores host and device RNG state, and retries once.
+
+The optimizer step sits outside that retry boundary: a failed optimizer step is terminal and never replayed, and earlier committed updates or exported files are never overwritten. Output records log which phase ran and whether it finished. Backends must return detached results out of the retry closure and keep reporting and weight updates outside it. There is no model-wide CPU fallback.
+
+## Why projections stay on the GPU
+
+`check_cpu_projection.py` benchmarks fresh packed GPU uploads, cached packed GPU operands, and CPU BLAS on the same GGUF slices (including `mmap`/decode reloads and activation or gradient transfers between host and device, with FP64 accumulation in CPU expert BLAS to preserve accuracy on high-cancellation weights). None of the tested forward or backward pairs beat even a cold GPU upload, so the trainer never routes projections to the CPU.

@@ -17,6 +17,10 @@ mod spec_width;
 mod device;
 mod driver;
 mod embedding;
+
+pub(crate) fn available_vram_bytes() -> Option<u64> {
+    driver::available_vram_bytes()
+}
 #[cfg(feature = "iq3")]
 mod expert_spill;
 pub(super) mod implant;

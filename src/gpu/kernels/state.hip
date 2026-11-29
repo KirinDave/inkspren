@@ -213,85 +213,174 @@ INK_KERNEL(k_embed_iq4_xs_batch) {
 }
 
 // depth attention ("block attention residuals"): out_q = sum_i softmax_i(q . n_i / sqrt(E)) n_i, n_i = rmsnorm(s_i)
-// optionally followed by RMSNorm with a weight. q_off < 0: identity (out = raw s_0). One TG per job, 768 threads.
+// optionally followed by RMSNorm with a weight. q_off < 0: identity (out = raw s_0). One TG per job, 192 threads (3 x float4 = 12 ch/thread).
 
 INK_KERNEL(k_mix) {
     // jobs are packed contiguously in the ArgPack: one MixJob per grid.x block
     const MixJob J = arg<MixJob>(packed_args, blockIdx.x);
-    const uint tid = threadIdx.x, sg = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u;
     const uint toff = blockIdx.y * J.tstride;
-    // 768 threads, 3 channels per thread; all register arrays statically indexed (no spills)
-    __shared__ float part[24][32];
+    // 192 threads (6 waves), 3 float4s (12 channels) per thread -> 192 * 12 = 2304 = E.
+    __shared__ float part[6][32];
     __shared__ float red[32];
-    __shared__ float sh2[24][4];
+    __shared__ float sh2[6][4];
     const uint nS = J.nS, nQ = J.nQ;
-    float s[6][3];
+    float4 s[6][3];
     #pragma unroll
     for (uint i = 0; i < 6; i++) {
-        #pragma unroll
-        for (int k = 0; k < 3; k++) s[i][k] = i < nS ? A[J.s_off[i] + toff + tid + k * 768] : 0.0f;
+        if (i < nS) {
+            const float4 *sp = reinterpret_cast<const float4 *>(A + J.s_off[i] + toff);
+            s[i][0] = sp[tid];
+            s[i][1] = sp[tid + 192u];
+            s[i][2] = sp[tid + 384u];
+        } else {
+            s[i][0] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            s[i][1] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            s[i][2] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
     }
-    float o[4][3];
+    auto dot4 = [](float4 a, float4 b) -> float {
+        return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
+    };
+    float4 o[4][3];
     if (J.q_off < 0) {
         #pragma unroll
-        for (int k = 0; k < 3; k++) { o[0][k] = s[0][k]; o[1][k] = o[2][k] = o[3][k] = 0; }
+        for (int k = 0; k < 3; k++) {
+            o[0][k] = s[0][k];
+            o[1][k] = o[2][k] = o[3][k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
     } else {
-        const float * Q = (const float *) (PB + J.q_off);
-        float qv[4][3];
+        const float4 *Q = reinterpret_cast<const float4 *>(PB + J.q_off);
+        float4 qv[4][3];
         #pragma unroll
         for (uint q = 0; q < 4; q++) {
-            #pragma unroll
-            for (int k = 0; k < 3; k++) qv[q][k] = q < nQ ? Q[q * E + tid + k * 768] : 0.0f;
+            if (q < nQ) {
+                const float4 *qp = Q + q * (E / 4);
+                qv[q][0] = qp[tid];
+                qv[q][1] = qp[tid + 192u];
+                qv[q][2] = qp[tid + 384u];
+            } else {
+                qv[q][0] = qv[q][1] = qv[q][2] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
         }
         // v index: i*5 + 0 -> ss_i ; i*5 + 1 + q -> dot_iq
         #pragma unroll
         for (uint i = 0; i < 6; i++) {
-            float ss = 0, d0 = 0, d1 = 0, d2 = 0, d3 = 0;
-            #pragma unroll
-            for (int k = 0; k < 3; k++) { ss += s[i][k] * s[i][k]; d0 += s[i][k] * qv[0][k]; d1 += s[i][k] * qv[1][k]; d2 += s[i][k] * qv[2][k]; d3 += s[i][k] * qv[3][k]; }
-            ss = simd_sum(ss); d0 = simd_sum(d0); d1 = simd_sum(d1); d2 = simd_sum(d2); d3 = simd_sum(d3);
-            if (lane == 0) { part[sg][i * 5 + 0] = ss; part[sg][i * 5 + 1] = d0; part[sg][i * 5 + 2] = d1; part[sg][i * 5 + 3] = d2; part[sg][i * 5 + 4] = d3; }
+            if (i < nS) {
+                float ss = dot4(s[i][0], s[i][0]) + dot4(s[i][1], s[i][1]) + dot4(s[i][2], s[i][2]);
+                float d0 = dot4(s[i][0], qv[0][0]) + dot4(s[i][1], qv[0][1]) + dot4(s[i][2], qv[0][2]);
+                float d1 = nQ > 1 ? (dot4(s[i][0], qv[1][0]) + dot4(s[i][1], qv[1][1]) + dot4(s[i][2], qv[1][2])) : 0.0f;
+                float d2 = nQ > 2 ? (dot4(s[i][0], qv[2][0]) + dot4(s[i][1], qv[2][1]) + dot4(s[i][2], qv[2][2])) : 0.0f;
+                float d3 = nQ > 3 ? (dot4(s[i][0], qv[3][0]) + dot4(s[i][1], qv[3][1]) + dot4(s[i][2], qv[3][2])) : 0.0f;
+                ss = simd_sum(ss);
+                d0 = simd_sum(d0);
+                if (nQ > 1) d1 = simd_sum(d1);
+                if (nQ > 2) d2 = simd_sum(d2);
+                if (nQ > 3) d3 = simd_sum(d3);
+                if (lane == 0) {
+                    part[sg][i * 5 + 0] = ss;
+                    part[sg][i * 5 + 1] = d0;
+                    part[sg][i * 5 + 2] = d1;
+                    part[sg][i * 5 + 3] = d2;
+                    part[sg][i * 5 + 4] = d3;
+                }
+            } else if (lane == 0) {
+                part[sg][i * 5 + 0] = 0.0f;
+                part[sg][i * 5 + 1] = 0.0f;
+                part[sg][i * 5 + 2] = 0.0f;
+                part[sg][i * 5 + 3] = 0.0f;
+                part[sg][i * 5 + 4] = 0.0f;
+            }
         }
         __syncthreads();
-        if (tid < 30) { float t = 0; for (int g = 0; g < 24; g++) t += part[g][tid]; red[tid] = t; }
+        if (tid < 30) {
+            red[tid] = part[0][tid] + part[1][tid] + part[2][tid] + part[3][tid] + part[4][tid] + part[5][tid];
+        }
         __syncthreads();
         float rr[6];
         #pragma unroll
         for (uint i = 0; i < 6; i++) rr[i] = rsqrtf(red[i * 5] / E + 1e-6f);
         #pragma unroll
         for (uint q = 0; q < 4; q++) {
+            if (q >= nQ) {
+                o[q][0] = o[q][1] = o[q][2] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                continue;
+            }
             float sc[6], mx = -INFINITY;
             #pragma unroll
-            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? rr[i] * red[i * 5 + 1 + q] * (1.0f / 48.0f) : -INFINITY; mx = max(mx, sc[i]); }
-            float den = 0;
+            for (uint i = 0; i < 6; i++) {
+                sc[i] = i < nS ? rr[i] * red[i * 5 + 1 + q] * (1.0f / 48.0f) : -INFINITY;
+                mx = fmaxf(mx, sc[i]);
+            }
+            float den = 0.0f;
             #pragma unroll
-            for (uint i = 0; i < 6; i++) { sc[i] = i < nS ? expf(sc[i] - mx) : 0.0f; den += sc[i]; }
+            for (uint i = 0; i < 6; i++) {
+                sc[i] = i < nS ? expf(sc[i] - mx) : 0.0f;
+                den += sc[i];
+            }
+            const float inv_den = 1.0f / den;
             #pragma unroll
-            for (uint i = 0; i < 6; i++) sc[i] = sc[i] / den * rr[i];
+            for (uint i = 0; i < 6; i++) sc[i] = sc[i] * inv_den * rr[i];
             #pragma unroll
-            for (int k = 0; k < 3; k++) { float acc = 0; for (uint i = 0; i < 6; i++) acc += sc[i] * s[i][k]; o[q][k] = acc; }
+            for (int k = 0; k < 3; k++) {
+                float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+                #pragma unroll
+                for (uint i = 0; i < 6; i++) {
+                    ax = fmaf(sc[i], s[i][k].x, ax);
+                    ay = fmaf(sc[i], s[i][k].y, ay);
+                    az = fmaf(sc[i], s[i][k].z, az);
+                    aw = fmaf(sc[i], s[i][k].w, aw);
+                }
+                o[q][k] = make_float4(ax, ay, az, aw);
+            }
         }
     }
     const uint nOut = J.q_off < 0 ? 1 : nQ;
     // optional RMSNorm per output: one reduction round for all outputs
     float ssq[4];
     #pragma unroll
-    for (uint q = 0; q < 4; q++) { float t = 0; for (int k = 0; k < 3; k++) t += o[q][k] * o[q][k]; ssq[q] = simd_sum(t); }
-    if (lane == 0) for (int q = 0; q < 4; q++) sh2[sg][q] = ssq[q];
+    for (uint q = 0; q < 4; q++) {
+        if (q < nOut) {
+            const float t = dot4(o[q][0], o[q][0]) + dot4(o[q][1], o[q][1]) + dot4(o[q][2], o[q][2]);
+            ssq[q] = simd_sum(t);
+        } else {
+            ssq[q] = 0.0f;
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int q = 0; q < 4; q++) sh2[sg][q] = ssq[q];
+    }
     __syncthreads();
     #pragma unroll
     for (uint q = 0; q < 4; q++) {
         if (q >= nOut) break;
-        float t = 0; for (int g = 0; g < 24; g++) t += sh2[g][q];
+        const float t = sh2[0][q] + sh2[1][q] + sh2[2][q] + sh2[3][q] + sh2[4][q] + sh2[5][q];
         // plain RMSNorm copies (eps 1e-6, no weight) for the loop controllers' inputs
         const float rn = rsqrtf(t / E + 1e-6f);
-        for (int c = 0; c < 3; c++) if (J.ncopy[q][c] >= 0) for (int k = 0; k < 3; k++) A[J.ncopy[q][c] + toff + tid + k * 768] = o[q][k] * rn;
+        for (int c = 0; c < 3; c++) {
+            if (J.ncopy[q][c] >= 0) {
+                float4 *dp = reinterpret_cast<float4 *>(A + J.ncopy[q][c] + toff);
+                #pragma unroll
+                for (int k = 0; k < 3; k++) {
+                    dp[tid + k * 192u] = make_float4(o[q][k].x * rn, o[q][k].y * rn, o[q][k].z * rn, o[q][k].w * rn);
+                }
+            }
+        }
+        float4 *outp = reinterpret_cast<float4 *>(A + J.out_off[q] + toff);
         if (J.norm_off[q] >= 0) {
             const float r = rsqrtf(t / E + J.eps);
-            const float * w = (const float *) (PB + J.norm_off[q]);
-            for (int k = 0; k < 3; k++) A[J.out_off[q] + toff + tid + k * 768] = o[q][k] * r * w[tid + k * 768];
+            const float4 *wp = reinterpret_cast<const float4 *>(PB + J.norm_off[q]);
+            #pragma unroll
+            for (int k = 0; k < 3; k++) {
+                const float4 wv = wp[tid + k * 192u];
+                outp[tid + k * 192u] = make_float4(
+                    o[q][k].x * r * wv.x, o[q][k].y * r * wv.y,
+                    o[q][k].z * r * wv.z, o[q][k].w * r * wv.w);
+            }
         } else {
-            for (int k = 0; k < 3; k++) A[J.out_off[q] + toff + tid + k * 768] = o[q][k];
+            #pragma unroll
+            for (int k = 0; k < 3; k++) outp[tid + k * 192u] = o[q][k];
         }
     }
 }

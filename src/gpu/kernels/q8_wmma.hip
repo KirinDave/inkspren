@@ -49,14 +49,22 @@ __device__ __forceinline__ uint32_t pack_q8_4(float4 v, float inv_d) {
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
+union Q8WmmaShared {
+    struct {
+        // Pad inner dimension to 9 dwords so lane col=0..15 hits 16 distinct LDS banks.
+        int32_t x_q[4][16][9];
+        float x_d[4][16];
+    } live;
+    uint32_t staged[4][4][16][9]; // [kg 0..3][tile 0..3][tok 0..15][9 dwords] = 9216 B
+};
+
 template<uint NT>
 __device__ __forceinline__ void project(
     const Seg &s, const uint stride, const uint row0, const uint token0, const uint lane,
-    const uchar *base, float *A
+    const uchar *base, float *A, Q8WmmaShared &sh
 ) {
-    // Pad inner dimension to 9 dwords so lane col=0..15 hits 16 distinct LDS banks.
-    __shared__ int32_t x_q[4][16][9];
-    __shared__ float x_d[4][16];
+    auto &x_q = sh.live.x_q;
+    auto &x_d = sh.live.x_d;
 
     const uint tid = threadIdx.x;
     const uint col = lane & 15u, plane = lane >> 4;
@@ -125,8 +133,120 @@ __device__ __forceinline__ void project(
         ink_memcpy(y, &c[t], sizeof(c[t]));
     }
 }
+
+// Fast pre-quantized Q8Group path (s.in2_off >= 0): activations were quantized ONCE per
+// unique input into ar.act (9 words = 36 bytes per 32-element group, 4x smaller than f32
+// and 100% MALL-resident). Stages 4 K-groups x NT tiles in 9.2 KB bank-conflict-free LDS.
+template<uint NT>
+__device__ __forceinline__ void project_prequant(
+    const Seg &s, const uint stride, const uint row0, const uint token0, const uint lane,
+    const uchar *base, float *A, Q8WmmaShared &sh
+) {
+    auto &staged = sh.staged;
+
+    const uint tid = threadIdx.x;
+    const uint col = lane & 15u, plane = lane >> 4;
+    const uint load_tok = tid & 15u;
+    const uint load_slot = tid >> 4; // 0..7
+    const uint load_kg = load_slot & 3u;
+    const uint load_t0 = load_slot >> 2; // 0..1
+    const uint q_off = uint(s.in2_off);
+    const uint nb = s.K >> 5;
+
+    const auto *w = reinterpret_cast<const ink_quant::block_q8_0 *>(base + (row0 + col) * s.row_bytes);
+    F32x8 c[NT]{};
+
+    auto load_group = [&](uint tile_i, uint k_idx) {
+        uint32_t *dst = staged[load_kg][tile_i][load_tok];
+        if (k_idx < nb) {
+            const uint32_t *src = reinterpret_cast<const uint32_t *>(
+                A + (token0 + tile_i * 16u + load_tok) * stride + q_off + k_idx * 9u);
+            #pragma unroll
+            for (uint j = 0; j < 9u; ++j) dst[j] = src[j];
+        }
+    };
+
+    for (uint k_base = 0; k_base < nb; k_base += 4u) {
+        if constexpr (NT == 1u) {
+            if (load_t0 == 0u) load_group(0u, k_base + load_kg);
+        } else {
+            load_group(load_t0, k_base + load_kg);
+            if constexpr (NT == 4u) {
+                load_group(load_t0 + 2u, k_base + load_kg);
+            } else if constexpr (NT == 3u) {
+                if (load_t0 == 0u) load_group(2u, k_base + load_kg);
+            }
+        }
+        __syncthreads();
+
+        const uint kg_end = min(4u, nb - k_base);
+        #pragma unroll 1
+        for (uint kg = 0; kg < kg_end; ++kg) {
+            const auto &blk = w[k_base + kg];
+            I32x2 a0, a1;
+            ink_memcpy(&a0, blk.qs + plane * 8u, sizeof(a0));
+            ink_memcpy(&a1, blk.qs + 16u + plane * 8u, sizeof(a1));
+            const float my_dw = __half2float(blk.d);
+            float dw[8];
+            #pragma unroll
+            for (uint i = 0; i < 8u; ++i) dw[i] = ink_shfl32(my_dw, int(plane * 8u + i));
+
+            #pragma unroll
+            for (uint t = 0; t < NT; ++t) {
+                const uint32_t *xt = staged[kg][t][col];
+                const I32x2 b0{int(xt[plane * 2u]), int(xt[plane * 2u + 1u])};
+                const I32x2 b1{int(xt[4u + plane * 2u]), int(xt[4u + plane * 2u + 1u])};
+                I32x8 dots = ink_wmma_i32_16x16x16_s8(a1, b1,
+                    ink_wmma_i32_16x16x16_s8(a0, b0, I32x8{}));
+                const float xd = __uint_as_float(xt[8u]);
+                #pragma unroll
+                for (uint i = 0; i < 8u; ++i) {
+                    c[t][i] = fmaf(float(dots[i]) * dw[i], xd, c[t][i]);
+                }
+                __builtin_amdgcn_sched_barrier(0);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (uint t = 0; t < NT; ++t) {
+        float *y = A + (token0 + t * 16u + col) * stride + s.out_off + row0 + plane * 8u;
+        ink_memcpy(y, &c[t], sizeof(c[t]));
+    }
+}
 #endif
 } // namespace
+
+INK_KERNEL(k_quant_x_q8) {
+    (void)W; (void)PB; (void)KV; (void)CS; (void)toks;
+#if !defined(__CUDACC__) || defined(INK_CUDA_DENSE_GFX12_LAYOUT)
+    const auto &batch = arg<MvQ8Args>(packed_args);
+    const auto &args = batch.mv;
+    const Seg &s = args.seg[blockIdx.z];
+    const uint tok = blockIdx.y;
+    const uint g = blockIdx.x * 64u + (threadIdx.x >> 2);
+    const uint part = threadIdx.x & 3u;
+    if (tok >= batch.tokens || g >= (s.K >> 5)) return;
+    const float *xp = A + tok * args.tstride + s.in_off + g * 32u + part * 8u;
+    const float4 v0 = *reinterpret_cast<const float4 *>(xp);
+    const float4 v1 = *reinterpret_cast<const float4 *>(xp + 4u);
+    float amax = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+    amax = fmaxf(amax, ink_shfl_xor32(amax, 1));
+    amax = fmaxf(amax, ink_shfl_xor32(amax, 2));
+    const float d = amax * (1.0f / 127.0f);
+    const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    uint32_t *dst = reinterpret_cast<uint32_t *>(A + tok * args.tstride + uint(s.in2_off) + g * 9u);
+    const uint32_t w0 = pack_q8_4(v0, inv_d);
+    const uint32_t w1 = pack_q8_4(v1, inv_d);
+    dst[part * 2u] = w0;
+    dst[part * 2u + 1u] = w1;
+    if (part == 0u) A[tok * args.tstride + uint(s.in2_off) + g * 9u + 8u] = d;
+#else
+    (void)A; (void)packed_args;
+#endif
+}
 
 INK_KERNEL(k_mv_q8_wmma) {
     (void)KV; (void)CS; (void)toks;
@@ -143,11 +263,19 @@ INK_KERNEL(k_mv_q8_wmma) {
     if (token + 32 <= batch.tokens) project<true>(s, args.tstride, row0, token, lane, base, A);
     else project<false>(s, args.tstride, row0, token, lane, base, A);
 #else
+    __shared__ Q8WmmaShared sh;
     const uint token = blockIdx.y * 64u;
     const uint rem = batch.tokens - token;
-    if (rem >= 64u) project<4>(s, args.tstride, row0, token, lane, base, A);
-    else if (rem >= 48u) project<3>(s, args.tstride, row0, token, lane, base, A);
-    else if (rem >= 32u) project<2>(s, args.tstride, row0, token, lane, base, A);
-    else project<1>(s, args.tstride, row0, token, lane, base, A);
+    if (s.in2_off >= 0) {
+        if (rem >= 64u) project_prequant<4>(s, args.tstride, row0, token, lane, base, A, sh);
+        else if (rem >= 48u) project_prequant<3>(s, args.tstride, row0, token, lane, base, A, sh);
+        else if (rem >= 32u) project_prequant<2>(s, args.tstride, row0, token, lane, base, A, sh);
+        else project_prequant<1>(s, args.tstride, row0, token, lane, base, A, sh);
+        return;
+    }
+    if (rem >= 64u) project<4>(s, args.tstride, row0, token, lane, base, A, sh);
+    else if (rem >= 48u) project<3>(s, args.tstride, row0, token, lane, base, A, sh);
+    else if (rem >= 32u) project<2>(s, args.tstride, row0, token, lane, base, A, sh);
+    else project<1>(s, args.tstride, row0, token, lane, base, A, sh);
 #endif
 }

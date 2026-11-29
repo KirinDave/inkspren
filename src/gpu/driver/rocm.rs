@@ -225,6 +225,30 @@ pub(in crate::gpu) fn device_free(ctx: &Context, sysfs: &Path) -> crate::Result<
     Ok((hip_free, total.saturating_sub(used)))
 }
 
+pub(in crate::gpu) fn available_vram_bytes() -> Option<u64> {
+    let ordinal = device_ordinal().ok()?;
+    let ctx = Context::new(ordinal).ok()?;
+    let (hip_free, _) = ctx.mem_get_info().ok()?;
+    let sysfs_free = ctx.properties().ok().and_then(|props| {
+        let sysfs = PathBuf::from(format!(
+            "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.0",
+            props.pciDomainID, props.pciBusID, props.pciDeviceID
+        ));
+        let total: usize = std::fs::read_to_string(sysfs.join("mem_info_vram_total"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let used: usize = std::fs::read_to_string(sysfs.join("mem_info_vram_used"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        Some(total.saturating_sub(used))
+    });
+    Some(sysfs_free.map_or(hip_free, |sysfs| hip_free.min(sysfs)) as u64)
+}
+
 #[cfg(feature = "rocm-iq3")]
 pub(in crate::gpu) fn raw_stream_ptr(stream: &Stream) -> *mut c_void {
     stream.hip_stream().cast()
