@@ -15,13 +15,15 @@ nix develop --command cargo build --release --locked
 Start a conversation with a Q4_K_M model:
 
 ```sh
-./target/release/inkspren chat -m /path/to/Inkling-2-Mini-Q4_K_M.gguf
+./target/release/inkspren chat --model /path/to/Inkling-2-Mini-Q4_K_M.gguf
 ```
 
 Chat keeps context between turns; `/reset` starts over. For a single prompt,
-use `run -p "your question"` or `run -f prompt.txt`. By default there is no
-configured context cap: token and KV storage grow with use. Set `-c N` to cap
-input and generated tokens together, or `-n N` to limit new tokens only.
+use `run --prompt "your question"` or `run --file prompt.txt`. By default there is no
+configured context cap: token and KV storage grow with use. Set `--ctx N` to cap
+input and generated tokens together, or `--max-tokens N` to limit new tokens only.
+Every command and setting is described in [docs/cli.md](docs/cli.md); settings are
+spelled in full (`inkspren help` lists them).
 The GGUF context length describes the model, not a guarantee of recall beyond
 that range. Available storage and backend indexing still limit what fits.
 Use `--effort low` for a shorter reasoning pass.
@@ -53,10 +55,11 @@ does not extend a list set in the environment).
 }
 ```
 
-`-n` and `--temp` stay optional: omitted means the command's own default (`2048` new tokens,
-`128` for `bench`; temperature `1.0`), while an explicit `0` is kept. Lists take an array in
-the file and a comma-separated value in the environment (`INKSPREN__PATCH=loop-escape,off`; a
-single element cannot be given through the environment). `serve` uses the configured sampling
+`--max-tokens` and `--temp` stay optional: omitted means the command's own default (`2048` new tokens,
+`128` for `bench`; temperature `1.0`), while an explicit `0` is kept. A setting a backend has no use
+for warns once on stderr with the fallback that applies; a request that would change exactness is an
+error there instead. The repeatable lists (`--patch`,
+`--tool-prefix-file`) are flags only. `serve` uses the configured sampling
 as the default for requests that omit `temperature`, `top_p`, or `top_k`; a request's own
 values win for that request.
 
@@ -87,7 +90,7 @@ keep their original format. If a safe conversion cannot make room, pages
 spill as usual. Private `/reuse` chat stays dense.
 
 ```sh
-inkspren run -m /path/to/model.gguf --kv-v8-on-spill -f prompt.txt
+inkspren run --model /path/to/model.gguf --kv-v8-on-spill --file prompt.txt
 ```
 
 ### Target models and native drafting
@@ -115,7 +118,7 @@ and full attention, including pages that spill. It cannot be combined with
 `--kv-v8-on-spill`. Model weights and other buffers are unchanged.
 
 ```sh
-inkspren run -m /path/to/model.gguf --kv8 -f prompt.txt
+inkspren run --model /path/to/model.gguf --kv8 --file prompt.txt
 ```
 
 ### ROCm growing KV
@@ -131,8 +134,8 @@ local slots, and private prefix reuse retain their existing policies.
 ### ROCm and CUDA KV4 from the first token (opt-in)
 
 ```sh
-inkspren run -m /path/to/model.gguf --kv4 full -f prompt.txt
-inkspren run -m /path/to/model.gguf --kv4 sparse -f prompt.txt
+inkspren run --model /path/to/model.gguf --kv4 full --file prompt.txt
+inkspren run --model /path/to/model.gguf --kv4 sparse --file prompt.txt
 ```
 
 Both store lossy 4-bit keys and values for full attention from the first token;
@@ -226,7 +229,7 @@ the selected native sampler and use ordinary target decode rather than drafting.
 
 ```sh
 nix develop --command cargo build --release --locked --features serve
-./target/release/inkspren serve -m /path/to/model.gguf
+./target/release/inkspren serve --model /path/to/model.gguf
 ```
 
 The server listens at `127.0.0.1:8899`:
@@ -306,7 +309,7 @@ Peers join at prompt chunk or decode-window boundaries. With peers active,
 prefill uses smaller chunks. Each decode turn advances at most one native
 W4 window or one scalar token for one request; requests do not share history.
 Pass `--active-requests 1` to use the serial path. Messages `max_tokens` is an
-output ceiling, not a reservation; `-n` sets an optional server output limit and
+output ceiling, not a reservation; `--max-tokens` sets an optional server output limit and
 `--ctx` limits the context actually used.
 
 On the concurrent resident native Fast IQ3 server with dense FP16 KV and no

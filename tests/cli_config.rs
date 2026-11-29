@@ -314,3 +314,30 @@ fn cartridge_actions_report_ignored_settings_by_origin_and_name_the_unreadable_p
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr(&output).contains("unavailable on this backend"), "{}", stderr(&output));
 }
+
+#[test]
+fn the_cli_document_names_real_flags_and_every_setting_is_documented() {
+    let scratch = Scratch::new("docs");
+    let mut help = plain(&stdout(&run(&mut scratch.inkspren(&["--help"]))));
+    for scope in ["serve", "policy", "multistream", "fork-exact", "cartridge"] {
+        help.push_str(&plain(&stdout(&run(&mut scratch.inkspren(&[scope, "--help"])))));
+    }
+    let help = help.replace("--[no-]", "--");
+    // the migration section names the old flags on purpose; everything else must be live
+    let documented = include_str!("../docs/cli.md").split("## Grammar changes").next().unwrap();
+    fn flag(text: &str) -> &str {
+        text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-').next().unwrap_or("")
+    }
+    for token in documented.split(|c: char| c.is_whitespace() || c == '`' || c == '|') {
+        let name = flag(token);
+        if name.len() > 2 && name.starts_with("--") && name[2..].contains(|c: char| c.is_ascii_alphabetic()) {
+            assert!(help.contains(name), "docs/cli.md names {name}, which the executable does not have");
+        }
+    }
+    let source = include_str!("../src/startup.rs");
+    let fields = source.split("pub(crate) struct Settings {").nth(1).unwrap().split("pub(crate) struct Cli").next().unwrap();
+    for line in fields.lines().filter(|l| l.trim_start().starts_with("pub(crate) ")) {
+        let field = line.trim_start().strip_prefix("pub(crate) ").unwrap().split(':').next().unwrap();
+        assert!(documented.contains(&format!("--{}", field.replace('_', "-"))), "setting {field} is not in docs/cli.md");
+    }
+}
