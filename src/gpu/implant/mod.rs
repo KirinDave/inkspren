@@ -169,7 +169,7 @@ pub(crate) struct GpuPatchStack {
     writers: Vec<GpuSparseWriter>,
     attn_actuators: Vec<GpuAttnActuator>,
     persona: Option<(String, GpuPersona)>,
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     imsa: Option<super::multistream::NativeAdapter>,
     pb_dirty: bool,
     policy_signal_slot: Option<u32>,
@@ -189,7 +189,7 @@ impl GpuPatchStack {
             writers: Vec::new(),
             attn_actuators: Vec::new(),
             persona: None,
-            #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+            #[cfg(any(feature = "rocm", feature = "cuda"))]
             imsa: None,
             pb_dirty: false,
             policy_signal_slot: None,
@@ -229,17 +229,17 @@ impl GpuPatchStack {
         self.persona.is_some()
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(in crate::gpu) fn imsa(&self) -> Option<&super::multistream::NativeAdapter> {
         self.imsa.as_ref()
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub fn has_imsa(&self) -> bool {
         self.imsa.is_some()
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub fn attach_imsa_raw(
         &mut self,
         stream: &Arc<Stream>,
@@ -307,9 +307,9 @@ impl GpuPatchStack {
         model: &RuntimeModel,
         pb_live: &mut Buffer<u8>,
     ) -> Result<()> {
-        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         let has_imsa = self.imsa.is_some();
-        #[cfg(not(any(feature = "rocm", all(test, feature = "cuda-iq3"))))]
+        #[cfg(not(any(feature = "rocm", feature = "cuda")))]
         let has_imsa = false;
         let has_persona = self.persona.is_some();
         if !has_imsa && !has_persona {
@@ -320,7 +320,7 @@ impl GpuPatchStack {
             return Ok(());
         }
         let mut live_host = model.pb.clone();
-        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         if let Some(imsa) = &self.imsa {
             imsa.spec.apply_pb(model, &mut live_host);
         }
@@ -447,7 +447,7 @@ impl GpuPatchStack {
         self.writers.clear();
         self.attn_actuators.clear();
         self.persona = None;
-        #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+        #[cfg(any(feature = "rocm", feature = "cuda"))]
         {
             self.imsa = None;
         }
@@ -551,7 +551,7 @@ impl GpuPatchStack {
                     self.policy_signal_slot = Some(self.bus.intern_signal("policy.verdict")?);
                 }
                 PatchSpec::MultistreamImsa { path, .. } => {
-                    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+                    #[cfg(any(feature = "rocm", feature = "cuda"))]
                     {
                         let m = model.ok_or(
                             "attaching MultistreamImsa requires a loaded RuntimeModel",
@@ -566,7 +566,7 @@ impl GpuPatchStack {
                             kernels,
                         });
                     }
-                    #[cfg(not(any(feature = "rocm", all(test, feature = "cuda-iq3"))))]
+                    #[cfg(not(any(feature = "rocm", feature = "cuda")))]
                     {
                         let _ = (path, model);
                     }

@@ -27,7 +27,7 @@ use crate::gpu::driver::{
 };
 use std::{path::PathBuf, sync::Arc};
 
-#[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+#[cfg(any(feature = "rocm", feature = "cuda"))]
 pub(super) mod multistream;
 mod q4_integer;
 #[cfg(feature = "rocm-iq3")]
@@ -1562,7 +1562,7 @@ impl Device {
         Ok(())
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn attach_imsa_raw(
         &mut self,
         model: &RuntimeModel,
@@ -1575,17 +1575,17 @@ impl Device {
             .attach_imsa_raw(&self.stream, model, &mut self.pb, path, raw)
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn imsa_adapter(&self) -> Option<&super::multistream::NativeAdapter> {
         self.implants.imsa()
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn has_imsa(&self) -> bool {
         self.implants.has_imsa()
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn ms_embed_imsa(
         &mut self,
         rows: std::ops::Range<usize>,
@@ -1609,7 +1609,7 @@ impl Device {
         Ok(())
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn ms_lora_imsa(
         &mut self,
         rows: std::ops::Range<usize>,
@@ -1641,7 +1641,7 @@ impl Device {
         Ok(())
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn ms_prepare_output_imsa(
         &mut self,
         rows: std::ops::Range<usize>,
@@ -1661,7 +1661,7 @@ impl Device {
         Ok(())
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn ms_ctrl_gf_imsa(
         &mut self,
         rows: std::ops::Range<usize>,
@@ -2362,7 +2362,7 @@ impl Device {
         graph.add(self.functions.require(name), config, &bindings.ptrs, args)
     }
 
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn load_multistream_attention(&mut self) -> Result<()> {
         let module = crate::gpu::driver::load_module(
             &self.ctx,
@@ -2685,6 +2685,25 @@ fn free_vram(ctx: &Context, sysfs: &std::path::Path) -> Result<usize> {
 #[cfg(all(test, feature = "iq3"))]
 mod expert_mode_tests {
     use super::Iq3Mode;
+
+    #[test]
+    #[ignore = "requires a real backend, INK_TEST_MODEL and INK_TEST_IMSA"]
+    fn imsa_attach_and_clear_share_real_adapter_state() -> super::Result<()> {
+        use crate::gpu::{Engine, Guidance, Profile, SessionKind, reload};
+        let path = std::env::var("INK_TEST_MODEL")?;
+        let adapter = std::env::var("INK_TEST_IMSA")?;
+        let mut engine = Engine::load_encoded(&path, 256, 0, SessionKind::Command,
+            Guidance::Hidden, Profile::Fast, reload::Placement::Untracked,
+            crate::gpu::cache::Encoding::Fp16)?;
+        let raw = inkling::multistream_imsa::Adapter::parse(std::fs::read(adapter)?)?;
+        engine.device.attach_imsa_raw(&engine.model, "fixture".into(), raw)?;
+        assert!(engine.device.has_imsa());
+        assert!(engine.device.imsa_adapter().is_some());
+        engine.device.reset_implants()?;
+        assert!(!engine.device.has_imsa());
+        assert!(engine.device.imsa_adapter().is_none());
+        Ok(())
+    }
 
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
     #[test]

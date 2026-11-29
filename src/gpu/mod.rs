@@ -31,7 +31,7 @@ mod model;
 mod mixed_iq_witness;
 #[cfg(all(test, feature = "serve", feature = "rocm-iq3"))]
 mod wht_migration_witness;
-#[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+#[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
 #[cfg(feature = "rocm")]
 pub(crate) fn run_multistream(args: impl Iterator<Item = String>) -> Result<()> {

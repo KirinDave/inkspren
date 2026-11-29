@@ -102,12 +102,12 @@ pub(super) fn supported(engine: &Engine) -> bool {
         && !tool_prefix_imsa(engine)
 }
 
-#[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+#[cfg(any(feature = "rocm", feature = "cuda"))]
 fn tool_prefix_imsa(engine: &Engine) -> bool {
     engine.device.has_imsa()
 }
 
-#[cfg(not(any(feature = "rocm", all(test, feature = "cuda-iq3"))))]
+#[cfg(not(any(feature = "rocm", feature = "cuda")))]
 fn tool_prefix_imsa(_: &Engine) -> bool {
     false
 }
@@ -228,6 +228,26 @@ fn snapshot(path: &Path) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::gpu::device::Device;
+    use crate::gpu::{Engine, Guidance, Profile, SessionKind, reload};
+    #[test]
+    #[ignore = "requires a real backend, INK_TEST_MODEL and INK_TEST_IMSA"]
+    fn adapter_changes_eligibility() -> crate::gpu::Result<()> {
+        let path = std::env::var("INK_TEST_MODEL")?;
+        let adapter = std::env::var("INK_TEST_IMSA")?;
+        let mut engine = Engine::load_encoded(&path, 256, 0, SessionKind::Command,
+            Guidance::Hidden, Profile::Fast, reload::Placement::Untracked,
+            crate::gpu::cache::Encoding::Fp16)?;
+        assert!(!tool_prefix_imsa(&engine));
+        let raw = inkling::multistream_imsa::Adapter::parse(std::fs::read(adapter)?)?;
+        engine.device.attach_imsa_raw(&engine.model, "fixture".into(), raw)?;
+        assert!(tool_prefix_imsa(&engine));
+        engine.device.reset_implants()?;
+        assert!(!tool_prefix_imsa(&engine));
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

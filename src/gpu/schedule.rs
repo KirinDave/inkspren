@@ -41,7 +41,7 @@ use std::ops::Range;
 
 mod controller;
 mod loopcd;
-#[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+#[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
 mod packed_dense;
 mod tail;
@@ -88,9 +88,9 @@ pub(super) struct Step<'a> {
     verify_live: Option<verify_graph::LiveInputs>,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     ms_rows: Option<&'a [inkling::multistream_tick::Row]>,
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     ms_visit: Option<Visit>,
     #[cfg(all(test, any(feature = "rocm", feature = "cuda-iq3")))]
     pub(super) prefix_trace: Option<super::multistream::prefix_trace::PrefixTrace>,
@@ -129,9 +129,9 @@ impl<'a> Step<'a> {
             verify_live: None,
             prefill,
             ms_strict_width: None,
-            #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+            #[cfg(any(feature = "rocm", feature = "cuda"))]
             ms_rows: None,
-            #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+            #[cfg(any(feature = "rocm", feature = "cuda"))]
             ms_visit: None,
             #[cfg(all(test, any(feature = "rocm", feature = "cuda-iq3")))]
             prefix_trace: None,

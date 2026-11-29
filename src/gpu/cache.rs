@@ -389,7 +389,7 @@ impl Geometry {
 
     // Multistream key indices count non-silent rows, not ticks. Use non-ring
     // dense storage for both banks; the schedule bounds SWA by the key's tick.
-    #[cfg(any(feature = "rocm", all(test, feature = "cuda-iq3")))]
+    #[cfg(any(feature = "rocm", feature = "cuda"))]
     pub(super) fn reserve_multistream(&mut self, required: usize, cap: usize, device: &mut Device) -> Result<()> {
         if self.cap[1] < required {
             let target = required.next_multiple_of(MIN_CAP).min(cap);
