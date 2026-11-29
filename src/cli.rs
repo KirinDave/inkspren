@@ -20,6 +20,12 @@ pub(crate) mod metal_release_cli;
 use crate::gpu;
 #[path = "policy_cli.rs"]
 pub(crate) mod policy_cli;
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64", feature = "rocm"),
+    all(target_os = "macos", feature = "metal")
+))]
+#[path = "multistream_args.rs"]
+pub(crate) mod multistream_args;
 #[cfg(all(
     feature = "serve",
     any(feature = "rocm", feature = "cuda"),
@@ -52,8 +58,12 @@ pub(crate) struct ConcurrencyOptions {
 pub(crate) struct Opts {
     #[cfg(all(target_os = "macos", feature = "metal"))]
     release: Option<metal_release_cli::Options>,
-    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
+    /// serve / Multi-Stream WebUI port; omitted means 8899 for Messages, 8765 for a WebUI
     pub(crate) port: u16,
+    /// whether --port was set by any layer (on Linux multistream it implies the WebUI)
+    pub(crate) port_configured: bool,
+    /// Metal diagnostics step stop (kept for the diagnostics handlers)
+    pub(crate) stop: usize,
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) parking: serve::parking::Options,
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
@@ -93,8 +103,10 @@ pub(crate) struct Opts {
     pub(crate) no_patch: bool,
     pub(crate) drafter: DrafterChoice,
     pub(crate) registered_iq3: bool,
-    pub(crate) model: String, pub(crate) prompt: String, pub(crate) n: usize, pub(crate) ctx: Option<usize>, pub(crate) raw: bool, pub(crate) effort: String, pub(crate) reference: String, pub(crate) quiet: bool, pub(crate) stop: usize,
+    pub(crate) model: String, pub(crate) prompt: String, pub(crate) n: usize, pub(crate) ctx: Option<usize>, pub(crate) raw: bool, pub(crate) effort: String, pub(crate) reference: String, pub(crate) quiet: bool,
     pub(crate) system: String, pub(crate) temp: f32, pub(crate) top_p: f32, pub(crate) top_k: usize, pub(crate) seed: u64, pub(crate) hide_thinking: bool, pub(crate) n_set: bool,
+    /// Multi-Stream: adapter, shared KV capacity in keys, tick limit, WebUI silence penalty
+    pub(crate) adapter: Option<std::path::PathBuf>, pub(crate) max_kv: usize, pub(crate) max_ticks: Option<u32>, pub(crate) silence_penalty: f32,
 }
 
 fn supports_private_chat(command: &str) -> bool {
@@ -105,44 +117,67 @@ fn supports_private_chat(command: &str) -> bool {
     )) && command == "chat"
 }
 
+/// Settings that belong to particular commands: giving one to another command on the command
+/// line is a usage error, while the same key from the environment or the config file is merely
+/// unused there (a file is shared by every command).
+const COMMAND_SETTINGS: &[(&str, &[&str])] = &[
+    ("port", &["serve", "multistream"]),
+    ("parking_ram_mib", &["serve"]),
+    ("parking_sessions", &["serve"]),
+    ("parking_device_after", &["serve"]),
+    ("parking_disk", &["serve"]),
+    ("parking_disk_mib", &["serve"]),
+    ("parking_disk_after", &["serve"]),
+    ("active_requests", &["serve"]),
+    ("active_kv_mib", &["serve"]),
+    ("active_device_kv_mib", &["serve"]),
+    ("admitted_requests", &["serve"]),
+    ("output_buffer_kib", &["serve"]),
+    ("adapter", &["serve", "multistream"]),
+    ("max_kv", &["serve", "multistream"]),
+    ("max_ticks", &["serve", "multistream"]),
+    ("silence_penalty", &["serve", "multistream"]),
+    ("reference", &["check"]),
+];
+
+/// Generation-only settings that `serve` on Linux has no use for at all (the Messages API carries
+/// them per request). On Metal the WebUI warns instead (see `startup::ignored`).
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+const SERVE_GENERATION_SETTINGS: &[&str] = &["system", "raw", "prompt", "file", "quiet", "hide_thinking"];
+
 /// The rules that need both the command and the layers, checked before anything is read.
-///
-/// Rules about flags a command does not accept look at what the command line itself set: a value
-/// that arrived through the environment or the config file is simply unused by that command.
 pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::Result<(), String> {
     let c = &parsed.startup;
-    let given = |field: &str| parsed.given_on_cli(field);
+    let backend = startup::Backend::current();
+    for (setting, commands) in COMMAND_SETTINGS.iter().filter(|(setting, _)| *setting != "tool_prefix_file") {
+        if !commands.contains(&command) && parsed.origin(setting) == Some(startup::Origin::Cli) {
+            return Err(format!(
+                "--{} is only supported by {}",
+                setting.replace('_', "-"),
+                commands.join(" and ")
+            ));
+        }
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     if command == "serve" {
-        for (field, flag) in [
-            ("system", "--system"),
-            ("raw", "--raw"),
-            ("prompt", "--prompt"),
-            ("file", "--file"),
-            ("quiet", "--quiet"),
-            ("hide_thinking", "--hide-thinking"),
-            ("ref", "--ref"),
-            ("stop", "--stop"),
-        ] {
-            if given(field) {
-                return Err(format!("{flag} is not supported by serve"));
+        for setting in SERVE_GENERATION_SETTINGS {
+            if parsed.origin(setting) == Some(startup::Origin::Cli) {
+                return Err(format!("--{setting} is not supported by serve", setting = setting.replace('_', "-")));
             }
         }
     }
-    #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-    if command != "serve" {
-        for field in [
-            "port", "tool_prefix_file", "parking_ram_mib", "parking_sessions", "parking_device_after",
-            "parking_disk", "parking_disk_mib", "parking_disk_after", "active_requests", "active_kv_mib",
-            "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
-        ] {
-            if given(field) {
-                return Err(format!("--{} is only supported by serve", field.replace('_', "-")));
+    for setting in startup::SETTING_FIELDS {
+        if let Some(value) = explicit_value(parsed, setting) {
+            if let Some(error) = startup::unsupported(setting, backend, &value) {
+                return Err(error);
             }
         }
     }
     if c.ctx.is_some_and(|ctx| ctx < 64) {
         return Err("--ctx must be an integer of at least 64 tokens".into());
+    }
+    if command != "serve" && parsed.origin("tool_prefix_file") == Some(startup::Origin::Cli) {
+        return Err("--tool-prefix-file is only supported by serve".into());
     }
     let private_chat = supports_private_chat(command);
     if c.local_slots && !private_chat {
@@ -165,6 +200,9 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
                 "--reuse-prefix-tokens must be less than the context cap ({cap})"
             ));
         }
+    }
+    if c.kv8 && c.kv_disk {
+        return Err("--kv8 and --kv-disk are mutually exclusive".into());
     }
     #[cfg(all(
         target_os = "linux",
@@ -193,8 +231,11 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
             return Err(error.into());
         }
     }
+    if c.drafter.explicit() && !matches!(command, "run" | "chat" | "serve") {
+        return Err("native drafters are available for run, chat, and serve".into());
+    }
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-    {
+    if command == "serve" {
         if c.active_requests > c.admitted_requests {
             return Err("--active-requests cannot exceed --admitted-requests".into());
         }
@@ -215,6 +256,54 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
     Ok(())
 }
 
+/// The text of an explicitly set setting, for the few rules that depend on the value.
+fn explicit_value(parsed: &startup::Parsed, setting: &str) -> Option<String> {
+    parsed.startup_field_value(setting)
+}
+
+/// The warnings for explicitly set settings this backend has no use for, one line each.
+pub(crate) fn ignored_warnings(command: &str, parsed: &startup::Parsed) -> Vec<String> {
+    ignored_warnings_on(startup::Backend::current(), command, parsed)
+}
+
+/// [`ignored_warnings`] for an explicit backend, so the policy can be checked on any machine.
+pub(crate) fn ignored_warnings_on(backend: startup::Backend, command: &str, parsed: &startup::Parsed) -> Vec<String> {
+    let mut warnings: Vec<String> = startup::SETTING_FIELDS
+        .iter()
+        .filter_map(|setting| {
+            let origin = parsed.origin(setting)?;
+            let fallback = startup::ignored(setting, backend, command)?;
+            Some(ignored_warning(setting, origin, backend, fallback))
+        })
+        .collect();
+    if backend == startup::Backend::Metal && command == "serve" {
+        if let Some(origin) = parsed.origin("tool_prefix_file") {
+            warnings.push(ignored_warning(
+                "tool_prefix_file",
+                origin,
+                backend,
+                "the loopback Multi-Stream WebUI has no Messages request scheduler or checkpoint parking",
+            ));
+        }
+    }
+    warnings
+}
+
+/// One line per ignored setting: the option as it was given, its origin, the backend and the
+/// fallback that applies. Subcommand handlers use the same shape for anything only they know.
+pub(crate) fn warn_ignored_setting(setting: &str, origin: startup::Origin, backend: startup::Backend, fallback: &str) {
+    eprintln!("{}", ignored_warning(setting, origin, backend, fallback));
+}
+
+fn ignored_warning(setting: &str, origin: startup::Origin, backend: startup::Backend, fallback: &str) -> String {
+    let option = match origin {
+        startup::Origin::Cli => format!("--{}", setting.replace('_', "-")),
+        startup::Origin::Env => format!("INKSPREN__{}", setting.to_uppercase()),
+        startup::Origin::File => setting.to_string(),
+    };
+    format!("[inkspren] {option} ({}) is ignored on {backend}; {fallback}", origin.describe())
+}
+
 /// Resolve the typed layers into [`Opts`] for one command, after [`validate`] accepted them.
 pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result<Opts> {
     let c = &parsed.startup;
@@ -223,16 +312,18 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
             .map_err(|error| format!("read prompt file {}: {error}", path.display()))?,
         None => c.prompt.clone(),
     };
+    let webui = matches!(command, "serve" | "multistream");
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-    let (kv4, kv_exact) = (c.kv4, c.kv_exact);
+    let (kv4, kv_exact) = (c.kv4.map(|kv4| match kv4 { startup::Kv4::Full => gpu::Kv4Selection::Full, startup::Kv4::Sparse => gpu::Kv4Selection::Sparse }), c.kv_exact);
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64", feature = "rocm")))]
     let (kv4, kv_exact) = (None, false);
     let mut o = Opts {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         release: metal_release_cli::supports(command)
-            .then(|| metal_release_cli::Options::from_startup(c.temp.is_some())),
-        #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-        port: c.port,
+            .then(|| metal_release_cli::Options::from_startup(c.temp.is_some() || c.greedy)),
+        port: c.port.unwrap_or(if backend_is_metal() || command == "multistream" { 8765 } else { 8899 }),
+        port_configured: c.port.is_some(),
+        stop: 1,
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         parking: serve::parking::Options {
             ram_mib: c.parking_ram_mib,
@@ -243,7 +334,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
             disk_after_s: c.parking_disk_after,
         },
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-        tool_prefix_files: c.tool_prefix_file.clone(),
+        tool_prefix_files: parsed.tool_prefix_file.clone(),
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         concurrency: ConcurrencyOptions {
             active_requests: c.active_requests,
@@ -275,42 +366,37 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
             target_arch = "x86_64",
             any(feature = "rocm", feature = "cuda")
         ))]
-        guidance: guidance::Guidance::Off,
+        guidance: guidance::select(c.loopcd, true, command).expect("validated"),
         #[cfg(all(
             target_os = "linux",
             target_arch = "x86_64",
             any(feature = "rocm", feature = "cuda")
         ))]
-        gpu_profile: c.profile,
-        patches: c.patch.clone(),
-        no_patch: c.no_patch,
+        gpu_profile: c.profile.map(|profile| match profile { startup::Profile::Fast => gpu::Profile::Fast, startup::Profile::Reference => gpu::Profile::Reference }),
+        patches: parsed.patch.clone(),
+        no_patch: parsed.no_patch,
         drafter: c.drafter,
         registered_iq3: false,
         model: c.model.clone(),
         prompt,
-        n: c.n.unwrap_or(2048),
-        n_set: c.n.is_some(),
+        n: c.max_tokens.unwrap_or(2048),
+        n_set: c.max_tokens.is_some(),
         ctx: c.ctx,
         raw: c.raw,
         effort: c.effort.clone(),
         reference: c.reference.clone(),
         quiet: c.quiet,
-        stop: c.stop,
         system: c.system.clone(),
-        temp: parsed.temperature(),
+        temp: parsed.temperature(if webui && backend_is_metal() { 0.4 } else { 1.0 }),
         top_p: c.top_p,
         top_k: c.top_k,
         seed: c.seed,
         hide_thinking: c.hide_thinking,
+        adapter: c.adapter.clone(),
+        max_kv: c.max_kv,
+        max_ticks: c.max_ticks,
+        silence_penalty: c.silence_penalty,
     };
-    #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
-        any(feature = "rocm", feature = "cuda")
-    ))]
-    {
-        o.guidance = guidance::select(c.loopcd, true, command).expect("validated");
-    }
     if o.seed == 0 {
         o.seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -319,18 +405,50 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
     Ok(o)
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn backend_is_metal() -> bool {
+    true
+}
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn backend_is_metal() -> bool {
+    false
+}
+
+/// A command's own validation failure is a usage error: reported on stderr, exit code 2.
+fn usage(result: std::result::Result<(), String>) -> Result<()> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
+        }
+    }
+}
+
 /// Parse the command line the way the executable does: help prints and exits 0, an invalid
 /// invocation reports and exits 2, anything else becomes the command's [`Opts`].
 pub(crate) fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<(String, Opts)> {
+    let parsed = parse_layers(argv)?;
+    let command = parsed.command.as_str().to_string();
+    let options = startup_options(&command, &parsed)?;
+    Ok((command, options))
+}
+
+/// The layers and their validation, with the executable's exit codes. `help` prints and exits.
+fn parse_layers(argv: impl IntoIterator<Item = String>) -> Result<startup::Parsed> {
     let parsed = startup::parse(argv, None, startup::xdg_config_home()).and_then(|parsed| match parsed.command {
-        startup::Command::Help => Err(startup::ParseError::Help),
+        startup::Command::Help => Err(startup::ParseError::Help(startup::help_text())),
         _ => Ok(parsed),
     });
     let parsed = match parsed {
         Ok(parsed) => parsed,
-        Err(startup::ParseError::Help) => {
-            println!("{}", startup::help_text());
+        Err(startup::ParseError::Help(text)) => {
+            println!("{text}");
             std::process::exit(0);
+        }
+        Err(startup::ParseError::Missing(report)) => {
+            eprintln!("{report}");
+            std::process::exit(2);
         }
         Err(startup::ParseError::Usage(report)) => {
             eprintln!("{report}");
@@ -338,13 +456,12 @@ pub(crate) fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<(Stri
         }
         Err(startup::ParseError::Other(error)) => return Err(error.into()),
     };
-    let command = parsed.command.as_str().to_string();
-    if let Err(message) = validate(&command, &parsed) {
+    let command = parsed.command.as_str();
+    if let Err(message) = validate(command, &parsed) {
         eprintln!("{message}");
         std::process::exit(2);
     }
-    let options = startup_options(&command, &parsed)?;
-    Ok((command, options))
+    Ok(parsed)
 }
 
 /// reasoning effort as rendered by the GGUF chat template
@@ -417,18 +534,26 @@ pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
 }
 
 pub(crate) fn main() -> Result<()> {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
-    {
-        let mut args = std::env::args().skip(1);
-        if args.next().as_deref() == Some("multistream") {
-            return gpu::run_multistream(args);
-        }
-    }
-    let mut args = std::env::args_os().skip(1).peekable();
-    match args.peek().and_then(|arg| arg.to_str()) {
-        Some("policy") => {
-            args.next();
+    let argv = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| "command-line arguments must be valid UTF-8".to_string())?;
+    let parsed = parse_layers(argv)?;
+    match parsed.command.clone() {
+        startup::Command::Help => unreachable!("handled by parse_layers"),
+        startup::Command::Policy(args) => {
+            usage(args.validate())?;
             return policy_cli::run(args);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+        startup::Command::Multistream(args) => {
+            let options = startup_options("multistream", &parsed)?;
+            usage(args.validate(&options, &parsed))?;
+            for warning in ignored_warnings("multistream", &parsed) {
+                eprintln!("{warning}");
+            }
+            return gpu::run_multistream(args, &options);
         }
         #[cfg(all(
             feature = "serve",
@@ -436,17 +561,20 @@ pub(crate) fn main() -> Result<()> {
             target_os = "linux",
             target_arch = "x86_64"
         ))]
-        Some("fork-exact") => {
-            args.next();
-            return gpu::local_fork::run(args);
-        }
+        startup::Command::ForkExact(args) => return gpu::local_fork::run(args),
+        startup::Command::Run
+        | startup::Command::Chat
+        | startup::Command::Serve
+        | startup::Command::Bench
+        | startup::Command::Check => {}
+        #[cfg(all(target_os = "macos", feature = "metal"))]
         _ => {}
     }
-    let argv = args
-        .map(|arg| arg.into_string())
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| "command-line arguments must be valid UTF-8".to_string())?;
-    let (command, mut options) = parse_args(argv)?;
+    let command = parsed.command.as_str().to_string();
+    let mut options = startup_options(&command, &parsed)?;
+    for warning in ignored_warnings(&command, &parsed) {
+        eprintln!("{warning}");
+    }
     resolve_startup(&command, &mut options)?;
     #[cfg(all(target_os = "macos", feature = "metal"))]
     if options.release.is_some() {

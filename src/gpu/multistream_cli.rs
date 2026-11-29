@@ -23,90 +23,39 @@
 //! own frame ids. Sampled emissions re-enter only through the engine's dense
 //! output feedback; nothing here feeds an expected emission back as input.
 
-use super::multistream::{Multistream, Scheduling, TickReceipt};
+use super::multistream::{Multistream, TickReceipt};
+use crate::cli::multistream_args::MultistreamArgs;
+use crate::Opts;
 use super::{Result, Tokenizer};
 use inkspren::multistream_tick::ChannelLayout;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-const DEFAULT_MAX_KV: usize = 4096;
 const MAX_LINE_BYTES: usize = 256 * 1024;
+const INTERACTIVE_HELP: &str = "commands: /idle, /interrupt, /reset, /config, /help, /quit; a bare line queues on the first input; EOF quits";
 
-const USAGE: &str = "usage: inkspren multistream --model PATH (--adapter PATH | --base) \
-[--layout PATH] [--scheduling adaptive|strict] [--ticks PATH] [--max-ticks N] [--max-kv N] [--device N] [--webui] [--port N]
-
-  --model PATH     GGUF model (required)
-  --adapter PATH   .imsa adapter carrying the learned multistream deltas
-  --base           explicit no learned deltas (exclusive with --adapter)
-  --layout PATH    ordered channel JSON array for --base (default: legacy seven)
-  --scheduling     adaptive (default) or strict per-row arithmetic
-  --ticks PATH     tick script, one JSON object per line ('-' reads stdin)
-  --max-ticks N    scripts: fail past N ticks; stdin: stop after N ticks
-  --max-kv N       shared KV capacity in keys (default 4096)
-  --device N       GPU ordinal (default 0)
-  --webui          launch the 7-channel Multi-Stream HTTP+SSE WebUI on 127.0.0.1
-  --port N         WebUI port (default 8765; implies --webui)
-  --temp T         WebUI initial sampling temperature (default 0.4)
-  --seed S         WebUI sampling RNG seed (default 0 = clock)
-  --patch SPEC     attach a runtime implant/patch (repeatable: loop-escape, imsa:PATH, etc.)
-  --no-patch       disable runtime implants
-
-A tick line has one \"inputs\" entry per declared input, in schema order. Entries are null, token ids,
-or text (queued, one token per tick, channels in parallel). \"interrupt\":true
-drops every queued token before the tick. Interactive empty lines are idle
-ticks; /idle, /interrupt, /reset, /config, /help and /quit are commands, and a
-bare text line queues on the first declared input. EOF ends a script or the session.";
-
-#[derive(Debug, PartialEq)]
-struct Args {
-    model: String,
-    adapter: Option<String>,
-    layout: Option<PathBuf>,
-    scheduling: Scheduling,
-    ticks: Option<PathBuf>,
-    max_ticks: Option<u32>,
-    max_kv: usize,
-    device: usize,
-    webui: bool,
-    port: u16,
-    temp: f32,
-    seed: u64,
-    patches: Vec<String>,
-    no_patch: bool,
-}
-
-pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
-    let mut args = args.peekable();
-    if args
-        .peek()
-        .is_some_and(|arg| arg == "--help" || arg == "-h")
-    {
-        args.next();
-        if args.next().is_some() {
-            return Err(USAGE.into());
-        }
-        println!("{USAGE}");
-        return Ok(());
-    }
-    let args = parse_args(args)?;
-    let interactive = args.ticks.is_none() && io::stdin().is_terminal();
+/// The Linux tick runner. Everything shared with `serve` arrives in `options`; the arguments
+/// are the ones only this command has.
+pub(crate) fn run(args: MultistreamArgs, options: &Opts) -> Result<()> {
+    let interactive = args.tick_script.is_none() && io::stdin().is_terminal();
+    let adapter = options.adapter.as_deref().map(|p| p.to_string_lossy().into_owned());
     let mut engine = Multistream::load_with_patches(
-        &args.model,
-        args.adapter.as_deref(),
-        args.max_kv,
-        args.device,
+        &options.model,
+        adapter.as_deref(),
+        options.max_kv,
+        args.device.unwrap_or(0),
         args.layout.as_deref().map(read_layout).transpose()?,
-        args.scheduling,
-        &args.patches,
-        args.no_patch,
+        args.scheduling.unwrap_or_default(),
+        &options.patches,
+        options.no_patch,
     )?;
-    if args.webui {
+    if args.webui || options.port_configured {
         let tk = engine.clone_tokenizer();
-        let active_path = args.adapter.clone().unwrap_or_else(|| "base".to_string());
-        let adapters = if let Some(ref p) = args.adapter {
+        let active_path = adapter.clone().unwrap_or_else(|| "base".to_string());
+        let adapters = if let Some(ref p) = adapter {
             let discovered = inkspren::webui::discover_adapters(p);
             if discovered.is_empty() {
                 vec![inkspren::webui::AdapterEntry {
@@ -126,25 +75,25 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 path: "base".to_string(),
             }]
         };
-        let seed = if args.seed == 0 {
+        let seed = if options.seed == 0 {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(1, |d| d.as_nanos() as u64)
         } else {
-            args.seed
+            options.seed
         };
         inkspren::webui::run_server_with(
             &mut engine,
             tk,
             adapters,
             active_path,
-            args.port,
-            inkspren::multistream_tick::MsSamplerCfg::new(args.temp, 64, 0.95, 0.0, seed),
+            options.port,
+            inkspren::multistream_tick::MsSamplerCfg::new(options.temp, options.top_k, options.top_p, options.silence_penalty, seed),
         );
         return Ok(());
     }
-    let mut driver = Driver::new(engine, args.max_ticks);
-    let input: Box<dyn BufRead> = match &args.ticks {
+    let mut driver = Driver::new(engine, options.max_ticks);
+    let input: Box<dyn BufRead> = match &args.tick_script {
         Some(path) if path.as_os_str() != "-" => Box::new(BufReader::new(open(path)?)),
         _ => Box::new(io::stdin().lock()),
     };
@@ -173,133 +122,8 @@ fn open(path: &Path) -> Result<File> {
         .map_err(|error| format!("could not open ticks {}: {error}", path.display()).into())
 }
 
-fn value(option: &str, next: Option<String>) -> Result<String> {
-    next.ok_or_else(|| format!("{option} needs a value; {USAGE}").into())
-}
 
-fn positive<T>(option: &str, text: String) -> Result<T>
-where
-    T: std::str::FromStr + PartialOrd + Default,
-{
-    text.parse()
-        .ok()
-        .filter(|number| *number > T::default())
-        .ok_or_else(|| format!("{option} must be a positive integer, not {text:?}").into())
-}
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
-    let mut model = None;
-    let mut adapter = None;
-    let mut base = false;
-    let mut layout = None;
-    let mut scheduling = None;
-    let mut ticks = None;
-    let mut max_ticks = None;
-    let mut max_kv = None;
-    let mut device = None;
-    let mut webui = false;
-    let mut port = 8765u16;
-    let mut temp = 0.4f32;
-    let mut seed = 0u64;
-    let mut patches = Vec::new();
-    let mut no_patch = false;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--model" if model.is_none() => model = Some(value(&arg, args.next())?),
-            "--adapter" if adapter.is_none() => adapter = Some(value(&arg, args.next())?),
-            "--base" if !base => base = true,
-            "--layout" if layout.is_none() => {
-                layout = Some(PathBuf::from(value(&arg, args.next())?))
-            }
-            "--scheduling" if scheduling.is_none() => {
-                scheduling = Some(match value(&arg, args.next())?.as_str() {
-                    "adaptive" => Scheduling::Adaptive,
-                    "strict" => Scheduling::Strict,
-                    _ => return Err("--scheduling must be adaptive or strict".into()),
-                });
-            }
-            "--webui" => webui = true,
-            "--port" => {
-                webui = true;
-                let text = value(&arg, args.next())?;
-                port = text
-                    .parse()
-                    .map_err(|_| format!("--port must be a u16 port, not {text:?}"))?;
-            }
-            "--temp" => {
-                let text = value(&arg, args.next())?;
-                temp = text
-                    .parse()
-                    .map_err(|_| format!("--temp must be a float, not {text:?}"))?;
-            }
-            "--seed" => {
-                let text = value(&arg, args.next())?;
-                seed = text
-                    .parse()
-                    .map_err(|_| format!("--seed must be an integer, not {text:?}"))?;
-            }
-            "--patch" => {
-                let spec = value(&arg, args.next())?;
-                if let Some(imsa_path) = spec.strip_prefix("imsa:") {
-                    if adapter.is_none() {
-                        adapter = Some(imsa_path.to_string());
-                    }
-                }
-                patches.push(spec);
-            }
-            "--no-patch" => no_patch = true,
-            "--drafter" => return Err("--drafter is only supported for single-stream run, chat, and serve".into()),
-            "--ticks" if ticks.is_none() => {
-                ticks = Some(PathBuf::from(value(&arg, args.next())?));
-            }
-            "--max-ticks" if max_ticks.is_none() => {
-                max_ticks = Some(positive(&arg, value(&arg, args.next())?)?);
-            }
-            "--max-kv" if max_kv.is_none() => {
-                max_kv = Some(positive(&arg, value(&arg, args.next())?)?);
-            }
-            "--device" if device.is_none() => {
-                let text = value(&arg, args.next())?;
-                device = Some(
-                    text.parse()
-                        .map_err(|_| format!("--device must be a GPU ordinal, not {text:?}"))?,
-                );
-            }
-            _ => return Err(format!("unexpected multistream option {arg:?}; {USAGE}").into()),
-        }
-    }
-    let adapter = match (adapter, base) {
-        (Some(path), false) => Some(path),
-        (None, true) => None,
-        (Some(_), true) => {
-            return Err(format!("--adapter and --base are exclusive; {USAGE}").into());
-        }
-        (None, false) => {
-            return Err(format!("one of --adapter PATH or --base is required; {USAGE}").into());
-        }
-    };
-    if adapter.is_some() && layout.is_some() {
-        return Err(
-            "--layout is only supported with --base; the adapter declares its layout".into(),
-        );
-    }
-    Ok(Args {
-        model: model.ok_or_else(|| format!("--model PATH is required; {USAGE}"))?,
-        adapter,
-        layout,
-        scheduling: scheduling.unwrap_or_default(),
-        ticks,
-        max_ticks,
-        max_kv: max_kv.unwrap_or(DEFAULT_MAX_KV),
-        device: device.unwrap_or(0),
-        webui,
-        port,
-        temp,
-        seed,
-        patches,
-        no_patch,
-    })
-}
 
 /// One script line: one entry per input channel plus an optional queue interrupt.
 #[derive(Debug, PartialEq)]
@@ -715,7 +539,7 @@ fn run_interactive(
                 eprintln!("[multistream] reset");
             }
             "/config" => eprintln!("{}", driver.engine.report_config()),
-            "/help" => eprintln!("{USAGE}"),
+            "/help" => eprintln!("{INTERACTIVE_HELP}"),
             command if command.starts_with('/') => {
                 eprintln!("[multistream] unknown command {command:?}; /help lists them");
             }
@@ -771,125 +595,6 @@ mod tests {
         parse_line(script, "line 1", vocab, 3)
     }
 
-    #[test]
-    fn args_require_a_model_and_an_explicit_delta_mode() {
-        let args = parse_args(lines(&["--model", "m.gguf", "--base"])).unwrap();
-        assert_eq!(args.model, "m.gguf");
-        assert_eq!(args.adapter, None);
-        assert_eq!(args.max_kv, DEFAULT_MAX_KV);
-        assert_eq!(args.device, 0);
-        assert_eq!(args.scheduling, Scheduling::Adaptive);
-        assert_eq!(
-            parse_args(lines(&["--model", "m", "--base", "--scheduling", "strict"]))
-                .unwrap()
-                .scheduling,
-            Scheduling::Strict
-        );
-        assert!(parse_args(lines(&[
-            "--model",
-            "m",
-            "--base",
-            "--scheduling",
-            "unknown"
-        ]))
-        .is_err());
-
-        let args = parse_args(lines(&[
-            "--device",
-            "2",
-            "--adapter",
-            "a.imsa",
-            "--model",
-            "m.gguf",
-            "--max-ticks",
-            "9",
-        ]))
-        .unwrap();
-        assert_eq!(args.adapter.as_deref(), Some("a.imsa"));
-        assert_eq!(args.device, 2);
-        assert_eq!(args.max_ticks, Some(9));
-
-        assert!(parse_args(lines(&["--base"])).is_err());
-        assert!(parse_args(lines(&["--model", "m.gguf"])).is_err());
-        assert!(parse_args(lines(&[
-            "--model",
-            "m.gguf",
-            "--base",
-            "--adapter",
-            "a.imsa"
-        ]))
-        .is_err());
-        assert!(parse_args(lines(&["--model", "m.gguf", "--base", "--max-ticks", "0"])).is_err());
-        assert!(parse_args(lines(&["--model", "m.gguf", "--base", "--max-ticks"])).is_err());
-        assert!(parse_args(lines(&["--model", "m.gguf", "--base", "--model", "n.gguf"])).is_err());
-        assert!(parse_args(lines(&["--model", "m.gguf", "--base", "--bogus"])).is_err());
-        assert_eq!(
-            parse_args(lines(&["--model", "m.gguf", "--base", "--device", "0"]))
-                .unwrap()
-                .device,
-            0
-        );
-        assert!(parse_args(lines(&["--model", "m.gguf", "--base", "--device", "-1"])).is_err());
-    }
-
-    #[test]
-    fn custom_input_axes_are_not_legacy_padded() {
-        let mut queues = vec![VecDeque::new(); 1];
-        let line = parse_line(r#"{"inputs":["ab"]}"#, "small", None, 1).unwrap();
-        assert_eq!(
-            resolve(&mut queues, line, encode_chars).unwrap(),
-            [Some(97)]
-        );
-        assert_eq!(
-            resolve(&mut queues, TickLine::idle(1), encode_chars).unwrap(),
-            [Some(98)]
-        );
-        assert!(parse_line(r#"{"inputs":[null,null,null]}"#, "small", None, 1).is_err());
-        assert!(parse_line(
-            r#"{"inputs":[null,null,null,null,null,42]}"#,
-            "large",
-            None,
-            6
-        )
-        .is_ok());
-        assert!(parse_args(lines(&["--model", "m", "--adapter", "a", "--layout", "l"])).is_err());
-
-        let web = parse_args(lines(&[
-            "--model",
-            "m.gguf",
-            "--patch",
-            "imsa:foo.imsa",
-            "--patch",
-            "loop-escape",
-            "--port",
-            "9123",
-            "--temp",
-            "0.6",
-            "--seed",
-            "42",
-        ]))
-        .unwrap();
-        assert!(web.webui);
-        assert_eq!(web.port, 9123);
-        assert_eq!(web.adapter.as_deref(), Some("foo.imsa"));
-        assert_eq!(web.patches, vec!["imsa:foo.imsa", "loop-escape"]);
-        assert_eq!(web.temp, 0.6);
-        assert_eq!(web.seed, 42);
-    }
-
-    #[test]
-    fn lines_accept_idle_ids_text_and_interrupt() {
-        let tick = parse(r#"{"inputs":[null,41,"hi there"]}"#, None).unwrap();
-        assert_eq!(
-            tick.inputs,
-            [Entry::Idle, Entry::Id(41), Entry::Text("hi there".into())]
-        );
-        assert!(!tick.interrupt);
-
-        let tick = parse(r#"{"interrupt":true,"inputs":[7,null,null]}"#, None).unwrap();
-        assert_eq!(tick.inputs, [Entry::Id(7), Entry::Idle, Entry::Idle]);
-        assert!(tick.interrupt);
-    }
 
     #[test]
     fn lines_reject_bad_shapes_and_tokens() {

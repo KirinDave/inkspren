@@ -5,13 +5,15 @@ use crate::renderer::Renderer;
 use crate::Result;
 use serde_json::{json, Value};
 use std::{
-    ffi::OsString,
     fs::File,
     io::{self, Read, Write},
     num::NonZeroUsize,
 };
 
-const USAGE: &str = "usage: inkspren fork-exact --model PATH --plan FILE";
+use facet::Facet;
+use figue as args;
+use std::path::PathBuf;
+
 const MAX_PLAN: usize = 512 << 10;
 
 struct BranchPlan<'a> {
@@ -108,28 +110,21 @@ fn canonical_suffix(
     Ok(ids.to_vec())
 }
 
-pub(crate) fn run(mut args: impl Iterator<Item = OsString>) -> Result<()> {
-    let mut model = None;
-    let mut plan_path = None;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("-h" | "--help")
-                if model.is_none() && plan_path.is_none() && args.next().is_none() =>
-            {
-                println!("{USAGE}\n\nSee README.md for the plan format. Native ROCm IQ3 Fast/Hidden; two greedy local continuations, no service.");
-                return Ok(());
-            }
-            Some("-m" | "--model") if model.is_none() => model = Some(args.next().ok_or(USAGE)?),
-            Some("--plan") if plan_path.is_none() => plan_path = Some(args.next().ok_or(USAGE)?),
-            _ => return Err(USAGE.into()),
-        }
-    }
-    let model = model
-        .as_deref()
-        .and_then(std::ffi::OsStr::to_str)
-        .ok_or(USAGE)?;
+/// `inkspren fork-exact`: two greedy local continuations from one branch plan, no service.
+#[derive(Clone, Debug, Facet)]
+pub(crate) struct ForkExactArgs {
+    /// native ROCm IQ3 model (Fast/Hidden, FP16)
+    #[facet(args::named, args::short = 'm')]
+    pub(crate) model: PathBuf,
+    /// branch plan JSON (at most 512 KiB; see README.md for the format)
+    #[facet(args::named)]
+    pub(crate) plan: PathBuf,
+}
+
+pub(crate) fn run(args: ForkExactArgs) -> Result<()> {
+    let model = args.model.to_str().ok_or("model path must be valid UTF-8")?;
     let mut data = Vec::new();
-    File::open(plan_path.ok_or(USAGE)?)?
+    File::open(&args.plan)?
         .take(MAX_PLAN as u64 + 1)
         .read_to_end(&mut data)?;
     if data.len() > MAX_PLAN {

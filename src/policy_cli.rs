@@ -1,66 +1,45 @@
+use facet::Facet;
+use figue as args;
 use crate::{
     policy::{Policy, MAX_JSON_BYTES},
     Result,
 };
 use serde_json::Value;
-use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: inkspren policy --policy FILE (--reference | -m MODEL)";
 const MAX_ROW_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, PartialEq)]
-enum Mode {
-    Reference,
-    Native(OsString),
+/// `inkspren policy`: typed policy rows in, decisions out.
+#[derive(Clone, Debug, Facet)]
+pub(crate) struct PolicyArgs {
+    /// typed {state, observation, prompt} policy JSONL file
+    #[facet(args::named)]
+    pub(crate) policy: PathBuf,
+    /// evaluate on the CPU reference interpreter (no model)
+    #[facet(args::named, default)]
+    pub(crate) reference: bool,
+    /// native Linux GPU inference with this model
+    #[facet(args::named, args::short = 'm', default)]
+    pub(crate) model: Option<String>,
 }
 
-struct Args {
-    policy: PathBuf,
-    mode: Mode,
-}
-
-fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Args> {
-    let mut policy = None;
-    let mut mode = None;
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("--policy") if policy.is_none() => {
-                policy = Some(PathBuf::from(args.next().ok_or("missing --policy FILE")?));
-            }
-            Some("--reference") if mode.is_none() => mode = Some(Mode::Reference),
-            Some("-m" | "--model") if mode.is_none() => {
-                mode = Some(Mode::Native(args.next().ok_or("missing -m MODEL")?));
-            }
-            _ => return Err(format!("unexpected policy option {arg:?}; {USAGE}").into()),
+impl PolicyArgs {
+    pub(crate) fn validate(&self) -> std::result::Result<(), String> {
+        match (self.reference, self.model.is_some()) {
+            (false, false) => Err("pass --reference or -m MODEL".into()),
+            (true, true) => Err("--reference and -m MODEL are exclusive".into()),
+            _ => Ok(()),
         }
     }
-    Ok(Args {
-        policy: policy.ok_or(USAGE)?,
-        mode: mode.ok_or(USAGE)?,
-    })
 }
 
-pub(crate) fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
-    let mut args = args.peekable();
-    if args
-        .peek()
-        .is_some_and(|arg| arg == "--help" || arg == "-h")
-    {
-        args.next();
-        if args.next().is_some() {
-            return Err(USAGE.into());
-        }
-        println!("{USAGE}\n\nRead typed {{state, observation, prompt}} rows from stdin; write {{action, state}} rows to stdout.\n--reference needs no model. -m uses native Linux GPU inference.");
-        return Ok(());
-    }
-    let args = parse(args)?;
+pub(crate) fn run(args: PolicyArgs) -> Result<()> {
     run_policy(args)
 }
 
-fn run_policy(args: Args) -> Result<()> {
+fn run_policy(args: PolicyArgs) -> Result<()> {
     let path = args.policy.display();
     let source = File::open(&args.policy)
         .map_err(|error| format!("could not open policy {path}: {error}"))?;
@@ -75,12 +54,12 @@ fn run_policy(args: Args) -> Result<()> {
     let policy = Policy::parse(&text).map_err(|error| format!("invalid policy {path}: {error}"))?;
     let stdin = io::stdin().lock();
     let stdout = io::stdout().lock();
-    match args.mode {
-        Mode::Reference => jsonl(stdin, stdout, |line| {
+    match args.model {
+        None => jsonl(stdin, stdout, |line| {
             let tick = policy.parse_tick(line)?;
             Ok(policy.reference(&tick))
         }),
-        Mode::Native(model) => native(stdin, stdout, &policy, model),
+        Some(model) => native(stdin, stdout, &policy, &model),
     }
 }
 
@@ -89,9 +68,8 @@ fn run_policy(args: Args) -> Result<()> {
     target_arch = "x86_64",
     any(feature = "rocm", feature = "cuda")
 ))]
-fn native(stdin: impl BufRead, stdout: impl Write, policy: &Policy, model: OsString) -> Result<()> {
+fn native(stdin: impl BufRead, stdout: impl Write, policy: &Policy, model: &str) -> Result<()> {
     use crate::gpu::policy_head::NativePolicy;
-    let model = model.to_str().ok_or("model path must be UTF-8")?;
     let mut engine = None;
     jsonl(stdin, stdout, |line| {
         let tick = policy.parse_tick(line)?;
@@ -113,7 +91,7 @@ fn native(
     _stdin: impl BufRead,
     _stdout: impl Write,
     _policy: &Policy,
-    _model: OsString,
+    _model: &str,
 ) -> Result<()> {
     Err("native policy needs a Linux x86_64 ROCm or CUDA build; use --reference".into())
 }
@@ -149,40 +127,14 @@ fn jsonl(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn values<'a>(args: &'a [&str]) -> impl Iterator<Item = OsString> + 'a {
-        args.iter().map(|arg| OsString::from(*arg))
-    }
     #[test]
     fn requires_exactly_one_policy_and_mode() {
-        assert_eq!(
-            parse(values(&["--policy", "p.json", "--reference"]))
-                .unwrap()
-                .mode,
-            Mode::Reference
-        );
-        assert_eq!(
-            parse(values(&["-m", "m.gguf", "--policy", "p.json"]))
-                .unwrap()
-                .mode,
-            Mode::Native("m.gguf".into())
-        );
-        assert!(parse(values(&[
-            "--policy",
-            "p.json",
-            "--reference",
-            "-m",
-            "m.gguf"
-        ]))
-        .is_err());
-        assert!(parse(values(&[
-            "--policy",
-            "p.json",
-            "--policy",
-            "q.json",
-            "--reference"
-        ]))
-        .is_err());
-        assert!(parse(values(&["--policy", "p.json"])).is_err());
+        let policy = PathBuf::from("p.json");
+        let args = |reference, model: Option<&str>| PolicyArgs { policy: policy.clone(), reference, model: model.map(String::from) };
+        assert!(args(true, None).validate().is_ok());
+        assert!(args(false, Some("m.gguf")).validate().is_ok());
+        assert!(args(true, Some("m.gguf")).validate().is_err());
+        assert!(args(false, None).validate().is_err());
     }
     #[test]
     fn bad_lines_preserve_previous_complete_rows() {

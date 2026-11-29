@@ -52,8 +52,10 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "json
 futures-util = { version = "0.3", default-features = false, optional = true }
 tokio = { version = "1", features = ["net", "rt", "sync", "time"], optional = true }
 
-[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
+[dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]

@@ -35,9 +35,11 @@ mod mixed_iq_witness;
 mod wht_migration_witness;
 #[cfg(any(feature = "rocm", feature = "cuda"))]
 mod multistream;
+#[cfg(any(feature = "rocm", feature = "cuda"))]
+pub(crate) use multistream::Scheduling;
 #[cfg(feature = "rocm")]
-pub(crate) fn run_multistream(args: impl Iterator<Item = String>) -> Result<()> {
-    multistream_cli::run(args)
+pub(crate) fn run_multistream(args: crate::cli::multistream_args::MultistreamArgs, options: &crate::Opts) -> Result<()> {
+    multistream_cli::run(args, options)
 }
 #[cfg(feature = "rocm")]
 mod multistream_cli;

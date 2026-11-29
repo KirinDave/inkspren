@@ -34,8 +34,10 @@ pub(super) struct TickReceipt {
     pub rows: Vec<Row>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum Scheduling {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, facet::Facet)]
+#[repr(u8)]
+#[facet(rename_all = "kebab-case")]
+pub(crate) enum Scheduling {
     #[default]
     Adaptive,
     Strict,

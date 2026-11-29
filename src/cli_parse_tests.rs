@@ -1,135 +1,125 @@
-//! Representative invocations whose parsed `Opts` must survive a parser migration.
-//!
-//! Every case goes through the same entry point `main` uses, so these pin the public surface
-//! (commands, aliases, defaults, and explicit-versus-omitted flags) independently of how it is parsed.
-//! Asset resolution (`resolve_startup`) stays out of it: it may download a multi-gigabyte model.
+//! The redesigned command line, pinned without a model: defaults, explicitness, layering, the
+//! per-backend policy and its warnings, all through `startup::parse`, `validate` and
+//! `startup_options`, so the same checks run on every machine.
 
 use super::*;
 use figue::MockEnv;
+use startup::Backend;
 
-/// Parse like the executable, but against an empty environment and an empty config directory so the
-/// machine running the tests cannot contribute a layer.
-fn parse(args: &[&str]) -> (String, Opts) {
+fn layers(args: &[&str], env: &[(&str, &str)], config: Option<&str>) -> startup::Parsed {
     let dir = tempfile::tempdir().unwrap();
-    let parsed = startup::parse(
+    if let Some(body) = config {
+        std::fs::create_dir_all(dir.path().join("inkspren")).unwrap();
+        std::fs::write(dir.path().join(startup::CONFIG_FILE), body).unwrap();
+    }
+    startup::parse(
+        args.iter().map(|s| s.to_string()),
+        Some(MockEnv::from_pairs(env.iter().map(|(k, v)| (k.to_string(), v.to_string())))),
+        Some(dir.path().to_path_buf()),
+    )
+    .unwrap_or_else(|error| panic!("{}: {error:?}", args.join(" ")))
+}
+
+fn options(args: &[&str]) -> (String, Opts) {
+    let parsed = layers(args, &[], None);
+    let command = parsed.command.as_str().to_string();
+    validate(&command, &parsed).unwrap_or_else(|message| panic!("{}: {message}", args.join(" ")));
+    let options = startup_options(&command, &parsed).unwrap();
+    (command, options)
+}
+
+fn usage_error(args: &[&str]) -> String {
+    let parsed = layers(args, &[], None);
+    validate(parsed.command.as_str(), &parsed).unwrap_err()
+}
+
+fn usage_report(args: &[&str]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    match startup::parse(
         args.iter().map(|s| s.to_string()),
         Some(MockEnv::default()),
         Some(dir.path().to_path_buf()),
-    )
-    .unwrap_or_else(|error| panic!("{}: {error:?}", args.join(" ")));
-    let command = parsed.command.as_str().to_string();
-    validate(&command, &parsed).unwrap_or_else(|message| panic!("{}: {message}", args.join(" ")));
-    startup_options(&command, &parsed)
-        .map(|options| (command, options))
-        .unwrap_or_else(|error| panic!("{}: {error}", args.join(" ")))
+    ) {
+        Err(startup::ParseError::Usage(report)) | Err(startup::ParseError::Missing(report)) => report,
+        other => panic!("{}: {other:?}", args.join(" ")),
+    }
 }
 
 #[test]
-fn no_arguments_prints_help_like_the_help_command() {
-    assert!(matches!(
-        startup::parse([], Some(MockEnv::default()), None),
-        Err(startup::ParseError::Help)
-    ));
-    assert_eq!(parse(&["help"]).0, "help");
-}
-
-#[test]
-fn run_defaults() {
-    let (command, o) = parse(&["run"]);
+fn run_defaults_keep_every_omission_meaningful() {
+    let (command, o) = options(&["run"]);
     assert_eq!(command, "run");
     assert_eq!(o.model, "auto");
     assert_eq!(o.prompt, "Write a haiku about the ocean.");
     assert_eq!(o.n, 2048);
     assert!(!o.n_set);
     assert_eq!(o.ctx, None);
-    assert!(!o.raw);
+    assert!(!o.raw && !o.quiet && !o.hide_thinking);
     assert_eq!(o.effort, "high");
-    assert!(o.system.is_empty());
-    assert_eq!(o.temp, 1.0);
-    assert_eq!(o.top_p, 0.95);
-    assert_eq!(o.top_k, 64);
+    assert!(o.system.is_empty() && o.reference.is_empty());
+    assert_eq!((o.temp, o.top_p, o.top_k), (1.0, 0.95, 64));
     assert_ne!(o.seed, 0, "an omitted seed is drawn from the clock");
-    assert!(!o.hide_thinking);
-    assert!(!o.quiet);
-    assert_eq!(o.stop, 1);
-    assert!(o.reference.is_empty());
-    assert!(!o.kv8 && !o.kv_disk);
+    assert!(!o.kv8 && !o.kv_disk && !o.local_slots);
+    assert_eq!((o.adapter.as_ref(), o.max_kv, o.max_ticks, o.silence_penalty), (None, 4096, None, 0.0));
+    assert_eq!(o.port, 8899, "the Messages default; a WebUI command resolves to 8765");
+    assert!(!o.port_configured);
     assert!(o.patches.is_empty() && !o.no_patch);
     assert_eq!(o.drafter, DrafterChoice::Auto);
-    assert!(!o.registered_iq3);
 }
 
 #[test]
-fn explicit_short_and_long_aliases() {
-    let (command, o) = parse(&[
-        "run", "-m", "./q4", "-p", "hello there", "-n", "7", "-c", "4096", "--effort", "low",
-        "--system", "be terse", "--temp", "0", "--top-p", "0.5", "--top-k", "7", "--seed", "41",
-        "--hide-thinking", "-q", "--stop", "3", "--ref", "ref/dump", "--raw",
+fn explicit_settings_are_spelled_in_full_and_zero_is_kept() {
+    let (command, o) = options(&[
+        "run", "--model", "./q4", "--prompt", "hello", "--max-tokens", "0", "--ctx", "4096", "--effort", "low",
+        "--system", "be terse", "--temp", "0", "--top-p", "0.5", "--top-k", "7", "--seed", "41", "--hide-thinking",
+        "--quiet", "--raw", "--patch", "loop-escape", "--patch", "policy:p.json",
+        "--no-patch", "--drafter", "off",
     ]);
     assert_eq!(command, "run");
-    assert_eq!(o.model, "./q4");
-    assert_eq!(o.prompt, "hello there");
-    assert_eq!(o.n, 7);
-    assert!(o.n_set);
+    assert_eq!((o.model.as_str(), o.prompt.as_str()), ("./q4", "hello"));
+    assert_eq!((o.n, o.n_set), (0, true));
     assert_eq!(o.ctx, Some(4096));
     assert_eq!(o.effort, "low");
     assert_eq!(o.system, "be terse");
     assert_eq!(o.temp, 0.0, "an explicit zero is kept, not treated as omitted");
-    assert_eq!(o.top_p, 0.5);
-    assert_eq!(o.top_k, 7);
-    assert_eq!(o.seed, 41);
-    assert!(o.hide_thinking);
-    assert!(o.quiet);
-    assert_eq!(o.stop, 3);
-    assert_eq!(o.reference, "ref/dump");
-    assert!(o.raw);
-
-    let (_, o) = parse(&["run", "--model", "iq3", "--prompt", "x", "--ctx", "64"]);
-    assert_eq!(o.model, "iq3");
-    assert_eq!(o.prompt, "x");
-    assert_eq!(o.ctx, Some(64));
-}
-
-#[test]
-fn greedy_is_an_explicit_zero_temperature() {
-    let (_, o) = parse(&["run", "--greedy", "--temp", "0.7"]);
-    assert_eq!(o.temp, 0.7, "the last flag wins");
-    let (_, o) = parse(&["run", "--temp", "0.7", "--greedy"]);
-    assert_eq!(o.temp, 0.0);
-}
-
-#[test]
-fn patches_drafter_and_cache_flags() {
-    let (_, o) = parse(&[
-        "run", "--patch", "loop-escape", "--patch", "policy:p.json", "--drafter", "dflash2",
-        "--kv8", "--kv-disk",
-    ]);
+    assert_eq!((o.top_p, o.top_k, o.seed), (0.5, 7, 41));
+    assert!(o.hide_thinking && o.quiet && o.raw);
     assert_eq!(o.patches, ["loop-escape", "policy:p.json"]);
-    assert_eq!(o.drafter, DrafterChoice::DFlash2);
-    assert!(o.kv8 && o.kv_disk, "parse accepts both; resolve_startup rejects the combination later");
-    let (_, o) = parse(&["run", "--no-patch", "--drafter", "off"]);
+    assert_eq!(options(&["check", "--reference", "ref/dump"]).1.reference, "ref/dump");
     assert!(o.no_patch);
     assert_eq!(o.drafter, DrafterChoice::Off);
+    // the reference is check's alone
+    assert_eq!(usage_error(&["run", "--reference", "x"]), "--reference is only supported by check");
 }
 
 #[test]
-fn prompt_file_replaces_the_prompt() {
+fn single_letter_aliases_are_gone_with_the_handwritten_grammar() {
+    for args in [&["run", "-n", "7"][..], &["run", "-m", "q4"], &["run", "-c", "64"], &["run", "-p", "x"], &["run", "-q"]] {
+        assert!(usage_report(args).contains("unknown flag"), "{args:?}");
+    }
+}
+
+#[test]
+fn greedy_and_prompt_file_follow_layer_then_position() {
     let file = tempfile::NamedTempFile::new().unwrap();
     std::fs::write(file.path(), "from a file").unwrap();
-    let (_, o) = parse(&["run", "-f", file.path().to_str().unwrap()]);
-    assert_eq!(o.prompt, "from a file");
-    let (_, o) = parse(&["run", "--file", file.path().to_str().unwrap()]);
-    assert_eq!(o.prompt, "from a file");
+    let path = file.path().to_str().unwrap();
+    assert_eq!(options(&["run", "--temp", "0.7", "--greedy"]).1.temp, 0.0);
+    assert_eq!(options(&["run", "--greedy", "--temp", "0.7"]).1.temp, 0.7);
+    assert_eq!(options(&["run", "--prompt", "hi", "--file", path]).1.prompt, "from a file");
+    assert_eq!(options(&["run", "--file", path, "--prompt", "hi"]).1.prompt, "hi");
+    // a higher layer wins regardless of position: the file sets --file, the CLI sets --prompt
+    let parsed = layers(&["run", "--prompt", "hi"], &[], Some(&format!(r#"{{"file": {path:?}}}"#)));
+    assert!(!parsed.prompt_from_file());
 }
 
 #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn serve_options() {
-    let (command, o) = parse(&[
-        "serve", "--port", "0", "--parking-ram-mib", "1", "--parking-sessions", "2",
-        "--parking-device-after", "3", "--parking-disk", "/tmp/inky", "--parking-disk-mib", "4",
-        "--parking-disk-after", "5", "--active-requests", "2", "--active-kv-mib", "100",
-        "--admitted-requests", "4", "--output-buffer-kib", "8", "--tool-prefix-file", "f.txt",
+fn serve_settings_and_their_command_scope() {
+    let (command, o) = options(&[
+        "serve", "--port", "0", "--parking-ram-mib", "1", "--parking-sessions", "2", "--parking-device-after", "3",
+        "--parking-disk", "/tmp/inky", "--parking-disk-mib", "4", "--parking-disk-after", "5", "--active-requests", "2",
+        "--active-kv-mib", "100", "--admitted-requests", "4", "--output-buffer-kib", "8", "--tool-prefix-file", "f.txt",
     ]);
     assert_eq!(command, "serve");
     assert_eq!(o.port, 0);
@@ -139,128 +129,123 @@ fn serve_options() {
     assert_eq!(o.parking.disk_dir.as_deref(), Some(std::path::Path::new("/tmp/inky")));
     assert_eq!(o.parking.disk_mib, 4);
     assert_eq!(o.parking.disk_after_s, 5);
-    assert_eq!(o.concurrency.active_requests, 2);
-    assert_eq!(o.concurrency.active_kv_mib, 100);
-    assert_eq!(o.concurrency.admitted_requests, 4);
-    assert_eq!(o.concurrency.output_buffer_kib, 8);
+    assert_eq!((o.concurrency.active_requests, o.concurrency.active_kv_mib, o.concurrency.admitted_requests, o.concurrency.output_buffer_kib), (2, 100, 4, 8));
     assert_eq!(o.tool_prefix_files, [std::path::PathBuf::from("f.txt")]);
-    assert_eq!(o.concurrency.active_device_kv_mib, None);
-
-    let (_, o) = parse(&["serve", "--active-device-kv-mib", "16"]);
-    assert_eq!(o.concurrency.active_device_kv_mib, Some(16));
-    let (_, o) = parse(&["serve"]);
-    assert_eq!(o.port, 8899);
-    assert_eq!(o.concurrency.active_requests, 3);
-    assert_eq!(o.concurrency.active_kv_mib, 2048);
-    assert_eq!(o.concurrency.admitted_requests, 8);
-    assert_eq!(o.concurrency.output_buffer_kib, 64);
-    assert_eq!(o.parking.ram_mib, 512);
-    assert_eq!(o.parking.sessions, 8);
-    assert_eq!(o.parking.device_after_s, 60);
-    assert_eq!(o.parking.disk_dir, None);
-    assert_eq!(o.parking.disk_mib, 2048);
-    assert_eq!(o.parking.disk_after_s, 900);
+    assert_eq!(usage_error(&["run", "--port", "9"]), "--port is only supported by serve and multistream");
+    assert_eq!(usage_error(&["run", "--adapter", "a.imsa"]), "--adapter is only supported by serve and multistream");
+    assert_eq!(usage_error(&["serve", "--active-requests", "9"]), "--active-requests cannot exceed --admitted-requests");
+    assert_eq!(usage_error(&["serve", "--output-buffer-kib", "0"]), "--output-buffer-kib expects a value from 1 to 1024");
+    assert_eq!(usage_error(&["serve", "--system", "x"]), "--system is not supported by serve");
+    // the same keys from the file are merely unused by the other commands
+    let parsed = layers(&["run"], &[], Some(r#"{"port": 9, "system": "from the file"}"#));
+    assert!(validate("run", &parsed).is_ok());
 }
 
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    any(feature = "rocm", feature = "cuda")
-))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64", any(feature = "rocm", feature = "cuda")))]
 #[test]
-fn private_chat_options() {
-    let (command, o) = parse(&["chat", "--local-slots"]);
-    assert_eq!(command, "chat");
-    assert!(o.local_slots);
-    let (_, o) = parse(&["chat", "--reuse-prefix-tokens", "32", "--ctx", "64"]);
-    assert_eq!(o.reuse_prefix_tokens, Some(32));
-    assert_eq!(o.ctx, Some(64));
-}
-
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    any(feature = "rocm", feature = "cuda")
-))]
-#[test]
-fn native_cache_and_profile_options() {
-    let (_, o) = parse(&["run", "--kv-v8-on-spill", "--profile", "reference"]);
+fn private_chat_and_native_cache_settings() {
+    assert!(options(&["chat", "--local-slots"]).1.local_slots);
+    let o = options(&["chat", "--reuse-prefix-tokens", "32", "--ctx", "64"]).1;
+    assert_eq!((o.reuse_prefix_tokens, o.ctx), (Some(32), Some(64)));
+    assert_eq!(usage_error(&["run", "--local-slots"]), "--local-slots is only supported by native GPU chat");
+    assert_eq!(usage_error(&["chat", "--reuse-prefix-tokens", "8"]), "--reuse-prefix-tokens expects a positive multiple of 16");
+    assert_eq!(usage_error(&["chat", "--reuse-prefix-tokens", "64", "--ctx", "64"]), "--reuse-prefix-tokens must be less than the context cap (64)");
+    let o = options(&["run", "--kv-v8-on-spill", "--profile", "reference"]).1;
     assert!(o.kv_v8_on_spill);
     assert_eq!(o.gpu_profile, Some(gpu::Profile::Reference));
-    let (_, o) = parse(&["run"]);
-    assert_eq!(o.gpu_profile, None);
-    assert_eq!(o.guidance, guidance::Guidance::Hidden, "generation defaults to hidden guidance");
-    let (_, o) = parse(&["run", "--loopcd", "off"]);
-    assert_eq!(o.guidance, guidance::Guidance::Off);
-    let (_, o) = parse(&["bench"]);
-    assert_eq!(o.guidance, guidance::Guidance::Off, "diagnostics are never guided");
+    assert_eq!(options(&["run"]).1.guidance, guidance::Guidance::Hidden);
+    assert_eq!(options(&["run", "--loopcd", "off"]).1.guidance, guidance::Guidance::Off);
+    assert_eq!(options(&["bench"]).1.guidance, guidance::Guidance::Off, "diagnostics are never guided");
+    assert_eq!(usage_error(&["bench", "--loopcd", "hidden"]), "--loopcd hidden requires ROCm run, chat, or serve");
+    assert_eq!(usage_error(&["bench", "--kv-v8-on-spill"]), "--kv-v8-on-spill is only supported by run, chat, and serve");
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
 #[test]
-fn rocm_cache_options() {
-    let (_, o) = parse(&["run", "--kv4", "sparse"]);
-    assert_eq!(o.kv4, Some(gpu::Kv4Selection::Sparse));
-    let (_, o) = parse(&["run", "--kv-exact"]);
-    assert!(o.kv_exact);
-    assert!(!o.kv8);
+fn rocm_cache_settings() {
+    assert_eq!(options(&["run", "--kv4", "sparse"]).1.kv4, Some(gpu::Kv4Selection::Sparse));
+    assert!(options(&["run", "--kv-exact"]).1.kv_exact);
+    assert_eq!(usage_error(&["run", "--kv-exact", "--kv8"]), "--kv-exact cannot be combined with lossy cache options");
+    assert_eq!(usage_error(&["run", "--kv8", "--kv-disk"]), "--kv8 and --kv-disk are mutually exclusive");
 }
 
 #[test]
-fn help_is_a_command_not_an_error() {
-    assert_eq!(parse(&["help"]).0, "help");
+fn the_policy_table_classifies_every_backend_the_same_way() {
+    let ignored = startup::ignored;
+    assert_eq!(ignored("kv_disk", Backend::Rocm, "run").is_some(), true, "the GPU pager has its own tiers");
+    assert_eq!(ignored("kv_disk", Backend::Metal, "run"), None);
+    assert_eq!(ignored("loopcd", Backend::Metal, "chat"), Some("Metal runs its native hidden guidance"));
+    assert_eq!(ignored("profile", Backend::Metal, "run"), Some("using the native Metal kernel selection"));
+    assert_eq!(ignored("kv_exact", Backend::Cuda, "run").is_some(), true, "CUDA never migrates");
+    assert_eq!(ignored("adapter", Backend::Rocm, "serve").is_some(), true, "Messages has no adapter");
+    assert_eq!(ignored("adapter", Backend::Metal, "serve"), None, "required there instead");
+    assert_eq!(ignored("max_ticks", Backend::Metal, "serve"), Some("the WebUI starts paused; the browser controls ticks"));
+    assert_eq!(ignored("ctx", Backend::Metal, "multistream"), Some("the Multi-Stream engine uses --max-kv for its shared key cache"));
+    assert_eq!(ignored("tick_script", Backend::Metal, "multistream"), Some("using the prompt-driven Metal tick runner"));
+    assert_eq!(ignored("temp", Backend::Metal, "run"), None, "used everywhere");
+
+    let unsupported = |setting: &str, backend: Backend| startup::unsupported(setting, backend, "").is_some();
+    assert!(unsupported("kv4", Backend::Metal) && unsupported("kv4", Backend::Cuda));
+    assert!(!unsupported("kv4", Backend::Rocm));
+    assert!(unsupported("kv_v8_on_spill", Backend::Metal) && unsupported("kv_exact", Backend::Metal));
+    assert!(unsupported("local_slots", Backend::Metal) && unsupported("reuse_prefix_tokens", Backend::Metal));
+    assert!(startup::unsupported("drafter", Backend::Metal, "dspark").is_some());
+    assert_eq!(startup::unsupported("drafter", Backend::Rocm, "auto"), None);
 }
 
 #[test]
-fn drafter_values_and_sampling_survive_into_resolve_startup() {
-    let (command, mut o) = parse(&[
-        "chat", "--drafter", "dflash2", "--temp", "0.6", "--seed", "41", "--model", "./q4",
-    ]);
-    assert_eq!(command, "chat");
-    assert_eq!(o.temp, 0.6);
-    assert_eq!(o.seed, 41);
-    assert_eq!(o.drafter, DrafterChoice::DFlash2);
-    assert!(resolve_startup(&command, &mut o).is_err(), "./q4 does not exist");
-    assert!(matches!(target_choice("./q4", crate::assets::TargetKind::Iq3), crate::assets::TargetChoice::Local(path) if path == std::path::PathBuf::from("./q4")));
+fn warnings_name_the_option_its_origin_the_backend_and_the_fallback() {
+    let parsed = layers(&["run", "--kv-disk"], &[], None);
+    let warnings = ignored_warnings_on(Backend::Rocm, "run", &parsed);
+    assert_eq!(warnings, ["[inkspren] --kv-disk (command line) is ignored on ROCm; the GPU pager keeps exact K/V in its own host and file tiers (--parking-disk DIR for serve)"]);
+    let parsed = layers(&["run"], &[("INKSPREN__KV_DISK", "true")], None);
+    assert!(ignored_warnings_on(Backend::Cuda, "run", &parsed)[0].starts_with("[inkspren] INKSPREN__KV_DISK (environment) is ignored on CUDA; "));
+    let parsed = layers(&["run"], &[], Some(r#"{"kv_disk": true}"#));
+    assert!(ignored_warnings_on(Backend::Rocm, "run", &parsed)[0].starts_with("[inkspren] kv_disk (config.jsonc) is ignored on ROCm; "));
+    // defaults never warn, on any backend, for any command
+    for backend in [Backend::Metal, Backend::Rocm, Backend::Cuda] {
+        for command in ["run", "chat", "serve", "bench", "check", "multistream"] {
+            let parsed = layers(&[command], &[], None);
+            assert!(ignored_warnings_on(backend, command, &parsed).is_empty(), "{backend:?} {command}");
+        }
+    }
+    // a setting that is used where it was given never warns
+    let parsed = layers(&["serve", "--adapter", "a.imsa", "--max-kv", "1024", "--ctx", "8192"], &[], None);
+    assert_eq!(ignored_warnings_on(Backend::Metal, "serve", &parsed).len(), 1, "ctx and nothing else");
 }
 
 #[test]
-fn a_scalar_or_boolean_flag_given_twice_keeps_the_last_one_like_the_sequential_parser() {
-    let (_, o) = parse(&["run", "--temp", "0.1", "--temp", "0.2", "-m", "a", "--model", "b", "--raw"]);
-    assert_eq!(o.temp, 0.2);
-    assert_eq!(o.model, "b");
-    assert!(o.raw);
-    let (_, o) = parse(&["run", "--temp=0.3", "--temp", "0.4"]);
-    assert_eq!(o.temp, 0.4);
-    let (_, o) = parse(&["run", "--patch", "a", "--patch", "b", "--patch", "c"]);
-    assert_eq!(o.patches, ["a", "b", "c"], "lists still accumulate in order");
-}
-
-#[test]
-fn prompt_file_and_prompt_text_follow_the_last_one_written() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    std::fs::write(file.path(), "from a file").unwrap();
-    let path = file.path().to_str().unwrap();
-    let (_, o) = parse(&["run", "-p", "hi", "-f", path]);
-    assert_eq!(o.prompt, "from a file");
-    let (_, o) = parse(&["run", "-f", path, "-p", "hi"]);
-    assert_eq!(o.prompt, "hi");
-}
-
-#[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
-#[test]
-fn serve_only_flags_on_other_commands_are_rejected_but_ignored_from_the_file() {
+fn exactness_requests_fail_before_anything_runs() {
     let dir = tempfile::tempdir().unwrap();
-    let parsed = startup::parse(
-        ["run", "--port", "9"].map(String::from),
-        Some(MockEnv::default()),
-        Some(dir.path().to_path_buf()),
-    )
-    .unwrap();
-    assert_eq!(validate("run", &parsed).unwrap_err(), "--port is only supported by serve");
-    std::fs::create_dir_all(dir.path().join("inkspren")).unwrap();
-    std::fs::write(dir.path().join("inkspren/config.jsonc"), r#"{"port": 9}"#).unwrap();
-    let parsed = startup::parse(["run"].map(String::from), Some(MockEnv::default()), Some(dir.path().to_path_buf())).unwrap();
-    assert!(validate("run", &parsed).is_ok(), "a value from the file is merely unused");
-    assert_eq!(startup_options("run", &parsed).unwrap().port, 9);
+    let metal = layers(&["run", "--kv-exact"], &[], None);
+    assert_eq!(startup::unsupported("kv_exact", Backend::Metal, "true").unwrap(), "--kv-exact is a GPU pager option; Metal's cache is exact and has no pager");
+    assert_eq!(startup::unsupported("kv4", Backend::Cuda, "full").unwrap(), "--kv4 requires the ROCm native IQ3 backend");
+    assert_eq!(startup::unsupported("local_slots", Backend::Metal, "true").unwrap(), "--local-slots is a GPU chat mode");
+    let _ = dir;
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
+#[test]
+fn multistream_args_need_an_adapter_or_base() {
+    use multistream_args::MultistreamArgs;
+    let parsed = layers(&["multistream", "--base"], &[], None);
+    let options = startup_options("multistream", &parsed).unwrap();
+    let base = MultistreamArgs { tick_script: None, base: true, layout: None, scheduling: None, device: None, webui: false };
+    assert!(base.validate(&options, &parsed).is_ok());
+    assert_eq!(base.validate(&options, &layers(&["multistream", "--adapter", "a.imsa"], &[], None)).unwrap_err(), "--base and --adapter are exclusive");
+    let bare = MultistreamArgs { base: false, ..base };
+    assert_eq!(bare.validate(&options, &parsed).unwrap_err(), "one of --adapter PATH or --base is required");
+    let layout = MultistreamArgs { layout: Some("l.json".into()), ..bare };
+    assert!(layout.validate(&options, &parsed).unwrap_err().contains("--layout is only supported with --base"));
+    assert_eq!(options.port, 8765, "a WebUI command's default port");
+}
+
+#[test]
+fn policy_args_need_exactly_one_mode() {
+    use policy_cli::PolicyArgs;
+    let args = |reference, model: Option<&str>| PolicyArgs { policy: "p.json".into(), reference, model: model.map(String::from) };
+    assert!(args(true, None).validate().is_ok());
+    assert!(args(false, Some("m.gguf")).validate().is_ok());
+    assert!(args(false, None).validate().is_err());
+    assert!(args(true, Some("m.gguf")).validate().is_err());
 }

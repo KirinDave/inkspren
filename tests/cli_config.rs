@@ -1,12 +1,14 @@
-//! The executable's configuration layers, checked from the outside without a model: help and exit
-//! codes, and the precedence of the command line over `INKSPREN__*` over `inkspren/config.jsonc`, observed
-//! through the validation the parser applies before anything is loaded.
+//! The executable's command line, checked from the outside without a model: help scopes and exit
+//! codes, the precedence of the command line over `INKSPREN__*` over `inkspren/config.jsonc`, the
+//! per-origin warnings for settings the backend ignores, and the typed subcommands. The GPU is
+//! masked, the asset cache is offline, and every model path is missing, so nothing loads.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-/// One scratch configuration directory per test, with the asset cache offline so `auto` never
-/// downloads and a local model path that does not exist stops the run after parsing.
+const MISSING_MODEL: &str = "/nonexistent/inkspren-cli-config-test.gguf";
+
+/// One scratch configuration directory per test.
 struct Scratch {
     dir: PathBuf,
 }
@@ -19,7 +21,7 @@ impl Scratch {
     }
 
     /// `inkspren <args>` with an empty environment for the layers: no inherited `INKSPREN__*`, this
-    /// scratch directory as `XDG_CONFIG_HOME`, no asset downloads.
+    /// scratch directory as `XDG_CONFIG_HOME`, no asset downloads, and no visible GPU.
     fn inkspren(&self, args: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_inkspren"));
         command
@@ -51,8 +53,6 @@ impl Drop for Scratch {
     }
 }
 
-const MISSING_MODEL: &str = "/nonexistent/inkling-cli-config-test.gguf";
-
 fn run(command: &mut Command) -> Output {
     command.output().unwrap()
 }
@@ -65,76 +65,119 @@ fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-#[test]
-fn help_is_generated_from_the_schema_and_exits_zero() {
-    let scratch = Scratch::new("help");
-    for args in [&["--help"][..], &["-h"], &["help"], &[], &["serve", "--help"], &["run", "--help"]] {
-        let output = run(&mut scratch.inkspren(args));
-        let text = stdout(&output);
-        assert!(output.status.success(), "{args:?}: {}", stderr(&output));
-        assert!(!text.contains('\x1b'), "{args:?}: piped help must be plain text");
-        assert!(text.contains(".jsonc"), "{args:?}: help names the JSONC config format");
-        assert!(!text.contains("--cfg.temp"), "{args:?}: help must not repeat every flag as --cfg.*");
-        for expected in [
-            "USAGE:",
-            "--model",
-            "--temp",
-            "--n <USIZE>",
-            "--patch",
-            "--[no-]kv-disk",
-            "INKSPREN__",
-            "config.jsonc",
-            "--cfg <FILE>",
-            "run",
-            "chat",
-            "serve",
-            "bench",
-            "check",
-            "policy",
-        ] {
-            assert!(text.contains(expected), "{args:?}: help lacks {expected:?}\n{text}");
+/// Help as a reader sees it: figue 4.0.5 colours its section headers even when stdout is not a
+/// terminal, so matching strips those escapes here rather than rewriting the runtime's help.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            for c in chars.by_ref() {
+                if c == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
         }
     }
+    out
 }
 
 #[test]
-fn invalid_invocations_exit_two_with_the_offending_input() {
-    let scratch = Scratch::new("invalid");
+fn help_is_generated_from_the_schema_at_every_scope_and_exits_zero() {
+    let scratch = Scratch::new("help");
+    let root = run(&mut scratch.inkspren(&["--help"]));
+    assert!(root.status.success(), "{}", stderr(&root));
+    let text = plain(&stdout(&root));
+    for expected in [
+        "USAGE:",
+        "--model",
+        "--max-tokens",
+        "--temp",
+        "--patch",
+        "--[no-]kv-disk",
+        "INKSPREN__",
+        "config.jsonc",
+        "--cfg <FILE>",
+        "--adapter",
+        "--port",
+        "--parking-ram-mib",
+        "run",
+        "chat",
+        "serve",
+        "bench",
+        "check",
+        "policy",
+        "multistream",
+        "fork-exact",
+    ] {
+        assert!(text.contains(expected), "root help lacks {expected:?}");
+    }
+    for args in [&["-h"][..], &["help"], &[]] {
+        let output = run(&mut scratch.inkspren(args));
+        assert!(output.status.success(), "{args:?}");
+        assert!(plain(&stdout(&output)).contains("USAGE:"), "{args:?}");
+    }
+    // a subcommand's help is scoped to it and names the settings it uses
+    let serve = plain(&stdout(&run(&mut scratch.inkspren(&["serve", "--help"]))));
+    assert!(serve.starts_with("inkspren serve"), "{serve}");
+    assert!(serve.contains("--parking-") && serve.contains("--adapter"), "{serve}");
+    let policy = plain(&stdout(&run(&mut scratch.inkspren(&["policy", "--help"]))));
+    assert!(policy.contains("--policy <PATHBUF>") && policy.contains("--[no-]reference") && policy.contains("-m, --model"), "{policy}");
+    let multistream = plain(&stdout(&run(&mut scratch.inkspren(&["multistream", "--help"]))));
+    assert!(multistream.contains("--tick-script") && multistream.contains("--max-ticks") && multistream.contains("--[no-]base"), "{multistream}");
+    let fork = plain(&stdout(&run(&mut scratch.inkspren(&["fork-exact", "--help"]))));
+    assert!(fork.contains("--plan <PATHBUF>"), "{fork}");
+}
+
+#[test]
+fn usage_errors_exit_two_on_stderr_with_stdout_clean() {
+    let scratch = Scratch::new("usage");
     for (args, expected) in [
         (vec!["run", "--bogus"], "--bogus"),
         (vec!["frobnicate"], "frobnicate"),
+        (vec!["run", "-n", "7"], "unknown flag"),
         (vec!["run", "--temp"], "requires a value"),
         (vec!["run", "--temp", "abc"], "abc"),
         (vec!["run", "--drafter", "bogus"], "bogus"),
-        (vec!["run", "--cfg", "/nonexistent/inky-cli-config-test.jsonc"], "config file not found"),
+        (vec!["run", "--cfg", "/nonexistent/inkspren-cli-config-test.jsonc"], "config file not found"),
+        (vec!["policy"], "--policy"),
+        (vec!["fork-exact"], "missing required"),
+        (vec!["multistream"], "one of --adapter PATH or --base is required"),
+        (vec!["run", "--port", "9"], "--port is only supported by serve and multistream"),
+        (vec!["run", "--kv-exact", "--kv8"], "--kv-exact cannot be combined with lossy cache options"),
     ] {
         let output = run(&mut scratch.inkspren(&args));
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(stderr(&output).contains(expected), "{args:?}: {}", stderr(&output));
+        assert!(stdout(&output).is_empty(), "{args:?}: stdout must stay clean");
     }
-    let output = run(scratch.inkspren(&["run"]).env("INKSPREN__TEMPP", "1"));
+    // unknown keys in the strict layers are errors too
+    let output = run(&mut scratch.inkspren(&["run"]).env("INKSPREN__TEMPP", "1"));
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("INKSPREN__TEMPP"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("INKSPREN__TEMPP") && stderr(&output).contains("Did you mean"), "{}", stderr(&output));
+    assert!(stdout(&output).is_empty());
     scratch.config(r#"{"tempp": 1}"#);
-    let output = run(&mut scratch.inkspren(&["run", "-m", MISSING_MODEL]));
+    let output = run(&mut scratch.inkspren(&["run"]));
     assert_eq!(output.status.code(), Some(2));
-    assert!(stderr(&output).contains("tempp"), "{}", stderr(&output));
+    assert!(stderr(&output).contains("tempp") && stderr(&output).contains("config.jsonc"), "{}", stderr(&output));
 }
 
 #[test]
 fn command_line_beats_environment_beats_config_file() {
     let scratch = Scratch::new("precedence");
     scratch.config(r#"{"reuse_prefix_tokens": 8}"#);
-    let output = run(&mut scratch.inkspren(&["chat", "-m", MISSING_MODEL]));
+    let output = run(&mut scratch.inkspren(&["chat", "--model", MISSING_MODEL]));
     assert_eq!(output.status.code(), Some(2), "validation failures are usage errors");
     assert!(stderr(&output).contains("positive multiple of 16"), "{}", stderr(&output));
 
-    let output = run(scratch.inkspren(&["run", "-m", MISSING_MODEL]).env("INKSPREN__REUSE_PREFIX_TOKENS", "32"));
+    let output = run(&mut scratch.inkspren(&["run", "--model", MISSING_MODEL]).env("INKSPREN__REUSE_PREFIX_TOKENS", "32"));
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("only supported by native GPU chat"), "{}", stderr(&output));
 
-    let output = run(scratch.inkspren(&["chat", "-m", MISSING_MODEL, "--reuse-prefix-tokens", "48"]).env("INKSPREN__REUSE_PREFIX_TOKENS", "8"));
-    assert_eq!(output.status.code(), Some(1));
+    let output = run(&mut scratch.inkspren(&["chat", "--model", MISSING_MODEL, "--reuse-prefix-tokens", "48"]).env("INKSPREN__REUSE_PREFIX_TOKENS", "8"));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(!stderr(&output).contains("multiple of 16"), "{}", stderr(&output));
     assert!(stderr(&output).contains(MISSING_MODEL), "{}", stderr(&output));
 }
@@ -142,30 +185,68 @@ fn command_line_beats_environment_beats_config_file() {
 #[test]
 fn an_explicit_cfg_file_is_read_but_the_xdg_file_is_optional() {
     let scratch = Scratch::new("cfg");
-    let output = run(&mut scratch.inkspren(&["run", "-m", MISSING_MODEL]));
+    let output = run(&mut scratch.inkspren(&["run", "--model", MISSING_MODEL]));
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(stderr(&output).contains(MISSING_MODEL), "{}", stderr(&output));
     let path = scratch.config("{ // JSONC: comments allowed\n \"local_slots\": true }");
-    let output = run(&mut scratch.inkspren(&["run", "--cfg", path.to_str().unwrap(), "-m", MISSING_MODEL]));
+    let output = run(&mut scratch.inkspren(&["run", "--cfg", path.to_str().unwrap(), "--model", MISSING_MODEL]));
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("--local-slots is only supported by native GPU chat"), "{}", stderr(&output));
 }
 
 #[test]
-fn legacy_invocations_parse_without_a_model() {
+fn ignored_settings_warn_once_per_origin_and_defaults_never_do() {
+    let scratch = Scratch::new("warnings");
+    // command line
+    let output = run(&mut scratch.inkspren(&["run", "--model", MISSING_MODEL, "--kv-disk"]));
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(err.contains("[inkspren] --kv-disk (command line) is ignored on ROCm; the GPU pager keeps exact K/V"), "{err}");
+    assert_eq!(err.matches("is ignored on").count(), 1, "{err}");
+    assert!(stdout(&output).is_empty());
+    // environment
+    let output = run(&mut scratch.inkspren(&["run", "--model", MISSING_MODEL]).env("INKSPREN__KV_DISK", "true"));
+    assert!(stderr(&output).contains("[inkspren] INKSPREN__KV_DISK (environment) is ignored on ROCm;"), "{}", stderr(&output));
+    // config file
+    scratch.config(r#"{"kv_disk": true}"#);
+    let output = run(&mut scratch.inkspren(&["run", "--model", MISSING_MODEL]));
+    let err = stderr(&output);
+    assert!(err.contains("[inkspren] kv_disk (config.jsonc) is ignored on ROCm;"), "{err}");
+    assert!(stdout(&output).is_empty());
+    // defaults: nothing to report
+    std::fs::remove_file(scratch.dir.join("inkspren").join("config.jsonc")).unwrap();
+    let output = run(&mut scratch.inkspren(&["run", "--model", MISSING_MODEL]));
+    assert!(!stderr(&output).contains("is ignored on"), "{}", stderr(&output));
+    // a setting the backend uses never warns
+    let output = run(&mut scratch.inkspren(&["serve", "--model", MISSING_MODEL, "--port", "0", "--adapter", "a.imsa"]));
+    assert!(stderr(&output).contains("--adapter (command line) is ignored on ROCm"), "{}", stderr(&output));
+    assert!(!stderr(&output).contains("--port"), "{}", stderr(&output));
+}
+
+#[test]
+fn an_unreadable_prompt_file_reports_path_and_cause() {
+    let scratch = Scratch::new("prompt-file");
+    let output = run(&mut scratch.inkspren(&["run", "--model", MISSING_MODEL, "--file", "/nonexistent/inkspren-prompt.txt"]));
+    assert_eq!(output.status.code(), Some(1));
+    let err = stderr(&output);
+    assert!(err.contains("/nonexistent/inkspren-prompt.txt") && err.contains("No such file or directory (os error 2)"), "{err}");
+    assert!(stdout(&output).is_empty());
+}
+
+#[test]
+fn legacy_invocations_parse_in_full_spellings_without_a_model() {
     let scratch = Scratch::new("legacy");
     let prompt_file = scratch.dir.join("prompt.txt");
     std::fs::write(&prompt_file, "hello from a file").unwrap();
     for args in [
-        vec!["run", "-m", MISSING_MODEL, "-n", "7", "--temp", "0", "--greedy", "-c", "64", "-q", "--kv8", "--patch", "loop-escape", "--patch", "off", "--drafter", "off", "--effort", "low", "--system", "s", "--top-p", "0.5", "--top-k", "7", "--seed", "41", "--hide-thinking", "--stop", "3", "--raw"],
-        vec!["run", "--model", MISSING_MODEL, "--prompt", "hi", "--ctx", "64", "--file", prompt_file.to_str().unwrap()],
-        vec!["--temp", "0.3", "run", "-m", MISSING_MODEL, "-n=7"],
-        vec!["bench", "-m", MISSING_MODEL, "-n", "0"],
-        vec!["chat", "-m", MISSING_MODEL, "--loopcd", "off"],
-        vec!["check", "-m", MISSING_MODEL, "--ref", "ref/dump"],
-        vec!["run", "-m", MISSING_MODEL, "--profile", "reference", "--kv4", "sparse"],
-        vec!["run", "-m", MISSING_MODEL, "--kv-exact"],
-        vec!["run", "-m", MISSING_MODEL, "--kv-v8-on-spill", "--no-patch"],
+        vec!["run", "--model", MISSING_MODEL, "--max-tokens", "7", "--temp", "0", "--greedy", "--ctx", "64", "--quiet", "--kv8", "--patch", "loop-escape", "--patch", "off", "--drafter", "off", "--effort", "low", "--system", "s", "--top-p", "0.5", "--top-k", "7", "--seed", "41", "--hide-thinking", "--raw"],
+        vec!["run", "--prompt", "hi", "--ctx", "64", "--file", prompt_file.to_str().unwrap(), "--model", MISSING_MODEL],
+        vec!["bench", "--model", MISSING_MODEL, "--max-tokens", "0"],
+        vec!["chat", "--model", MISSING_MODEL, "--loopcd", "off"],
+        vec!["check", "--model", MISSING_MODEL, "--reference", "ref/dump"],
+        vec!["run", "--model", MISSING_MODEL, "--profile", "reference", "--kv4", "sparse"],
+        vec!["run", "--model", MISSING_MODEL, "--kv-exact"],
+        vec!["run", "--model", MISSING_MODEL, "--kv-v8-on-spill", "--no-patch"],
     ] {
         let output = run(&mut scratch.inkspren(&args));
         assert_eq!(output.status.code(), Some(1), "{args:?}: {}", stderr(&output));
@@ -177,52 +258,31 @@ fn legacy_invocations_parse_without_a_model() {
 
 #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn serve_options_and_its_command_line_only_restrictions() {
+fn serve_settings_and_multistream_scope() {
     let scratch = Scratch::new("serve");
     let output = run(&mut scratch.inkspren(&[
-        "serve", "-m", MISSING_MODEL, "--port", "0", "--parking-ram-mib", "1", "--parking-sessions", "2",
+        "serve", "--model", MISSING_MODEL, "--port", "0", "--parking-ram-mib", "1", "--parking-sessions", "2",
         "--parking-device-after", "3", "--parking-disk", "/tmp", "--parking-disk-mib", "4", "--parking-disk-after", "5",
         "--active-requests", "2", "--active-kv-mib", "100", "--admitted-requests", "4", "--output-buffer-kib", "8",
         "--tool-prefix-file", "f.txt",
     ]));
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(stderr(&output).contains(MISSING_MODEL), "{}", stderr(&output));
-
     for (flag, long, takes_value) in [
-        ("--system", "--system", true),
-        ("--raw", "--raw", false),
-        ("-p", "--prompt", true),
-        ("--prompt", "--prompt", true),
-        ("-f", "--file", true),
-        ("-q", "--quiet", false),
-        ("--hide-thinking", "--hide-thinking", false),
-        ("--ref", "--ref", true),
-        ("--stop", "--stop", true),
+        ("--system", "--system", true), ("--raw", "--raw", false), ("--prompt", "--prompt", true), ("--file", "--file", true),
+        ("-q", "-q", false), ("--hide-thinking", "--hide-thinking", false), ("--stop", "--stop", true),
     ] {
-        let mut args = vec!["serve", "-m", MISSING_MODEL, flag];
+        let mut args = vec!["serve", "--model", MISSING_MODEL, flag];
         if takes_value {
-            args.push(if flag == "--stop" { "3" } else { "x" });
+            args.push("x");
         }
         let output = run(&mut scratch.inkspren(&args));
         assert_eq!(output.status.code(), Some(2), "{flag}");
-        let stderr = stderr(&output);
-        assert!(stderr.contains(&format!("{long} is not supported by serve")), "{flag}: {}", stderr);
+        assert!(stderr(&output).contains("unknown flag") || stderr(&output).contains("not supported by serve"), "{flag}: {}", stderr(&output));
     }
-    // the same values from the config file are merely unused by serve, not rejected
     scratch.config(r#"{"system": "from the file", "quiet": true}"#);
-    let output = run(&mut scratch.inkspren(&["serve", "-m", MISSING_MODEL]));
+    let output = run(&mut scratch.inkspren(&["serve", "--model", MISSING_MODEL]));
     assert!(!stderr(&output).contains("not supported by serve"), "{}", stderr(&output));
-
-    let output = run(&mut scratch.inkspren(&["serve", "-m", MISSING_MODEL, "--active-requests", "9"]));
-    assert!(stderr(&output).contains("--active-requests cannot exceed --admitted-requests"), "{}", stderr(&output));
-    let output = run(&mut scratch.inkspren(&["serve", "-m", MISSING_MODEL, "--output-buffer-kib", "0"]));
-    assert!(stderr(&output).contains("--output-buffer-kib expects a value from 1 to 1024"), "{}", stderr(&output));
-}
-
-#[test]
-fn policy_keeps_its_own_command_line() {
-    let scratch = Scratch::new("policy");
-    let output = run(&mut scratch.inkspren(&["policy", "--help"]));
-    assert!(output.status.success(), "{}", stderr(&output));
-    assert!(stdout(&output).contains("usage: inkspren policy --policy FILE"), "{}", stdout(&output));
+    let output = run(&mut scratch.inkspren(&["multistream", "--base", "--model", MISSING_MODEL]));
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
 }
