@@ -5,7 +5,7 @@ use super::{
     model::{EXT, HD, NCH, NKV, N_SLOT},
     reload, Engine, Profile, SessionKind,
 };
-use crate::{guidance::Guidance, tokenizer::Tokenizer, Result};
+use crate::{guidance::Guidance, Result, Tokenizer};
 use std::fs::Metadata;
 use std::ops::Range;
 
