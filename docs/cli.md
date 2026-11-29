@@ -4,8 +4,7 @@
 `src/startup.rs`: a help flag, the `Command` subcommand, two per-invocation lists
 (`--patch`, `--tool-prefix-file`) and the shared `Settings` as the single configuration
 root. Nothing is rewritten on the way in: what the schema declares is what parses, what
-`--help` prints, and what this document describes. A test (`tests/cli_config.rs`) checks
-that every flag named here appears in the executable's generated help.
+`--help` prints, and what this document describes.
 
 ## Commands
 
