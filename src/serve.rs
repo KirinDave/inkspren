@@ -1,6 +1,6 @@
 //! Loopback-only Messages API for `inkling-2-mini`, with JSON or SSE responses.
 //! Supports text and automatic client tools. No tool execution, images, or beta options.
-//! Limits: 256 KiB JSON body, 1–4096 requested tokens and bounded admission/output queues.
+//! Limits: 256 KiB JSON body, bounded admission and output queues.
 //! Native clients on this machine are trusted; browser requests are not supported.
 //! Local requests can reuse exact canonical prompt prefixes.
 
@@ -47,7 +47,6 @@ use tools::{Call, Tool, Turn};
 
 const MODEL: &str = "inkling-2-mini";
 const MAX_BODY_BYTES: usize = 256 * 1024;
-const MAX_TOKENS: u64 = 4096;
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -107,6 +106,7 @@ impl Reply {
 
 pub(crate) enum Failure {
     Invalid(String),
+    Capacity(&'static str),
     Internal(String),
     Cancelled,
 }
@@ -684,12 +684,9 @@ fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request,
     let max_tokens = obj
         .get("max_tokens")
         .and_then(Value::as_u64)
-        .filter(|n| (1..=MAX_TOKENS).contains(n))
-        .ok_or_else(|| {
-            ApiError::invalid(format!(
-                "max_tokens must be an integer from 1 to {MAX_TOKENS}"
-            ))
-        })?;
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n != 0)
+        .ok_or_else(|| ApiError::invalid("max_tokens must be a positive representable integer"))?;
     let mut marks = cache_control::Builder::default();
     let tools = tools::decode_tools(obj, &mut marks)?;
     let system = obj
@@ -703,7 +700,7 @@ fn decode_request(body: &Value, prefix_access: PrefixAccess) -> Result<(Request,
             system,
             messages,
             tools,
-            max_tokens: max_tokens as usize,
+            max_tokens,
             prefix_access,
             cache_marks,
         },
@@ -801,6 +798,11 @@ impl From<Failure> for ApiError {
     fn from(failure: Failure) -> Self {
         match failure {
             Failure::Invalid(message) => Self::invalid(message),
+            Failure::Capacity(message) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                message,
+            ),
             Failure::Internal(details) => {
                 eprintln!("[inkling] inference failed: {details}");
                 Self::new(
@@ -1360,7 +1362,8 @@ mod tests {
         for (key, value, diagnostic) in [
             ("model", json!("different-model"), "only model"),
             ("max_tokens", json!(0), "max_tokens"),
-            ("max_tokens", json!(MAX_TOKENS + 1), "max_tokens"),
+            ("max_tokens", json!(-1), "max_tokens"),
+            ("max_tokens", json!(1.5), "max_tokens"),
             ("max_tokens", json!("3"), "max_tokens"),
             ("system", json!(null), "system"),
             ("messages", json!([]), "messages"),
@@ -2004,12 +2007,17 @@ mod tests {
     async fn empty_stream_still_has_one_text_block_and_final_usage() {
         let (sender, mut worker) = mpsc::channel(1);
         let app = router(sender);
-        for (capped, output_tokens, reason) in [(false, 2, "end_turn"), (true, 1, "max_tokens")] {
+        for (ceiling, capped, output_tokens, reason) in [
+            (65_536, false, 2, "end_turn"),
+            (usize::MAX, false, 2, "end_turn"),
+            (1, true, 1, "max_tokens"),
+        ] {
             let mut request = valid_body();
             request["stream"] = json!(true);
-            request["max_tokens"] = json!(output_tokens);
+            request["max_tokens"] = json!(ceiling);
             let answer = tokio::spawn(app.clone().oneshot(post_request(request)));
             let job = within(worker.recv()).await.unwrap();
+            assert_eq!(job.request.max_tokens, ceiling);
             job.execute(&mut |_, output, _| {
                 assert!(output.start(56));
                 assert!(output.delta(""));

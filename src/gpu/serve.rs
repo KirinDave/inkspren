@@ -352,17 +352,17 @@ fn encode_request(
 fn check_budget(
     input: usize,
     output: usize,
-    cap: usize,
+    configured_output_cap: Option<usize>,
     ctx: usize,
 ) -> std::result::Result<(), Failure> {
-    if output > cap {
+    if let Some(cap) = configured_output_cap.filter(|&cap| output > cap) {
         return Err(Failure::Invalid(format!(
             "max_tokens exceeds server limit of {cap}"
         )));
     }
-    if input.checked_add(output).is_none_or(|total| total > ctx) {
+    if input >= ctx {
         return Err(Failure::Invalid(format!(
-            "input ({input} tokens) plus max_tokens ({output}) exceeds context limit of {ctx}"
+            "input ({input} tokens) leaves no output room in context limit of {ctx}"
         )));
     }
     Ok(())
@@ -424,7 +424,7 @@ impl<'a> Serial<'a> {
         check_budget(
             tokens.len(),
             request.max_tokens,
-            self.options.n,
+            self.options.n_set.then_some(self.options.n),
             session.engine.position_limit(),
         )?;
         if !output.start(tokens.len()) {
@@ -844,20 +844,12 @@ mod tests {
     }
 
     #[test]
-    fn context_budget_allows_exact_fit_and_rejects_overflow() {
-        assert!(check_budget(63, 1, 16, 64).is_ok());
-        assert!(matches!(
-            check_budget(63, 2, 16, 64),
-            Err(Failure::Invalid(_))
-        ));
-        assert!(matches!(
-            check_budget(2, 17, 16, 64),
-            Err(Failure::Invalid(_))
-        ));
-        assert!(matches!(
-            check_budget(usize::MAX, 1, 16, 64),
-            Err(Failure::Invalid(_))
-        ));
+    fn output_ceiling_does_not_reserve_context_but_an_explicit_server_cap_still_applies() {
+        assert!(check_budget(63, 1, Some(16), 64).is_ok());
+        assert!(check_budget(63, 65_536, None, 64).is_ok());
+        assert!(check_budget(63, usize::MAX, None, 64).is_ok());
+        assert!(matches!(check_budget(64, 1, None, 64), Err(Failure::Invalid(_))));
+        assert!(matches!(check_budget(2, 17, Some(16), 64), Err(Failure::Invalid(_))));
     }
 
     #[test]

@@ -230,11 +230,14 @@ The server interleaves up to three live requests on one model by default.
 Peers join at prompt chunk or decode-window boundaries. With peers active,
 prefill uses smaller chunks. Each decode turn advances at most one native
 W4 window or one scalar token for one request; requests do not share history.
-Pass `--active-requests 1` to use the serial path.
+Pass `--active-requests 1` to use the serial path. Messages `max_tokens` is an
+output ceiling, not a reservation; `-n` sets an optional server output limit and
+`--ctx` limits the context actually used.
 
 - `--active-kv-mib` limits the combined reservation for overlapping requests
-  (default 2048 MiB), including each native draft context when enabled. A
-   larger nondrafting request may use the device alone.
+  (default 2048 MiB), including each native draft context when enabled. Active
+  requests are charged for their prompt and growing state, not their reply
+  ceiling. A lone request may grow beyond the overlap budget.
   `--active-device-kv-mib` can additionally cap live device state; without it,
   device placement uses available VRAM. Active histories can spill separately
   from the completed checkpoint store.

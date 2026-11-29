@@ -30,6 +30,14 @@ impl Live {
         self.draft.as_ref().map(super::draft_runtime::DraftRuntime::counts)
     }
 
+    pub(super) fn draft_bytes(&self) -> usize {
+        #[cfg(feature = "rocm-iq3")]
+        if self.draft.is_none() {
+            return 0;
+        }
+        self.draft_charge
+    }
+
     pub(super) fn bytes(&self) -> (usize, usize) {
         let (device, host) = self.pager.as_ref().map_or((0, 0), |pager| {
             (
@@ -37,7 +45,7 @@ impl Live {
                 pager.allocated_workspace().1 + pager.serving_memory().1,
             )
         });
-        (self.buffers.bytes() + device + self.draft_charge, host)
+        (self.buffers.bytes() + device + self.draft_bytes(), host)
     }
 }
 
@@ -59,11 +67,11 @@ impl Engine {
         self.cache.initial_sequence(extent)
     }
 
-    pub(super) fn sequence_charge(&self, extent: usize) -> usize {
+    pub(super) fn sequence_charge(&self, extent: usize, draft_bytes: usize) -> usize {
         self.cache.sequence_charge(extent, self.position_limit())
             + N_SLOT * NCH * 3 * size_of::<f32>()
             + Self::pager_workspace(self.prefill_width, self.cache.encoding())
-            + self.draft_charge(extent)
+            + draft_bytes
     }
 
     pub(super) fn live_device_minimum(&self, extent: usize) -> usize {
@@ -178,6 +186,15 @@ impl ActiveBudget {
         self.bytes += charge;
     }
 
+    pub(super) fn resize(&mut self, old: usize, next: usize) -> bool {
+        let others = self.bytes - old;
+        if next > old && self.active > 1 && next > self.max_bytes.saturating_sub(others) {
+            return false;
+        }
+        self.bytes = others + next;
+        true
+    }
+
     pub(super) fn release(&mut self, charge: usize) {
         self.active -= 1;
         self.bytes -= charge;
@@ -187,6 +204,21 @@ impl ActiveBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn growth_is_charged_without_using_the_requested_output_ceiling() {
+        let mut budget = ActiveBudget::new(3, 100);
+        budget.acquire(40);
+        budget.acquire(40);
+        assert!(budget.resize(40, 60));
+        assert!(!budget.resize(60, 61));
+        assert_eq!(budget.bytes, 100);
+        budget.release(40);
+        assert!(budget.resize(60, 101));
+        assert_eq!(budget.check(1), Capacity::Wait);
+        assert!(budget.resize(101, 90));
+        assert_eq!(budget.check(10), Capacity::Available);
+    }
 
     #[test]
     fn count_and_bytes_are_independent_and_failures_do_not_charge() {

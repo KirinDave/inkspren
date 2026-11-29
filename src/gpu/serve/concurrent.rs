@@ -44,7 +44,7 @@ impl Waiting {
             check_budget(
                 tokens.len(),
                 request.max_tokens,
-                opts.n,
+                opts.n_set.then_some(opts.n),
                 engine.position_limit(),
             )?;
             Ok((tokens, bounds))
@@ -56,7 +56,7 @@ impl Waiting {
                 return None;
             }
         };
-        let charge = engine.sequence_charge(tokens.len() + request.max_tokens);
+        let charge = engine.sequence_charge(tokens.len(), engine.draft_charge(tokens.len()));
         Some(Self {
             output,
             completion,
@@ -75,7 +75,7 @@ impl Waiting {
             self.completion.finish(self.output, Err(Failure::Cancelled));
             return None;
         }
-        let state = match engine.new_live(self.tokens.len() + self.max_tokens) {
+        let state = match engine.new_live(self.tokens.len()) {
             Ok(state) => state,
             Err(error) => {
                 self.completion
@@ -372,13 +372,13 @@ impl Scheduler<'_> {
         }
         let device_minimum = self
             .engine
-            .live_device_minimum(waiting.tokens.len() + waiting.max_tokens);
+            .live_device_minimum(waiting.tokens.len());
         let device_used: usize = self
             .requests
             .iter()
             .map(|request| request.live.bytes().0)
             .sum();
-        let capacity = if self.engine.draft_charge(waiting.tokens.len() + waiting.max_tokens) != 0
+        let capacity = if self.engine.draft_charge(waiting.tokens.len()) != 0
             && !self.budget.fits_empty(waiting.charge)
         {
             Capacity::TooLarge
@@ -433,6 +433,29 @@ impl Scheduler<'_> {
         }
     }
 
+    fn grow_charge(&mut self, request: &mut Active) -> std::result::Result<(), Failure> {
+        let live = &request.live;
+        let forwards = matches!(request.phase, Phase::Decode)
+            && live.pending != Some(self.tk.eos)
+            && request.waiting.max_tokens.saturating_sub(live.stats.gen_tokens) > 1
+            && live.pos + 1 < self.engine.position_limit();
+        if !forwards {
+            return Ok(());
+        }
+        // The grouped verifier only uses already reserved rows; at most the next
+        // scalar forward can allocate more state.
+        let extent = live.pos + 1;
+        let (device, host) = live.bytes();
+        let charge = self.engine.sequence_charge(extent, live.draft_bytes()).max(device + host);
+        if !self.budget.resize(request.waiting.charge, charge) {
+            return Err(Failure::Capacity(
+                "live KV budget exhausted while growing an overlapping request",
+            ));
+        }
+        request.waiting.charge = charge;
+        Ok(())
+    }
+
     fn advance(&mut self) -> Result<(bool, Option<Instant>)> {
         let mut wake = None;
         for _ in 0..self.requests.len() {
@@ -465,15 +488,17 @@ impl Scheduler<'_> {
                         self.requests.iter().map(|other| other.live.bytes().0).sum();
                     self.engine
                         .device
-                        .set_live_device_capacity(self.device_cap, other_device + self.engine.draft_charge(request.waiting.tokens.len() + request.waiting.max_tokens));
-                    let step = request.step(
-                        self.engine,
-                        &mut self.cache,
-                        self.tk,
-                        self.protocol,
-                        self.budget.active,
-                        solo,
-                    );
+                        .set_live_device_capacity(self.device_cap, other_device + request.live.draft_bytes());
+                    let step = self.grow_charge(&mut request).and_then(|()| {
+                        request.step(
+                            self.engine,
+                            &mut self.cache,
+                            self.tk,
+                            self.protocol,
+                            self.budget.active,
+                            solo,
+                        )
+                    });
                     self.engine.device.set_live_device_capacity(None, 0);
                     #[cfg(feature = "rocm-iq3")]
                     let (drafter, windows, kept, delta) = {
