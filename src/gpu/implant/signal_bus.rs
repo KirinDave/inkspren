@@ -8,7 +8,7 @@ use smol_str::SmolStr;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-const MAX_SLOTS: usize = 64;
+pub(super) const MAX_SLOTS: usize = 64;
 
 /// Named values, triggers and fires read back after a turn.
 pub(crate) type Snapshot = (BTreeMap<SmolStr, f32>, BTreeMap<SmolStr, u32>, BTreeMap<SmolStr, u32>);
@@ -27,24 +27,46 @@ pub(in crate::gpu) struct SignalState {
     values: Buffer<f32>,
     sensor_triggers: Buffer<u32>,
     actuator_fires: Buffer<u32>,
+    pub(in crate::gpu) writer_diag: Option<super::WriterDiag>,
 }
 
 #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
 impl SignalState {
-    pub(crate) const BYTES: usize = MAX_SLOTS * (size_of::<f32>() + 2 * size_of::<u32>());
+    pub(crate) const BASE_BYTES: usize = MAX_SLOTS * (size_of::<f32>() + 2 * size_of::<u32>());
 
-    pub(crate) fn new(stream: &Arc<Stream>) -> Result<Self> {
+    /// The writer diagnostic pair is charged only when writers are installed.
+    pub(in crate::gpu) const WRITER_BYTES: usize = 4 * size_of::<u32>() + 2 * size_of::<f32>();
+
+    pub(crate) fn new(stream: &Arc<Stream>, writer_diag: bool) -> Result<Self> {
+        let writer_diag = if writer_diag {
+            Some(super::WriterDiag {
+                counts: stream.alloc_zeros(4)?,
+                amps: stream.alloc_zeros(2)?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             values: stream.alloc_zeros(MAX_SLOTS)?,
             sensor_triggers: stream.alloc_zeros(MAX_SLOTS)?,
             actuator_fires: stream.alloc_zeros(MAX_SLOTS)?,
+            writer_diag,
         })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        Self::BASE_BYTES + self.writer_diag.as_ref().map_or(0, |_| Self::WRITER_BYTES)
     }
 }
 
 impl SignalBus {
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
-    pub(in crate::gpu) fn swap_state(&mut self, state: &mut SignalState) {
+    pub(super) fn has_state(&self) -> bool {
+        !(self.signal_slots.is_empty() && self.sensor_slots.is_empty() && self.actuator_slots.is_empty())
+    }
+
+    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    pub(super) fn swap_state(&mut self, state: &mut SignalState) {
         std::mem::swap(&mut self.values, &mut state.values);
         std::mem::swap(&mut self.sensor_triggers, &mut state.sensor_triggers);
         std::mem::swap(&mut self.actuator_fires, &mut state.actuator_fires);

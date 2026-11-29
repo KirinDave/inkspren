@@ -86,7 +86,7 @@ pub(super) struct Step<'a> {
     #[cfg(feature = "rocm-iq3")]
     verify_live: Option<verify_graph::LiveInputs>,
     #[cfg(feature = "rocm-iq3")]
-    verify_stock_eager: bool,
+    verify_patch_eager: bool,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
     #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -129,7 +129,7 @@ impl<'a> Step<'a> {
             #[cfg(feature = "rocm-iq3")]
             verify_live: None,
             #[cfg(feature = "rocm-iq3")]
-            verify_stock_eager: false,
+            verify_patch_eager: false,
             prefill,
             ms_strict_width: None,
             #[cfg(any(feature = "rocm", feature = "cuda"))]
@@ -613,7 +613,9 @@ impl<'a> Step<'a> {
         self.device.stream.context().bind_to_thread()?;
         self.generation = generation;
         #[cfg(feature = "rocm-iq3")]
-        if logits && generation && (argmax || self.device.implants.has_stock_loop_escape())
+        if logits
+            && generation
+            && (argmax || self.device.implants.has_verify_transaction())
             && self.can_capture_whole()
         {
             return self.decode_whole(pos, token, argmax);
@@ -1418,8 +1420,26 @@ impl<'a> Step<'a> {
 
     fn pre_attn_out_proj(&mut self, visit: Visit) -> Result<()> {
         let base_off = (self.act_range().start + self.ar.attn_g as usize) as u32;
-        self.device
-            .run_pre_attn_out_proj(visit.layer, visit.slot, self.generation, base_off, 0, 1)
+        self.pre_attn_out_rows(visit, base_off, 0, 1)
+    }
+
+    /// This step runs inside a patch-transaction verify trial.
+    #[cfg(feature = "rocm-iq3")]
+    fn patch_trial(&self) -> bool {
+        self.verify_patch_eager || self.verify_live.is_some_and(|live| live.patch_transaction)
+    }
+
+    #[cfg(not(feature = "rocm-iq3"))]
+    fn patch_trial(&self) -> bool {
+        false
+    }
+
+    fn pre_attn_out_rows(&mut self, visit: Visit, base_off: u32, stride: u32, width: u32) -> Result<()> {
+        #[cfg(feature = "rocm-iq3")]
+        if self.patch_trial() {
+            return self.device.scale_verify_heads(visit.layer, visit.slot, base_off, stride, width);
+        }
+        self.device.run_pre_attn_out_proj(visit.layer, visit.slot, self.generation, base_off, stride, width)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1588,6 +1608,7 @@ impl<'a> Step<'a> {
                 ar.sink,
                 ar.k,
                 ar.v,
+                self.patch_trial(),
             )?;
         }
         Ok(())
@@ -1740,6 +1761,7 @@ impl<'a> Step<'a> {
                 base + raw.out_off,
                 0,
                 1,
+                self.patch_trial(),
             )?;
             let args = AttnPostArgs {
                 out_off: so.out_off,
@@ -1916,14 +1938,7 @@ impl<'a> Step<'a> {
         {
             let (arenas, arena_stride) = self.act_rows(tokens);
             let base_off = (arenas.start + self.ar.attn_g as usize) as u32;
-            self.device.run_pre_attn_out_proj(
-                visit.layer,
-                visit.slot,
-                self.generation,
-                base_off,
-                arena_stride,
-                tokens as u32,
-            )?;
+            self.pre_attn_out_rows(visit, base_off, arena_stride, tokens as u32)?;
         }
         let (mid, so) = self.attention_output_layout(visit, cur, blocks, va, pinned);
         let raw = Seg { epi: 0, ..so };
@@ -1942,6 +1957,7 @@ impl<'a> Step<'a> {
                 arenas.start as u32 + raw.out_off,
                 arena_stride,
                 tokens as u32,
+                self.patch_trial(),
             )?;
         }
         let (arenas, arena_stride) = self.act_rows(tokens);
@@ -2490,9 +2506,22 @@ impl<'a> Step<'a> {
         };
         let oldest = first_arena * stride;
         let first = *routed.at(0);
-        let wsp_active = self
-            .device
-            .moe_hook_active(self.weight, slot, self.generation);
+        #[cfg(feature = "rocm-iq3")]
+        let trial = self.patch_trial();
+        #[cfg(not(feature = "rocm-iq3"))]
+        let trial = false;
+        // A grouped persona MoE down needs the unbundled post so its delta lands
+        // on the reduced row before the post convolution reads it.
+        let wsp_active = self.device.moe_hook_active(self.weight, slot, self.generation)
+            || (trial && self.device.has_persona_moe(self.weight));
+        #[cfg(feature = "rocm-iq3")]
+        let wsp_active = if trial && self.device.implants.trial_writers_active(self.weight, slot) {
+            // A firing trial writer needs the unbundled post-MoE path so its staging
+            // runs; sensor-only visits keep the established grouped post arithmetic.
+            true
+        } else {
+            wsp_active
+        };
         let post = (!wsp_active
             && controller::iq3_bundle(self.prefill, self.generation, count, true))
         .then_some(PostOffsets {
@@ -2519,12 +2548,13 @@ impl<'a> Step<'a> {
             },
             post,
             self.generation,
+            trial,
             post_rows,
         )?;
         #[cfg(feature = "rocm-iq3")]
-        if self.verify_stock_eager || self.verify_live.is_some_and(|live| live.stock_loop) {
-            self.device.probe_verify_loop(
-                slot, oldest + first.sel_off as usize, -(stride as i32), count,
+        if trial {
+            self.device.stage_verify_sensors(
+                self.weight, slot, oldest + first.sel_off as usize, -(stride as i32), count,
             )?;
         }
         if post.is_some() {

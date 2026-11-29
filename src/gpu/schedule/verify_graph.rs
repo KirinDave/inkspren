@@ -3,7 +3,7 @@
 // owns the bounded undo journal and commits only the accepted prefix.
 
 use super::{
-    Arena, ArgPack, Argument, AttnArgs, CombineChunkArgs, EmbedArgs, FullAttentionArgs,
+    Arena, ArgPack, Argument, AttnArgs, Blocks, CombineChunkArgs, EmbedArgs, FullAttentionArgs,
     GraphBuilder, KernelId, MoeArgs, NH, NKV, Result, SPLIT_TARGET, Step, Visit, full_tau,
     whole_decode::step_meta,
 };
@@ -17,7 +17,7 @@ use std::{ops::Range, ptr::NonNull, time::Instant};
 
 pub(in crate::gpu) const WIDTH: usize = 4;
 pub(in crate::gpu) const DETECTOR: usize = 8 + WIDTH;
-pub(in crate::gpu) const RECEIPT_WORDS: usize = DETECTOR + 1 + 3 * WIDTH;
+pub(in crate::gpu) const RECEIPT_WORDS: usize = DETECTOR + 1;
 
 // A pre-launch capture or instantiate failure: nothing of the trial executed,
 // the snapshot is restored and the stream is drained, so the controller may
@@ -55,7 +55,7 @@ pub(super) struct LiveInputs {
     proposals: u64,
     table: u64,
     head: VerifyHead,
-    pub(super) stock_loop: bool,
+    pub(super) patch_transaction: bool,
 }
 
 impl LiveInputs {
@@ -226,7 +226,7 @@ pub(in crate::gpu) struct VerifyKey {
     journal: [u32; 3],
     tapped: bool,
     head: VerifyHead,
-    stock_loop: bool,
+    patch_transaction: bool,
 }
 
 impl Step<'_> {
@@ -326,13 +326,18 @@ impl Step<'_> {
 
     fn verify_eager(&mut self, pos: usize, ids: &[u32], key: VerifyKey) -> Result<()> {
         self.verifier_prefix = key.journal;
-        self.verify_stock_eager = key.stock_loop;
+        self.verify_patch_eager = key.patch_transaction;
         self.device.stream.memcpy_htod(
             &ids.iter().map(|&id| id as i32).collect::<Vec<_>>(),
             &mut self.device.toks.slice_mut(pos..pos + ids.len()),
         )?;
         self.device.stage_embedding(self.model, ids)?;
-        self.prefill_body(pos, ids.len(), false, None, None, &[], !key.head.sampled())
+        let all_argmax = !key.head.sampled();
+        self.prefill_body(pos, ids.len(), false, None, None, &[], all_argmax)?;
+        if key.patch_transaction {
+            self.device.finish_verify_trial(ids.len())?;
+        }
+        Ok(())
     }
 
     // Caller has already packed a full-width valid proposal and saved the transaction.
@@ -349,7 +354,7 @@ impl Step<'_> {
                 proposals: driver::address(verify.proposals.device_ptr(&stream).0),
                 table: driver::address(verify.table.device_ptr(&stream).0),
                 head: key.head,
-                stock_loop: key.stock_loop,
+                patch_transaction: key.patch_transaction,
             });
             !verify.graph.as_ref().is_some_and(|(old, _)| *old == key)
         };
@@ -357,7 +362,11 @@ impl Step<'_> {
         if rebuild {
             let started = Instant::now();
             let captured = GraphBuilder::capture(&stream, || {
-                self.prefill_body(0, WIDTH, false, None, None, &[], false)
+                self.prefill_body(0, WIDTH, false, None, None, &[], false)?;
+                if key.patch_transaction {
+                    self.device.finish_verify_trial(WIDTH)?;
+                }
+                Ok(())
             })
             .and_then(|builder| {
                 let nodes = builder.node_count();
@@ -571,10 +580,8 @@ enum TrialPager {
 pub(in crate::gpu) struct Checked {
     pub receipt: [u32; DETECTOR],
     pub safe_rows: usize,
-    #[cfg(test)]
-    pub active: bool,
     head: VerifyHead,
-    width: usize,
+    pub width: usize,
 }
 
 impl Checked {
@@ -725,10 +732,9 @@ impl Verify {
         self.active = Some(trial);
         match self.trial(e, root, sampled, &mut receipt) {
             Ok((head, gate)) => {
-                let active = gate == u32::MAX;
-                let safe_rows = if active { 0 } else { gate as usize };
+                let safe_rows = gate as usize;
                 assert!(safe_rows <= width);
-                Ok(Checked { receipt, head, width, safe_rows, #[cfg(test)] active })
+                Ok(Checked { receipt, head, width, safe_rows })
             }
             Err(error) => {
                 self.commit(e, pos, 0)?;
@@ -762,8 +768,8 @@ impl Verify {
         correction: Option<u32>,
     ) -> Result<()> {
         self.commit(e, pos, keep)?;
-        if keep != 0 && e.device.implants.has_stock_loop_escape() {
-            e.device.publish_verify_loop(keep)?;
+        if keep != 0 && e.device.implants.has_verify_transaction() {
+            e.device.publish_verify_trial(keep)?;
         }
         if let Some(id) = correction {
             e.set_tokens(pos + keep, &[id])?;
@@ -799,7 +805,7 @@ impl Verify {
         let [lo, hi] = pointer_words(ptr as u64);
         let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
         let tapped = e.device.draft_capacity().is_some();
-        let stock_loop = e.device.implants.has_stock_loop_escape();
+        let patch_transaction = e.device.implants.has_verify_transaction();
         let graph = width == WIDTH
             && matches!(pager, TrialPager::Dense)
             && !e.cache.encoding().is_kv8()
@@ -809,7 +815,7 @@ impl Verify {
             journal: [lo, hi, 0],
             tapped,
             head: VerifyHead::new(sampled, None),
-            stock_loop,
+            patch_transaction,
         };
         assert!(!sampled || tapped);
         if graph {
@@ -823,7 +829,7 @@ impl Verify {
                     if !sampled {
                         step.verify_collect(pos, width, receipt)?;
                     }
-                    let gate = if stock_loop {
+                    let gate = if step.device.implants.can_cut_verify() {
                         let buffer = &step.device.whole_decode.verify.as_ref().unwrap().receipt;
                         stream.clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
                     } else {
@@ -849,7 +855,7 @@ impl Verify {
         if !sampled {
             step.verify_collect(pos, width, receipt)?;
         }
-        let gate = if stock_loop {
+        let gate = if step.device.implants.can_cut_verify() {
             let buffer = &step.device.whole_decode.verify.as_ref().unwrap().receipt;
             stream.clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
         } else {
@@ -1000,6 +1006,10 @@ impl Undo {
         Ok(())
     }
 }
+
+// An armed readout decides its field on the row the accept walk reaches, and the
+// publication lands after the trial commits. Rows computed past that row never
+// saw the published verdict, so an armed window only ever offers its root row.
 
 fn packed_width(pos: usize, limit: usize) -> usize {
     use crate::gpu::cache::pager::wht::{far_pages, PAGE_ROWS};
@@ -1194,7 +1204,12 @@ mod stock_cut_tests {
             let mut receipt = [0; DETECTOR];
             receipt[..3].copy_from_slice(&[11, 12, 13]);
             receipt[7] = WIDTH as u32;
-            let mut checked = Checked { head: VerifyHead::Greedy, receipt, safe_rows, active: false, width: WIDTH };
+            let mut checked = Checked {
+                head: VerifyHead::Greedy,
+                receipt,
+                safe_rows,
+                width: WIDTH,
+            };
             let cut = Some(checked.receipt[safe_rows - 1]);
             assert_eq!(checked.crossing_offer(safe_rows, cut), cut);
             assert_eq!(checked.crossing_offer(safe_rows - 1, cut), None);

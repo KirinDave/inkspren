@@ -159,14 +159,9 @@ impl Engine {
         } else {
             None
         };
-        self.device.whole_decode.enabled = blocked.is_none() && !self.device.has_imsa()
-            && (self.device.patch_plan().is_empty() || self.device.implants.has_stock_loop_escape());
+        self.device.whole_decode.enabled = blocked.is_none();
         let blocked = blocked.or_else(|| {
-            (self.device.has_imsa()
-                || (!self.device.patch_plan().is_empty() && !self.device.implants.has_stock_loop_escape()))
-                .then_some("only stock loop-escape is verified for speculative decode; use --no-patch only if desired")
-        }).or_else(|| {
-            (!(self.device.can_capture_whole_decode() || self.device.can_verify_staged()))
+            (!self.device.can_verify_native())
                 .then_some("drafting needs native IQ3 experts, a resident output head and the standard arena")
         });
         if opts.drafter == DrafterChoice::Off || !valid_command {
@@ -354,9 +349,13 @@ impl Session<'_> {
             self.offer_token(root, remaining, on_token);
             return Ok(Group::Stopped);
         }
+        // A typed policy owns its armed one-shot vocabulary projection.
+        if self.engine.device.policy_armed() {
+            return Ok(Group::Scalar);
+        }
         let limit = WIDTH.min(remaining - 1).min(ctx);
         if e.draft.is_none() || e.device.draft_capacity().is_none()
-            || !(e.device.can_capture_whole_decode() || e.device.can_verify_staged())
+            || !e.device.can_verify_native()
         {
             return Ok(Group::Scalar);
         }
@@ -364,8 +363,7 @@ impl Session<'_> {
         let result: Result<Group> = (|| {
             let device = &self.engine.device;
             if matches!(runtime.detector, Detector::CheckLive)
-                && device.implants.has_stock_loop_escape()
-                && device.implants.stock_loop_active(&device.stream)?
+                && device.implants.initial_verify_gate(&device.stream)?
             {
                 return Ok(Group::Scalar);
             }
@@ -386,7 +384,8 @@ impl Session<'_> {
             let offered = receipt[7] as usize;
             assert!((1..=WIDTH).contains(&offered));
             let valid = offered.min(checked.safe_rows);
-            runtime.windows += 1;
+            let grouped = checked.width > 1;
+            runtime.windows += u64::from(grouped);
             if valid == 0 {
                 runtime.verify.commit(self.engine, pos, 0)?;
                 runtime.detector = Detector::CheckLive;
@@ -414,7 +413,9 @@ impl Session<'_> {
             if keep > 0 {
                 self.engine.device.publish_draft(pos, &ids[..keep])?;
                 self.pos = pos + keep;
-                runtime.accepted += keep as u64;
+                if grouped {
+                    runtime.accepted += keep as u64;
+                }
             }
             Ok(match next {
                 None => Group::Stopped,

@@ -587,7 +587,7 @@ impl SequenceBuffers {
             + self.cs.len() * size_of::<f32>()
             + self.toks.len() * size_of::<i32>();
         #[cfg(feature = "rocm-iq3")]
-        let bytes = bytes + self.detector.as_ref().map_or(0, |_| super::implant::signal_bus::SignalState::BYTES);
+        let bytes = bytes + self.detector.as_ref().map_or(0, |state| state.bytes());
         bytes
     }
 }
@@ -651,7 +651,7 @@ impl Device {
             if self.draft_taps.is_some() {
                 return Err("drafter taps are unsupported with swapped sequences".into());
             }
-            self.whole_decode.enabled &= self.implants.has_stock_loop_escape();
+            self.whole_decode.enabled &= self.implants.has_verify_transaction();
         }
         Ok(())
     }
@@ -684,7 +684,9 @@ impl Device {
     pub(super) fn sequence_detector_bytes(&self) -> usize {
         #[cfg(feature = "rocm-iq3")]
         if self.implants.has_signal_state() {
-            return super::implant::signal_bus::SignalState::BYTES;
+            return super::implant::signal_bus::SignalState::BASE_BYTES
+                + self.implants.has_writers() as usize
+                    * super::implant::signal_bus::SignalState::WRITER_BYTES;
         }
         0
     }
@@ -1121,6 +1123,11 @@ impl Device {
         Ok(())
     }
 
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn policy_armed(&self) -> bool {
+        self.policy_head.as_deref().is_some_and(super::policy_head::Head::armed)
+    }
+
     pub(super) fn verify_policy(
         &mut self,
         arena: Arena,
@@ -1516,6 +1523,7 @@ impl Device {
         }
     }
 
+
     pub(super) fn check_experts(&self) -> Result<()> {
         #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
@@ -1750,6 +1758,10 @@ impl Device {
         self.implants.has_persona_wo(layer)
     }
 
+    pub(super) fn has_persona_moe(&self, layer: usize) -> bool {
+        self.implants.has_persona_moe(layer)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_post_attn_proj(
         &mut self,
@@ -1764,6 +1776,7 @@ impl Device {
         sink_off: u32,
         k_off: u32,
         v_off: u32,
+        trial: bool,
     ) -> Result<()> {
         unsafe {
             self.implants.run_post_attn_proj(
@@ -1780,6 +1793,7 @@ impl Device {
                 sink_off,
                 k_off,
                 v_off,
+                trial,
             )
         }
     }
@@ -1791,6 +1805,7 @@ impl Device {
         y_base_off: u32,
         row_stride: u32,
         tokens: u32,
+        trial: bool,
     ) -> Result<()> {
         unsafe {
             self.implants.run_post_attn_out_proj(
@@ -1801,6 +1816,7 @@ impl Device {
                 y_base_off,
                 row_stride,
                 tokens,
+                trial,
             )
         }
     }
@@ -1880,6 +1896,7 @@ impl Device {
         rows: ExpertRows,
         post: Option<PostOffsets>,
         generation: bool,
+        trial: bool,
         post_rows: usize,
     ) -> Result<()> {
         #[cfg(feature = "rocm-iq3")]
@@ -1937,6 +1954,7 @@ impl Device {
                     post.map(|offsets| (&mut self.cs, offsets)),
                     post_rows,
                     generation,
+                    trial,
                     scratch,
                     &mut self.implants,
                 )
@@ -1988,17 +2006,26 @@ impl Device {
     }
 
     #[cfg(feature = "rocm-iq3")]
-    pub(super) fn probe_verify_loop(&mut self, slot: usize, routes: usize, stride: i32, width: usize) -> Result<()> {
+    pub(super) fn stage_verify_sensors(&mut self, layer: usize, slot: usize, routes: usize, stride: i32, width: usize) -> Result<()> {
         let WeightStorage::Iq3 { backend, .. } = &mut self.weights else { unreachable!() };
         let native = backend.native().unwrap();
-        let receipt = &mut self.whole_decode.verify.as_mut().unwrap().receipt;
-        self.implants.probe_stock_loop(&self.stream, &self.act, native.activations(), receipt, slot, routes as u32, stride, width as u32)
+        self.implants.stage_verify_sensors(&self.stream, &self.act, native.activations(), layer, slot, routes as u32, stride, width as u32)
     }
 
     #[cfg(feature = "rocm-iq3")]
-    pub(super) fn publish_verify_loop(&mut self, keep: usize) -> Result<()> {
-        let receipt = &self.whole_decode.verify.as_ref().unwrap().receipt;
-        self.implants.publish_stock_loop(&self.stream, receipt, keep as u32)
+    pub(super) fn finish_verify_trial(&mut self, width: usize) -> Result<()> {
+        let receipt = &mut self.whole_decode.verify.as_mut().unwrap().receipt;
+        self.implants.finish_verify_trial(&self.stream, receipt, width as u32)
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn publish_verify_trial(&mut self, keep: usize) -> Result<()> {
+        self.implants.publish_verify_trial(&self.stream, keep as u32)
+    }
+
+    #[cfg(feature = "rocm-iq3")]
+    pub(super) fn scale_verify_heads(&mut self, layer: usize, slot: usize, base: u32, stride: u32, rows: u32) -> Result<()> {
+        self.implants.scale_verify_heads(&self.stream, &mut self.act, layer, slot, base, stride, rows)
     }
 
     #[cfg(feature = "rocm-iq3")]

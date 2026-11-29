@@ -6,6 +6,9 @@
 
 pub(crate) mod persona;
 pub(crate) mod signal_bus;
+#[cfg(feature = "rocm-iq3")]
+mod speculation;
+mod writer_trial;
 
 use self::persona::GpuPersona;
 use self::signal_bus::SignalBus;
@@ -18,46 +21,25 @@ use super::Result;
 use inkling::implant::{FireTrace, HookMask, HookSite, PatchPlan, PatchSpec, VisitFilter};
 use std::sync::Arc;
 
-#[cfg(feature = "rocm-iq3")]
-fn stock_loop_escape(plan: &PatchPlan) -> bool {
-    use inkling::implant::{presets::loop_escape_bundle, OnIncompatible, PatchBundle};
-    use std::sync::LazyLock;
-    static STOCK: LazyLock<PatchBundle> =
-        LazyLock::new(|| loop_escape_bundle(OnIncompatible::Skip));
-    matches!(plan.active.as_slice(), [bundle] if bundle.name == STOCK.name && bundle.patches == STOCK.patches)
-}
-
-#[cfg(all(test, feature = "rocm-iq3"))]
-#[test]
-fn whole_capture_admits_only_the_exact_stock_loop_escape() {
-    use inkling::implant::{presets, OnIncompatible};
-    let stock = presets::loop_escape_bundle(OnIncompatible::Error);
-    let mut plan = PatchPlan::default();
-    assert!(!stock_loop_escape(&plan));
-    plan.active.push(stock.clone());
-    assert!(stock_loop_escape(&plan));
-    plan.set_param("loop-escape", "thresh", 0.5).unwrap();
-    assert!(!stock_loop_escape(&plan));
-    plan.active = vec![stock, presets::loop_escape_static_bundle(OnIncompatible::Error)];
-    assert!(!stock_loop_escape(&plan));
-}
-
 const MAX_AMP_TOKENS: usize = 4096;
 
-fn build_head_scales(heads: &[(u8, u8)], scale: f32) -> ([f32; NL * NH], [bool; NL]) {
+/// Verify-trial staging width for the writer sidecar; must equal
+/// `verify_graph::WIDTH` (checked where the trial is compiled).
+const STAGE_WIDTH: usize = 4;
+#[cfg(feature = "rocm-iq3")]
+const _: () = assert!(STAGE_WIDTH == crate::gpu::schedule::verify_graph::WIDTH);
+
+fn build_head_scales(heads: &[(u8, u8)], scale: f32) -> ([f32; NL * NH], [u8; NL]) {
     let mut scales = [1.0f32; NL * NH];
-    let mut layer_has_scales = [false; NL];
     for &(l, h) in heads {
         let li = l as usize;
         let hi = h as usize;
         if li < NL && hi < NH {
             scales[li * NH + hi] = scale;
-            if scale != 1.0 {
-                layer_has_scales[li] = true;
-            }
         }
     }
-    (scales, layer_has_scales)
+    let scaled_heads = std::array::from_fn(|layer| scales[layer * NH..(layer + 1) * NH].iter().filter(|&&v| v != 1.0).count() as u8);
+    (scales, scaled_heads)
 }
 
 #[cfg_attr(not(feature = "iq3"), allow(dead_code))]
@@ -82,6 +64,15 @@ struct GpuSparseWriter {
     tau_override: Option<[f32; 2]>,
 }
 
+/// Request-owned writer diagnostic accumulators: `[eval, triggered]` per layer
+/// table plus the per-layer sum of |amp| over triggered writes. Swapped with the
+/// per-sequence `SignalState` like the bus planes.
+#[cfg_attr(not(feature = "iq3"), allow(dead_code))]
+pub(in crate::gpu) struct WriterDiag {
+    counts: Buffer<u32>,
+    amps: Buffer<f32>,
+}
+
 struct GpuAttnActuator {
     name: String,
     visits: VisitFilter,
@@ -89,27 +80,32 @@ struct GpuAttnActuator {
     fire_slot: u32,
     heads: Vec<(u8, u8)>,
     head_scales: Buffer<f32>,
-    layer_has_scales: [bool; NL],
+    scaled_heads: [u8; NL],
 }
 
 #[cfg_attr(not(feature = "iq3"), allow(dead_code))]
 struct SparseKernels {
     sensor_fn: Function,
     #[cfg(feature = "rocm-iq3")]
-    probe_w4_fn: Function,
+    excitation_fn: Function,
     #[cfg(feature = "rocm-iq3")]
-    publish_w4_fn: Function,
+    fold_trial_fn: Function,
+    #[cfg(feature = "rocm-iq3")]
+    publish_trial_fn: Function,
+    #[cfg(feature = "rocm-iq3")]
+    scale_trial_fn: Function,
     attn_fn: Function,
     amp_fn: Function,
     sub_fn: Function,
+    amp_trial_fn: Function,
+    writer_fold_fn: Function,
+    writer_publish_fn: Function,
     experts: [Buffer<u32>; 2],
     channels: [Buffer<u32>; 2],
     coeffs: [Buffer<f32>; 2],
     axis_u: [Buffer<f32>; 2],
     orth_v: [Buffer<f32>; 2],
     amp_buf: Buffer<f32>,
-    writer_counts: Buffer<u32>,
-    writer_amps: Buffer<f32>,
 }
 
 impl SparseKernels {
@@ -124,12 +120,19 @@ impl SparseKernels {
         Ok(Self {
             sensor_fn: module.load_function("k_implant_sparse_sensor")?,
             #[cfg(feature = "rocm-iq3")]
-            probe_w4_fn: module.load_function("k_implant_sparse_probe_w4")?,
+            excitation_fn: module.load_function("k_implant_sparse_excitation")?,
             #[cfg(feature = "rocm-iq3")]
-            publish_w4_fn: module.load_function("k_implant_sparse_publish_w4")?,
+            fold_trial_fn: module.load_function("k_implant_fold_trial")?,
+            #[cfg(feature = "rocm-iq3")]
+            publish_trial_fn: module.load_function("k_implant_publish_trial")?,
+            #[cfg(feature = "rocm-iq3")]
+            scale_trial_fn: module.load_function("k_implant_attn_scale_trial")?,
             attn_fn: module.load_function("k_implant_attn_scale")?,
             amp_fn: module.load_function("k_wsp_sparse_amp")?,
             sub_fn: module.load_function("k_wsp_sparse_sub")?,
+            amp_trial_fn: module.load_function("k_wsp_sparse_amp_trial")?,
+            writer_fold_fn: module.load_function("k_implant_writer_fold_trial")?,
+            writer_publish_fn: module.load_function("k_implant_writer_publish_trial")?,
             experts: [
                 stream.clone_htod(&EXPERTS[0])?,
                 stream.clone_htod(&EXPERTS[1])?,
@@ -151,8 +154,6 @@ impl SparseKernels {
                 stream.clone_htod(&ORTH_V[1])?,
             ],
             amp_buf: stream.alloc_zeros(MAX_AMP_TOKENS)?,
-            writer_counts: stream.alloc_zeros(4)?,
-            writer_amps: stream.alloc_zeros(2)?,
         })
     }
 }
@@ -173,6 +174,10 @@ pub(crate) struct GpuPatchStack {
     imsa: Option<super::multistream::NativeAdapter>,
     pb_dirty: bool,
     policy_signal_slot: Option<u32>,
+    writer_diag: Option<WriterDiag>,
+    writer_tx: Option<writer_trial::WriterTrial>,
+    #[cfg(feature = "rocm-iq3")]
+    transaction: Option<speculation::Transaction>,
 }
 
 impl GpuPatchStack {
@@ -193,6 +198,10 @@ impl GpuPatchStack {
             imsa: None,
             pb_dirty: false,
             policy_signal_slot: None,
+            writer_diag: None,
+            writer_tx: None,
+            #[cfg(feature = "rocm-iq3")]
+            transaction: None,
         };
         stack.set_plan(stream, None, plan)?;
         Ok(stack)
@@ -202,26 +211,37 @@ impl GpuPatchStack {
         &self.plan
     }
 
-    #[cfg(feature = "rocm-iq3")]
-    pub(in crate::gpu) fn has_stock_loop_escape(&self) -> bool {
-        stock_loop_escape(&self.plan)
-    }
-
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
     pub(in crate::gpu) fn new_signal_state(&self, stream: &Arc<Stream>) -> Result<Option<signal_bus::SignalState>> {
-        self.has_signal_state().then(|| signal_bus::SignalState::new(stream)).transpose()
+        if !self.has_signal_state() {
+            return Ok(None);
+        }
+        signal_bus::SignalState::new(stream, !self.writers.is_empty()).map(Some)
     }
 
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
     pub(in crate::gpu) fn swap_signal_state(&mut self, state: &mut signal_bus::SignalState) {
         self.bus.swap_state(state);
+        std::mem::swap(&mut self.writer_diag, &mut state.writer_diag);
     }
 
     #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
     pub(in crate::gpu) fn has_signal_state(&self) -> bool {
-        !self.sensors.is_empty() || !self.writers.is_empty() || !self.attn_actuators.is_empty()
-            || self.policy_signal_slot.is_some()
+        self.bus.has_state() || !self.writers.is_empty()
     }
+
+    #[cfg(feature = "rocm-iq3")]
+    fn bind_transaction(&mut self, stream: &Arc<Stream>) -> Result<()> {
+        self.writer_tx = writer_trial::WriterTrial::bind(stream, &self.writers)?;
+        self.transaction = speculation::Transaction::bind(
+            stream,
+            &self.sensors,
+            &self.attn_actuators,
+            |layer| self.persona_verify_fires(layer),
+        )?;
+        Ok(())
+    }
+
 
     #[cfg(feature = "serve")]
     pub(in crate::gpu) fn prefill_mutates_signal_state(&self) -> bool {
@@ -294,9 +314,17 @@ impl GpuPatchStack {
         self.persona.as_ref().is_some_and(|(_, p)| p.has_wo(layer))
     }
 
-    #[allow(dead_code)]
     pub fn has_persona_moe(&self, layer: usize) -> bool {
         self.persona.as_ref().is_some_and(|(_, p)| p.has_moe(layer))
+    }
+
+    /// Telemetry exposure for the trial transaction: `(fire_slot, per-scalar-row
+    /// counted launches)` at `layer` when the persona hooks launch there, so the
+    /// fold can replay accepted rows without the trial kernels touching the bus.
+    pub fn persona_verify_fires(&self, layer: usize) -> Option<(u32, u32)> {
+        self.persona
+            .as_ref()
+            .and_then(|(_, p)| p.verify_fires(layer))
     }
 
     #[inline]
@@ -407,10 +435,10 @@ impl GpuPatchStack {
                     for act in &mut self.attn_actuators {
                         if act.name == *name {
                             if key == "scale" {
-                                let (scales, layer_has_scales) =
+                                let (scales, scaled_heads) =
                                     build_head_scales(&act.heads, *scale);
                                 stream.memcpy_htod(&scales, &mut act.head_scales)?;
-                                act.layer_has_scales = layer_has_scales;
+                                act.scaled_heads = scaled_heads;
                             }
                             if matches!(key, "thresh" | "gt") {
                                 if let (Some((_, gt)), Some(g)) = (&mut act.gate, gate) {
@@ -444,6 +472,8 @@ impl GpuPatchStack {
                 self.sync_pb(stream, m, pb)?;
             }
         }
+        #[cfg(feature = "rocm-iq3")]
+        self.bind_transaction(stream)?;
         Ok(true)
     }
 
@@ -471,16 +501,12 @@ impl GpuPatchStack {
                 PatchSpec::SparseMoeSensor { .. }
                     | PatchSpec::SparseMoeWriter { .. }
                     | PatchSpec::AttnHeadScale { .. }
+                    | PatchSpec::PersonaBlend { .. }
             )
         });
         if needs_kernels && self.kernels.is_none() {
             self.kernels = Some(SparseKernels::load(stream)?);
         }
-        if let Some(k) = self.kernels.as_mut() {
-            stream.memset_zeros(&mut k.writer_counts)?;
-            stream.memset_zeros(&mut k.writer_amps)?;
-        }
-
         for patch in plan.patches() {
             match patch {
                 PatchSpec::LoopCd { alpha } => {
@@ -541,7 +567,7 @@ impl GpuPatchStack {
                     gate,
                     heads,
                 } => {
-                    let (scales, layer_has_scales) = build_head_scales(heads, *scale);
+                    let (scales, scaled_heads) = build_head_scales(heads, *scale);
                     let gate_slot = match gate {
                         Some(g) => Some((self.bus.intern_signal(&g.signal)?, g.gt)),
                         None => None,
@@ -555,7 +581,7 @@ impl GpuPatchStack {
                         fire_slot,
                         heads: heads.clone(),
                         head_scales,
-                        layer_has_scales,
+                        scaled_heads,
                     });
                 }
                 PatchSpec::PolicyCircuit { .. } => {
@@ -605,17 +631,30 @@ impl GpuPatchStack {
             }
         }
 
+        if !self.writers.is_empty() && self.writer_diag.is_none() {
+            self.writer_diag = Some(WriterDiag {
+                counts: stream.alloc_zeros(4)?,
+                amps: stream.alloc_zeros(2)?,
+            });
+        }
+        if let Some(d) = self.writer_diag.as_mut() {
+            stream.memset_zeros(&mut d.counts)?;
+            stream.memset_zeros(&mut d.amps)?;
+        }
+
         self.hook_mask = plan.hook_mask();
         self.cache_key = plan.cache_key();
         self.plan = plan;
+        #[cfg(feature = "rocm-iq3")]
+        self.bind_transaction(stream)?;
         Ok(())
     }
 
     pub fn reset_session(&mut self, stream: &Arc<Stream>) -> Result<()> {
         self.bus.reset(stream)?;
-        if let Some(k) = self.kernels.as_mut() {
-            stream.memset_zeros(&mut k.writer_counts)?;
-            stream.memset_zeros(&mut k.writer_amps)?;
+        if let Some(d) = self.writer_diag.as_mut() {
+            stream.memset_zeros(&mut d.counts)?;
+            stream.memset_zeros(&mut d.amps)?;
         }
         Ok(())
     }
@@ -623,9 +662,9 @@ impl GpuPatchStack {
     pub fn read_fire_trace(&self, stream: &Arc<Stream>) -> Result<FireTrace> {
         let (signals, sensor_triggers, actuator_fires) = self.bus.snapshot(stream)?;
         let mut writer_triggers = [0u32; 2];
-        if let Some(k) = &self.kernels {
+        if let Some(d) = &self.writer_diag {
             let mut counts = [0u32; 4];
-            stream.memcpy_dtoh(&k.writer_counts, &mut counts)?;
+            stream.memcpy_dtoh(&d.counts, &mut counts)?;
             writer_triggers = [counts[1], counts[3]];
         }
         Ok(FireTrace {
@@ -634,6 +673,18 @@ impl GpuPatchStack {
             actuator_fires,
             writer_triggers,
         })
+    }
+
+    #[cfg(all(feature = "serve", feature = "rocm-iq3"))]
+    pub(in crate::gpu) fn has_writers(&self) -> bool {
+        !self.writers.is_empty()
+    }
+
+    /// True when a trial writer fires on this `(layer, slot)` as a decode visit.
+    /// Only this condition may unbundle the fused post for a trial; stock
+    /// sensor-only visits keep the established grouped post arithmetic.
+    pub fn trial_writers_active(&self, layer: usize, slot: usize) -> bool {
+        matches!(layer, 16 | 17) && self.writers.iter().any(|w| w.visits.matches(slot, true))
     }
 
     /// True if any sensor or writer needs the unbundled post-MoE hook on this visit.
@@ -662,7 +713,9 @@ impl GpuPatchStack {
         false
     }
 
-    /// Runs `PostAttnProj` (Dual-Persona Q/K/V/Gate/Rel/Sink LoRA) right after `attention_projections`.
+    /// Runs `PostAttnProj` (Dual-Persona Q/K/V/Gate/Rel/Sink LoRA) right after
+    /// `attention_projections`. `trial` swaps in the uncounted kernels so a
+    /// speculative trial leaves the live bus untouched.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run_post_attn_proj(
         &mut self,
@@ -679,6 +732,7 @@ impl GpuPatchStack {
         sink_off: u32,
         k_off: u32,
         v_off: u32,
+        trial: bool,
     ) -> Result<()> {
         if tokens == 0 || !self.hook_mask.contains(HookSite::PostAttnProj) {
             return Ok(());
@@ -690,7 +744,7 @@ impl GpuPatchStack {
             persona.apply_attn_projs(
                 stream,
                 arena,
-                &mut self.bus.actuator_fires,
+                (!trial).then(|| &mut self.bus.actuator_fires),
                 layer,
                 row_base,
                 row_stride,
@@ -706,8 +760,9 @@ impl GpuPatchStack {
         }
     }
 
-    /// Runs `PostAttnOutProj` (Dual-Persona `wo` LoRA) right after unbundled `wo` projection
-    /// and before `k_attn_post_chunk`.
+    /// Runs `PostAttnOutProj` (Dual-Persona `wo` LoRA) right after unbundled `wo`
+    /// projection and before `k_attn_post_chunk`. `trial` swaps in the uncounted
+    /// kernels for a speculative trial.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run_post_attn_out_proj(
         &mut self,
@@ -718,6 +773,7 @@ impl GpuPatchStack {
         y_base_off: u32,
         row_stride: u32,
         tokens: u32,
+        trial: bool,
     ) -> Result<()> {
         if tokens == 0 || !self.hook_mask.contains(HookSite::PostAttnOutProj) {
             return Ok(());
@@ -729,7 +785,7 @@ impl GpuPatchStack {
             persona.apply_wo(
                 stream,
                 arena,
-                &mut self.bus.actuator_fires,
+                (!trial).then(|| &mut self.bus.actuator_fires),
                 layer,
                 x_base_off,
                 y_base_off,
@@ -772,6 +828,43 @@ impl GpuPatchStack {
         }
     }
 
+    /// Runs the grouped speculative-trial persona MoE down (`a2 -> b2`) for every
+    /// trial row between the native reduce and the post convolution. The trial
+    /// kernels count nothing; the transaction folds [`Self::persona_verify_fires`]
+    /// per accepted row instead.
+    #[cfg_attr(not(feature = "iq3"), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_moe_persona_trial(
+        &mut self,
+        stream: &Arc<Stream>,
+        arena: &mut Buffer<f32>,
+        act_buf: &Buffer<f32>,
+        layer: usize,
+        routes_off: u32,
+        routes_stride: i32,
+        y_off: u32,
+        tokens: u32,
+    ) -> Result<()> {
+        if !self.hook_mask.contains(HookSite::PostMoeExperts) {
+            return Ok(());
+        }
+        let Some((_, persona)) = self.persona.as_mut() else {
+            return Ok(());
+        };
+        unsafe {
+            persona.apply_moe_down_trial(
+                stream,
+                arena,
+                act_buf,
+                layer,
+                routes_off,
+                routes_stride,
+                y_off,
+                tokens,
+            )
+        }
+    }
+
     /// Runs `PreAttnOutProj` (`ar.attn_g` head-scaling) before `wo` projection.
     /// Zero overhead when no attention-head actuator targets this `(layer, slot, generation)`.
     #[allow(clippy::too_many_arguments)]
@@ -801,7 +894,7 @@ impl GpuPatchStack {
         }
         let layer_u32 = layer as u32;
         for act in &self.attn_actuators {
-            if !act.layer_has_scales[layer] || !act.visits.matches(slot, generation) {
+            if act.scaled_heads[layer] == 0 || !act.visits.matches(slot, generation) {
                 continue;
             }
             let (use_gate, sig_slot, gate_gt) = match act.gate {
@@ -828,55 +921,6 @@ impl GpuPatchStack {
                         shared_mem_bytes: 0,
                     })?;
             }
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "rocm-iq3")]
-    #[allow(clippy::too_many_arguments)]
-    pub(in crate::gpu) fn probe_stock_loop(
-        &self, stream: &Arc<Stream>, arena: &Buffer<f32>, act: &Buffer<f32>,
-        receipt: &mut Buffer<u32>, slot: usize, routes: u32, stride: i32, width: u32,
-    ) -> Result<()> {
-        let sensor = &self.sensors[0];
-        if sensor.slot != slot {
-            return Ok(());
-        }
-        let k = self.kernels.as_ref().unwrap();
-        let li = sensor.layer_idx;
-        let (_, gt) = self.attn_actuators[0].gate.unwrap();
-        let mut trial = receipt.slice_mut(super::schedule::verify_graph::DETECTOR..);
-        unsafe {
-            stream.launch_builder(&k.probe_w4_fn)
-                .arg(arena).arg(act).arg(&k.experts[li]).arg(&k.channels[li]).arg(&k.coeffs[li])
-                .arg(&self.bus.values).arg(&self.bus.sensor_triggers).arg(&mut trial)
-                .arg(&routes).arg(&stride).arg(&sensor.signal_slot).arg(&sensor.trigger_slot).arg(&width)
-                .arg(&sensor.tau).arg(&sensor.decay).arg(&gt)
-                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (64, 1, 1), shared_mem_bytes: 0 })?;
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "rocm-iq3")]
-    pub(in crate::gpu) fn stock_loop_active(&self, stream: &Arc<Stream>) -> Result<bool> {
-        let (slot, gt) = self.attn_actuators[0].gate.unwrap();
-        let slot = slot as usize;
-        let value = stream.clone_dtoh(&self.bus.values.slice(slot..slot + 1))?[0];
-        Ok(!matches!(value.partial_cmp(&gt), Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)))
-    }
-
-    #[cfg(feature = "rocm-iq3")]
-    pub(in crate::gpu) fn publish_stock_loop(
-        &mut self, stream: &Arc<Stream>, receipt: &Buffer<u32>, keep: u32,
-    ) -> Result<()> {
-        let sensor = &self.sensors[0];
-        let k = self.kernels.as_ref().unwrap();
-        let trial = receipt.slice(super::schedule::verify_graph::DETECTOR..);
-        unsafe {
-            stream.launch_builder(&k.publish_w4_fn)
-                .arg(&trial).arg(&mut self.bus.values).arg(&mut self.bus.sensor_triggers)
-                .arg(&sensor.signal_slot).arg(&sensor.trigger_slot).arg(&keep)
-                .launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (1, 1, 1), shared_mem_bytes: 0 })?;
         }
         Ok(())
     }
@@ -931,7 +975,10 @@ impl GpuPatchStack {
         Ok(())
     }
 
-    /// Runs `PostMoeExperts` sparse rank-1 FFN writers (IQ3 path).
+    /// Runs `PostMoeExperts` sparse rank-1 FFN writers (IQ3 path). With `trial`
+    /// set, the rows are a verify trial: stats-free amplitudes stage into the
+    /// sidecar for the fold, the sub write touches only trial scratch, and the
+    /// live diagnostics wait for `writer_trial_publish`.
     #[cfg_attr(not(feature = "iq3"), allow(dead_code))]
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run_moe_writers(
@@ -942,13 +989,14 @@ impl GpuPatchStack {
         layer: usize,
         slot: usize,
         generation: bool,
+        trial: bool,
         first: u32,
         post_rows: u32,
         routes_off: u32,
         y_off: u32,
         stride: i32,
     ) -> Result<()> {
-        if post_rows == 0 || self.writers.is_empty() {
+        if post_rows == 0 || !self.writers.iter().any(|w| w.visits.matches(slot, generation || trial)) {
             return Ok(());
         }
         let layer_idx = match layer {
@@ -962,9 +1010,28 @@ impl GpuPatchStack {
         let Some(k) = self.kernels.as_mut() else {
             return Ok(());
         };
+        let mut sidecar = if trial {
+            Some(
+                self.writer_tx
+                    .as_mut()
+                    .ok_or("sparse MoE writer trial staging without a bound sidecar")?,
+            )
+        } else {
+            None
+        };
+        let mut diag = if trial {
+            None
+        } else {
+            Some(
+                self.writer_diag
+                    .as_mut()
+                    .ok_or("sparse MoE writers without installed diagnostics")?,
+            )
+        };
         let li_u32 = layer_idx as u32;
-        for w in &self.writers {
-            if !w.visits.matches(slot, generation) {
+        let nwriters = self.writers.len();
+        for (writer_idx, w) in self.writers.iter().enumerate() {
+            if !w.visits.matches(slot, generation || trial) {
                 continue;
             }
             let rectified_u32 = u32::from(w.rectified);
@@ -983,33 +1050,46 @@ impl GpuPatchStack {
                 &k.axis_u[layer_idx]
             };
             unsafe {
-                stream
-                    .launch_builder(&k.amp_fn)
-                    .arg(&*arena)
+                // Repeated loop visits use distinct staging rows.
+                let mut staged = if let Some(tx) = sidecar.as_mut() {
+                    let base = (slot * nwriters + writer_idx) * STAGE_WIDTH;
+                    Some(tx.staged.slice_mut(base..base + STAGE_WIDTH))
+                } else {
+                    None
+                };
+                let mut amp =
+                    stream.launch_builder(if trial { &k.amp_trial_fn } else { &k.amp_fn });
+                amp.arg(&*arena)
                     .arg(act)
                     .arg(&k.experts[layer_idx])
                     .arg(&k.channels[layer_idx])
-                    .arg(&k.coeffs[layer_idx])
-                    .arg(&mut k.amp_buf)
-                    .arg(&mut k.writer_counts)
-                    .arg(&mut k.writer_amps)
-                    .arg(&first)
-                    .arg(&routes_off)
-                    .arg(&stride)
-                    .arg(&li_u32)
-                    .arg(&rectified_u32)
-                    .arg(&w.alpha)
-                    .arg(&tau)
-                    .launch(LaunchConfig {
-                        grid_dim: (post_rows, 1, 1),
-                        block_dim: (WSP_K as u32, 1, 1),
-                        shared_mem_bytes: 0,
-                    })?;
-                stream
-                    .launch_builder(&k.sub_fn)
-                    .arg(&mut *arena)
-                    .arg(&k.amp_buf)
-                    .arg(dir)
+                    .arg(&k.coeffs[layer_idx]);
+                if let Some(view) = staged.as_mut() {
+                    amp.arg(view);
+                } else {
+                    let diag = diag.as_mut().expect("live writer diagnostics without a trial sidecar");
+                    amp.arg(&mut k.amp_buf)
+                        .arg(&mut diag.counts)
+                        .arg(&mut diag.amps);
+                }
+                amp.arg(&first).arg(&routes_off).arg(&stride);
+                if !trial {
+                    amp.arg(&li_u32);
+                }
+                amp.arg(&rectified_u32).arg(&w.alpha).arg(&tau);
+                amp.launch(LaunchConfig {
+                    grid_dim: (post_rows, 1, 1),
+                    block_dim: (WSP_K as u32, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+                let mut sub = stream.launch_builder(&k.sub_fn);
+                sub.arg(&mut *arena);
+                if let Some(view) = staged.as_mut() {
+                    sub.arg(view);
+                } else {
+                    sub.arg(&k.amp_buf);
+                }
+                sub.arg(dir)
                     .arg(&first)
                     .arg(&y_off)
                     .arg(&stride)

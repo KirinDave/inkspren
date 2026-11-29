@@ -249,6 +249,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args> {
                 patches.push(spec);
             }
             "--no-patch" => no_patch = true,
+            "--drafter" => return Err("--drafter is only supported for single-stream run, chat, and serve".into()),
             "--ticks" if ticks.is_none() => {
                 ticks = Some(PathBuf::from(value(&arg, args.next())?));
             }

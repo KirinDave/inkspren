@@ -166,7 +166,7 @@ fn stock_fixture() -> Result<(Engine, Tokenizer, Vec<u32>, Vec<u32>)> {
         .ok_or("Work203 fixture seam shifted")?
         .to_vec();
     engine.attach_patches("serve", &[], false, true, Some(&tk))?;
-    assert!(engine.device.implants.has_stock_loop_escape());
+    assert!(engine.device.implants.has_verify_transaction());
     Ok((engine, tk, prefix, forced))
 }
 
@@ -174,7 +174,7 @@ fn stock_fixture() -> Result<(Engine, Tokenizer, Vec<u32>, Vec<u32>)> {
 #[ignore = "requires guarded resident gfx1201 and the Work203 detector fixture"]
 fn stock_w4_cuts_before_the_gate_and_publishes_only_the_prefix() -> Result<()> {
     use super::driver::DevicePtr;
-    use super::schedule::verify_graph::{DETECTOR, Verify, WIDTH};
+    use super::schedule::verify_graph::{Verify, WIDTH};
     use std::ptr::NonNull;
 
     let (mut e, tk, prefix, forced) = stock_fixture()?;
@@ -221,31 +221,21 @@ fn stock_w4_cuts_before_the_gate_and_publishes_only_the_prefix() -> Result<()> {
             let checked = verify.check(s.engine, pos, ids[0], tk.eos, raw, false)?;
             drop(_read);
             assert_eq!(trace(s.engine)?, live);
-            let receipt = &s
-                .engine
-                .device
-                .whole_decode
-                .verify
-                .as_ref()
-                .unwrap()
-                .receipt;
-            let raw = stream.clone_dtoh(&receipt.slice(DETECTOR..))?;
+            let (excitation, snapshots) = s.engine.device.implants.verify_trace(&stream)?;
             let mut reference = Vec::new();
             let mut ema = f32::from_bits(live.0);
             let mut triggers = live.1;
-            assert_eq!(checked.active, ema > GT);
             let mut observed = Vec::new();
-            if !checked.active {
+            if ema <= GT {
                 for row in 0..WIDTH.min(checked.safe_rows + 1) {
-                    let exc = f32::from_bits(raw[3 + row * 3]);
+                    let exc = excitation[row];
                     let old = ema;
                     ema = DECAY * ema + (1.0 - DECAY) * exc;
                     triggers = triggers.wrapping_add(u32::from(exc > 0.));
-                    assert_eq!([ema.to_bits(), triggers], raw[1 + row * 3..3 + row * 3]);
+                    let base = row * 3 * 64;
+                    assert_eq!((ema.to_bits(), triggers), (snapshots[base], snapshots[base + 64]));
                     observed.push(json!({"pos":pos + row,"previous":old,"excitation":exc,"ema":ema,"gate":ema > GT}));
-                    if ema > GT {
-                        break;
-                    }
+                    if ema > GT { break; }
                     reference.push((ema.to_bits(), triggers, live.2));
                 }
             }
@@ -418,5 +408,155 @@ fn stock_w4_cuts_before_the_gate_and_publishes_only_the_prefix() -> Result<()> {
         active_rows += 1;
     }
     assert!(active_rows > 1 && resumed);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires guarded resident gfx1201 and the Work203 detector fixture"]
+fn composed_w4_applies_static_heads_and_publishes_only_safe_signal_state() -> Result<()> {
+    use crate::gpu::driver::DevicePtr;
+    use crate::gpu::schedule::verify_graph::{Verify, WIDTH};
+    use inkling::implant::{OnIncompatible, PatchBundle, PatchPlan, PatchSpec, SignalGate, VisitFilter};
+    use std::ptr::NonNull;
+
+    let (mut engine, tk, prefix, forced) = stock_fixture()?;
+    let sensor = |name: &str, layer, slot, decay, out_signal: &str| PatchSpec::SparseMoeSensor {
+        name: name.into(), layer, slot, tau: 0., decay, out_signal: out_signal.into(),
+    };
+    let mut plan = PatchPlan::default();
+    plan.active.push(PatchBundle {
+        name: "composed-cut".into(), on_incompatible: OnIncompatible::Error,
+        compat: inkling::implant::presets::inkling2_loop_compat(),
+        patches: vec![
+            PatchSpec::AttnHeadScale { name: "static".into(), visits: VisitFilter::DecodeSlot(17), scale: 0.7, gate: None, heads: vec![(17, 0), (17, 0), (17, 1)] },
+            // Declarative order is deliberately different from execution order.
+            sensor("late", 17, 47, 0.85, "shared"),
+            sensor("early", 16, 46, 0.93, "shared"),
+            sensor("other", 17, 47, 0.80, "other"),
+            PatchSpec::AttnHeadScale { name: "gated".into(), visits: VisitFilter::DecodeSlot(18), scale: 0.2, gate: Some(SignalGate { signal: "shared".into(), gt: f32::MAX }), heads: vec![(18, 2)] },
+        ],
+    });
+    engine.device.set_patch_plan(&engine.model, plan.clone())?;
+    engine.device.whole_decode.enabled = true;
+    engine.reserve(prefix.len() + WIDTH)?;
+    let mut session = fresh_session(&mut engine, tk.eos);
+    session.prefill(&prefix, true)?;
+    let engine = session.engine;
+    let pos = prefix.len();
+    let seed = engine.device.capture_prefix_state(&engine.cache, pos)?;
+    let stream = engine.device.stream.clone();
+    let mut verify = Verify::new(engine)?;
+    let mut offers = stream.alloc_zeros::<i32>(7)?;
+    let mut trial = |verify: &mut Verify, engine: &mut Engine, poison: bool| {
+        let mut ids = [forced[1] as i32; 7];
+        ids[1] = if poison { 13 } else { forced[2] as i32 };
+        ids[2] = if poison { 25 } else { forced[3] as i32 };
+        stream.memcpy_htod(&ids, &mut offers)?;
+        let (ptr, _read) = offers.device_ptr(&stream);
+        verify.check(engine, pos, forced[0], tk.eos, NonNull::new(ptr as *mut i32).unwrap(), false)
+    };
+    let scalar_fold = |old, decay, exc| decay * old + (1. - decay) * exc;
+    let open = trial(&mut verify, engine, false)?;
+    assert_eq!(open.safe_rows, WIDTH);
+    let (exc, _) = engine.device.implants.verify_trace(&stream)?;
+    verify.commit(engine, pos, 0)?;
+    // Derive a cutoff at a rising boundary from the ungated grouped trace only.
+    // This is a deterministic fixed-cut test, not a naturally triggered timing arm.
+    let mut ema = 0.;
+    let mut boundary = None;
+    let mut high = 0.;
+    for row in 0..WIDTH {
+        ema = scalar_fold(scalar_fold(ema, 0.93, exc[WIDTH + row]), 0.85, exc[row]);
+        if row >= 2 && ema > high {
+            let gt = f32::midpoint(high, ema);
+            if high < gt && gt < ema { boundary = Some((row, gt)); break; }
+        }
+        high = f32::max(ema, high);
+    }
+    let (cut, threshold) = boundary.ok_or("fixture no longer has a rising composed signal at row 2–3")?;
+    let PatchSpec::AttnHeadScale { gate: Some(gate), .. } = &mut plan.active[0].patches[4] else { unreachable!() };
+    gate.gt = threshold;
+    engine.device.set_patch_plan(&engine.model, plan)?;
+    let mut reference = None;
+    for poison in [false, true] {
+        engine.reset()?;
+        engine.device.restore_prefix_state(&engine.cache, &seed)?;
+        let before = engine.device.read_implant_trace()?;
+        let checked = trial(&mut verify, engine, poison)?;
+        assert!(checked.safe_rows >= 2);
+        if !poison { assert_eq!(checked.safe_rows, cut); }
+        assert_eq!(engine.device.read_implant_trace()?, before);
+        let (exc, state) = engine.device.implants.verify_trace(&stream)?;
+        let mut shared = 0.;
+        let mut other = 0.;
+        let mut triggers = [0u32; 3];
+        for row in 0..2 {
+            shared = scalar_fold(scalar_fold(shared, 0.93, exc[WIDTH + row]), 0.85, exc[row]);
+            other = scalar_fold(other, 0.80, exc[2 * WIDTH + row]);
+            for i in 0..3 { triggers[i] += u32::from(exc[i * WIDTH + row] > 0.); }
+        }
+        assert_eq!(&state[192..194], &[shared.to_bits(), other.to_bits()]);
+        assert_eq!(&state[256..259], &triggers);
+        verify.commit_selected(engine, pos, 2, None)?;
+        let after = engine.device.read_implant_trace()?;
+        assert_eq!(after.signals["shared"].to_bits(), shared.to_bits());
+        assert_eq!(after.signals["other"].to_bits(), other.to_bits());
+        assert_eq!(after.actuator_fires["static"], 4);
+        assert_eq!(after.actuator_fires["gated"], 0);
+        let model = engine.device.capture_prefix_state(&engine.cache, pos + 2)?;
+        if let Some((want, want_model)) = reference.as_ref() {
+            assert_eq!(&after, want);
+            assert!(model.exact_words(want_model));
+        } else { reference = Some((after, model)); }
+        eprintln!("{}", json!({"fixture":"composed-cut","pos":pos,"threshold":threshold,"poison":poison,"safe":checked.safe_rows,"keep":2,"shared":shared,"other":other,"triggers":triggers,"static_head_visits":4}));
+    }
+    engine.device.release_verify()?;
+    drop(verify);
+    engine.reset()?;
+
+    #[cfg(feature = "serve")]
+    {
+        engine.device.enter_sequence_mode()?;
+        let mut first = engine.new_live(pos + WIDTH)?;
+        let mut second = engine.new_live(pos + WIDTH)?;
+        let before = engine.with_live(&mut second, tk.eos, |s| s.engine.device.read_implant_trace())?;
+        let after = engine.with_live(&mut first, tk.eos, |s| -> Result<_> {
+            s.prefill(&prefix, true)?;
+            assert_eq!(s.pos, pos);
+            let mut verify = Verify::new(s.engine)?;
+            let checked = trial(&mut verify, s.engine, false)?;
+            assert_eq!(checked.safe_rows, cut);
+            verify.commit_selected(s.engine, pos, 2, None)?;
+            s.engine.device.release_verify()?;
+            s.engine.device.read_implant_trace()
+        })?;
+        assert_eq!(after, reference.unwrap().0);
+        assert_eq!(engine.with_live(&mut second, tk.eos, |s| s.engine.device.read_implant_trace())?, before);
+        assert_eq!(engine.with_live(&mut first, tk.eos, |s| s.engine.device.read_implant_trace())?, after);
+    }
+
+    let (command, mut opts) = crate::cli::parse_args(
+        ["chat", "--model", "iq3", "--drafter", "dspark"].into_iter().map(String::from),
+    );
+    crate::cli::resolve_startup(&command, &mut opts)?;
+    engine.configure_decode(&opts, &command, true)?;
+    let mut s = fresh_session(engine, tk.eos);
+    s.prefill(&prefix, true)?;
+    s.engine.set_tokens(pos, &[forced[0]])?;
+    s.pending = Some(forced[0]);
+    let prior = s.engine.device.capture_prefix_state(&s.engine.cache, pos)?;
+    let prior_trace = s.engine.device.read_implant_trace()?;
+    let mut sampler = Sampler::new(1., 64, 0.95, s.softcap(), 71);
+    let mut control = Sampler::new(1., 64, 0.95, s.softcap(), 71);
+    assert!(matches!(s.draft_group(forced[0], 128, &mut sampler, &mut |_| false)?, super::draft_runtime::Group::Stopped));
+    assert_eq!((s.pos, s.pending), (pos, Some(forced[0])));
+    let (_, windows, kept) = s.engine.draft_counts().unwrap();
+    assert_eq!((windows, kept), (1, 0));
+    s.engine.device.check_draft_frontier(pos)?;
+    assert_eq!(s.engine.device.read_implant_trace()?, prior_trace);
+    assert!(s.engine.device.capture_prefix_state(&s.engine.cache, pos)?.exact_words(&prior));
+    for _ in 0..16 {
+        assert_eq!(sampler.sample(&[0.; 64]), control.sample(&[0.; 64]));
+    }
     Ok(())
 }

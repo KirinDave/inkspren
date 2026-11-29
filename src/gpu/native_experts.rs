@@ -469,6 +469,7 @@ impl NativeExperts {
         post: Option<(&mut Buffer<f32>, PostOffsets)>,
         post_rows: usize,
         generation: bool,
+        trial: bool,
         wide: Option<&mut WideExpertScratch>,
         implants: &mut super::implant::GpuPatchStack,
     ) -> Result<()> {
@@ -901,6 +902,22 @@ impl NativeExperts {
                 implants
                     .run_moe_persona_decode(stream, arena, act_buf, layer, row.routes, 0, row.y)?;
             }
+            if trial {
+                // Single-stream speculative trial: the grouped persona MoE down
+                // runs for every trial row between the reduce and the post
+                // convolution, uncounted; the trial transaction replays accepted
+                // rows. Ordinary prefill (trial unset) keeps scalar-only persona.
+                implants.run_moe_persona_trial(
+                    stream,
+                    arena,
+                    act_buf,
+                    layer,
+                    row.routes,
+                    row.stride,
+                    row.y,
+                    tokens,
+                )?;
+            }
             implants.run_moe_writers(
                 stream,
                 arena,
@@ -908,6 +925,7 @@ impl NativeExperts {
                 layer,
                 slot,
                 generation,
+                trial,
                 first as u32,
                 post_rows as u32,
                 row.routes,
@@ -1048,6 +1066,7 @@ mod tests {
                     },
                     None,
                     false,
+                    false,
                     1,
                 )?;
             }
@@ -1081,6 +1100,7 @@ mod tests {
                     sibling_independent: false,
                 },
                 None,
+                false,
                 false,
                 batch,
             )?;
@@ -1183,6 +1203,7 @@ mod tests {
                         None,
                         None,
                         live,
+                        false,
                         false,
                         None,
                         &mut implants,

@@ -10,6 +10,10 @@ use std::sync::Arc;
 
 const MAX_TMP_TOKENS: usize = 4096;
 
+/// Whole-step speculative trials replay at most this many rows; the grouped MoE
+/// down twins are sized and bounded for them.
+const MAX_TRIAL_ROWS: u32 = 4;
+
 pub(crate) struct GpuPersona {
     ad0: PersonaArchive,
     ad1: PersonaArchive,
@@ -19,13 +23,64 @@ pub(crate) struct GpuPersona {
     tmp_moe: Buffer<f32>,
     lin_a_fn: Function,
     lin_b_fn: Function,
+    lin_b_trial_fn: Function,
     moe_a2_fn: Function,
     moe_b2_fn: Function,
+    moe_a2_g_fn: Function,
+    moe_b2_g_fn: Function,
     merge_pb_fn: Function,
     pub(crate) mix: f32,
     pub(crate) strength: f32,
     pub(crate) parts: PersonaPartMask,
     pub(crate) fire_slot: u32,
+}
+
+/// One telemetry fire per counted launch: each `apply_linear` pair and the routed
+/// MoE down application increment the persona actuator exactly once for a scalar
+/// row when its adapters and scales allow the launch. The speculative trial
+/// transaction folds these counts per accepted row, so this must stay in lockstep
+/// with the launch gates in [`GpuPersona::apply_attn_projs`], [`GpuPersona::apply_wo`]
+/// and [`GpuPersona::apply_moe_down_decode`].
+fn counted_launches(
+    ad0: &PersonaArchive,
+    ad1: &PersonaArchive,
+    mix: f32,
+    strength: f32,
+    parts: PersonaPartMask,
+    layer: usize,
+) -> u32 {
+    let w0 = (1.0 - mix).clamp(0.0, 1.0) * strength;
+    let w1 = mix.clamp(0.0, 1.0) * strength;
+    let (ls0, ls1) = (w0 * ad0.linear_scale, w1 * ad1.linear_scale);
+    let (ms0, ms1) = (w0 * ad0.moe_scale, w1 * ad1.moe_scale);
+    let (Some(l0), Some(l1)) = (ad0.layers.get(layer), ad1.layers.get(layer)) else {
+        return 0;
+    };
+    let mut fires = 0u32;
+    if matches!(parts, PersonaPartMask::All | PersonaPartMask::Attention)
+        && (ls0 != 0.0 || ls1 != 0.0)
+    {
+        for (p0, p1) in [
+            (l0.wq, l1.wq),
+            (l0.wgate, l1.wgate),
+            (l0.wrel, l1.wrel),
+            (l0.wsink, l1.wsink),
+            (l0.wk, l1.wk),
+            (l0.wv, l1.wv),
+            (l0.wo, l1.wo),
+        ] {
+            if p0.is_present() || p1.is_present() {
+                fires += 1;
+            }
+        }
+    }
+    if matches!(parts, PersonaPartMask::All | PersonaPartMask::Mlp)
+        && (l0.moe.is_present() || l1.moe.is_present())
+        && (ms0 != 0.0 || ms1 != 0.0)
+    {
+        fires += 1;
+    }
+    fires
 }
 
 impl GpuPersona {
@@ -63,11 +118,14 @@ impl GpuPersona {
             buf0,
             buf1,
             tmp_lin: stream.alloc_zeros(MAX_TMP_TOKENS * 32)?,
-            tmp_moe: stream.alloc_zeros(8 * 16)?,
+            tmp_moe: stream.alloc_zeros(MAX_TRIAL_ROWS as usize * 8 * 16)?,
             lin_a_fn: module.load_function("k_plora_lin_a")?,
             lin_b_fn: module.load_function("k_plora_lin_b")?,
+            lin_b_trial_fn: module.load_function("k_plora_lin_b_trial")?,
             moe_a2_fn: module.load_function("k_plora_moe_a2")?,
             moe_b2_fn: module.load_function("k_plora_moe_b2")?,
+            moe_a2_g_fn: module.load_function("k_plora_moe_a2_g")?,
+            moe_b2_g_fn: module.load_function("k_plora_moe_b2_g")?,
             merge_pb_fn: module.load_function("k_plora_merge_pb")?,
             mix,
             strength,
@@ -211,6 +269,16 @@ impl GpuPersona {
         Ok(())
     }
 
+    /// Per-scalar-row telemetry contract at `layer`: `(fire_slot, counted
+    /// launches)` when the persona hooks launch at least once for one decoded row
+    /// there, `None` otherwise. Speculative trials fold these counts into
+    /// accepted-only `FIRE` ops during patch installation; ordinary prefill and
+    /// scalar decode keep the kernel-side counters.
+    pub(crate) fn verify_fires(&self, layer: usize) -> Option<(u32, u32)> {
+        let fires = counted_launches(&self.ad0, &self.ad1, self.mix, self.strength, self.parts, layer);
+        (fires != 0).then_some((self.fire_slot, fires))
+    }
+
     fn scales(&self) -> (f32, f32, f32, f32) {
         let w0 = (1.0 - self.mix).clamp(0.0, 1.0) * self.strength;
         let w1 = self.mix.clamp(0.0, 1.0) * self.strength;
@@ -240,12 +308,15 @@ impl GpuPersona {
             && (self.ad0.layers[layer].moe.is_present() || self.ad1.layers[layer].moe.is_present())
     }
 
+    /// `fire_counter` is `None` inside a speculative trial: the trial twin of the
+    /// B kernel performs the identical arithmetic without touching the live bus,
+    /// and the transaction folds accepted rows instead.
     #[allow(clippy::too_many_arguments)]
     unsafe fn apply_linear(
         &mut self,
         stream: &Arc<Stream>,
         arena: &mut Buffer<f32>,
-        fire_counter: &mut Buffer<u32>,
+        fire_counter: Option<&mut Buffer<u32>>,
         p0: LinPair,
         p1: LinPair,
         x_base_off: u32,
@@ -265,6 +336,12 @@ impl GpuPersona {
         }
         let in_dim = if p0.is_present() { p0.in_dim } else { p1.in_dim };
         let out_dim = if p0.is_present() { p0.out_dim } else { p1.out_dim };
+        let counted = fire_counter.is_some();
+        let b_fn = if counted {
+            &self.lin_b_fn
+        } else {
+            &self.lin_b_trial_fn
+        };
         unsafe {
             stream
                 .launch_builder(&self.lin_a_fn)
@@ -286,14 +363,15 @@ impl GpuPersona {
                     block_dim: (128, 1, 1),
                     shared_mem_bytes: 0,
                 })?;
-            stream
-                .launch_builder(&self.lin_b_fn)
-                .arg(&mut *arena)
+            let mut b = stream.launch_builder(b_fn);
+            b.arg(&mut *arena)
                 .arg(&self.buf0)
                 .arg(&self.buf1)
-                .arg(&self.tmp_lin)
-                .arg(&mut *fire_counter)
-                .arg(&y_base_off)
+                .arg(&self.tmp_lin);
+            if let Some(counter) = fire_counter {
+                b.arg(counter);
+            }
+            b.arg(&y_base_off)
                 .arg(&row_stride)
                 .arg(&p0.b_off)
                 .arg(&p1.b_off)
@@ -301,23 +379,27 @@ impl GpuPersona {
                 .arg(&p0.rank)
                 .arg(&p1.rank)
                 .arg(&s0)
-                .arg(&s1)
-                .arg(&self.fire_slot)
-                .launch(LaunchConfig {
-                    grid_dim: (out_dim.div_ceil(128), tokens, 1),
-                    block_dim: (128, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+                .arg(&s1);
+            if counted {
+                b.arg(&self.fire_slot);
+            }
+            b.launch(LaunchConfig {
+                grid_dim: (out_dim.div_ceil(128), tokens, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
         }
         Ok(())
     }
 
+    /// `trial` selects the uncounted B twin for a speculative trial: identical
+    /// per-row arithmetic, no live-bus counter writes.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn apply_attn_projs(
         &mut self,
         stream: &Arc<Stream>,
         arena: &mut Buffer<f32>,
-        fire_counter: &mut Buffer<u32>,
+        mut fire_counter: Option<&mut Buffer<u32>>,
         layer: usize,
         row_base: u32,
         row_stride: u32,
@@ -346,7 +428,7 @@ impl GpuPersona {
                 self.apply_linear(
                     stream,
                     arena,
-                    fire_counter,
+                    fire_counter.as_mut().map(|counter| &mut **counter),
                     p0,
                     p1,
                     row_base + x,
@@ -359,12 +441,13 @@ impl GpuPersona {
         Ok(())
     }
 
+    /// `trial` selects the uncounted B twin for a speculative trial.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn apply_wo(
         &mut self,
         stream: &Arc<Stream>,
         arena: &mut Buffer<f32>,
-        fire_counter: &mut Buffer<u32>,
+        fire_counter: Option<&mut Buffer<u32>>,
         layer: usize,
         x_base_off: u32,
         y_base_off: u32,
@@ -460,5 +543,187 @@ impl GpuPersona {
                 })?;
         }
         Ok(())
+    }
+
+    /// Grouped speculative-trial twin of [`Self::apply_moe_down_decode`]: applies
+    /// the routed `a2 -> b2` LoRA for every trial row between the native reduce
+    /// and the post convolution. The kernels carry no counter: accepted rows are
+    /// counted by folding [`Self::verify_fires`] in the trial transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn apply_moe_down_trial(
+        &mut self,
+        stream: &Arc<Stream>,
+        arena: &mut Buffer<f32>,
+        act_buf: &Buffer<f32>,
+        layer: usize,
+        routes_off: u32,
+        routes_stride: i32,
+        y_off: u32,
+        tokens: u32,
+    ) -> Result<()> {
+        if !self.has_moe(layer) || tokens == 0 {
+            return Ok(());
+        }
+        if tokens > MAX_TRIAL_ROWS {
+            return Err(format!("persona trial rows {tokens} exceeds {MAX_TRIAL_ROWS}").into());
+        }
+        let (_, _, ms0, ms1) = self.scales();
+        if ms0 == 0.0 && ms1 == 0.0 {
+            return Ok(());
+        }
+        let m0 = self.ad0.layers[layer].moe;
+        let m1 = self.ad1.layers[layer].moe;
+        unsafe {
+            stream
+                .launch_builder(&self.moe_a2_g_fn)
+                .arg(&*arena)
+                .arg(act_buf)
+                .arg(&self.buf0)
+                .arg(&self.buf1)
+                .arg(&mut self.tmp_moe)
+                .arg(&routes_off)
+                .arg(&routes_stride)
+                .arg(&m0.a2_off)
+                .arg(&m1.a2_off)
+                .arg(&m0.a2_exp_bytes)
+                .arg(&m1.a2_exp_bytes)
+                .arg(&m0.rank)
+                .arg(&m1.rank)
+                .arg(&ms0)
+                .arg(&ms1)
+                .launch(LaunchConfig {
+                    grid_dim: (8, 16, tokens),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+            stream
+                .launch_builder(&self.moe_b2_g_fn)
+                .arg(&mut *arena)
+                .arg(&self.buf0)
+                .arg(&self.buf1)
+                .arg(&self.tmp_moe)
+                .arg(&routes_off)
+                .arg(&routes_stride)
+                .arg(&y_off)
+                .arg(&m0.b2_off)
+                .arg(&m1.b2_off)
+                .arg(&m0.b2_exp_bytes)
+                .arg(&m1.b2_exp_bytes)
+                .arg(&m0.rank)
+                .arg(&m1.rank)
+                .arg(&ms0)
+                .arg(&ms1)
+                .launch(LaunchConfig {
+                    grid_dim: ((E as u32).div_ceil(128), tokens, 1),
+                    block_dim: (128, 1, 1),
+                    shared_mem_bytes: 0,
+                })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkling::implant::persona::ILORA_MAGIC;
+    use serde_json::{Value, json};
+
+    /// Minimal `ILOR0001` archive: f16 tensors from `entries`, zero payload.
+    fn archive(name: &str, scales: (f64, f64), entries: &[(String, Vec<usize>)]) -> PersonaArchive {
+        let mut tensors = Vec::new();
+        let mut payload = 0usize;
+        for (tname, shape) in entries {
+            let elements: usize = shape.iter().product();
+            let nbytes = elements * 2;
+            tensors.push(json!({
+                "name": tname, "dtype": "f16",
+                "shape": shape.iter().map(|&d| json!(d)).collect::<Vec<Value>>(),
+                "offset": payload, "nbytes": nbytes,
+            }));
+            payload += nbytes;
+        }
+        let hdr = json!({
+            "name": name,
+            "linear_scale": scales.0,
+            "moe_scale": scales.1,
+            "tensors": tensors,
+        })
+        .to_string();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(ILORA_MAGIC);
+        raw.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        raw.extend_from_slice(hdr.as_bytes());
+        raw.resize(raw.len() + payload, 0);
+        PersonaArchive::parse(raw, name, N_PHYS, E, FF, NEXP).unwrap()
+    }
+
+    fn lin(layer: usize, proj: &str, rank: usize) -> Vec<(String, Vec<usize>)> {
+        vec![
+            (format!("layers.{layer}.{proj}.lora_a"), vec![rank, 16]),
+            (format!("layers.{layer}.{proj}.lora_b"), vec![8, rank]),
+        ]
+    }
+
+    fn moe(layer: usize, rank: usize) -> Vec<(String, Vec<usize>)> {
+        let stem = format!("layers.{layer}.experts");
+        ["lora_a13", "lora_b13", "lora_a2", "lora_b2"]
+            .map(|suffix| (format!("{stem}.{suffix}"), vec![NEXP, rank]))
+            .into_iter()
+            .collect()
+    }
+
+    #[test]
+    fn counted_launches_mirror_the_apply_gates() {
+        let mut eris = lin(0, "wq", 2);
+        eris.extend(lin(0, "wk", 2));
+        eris.extend(lin(0, "wv", 2));
+        eris.extend(lin(0, "wo", 2));
+        // The archive spellings: `gate_attn`, `wr`, `attn_sink_proj` (implant/persona.rs).
+        eris.extend(lin(0, "gate_attn", 2));
+        eris.extend(lin(0, "wr", 2));
+        eris.extend(lin(0, "attn_sink_proj", 2));
+        eris.extend(moe(1, 2));
+        let ad0 = archive("eris", (2.0, 2.0), &eris);
+        let ad1 = archive("ziz", (2.0, 2.0), &lin(0, "wo", 2));
+
+        // Attention parts: six projection pairs plus wo at layer 0; layer 1 only
+        // carries the moe down, so Attention silences it and All counts it.
+        for parts in [PersonaPartMask::All, PersonaPartMask::Attention] {
+            assert_eq!(counted_launches(&ad0, &ad1, 0., 1., parts, 0), 7);
+        }
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 1., PersonaPartMask::All, 1), 1);
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 1., PersonaPartMask::Attention, 1), 0);
+        // Mlp parts: the moe down alone.
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 1., PersonaPartMask::Mlp, 0), 0);
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 1., PersonaPartMask::Mlp, 1), 1);
+        // Full mix to ziz: launches still count — presence gates them, not which
+        // adapter contributes (the kernel fires once per launch unconditionally).
+        assert_eq!(counted_launches(&ad0, &ad1, 1., 1., PersonaPartMask::All, 0), 7);
+        assert_eq!(counted_launches(&ad0, &ad1, 1., 1., PersonaPartMask::All, 1), 1);
+        // Zero strength zeroes both weight planes.
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 0., PersonaPartMask::All, 0), 0);
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 0., PersonaPartMask::All, 1), 0);
+        // Layers without entries and out-of-range layers stay silent.
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 1., PersonaPartMask::All, 2), 0);
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 1., PersonaPartMask::All, 99), 0);
+    }
+
+    #[test]
+    fn zero_archive_scales_silence_their_part() {
+        let mut entries = lin(0, "wq", 1);
+        entries.extend(lin(0, "wo", 1));
+        entries.extend(moe(0, 1));
+        let ad1 = PersonaArchive::empty("ziz", N_PHYS);
+        // linear_scale 0: no linear fires; the moe scale stays live.
+        let ad0 = archive("eris", (0.0, 2.0), &entries);
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 1., PersonaPartMask::All, 0), 1);
+        // moe_scale 0: the two linear pairs fire; the moe down does not.
+        let ad0 = archive("eris", (2.0, 0.0), &entries);
+        assert_eq!(counted_launches(&ad0, &ad1, 0., 1., PersonaPartMask::All, 0), 2);
+        // An empty archive pair never fires.
+        let empty0 = PersonaArchive::empty("e0", N_PHYS);
+        let empty1 = PersonaArchive::empty("e1", N_PHYS);
+        assert_eq!(counted_launches(&empty0, &empty1, 0., 1., PersonaPartMask::All, 0), 0);
     }
 }
