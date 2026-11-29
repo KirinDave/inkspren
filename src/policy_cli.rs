@@ -26,10 +26,10 @@ pub(crate) struct PolicyArgs {
 }
 
 impl PolicyArgs {
-    pub(crate) fn validate(&self) -> std::result::Result<(), String> {
+    pub(crate) fn validate(&self) -> std::result::Result<(), crate::cli::startup::UsageError> {
         match (self.reference, self.model.is_some()) {
-            (false, false) => Err("pass --reference or -m MODEL".into()),
-            (true, true) => Err("--reference and -m MODEL are exclusive".into()),
+            (false, false) => Err(crate::cli::startup::UsageError::PolicyMode),
+            (true, true) => Err(crate::cli::startup::UsageError::PolicyModeExclusive),
             _ => Ok(()),
         }
     }
@@ -131,10 +131,11 @@ mod tests {
     fn requires_exactly_one_policy_and_mode() {
         let policy = PathBuf::from("p.json");
         let args = |reference, model: Option<&str>| PolicyArgs { policy: policy.clone(), reference, model: model.map(String::from) };
-        assert!(args(true, None).validate().is_ok());
-        assert!(args(false, Some("m.gguf")).validate().is_ok());
-        assert!(args(true, Some("m.gguf")).validate().is_err());
-        assert!(args(false, None).validate().is_err());
+        use crate::cli::startup::UsageError;
+        assert_eq!(args(true, None).validate(), Ok(()));
+        assert_eq!(args(false, Some("m.gguf")).validate(), Ok(()));
+        assert_eq!(args(true, Some("m.gguf")).validate(), Err(UsageError::PolicyModeExclusive));
+        assert_eq!(args(false, None).validate(), Err(UsageError::PolicyMode));
     }
     #[test]
     fn bad_lines_preserve_previous_complete_rows() {

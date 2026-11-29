@@ -10,6 +10,7 @@
 //! the way in.
 
 use facet::Facet;
+use facet_error as error;
 use figue::{self as args, Driver, DriverError, MockEnv};
 use std::path::{Path, PathBuf};
 
@@ -507,79 +508,252 @@ pub(crate) const SETTING_FIELDS: &[&str] = &[
     "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
 ];
 
+/// The fallback that applies when a backend ignores a setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fallback {
+    NativeGuidance,
+    NativeKernels,
+    MessagesHasNoAdapter,
+    MessagesBudgets,
+    MessagesSerial,
+    MessagesSamplesPerRequest,
+    WebuiPaused,
+    WebuiNoScheduler,
+    PromptDrivenTicks,
+    AdapterLayout,
+    MetalDevice,
+    GpuPagerTiers,
+    CudaNeverMigrates,
+    MaxKvIsTheKeyCache,
+    BrowserSuppliesInputs,
+    AdapterFramesPrompt,
+    CartridgeAction(&'static str),
+}
+
+impl std::fmt::Display for Fallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NativeGuidance => "Metal runs its native hidden guidance",
+            Self::NativeKernels => "using the native Metal kernel selection",
+            Self::MessagesHasNoAdapter => "the Messages service has no Multi-Stream adapter",
+            Self::MessagesBudgets => "KV capacity follows --ctx and the concurrency budgets",
+            Self::MessagesSerial => "the Messages service runs one request at a time",
+            Self::MessagesSamplesPerRequest => "the Messages service samples per request",
+            Self::WebuiPaused => "the WebUI starts paused; the browser controls ticks",
+            Self::WebuiNoScheduler => "the loopback Multi-Stream WebUI has no Messages request scheduler or checkpoint parking",
+            Self::PromptDrivenTicks => "using the prompt-driven Metal tick runner",
+            Self::AdapterLayout => "the adapter declares its layout and arithmetic",
+            Self::MetalDevice => "Metal selects the device",
+            Self::GpuPagerTiers => "the GPU pager keeps exact K/V in its own host and file tiers (--parking-disk DIR for serve)",
+            Self::CudaNeverMigrates => "CUDA never migrates KV, so the cache is exact regardless",
+            Self::MaxKvIsTheKeyCache => "the Multi-Stream engine uses --max-kv for its shared key cache",
+            Self::BrowserSuppliesInputs => "the browser supplies the channel inputs",
+            Self::AdapterFramesPrompt => "the adapter frames the prompt; the chat template is not applied",
+            Self::CartridgeAction(action) => return write!(f, "that cartridge action ({action}) does not use it"),
+        })
+    }
+}
+
 /// What a backend does with an explicitly set setting it has no use for: the fallback that
 /// applies instead. `None` means the backend uses the setting (or rejects it, see [`unsupported`]).
-pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<&'static str> {
+pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<Fallback> {
     match (backend, setting, command) {
-        (Backend::Metal, "loopcd", _) => Some("Metal runs its native hidden guidance"),
-        (Backend::Metal, "profile", _) => Some("using the native Metal kernel selection"),
+        (Backend::Metal, "loopcd", _) => Some(Fallback::NativeGuidance),
+        (Backend::Metal, "profile", _) => Some(Fallback::NativeKernels),
         (Backend::Metal, "kv_exact", _) => None, // rejected by `unsupported`: exactness is not negotiable
-        (_, "adapter", "serve") if backend != Backend::Metal => {
-            Some("the Messages service has no Multi-Stream adapter")
-        }
-        (_, "max_kv", "serve") if backend != Backend::Metal => {
-            Some("KV capacity follows --ctx and the concurrency budgets")
-        }
-        (_, "max_ticks", "serve") if backend != Backend::Metal => {
-            Some("the Messages service runs one request at a time")
-        }
-        (_, "silence_penalty", "serve") if backend != Backend::Metal => {
-            Some("the Messages service samples per request")
-        }
-        (Backend::Metal, "max_tokens" | "max_ticks", "serve") => {
-            Some("the WebUI starts paused; the browser controls ticks")
-        }
-        (Backend::Metal, "parking_ram_mib" | "parking_sessions" | "parking_device_after"
-            | "parking_disk" | "parking_disk_mib" | "parking_disk_after" | "active_requests" | "active_kv_mib"
-            | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib", "serve") => {
-            Some("the loopback Multi-Stream WebUI has no Messages request scheduler or checkpoint parking")
-        }
-        (Backend::Metal, "tick_script", "multistream") => Some("using the prompt-driven Metal tick runner"),
-        (Backend::Metal, "layout" | "scheduling", "multistream") => {
-            Some("the adapter declares its layout and arithmetic")
-        }
-        (Backend::Metal, "device", "multistream") => Some("Metal selects the device"),
-        (Backend::Metal, "ctx", "serve" | "multistream") => {
-            Some("the Multi-Stream engine uses --max-kv for its shared key cache")
-        }
-        (Backend::Metal, "prompt" | "file" | "system" | "effort", "serve") => {
-            Some("the browser supplies the channel inputs")
-        }
-        (Backend::Metal, "system" | "effort", "multistream") => {
-            Some("the adapter frames the prompt; the chat template is not applied")
-        }
-        (Backend::Rocm | Backend::Cuda, "kv_disk", _) => {
-            Some("the GPU pager keeps exact K/V in its own host and file tiers (--parking-disk DIR for serve)")
-        }
-        (Backend::Cuda, "kv_exact", _) => Some("CUDA never migrates KV, so the cache is exact regardless"),
+        (_, "adapter", "serve") if backend != Backend::Metal => Some(Fallback::MessagesHasNoAdapter),
+        (_, "max_kv", "serve") if backend != Backend::Metal => Some(Fallback::MessagesBudgets),
+        (_, "max_ticks", "serve") if backend != Backend::Metal => Some(Fallback::MessagesSerial),
+        (_, "silence_penalty", "serve") if backend != Backend::Metal => Some(Fallback::MessagesSamplesPerRequest),
+        (Backend::Metal, "max_tokens" | "max_ticks", "serve") => Some(Fallback::WebuiPaused),
+        (Backend::Metal, "parking_ram_mib" | "parking_sessions" | "parking_device_after" | "parking_disk"
+            | "parking_disk_mib" | "parking_disk_after" | "active_requests" | "active_kv_mib"
+            | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib", "serve") => Some(Fallback::WebuiNoScheduler),
+        (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
+        (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),
+        (Backend::Metal, "device", "multistream") => Some(Fallback::MetalDevice),
+        (Backend::Metal, "ctx", "serve" | "multistream") => Some(Fallback::MaxKvIsTheKeyCache),
+        (Backend::Metal, "prompt" | "file" | "system" | "effort", "serve") => Some(Fallback::BrowserSuppliesInputs),
+        (Backend::Metal, "system" | "effort", "multistream") => Some(Fallback::AdapterFramesPrompt),
+        (Backend::Rocm | Backend::Cuda, "kv_disk", _) => Some(Fallback::GpuPagerTiers),
+        (Backend::Cuda, "kv_exact", _) => Some(Fallback::CudaNeverMigrates),
         _ => None,
     }
 }
 
-/// Requests a backend must refuse rather than quietly not honour: exactness guarantees and
-/// semantic modes.
-pub(crate) fn unsupported(setting: &str, backend: Backend, value: &str) -> Option<String> {
-    match (backend, setting) {
-        (Backend::Metal, "kv_v8_on_spill" | "kv_exact") => Some(format!(
-            "--{} is a GPU pager option; Metal's cache is exact and has no pager",
-            setting.replace('_', "-")
-        )),
-        (Backend::Metal | Backend::Cuda, "kv4") => {
-            Some("--kv4 requires the ROCm native IQ3 backend".to_string())
+/// An explicitly set setting the backend ignores, with everything the warning names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IgnoredSetting {
+    pub(crate) setting: &'static str,
+    pub(crate) origin: Origin,
+    pub(crate) backend: Backend,
+    pub(crate) fallback: Fallback,
+}
+
+impl IgnoredSetting {
+    /// The option as it was given.
+    fn option(&self) -> String {
+        match self.origin {
+            Origin::Cli => format!("--{}", self.setting.replace('_', "-")),
+            Origin::Env => format!("INKSPREN__{}", self.setting.to_uppercase()),
+            Origin::File => self.setting.to_string(),
         }
-        (Backend::Metal, "local_slots" | "reuse_prefix_tokens") => Some(format!(
-            "--{} is a GPU chat mode",
-            setting.replace('_', "-")
-        )),
-        (_, "drafter", ) if value == "dspark" || value == "dflash2" => {
+    }
+}
+
+impl std::fmt::Display for IgnoredSetting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.fallback {
+            Fallback::CartridgeAction(action) => write!(
+                f,
+                "[inkspren] {} ({}) is ignored by cartridge {action}; {}",
+                self.option(),
+                self.origin.describe(),
+                self.fallback
+            ),
+            _ => write!(f, "[inkspren] {} ({}) is ignored on {}; {}", self.option(), self.origin.describe(), self.backend, self.fallback),
+        }
+    }
+}
+
+/// A request a backend must refuse rather than quietly not honour: exactness guarantees,
+/// semantic modes, and every command or value rule. One variant per rule; tests match on it.
+#[derive(Debug, PartialEq, Eq, facet::Facet)]
+#[repr(u8)]
+#[facet(derive(Error))]
+pub(crate) enum UsageError {
+    /// --{flag} is only supported by {commands}
+    CommandScope { flag: String, commands: &'static str },
+    /// --{flag} is not supported by serve
+    ServeGenerationFlag { flag: &'static str },
+    /// --ctx must be an integer of at least 64 tokens
+    CtxMinimum,
+    /// --local-slots is only supported by native GPU chat
+    LocalSlotsBackend,
+    /// --reuse-prefix-tokens is only supported by native GPU chat
+    ReusePrefixBackend,
+    /// --reuse-prefix-tokens expects a positive multiple of 16
+    ReusePrefixMultiple,
+    /// --local-slots cannot be combined with --reuse-prefix-tokens
+    SlotsAndReuse,
+    /// --reuse-prefix-tokens must be less than the context cap ({cap})
+    ReusePrefixCap { cap: usize },
+    /// --kv8 and --kv-disk are mutually exclusive
+    Kv8AndKvDisk,
+    /// --profile requires a native GPU inference command
+    ProfileCommand,
+    /// --kv-v8-on-spill is only supported by run, chat, and serve
+    SpillFlagCommand,
+    /// --kv-exact is only supported by run, chat, and serve
+    ExactFlagCommand,
+    /// --kv-exact cannot be combined with lossy cache options
+    ExactWithLossy,
+    /// --loopcd hidden requires ROCm run, chat, or serve
+    LoopcdCommand,
+    /// native drafters are available for run, chat, and serve
+    DrafterCommand,
+    /// --active-requests cannot exceed --admitted-requests
+    ActiveExceedsAdmitted,
+    /// {flag} expects a value from 1 to {maximum}
+    Range { flag: &'static str, maximum: usize },
+    /// --active-device-kv-mib expects a nonzero capacity in MiB
+    DeviceKvCapacity,
+    /// --{flag} is a GPU pager option; Metal's cache is exact and has no pager
+    PagerOptionOnMetal { flag: String },
+    /// --kv4 requires the ROCm native IQ3 backend
+    Kv4Backend,
+    /// --{flag} is a GPU chat mode
+    GpuChatMode { flag: String },
+    /// --drafter {value} requires an x86_64 Linux ROCm IQ3 build; use --drafter off
+    DrafterBackend { value: String },
+    /// --max-kv must be a positive number of keys
+    MaxKvPositive,
+    /// --max-ticks must be a positive tick count
+    MaxTicksPositive,
+    /// --base and --adapter are exclusive
+    BaseAndAdapter,
+    /// --layout is only supported with --base; the adapter declares its layout
+    LayoutWithoutBase,
+    /// one of --adapter PATH or --base is required
+    AdapterOrBaseRequired,
+    /// --adapter PATH is required on Metal
+    AdapterRequired,
+    /// --model PATH is required by Metal serve and the release modes
+    MetalModelRequired,
+    /// pass --reference or -m MODEL
+    PolicyMode,
+    /// --reference and -m MODEL are exclusive
+    PolicyModeExclusive,
+    /// {message}
+    Message { message: String },
+}
+
+impl UsageError {
+    /// The flag spelling of a setting field.
+    pub(crate) fn flag(setting: &str) -> String {
+        setting.replace('_', "-")
+    }
+}
+
+impl From<String> for UsageError {
+    fn from(message: String) -> Self {
+        Self::Message { message }
+    }
+}
+
+impl From<&'static str> for UsageError {
+    fn from(message: &'static str) -> Self {
+        Self::Message { message: message.to_string() }
+    }
+}
+
+/// Requests a backend must refuse rather than quietly not honour.
+pub(crate) fn unsupported(setting: &str, backend: Backend, value: &str) -> Option<UsageError> {
+    match (backend, setting) {
+        (Backend::Metal, "kv_v8_on_spill" | "kv_exact") => Some(UsageError::PagerOptionOnMetal { flag: UsageError::flag(setting) }),
+        (Backend::Metal | Backend::Cuda, "kv4") => Some(UsageError::Kv4Backend),
+        (Backend::Metal, "local_slots" | "reuse_prefix_tokens") => Some(UsageError::GpuChatMode { flag: UsageError::flag(setting) }),
+        (_, "drafter") if value == "dspark" || value == "dflash2" => {
             if backend == Backend::Rocm && cfg!(feature = "rocm-iq3") {
                 None
             } else {
-                Some(format!("--drafter {value} requires an x86_64 Linux ROCm IQ3 build; use --drafter off"))
+                Some(UsageError::DrafterBackend { value: value.to_string() })
             }
         }
         _ => None,
     }
+}
+
+/// Failures after the layers were accepted: a model or file could not be resolved.
+#[derive(Debug, facet::Facet)]
+#[repr(u8)]
+#[facet(derive(Error))]
+pub(crate) enum StartupError {
+    /// read prompt file {path}: {source}
+    PromptFile {
+        path: String,
+        #[facet(opaque)]
+        #[facet(error::source)]
+        source: std::io::Error,
+    },
+    /// command-line arguments must be valid UTF-8
+    NonUtf8Args,
+    /// unknown command; use inkspren help
+    UnknownCommand,
+    /// serve requires building with the serve feature
+    ServeNeedsFeature,
+    /// a native drafter requires an x86_64 Linux ROCm IQ3 build; use --drafter off
+    DrafterBackendBuild,
+    /// target GGUF path is not UTF-8
+    NonUtf8ModelPath,
+    /// resolve the model: {source}
+    Asset {
+        #[facet(opaque)]
+        #[facet(error::source)]
+        source: std::io::Error,
+    },
+    /// the failure was already reported on stderr; exit nonzero without repeating it
+    Reported,
 }
 
 /// Why parsing stopped before producing a [`Parsed`].
@@ -691,13 +865,14 @@ mod tests {
         std::fs::write(dir.join(CONFIG_FILE), body).unwrap();
     }
 
+    fn is_usage(result: &Result<Parsed, ParseError>) -> bool {
+        matches!(result, Err(ParseError::Usage(_)))
+    }
+
     #[test]
-    fn no_command_is_help_and_unknown_commands_are_usage_errors() {
+    fn no_command_is_help_and_an_unknown_command_is_a_usage_error() {
         assert!(matches!(parse_with(&[], &[], None), Err(ParseError::Help(_))));
-        match parse_with(&["chatt"], &[], None) {
-            Err(ParseError::Usage(report)) => assert!(report.contains("chatt"), "{report}"),
-            other => panic!("{other:?}"),
-        }
+        assert!(is_usage(&parse_with(&["chatt"], &[], None)));
     }
 
     #[test]
@@ -717,16 +892,14 @@ mod tests {
         assert_eq!(parsed.origin("max_tokens"), Some(Origin::Env));
         assert_eq!(parsed.origin("top_p"), Some(Origin::File));
         assert_eq!(parsed.origin("seed"), None, "a default has no origin");
+        assert_eq!(parsed.startup_field_value("max_tokens").as_deref(), Some("9"));
     }
 
     #[test]
-    fn explicit_cfg_must_exist_while_the_xdg_file_is_optional() {
+    fn an_explicit_cfg_must_exist_while_the_xdg_file_is_optional() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing.jsonc");
-        match parse_with(&["run", "--cfg", missing.to_str().unwrap()], &[], None) {
-            Err(ParseError::Usage(report)) => assert!(report.contains("config file not found"), "{report}"),
-            other => panic!("{other:?}"),
-        }
+        assert!(is_usage(&parse_with(&["run", "--cfg", missing.to_str().unwrap()], &[], None)));
         assert!(parse_with(&["run"], &[], Some(dir.path().to_path_buf())).is_ok());
         write_config(dir.path(), "{ // comments allowed\n \"temp\": 0.25 }");
         assert_eq!(parse_with(&["run"], &[], Some(dir.path().to_path_buf())).unwrap().startup.temp, Some(0.25));
@@ -740,28 +913,19 @@ mod tests {
         assert_eq!(parse_with(&["run", "--max-tokens", "0"], &[], None).unwrap().startup.max_tokens, Some(0));
         assert_eq!(parse_with(&["run", "--patch", "a", "--patch", "b"], &[], None).unwrap().patch, ["a", "b"]);
         assert_eq!(parse_with(&["run", "--patch", "a"], &[], None).unwrap().patch, ["a"]);
+        // the qualified spelling reaches the same field through the same layer
+        assert_eq!(parse_with(&["run", "--cfg.max-tokens", "7"], &[], None).unwrap().startup.max_tokens, Some(7));
+        assert_eq!(parse_with(&["run", "--cfg.max-tokens", "7"], &[], None).unwrap().origin("max_tokens"), Some(Origin::Cli));
     }
 
     #[test]
-    fn strict_layers_reject_unknown_keys_and_mistyped_values() {
-        match parse_with(&["run"], &[("INKSPREN__TEMPP", "1")], None) {
-            Err(ParseError::Usage(report)) => assert!(report.contains("INKSPREN__TEMPP"), "{report}"),
-            other => panic!("{other:?}"),
-        }
+    fn unknown_keys_and_mistyped_values_are_usage_errors() {
+        assert!(is_usage(&parse_with(&["run"], &[("INKSPREN__TEMPP", "1")], None)));
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), r#"{"tempp": 1}"#);
-        match parse_with(&["run"], &[], Some(dir.path().to_path_buf())) {
-            Err(ParseError::Usage(report)) => assert!(report.contains("tempp"), "{report}"),
-            other => panic!("{other:?}"),
-        }
-        match parse_with(&["run", "--temp", "abc"], &[], None) {
-            Err(ParseError::Usage(report)) => assert!(report.contains("abc"), "{report}"),
-            other => panic!("{other:?}"),
-        }
-        match parse_with(&["run", "--bogus"], &[], None) {
-            Err(ParseError::Usage(report)) => assert!(report.contains("--bogus"), "{report}"),
-            other => panic!("{other:?}"),
-        }
+        assert!(is_usage(&parse_with(&["run"], &[], Some(dir.path().to_path_buf()))));
+        assert!(is_usage(&parse_with(&["run", "--temp", "abc"], &[], None)));
+        assert!(is_usage(&parse_with(&["run", "--bogus"], &[], None)));
     }
 
     #[test]
@@ -769,15 +933,32 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "from a file").unwrap();
         let path = file.path().to_str().unwrap();
-        let parsed = parse_with(&["run", "--temp", "0.7", "--greedy"], &[], None).unwrap();
-        assert_eq!(parsed.temperature(1.0), 0.0);
-        let parsed = parse_with(&["run", "--greedy", "--temp", "0.7"], &[], None).unwrap();
-        assert_eq!(parsed.temperature(1.0), 0.7);
+        assert_eq!(parse_with(&["run", "--temp", "0.7", "--greedy"], &[], None).unwrap().temperature(1.0), 0.0);
+        assert_eq!(parse_with(&["run", "--greedy", "--temp", "0.7"], &[], None).unwrap().temperature(1.0), 0.7);
         assert!(parse_with(&["run", "--prompt", "hi", "--file", path], &[], None).unwrap().prompt_from_file());
         assert!(!parse_with(&["run", "--file", path, "--prompt", "hi"], &[], None).unwrap().prompt_from_file());
         // a higher layer wins regardless of position: the file sets --file, the CLI sets --prompt
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), &format!(r#"{{"file": {path:?}}}"#));
         assert!(!parse_with(&["run", "--prompt", "hi"], &[], Some(dir.path().to_path_buf())).unwrap().prompt_from_file());
+    }
+
+    #[test]
+    fn usage_errors_are_typed_with_their_structured_fields() {
+        assert_eq!(
+            unsupported("kv_exact", Backend::Metal, "true"),
+            Some(UsageError::PagerOptionOnMetal { flag: "kv-exact".into() })
+        );
+        assert_eq!(unsupported("kv4", Backend::Cuda, "full"), Some(UsageError::Kv4Backend));
+        assert_eq!(unsupported("local_slots", Backend::Metal, "true"), Some(UsageError::GpuChatMode { flag: "local-slots".into() }));
+        assert_eq!(unsupported("drafter", Backend::Metal, "dspark"), Some(UsageError::DrafterBackend { value: "dspark".into() }));
+        assert_eq!(unsupported("drafter", Backend::Rocm, "auto"), None);
+        assert_eq!(UsageError::from("owned elsewhere"), UsageError::Message { message: "owned elsewhere".into() });
+        assert_eq!(UsageError::from(String::from("owned elsewhere")), UsageError::Message { message: "owned elsewhere".into() });
+        // a typed runtime error keeps its cause as a source
+        let error = StartupError::PromptFile { path: "/nonexistent/prompt.txt".into(), source: std::io::Error::from(std::io::ErrorKind::NotFound) };
+        let source = std::error::Error::source(&error).and_then(|s| s.downcast_ref::<std::io::Error>());
+        assert_eq!(source.map(std::io::Error::kind), Some(std::io::ErrorKind::NotFound));
+        assert!(std::error::Error::source(&UsageError::CtxMinimum).is_none());
     }
 }

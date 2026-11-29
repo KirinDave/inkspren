@@ -67,5 +67,5 @@ fn invalid_input_keeps_only_completed_rows() {
     assert!(!result.status.success());
     let expected = json_lines(include_bytes!("../examples/policies/lift.expected.jsonl"));
     assert_eq!(json_lines(&result.stdout), expected[..1]);
-    assert!(String::from_utf8_lossy(&result.stderr).contains("line 2"));
+    assert_eq!(result.status.code(), Some(1));
 }

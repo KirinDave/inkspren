@@ -123,24 +123,24 @@ fn supports_private_chat(command: &str) -> bool {
 /// Settings that belong to particular commands: giving one to another command on the command
 /// line is a usage error, while the same key from the environment or the config file is merely
 /// unused there (a file is shared by every command).
-const COMMAND_SETTINGS: &[(&str, &[&str])] = &[
-    ("port", &["serve", "multistream"]),
-    ("parking_ram_mib", &["serve"]),
-    ("parking_sessions", &["serve"]),
-    ("parking_device_after", &["serve"]),
-    ("parking_disk", &["serve"]),
-    ("parking_disk_mib", &["serve"]),
-    ("parking_disk_after", &["serve"]),
-    ("active_requests", &["serve"]),
-    ("active_kv_mib", &["serve"]),
-    ("active_device_kv_mib", &["serve"]),
-    ("admitted_requests", &["serve"]),
-    ("output_buffer_kib", &["serve"]),
-    ("adapter", &["serve", "multistream"]),
-    ("max_kv", &["serve", "multistream"]),
-    ("max_ticks", &["serve", "multistream"]),
-    ("silence_penalty", &["serve", "multistream"]),
-    ("reference", &["check"]),
+const COMMAND_SETTINGS: &[(&str, &[&str], &str)] = &[
+    ("port", &["serve", "multistream"], "serve and multistream"),
+    ("parking_ram_mib", &["serve"], "serve"),
+    ("parking_sessions", &["serve"], "serve"),
+    ("parking_device_after", &["serve"], "serve"),
+    ("parking_disk", &["serve"], "serve"),
+    ("parking_disk_mib", &["serve"], "serve"),
+    ("parking_disk_after", &["serve"], "serve"),
+    ("active_requests", &["serve"], "serve"),
+    ("active_kv_mib", &["serve"], "serve"),
+    ("active_device_kv_mib", &["serve"], "serve"),
+    ("admitted_requests", &["serve"], "serve"),
+    ("output_buffer_kib", &["serve"], "serve"),
+    ("adapter", &["serve", "multistream"], "serve and multistream"),
+    ("max_kv", &["serve", "multistream"], "serve and multistream"),
+    ("max_ticks", &["serve", "multistream"], "serve and multistream"),
+    ("silence_penalty", &["serve", "multistream"], "serve and multistream"),
+    ("reference", &["check"], "check"),
 ];
 
 /// Generation-only settings that `serve` on Linux has no use for at all (the Messages API carries
@@ -149,23 +149,23 @@ const COMMAND_SETTINGS: &[(&str, &[&str])] = &[
 const SERVE_GENERATION_SETTINGS: &[&str] = &["system", "raw", "prompt", "file", "quiet", "hide_thinking"];
 
 /// The rules that need both the command and the layers, checked before anything is read.
-pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::Result<(), String> {
+pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::Result<(), startup::UsageError> {
+    use startup::UsageError;
     let c = &parsed.startup;
     let backend = startup::Backend::current();
-    for (setting, commands) in COMMAND_SETTINGS.iter().filter(|(setting, _)| *setting != "tool_prefix_file") {
+    for (setting, commands, names) in COMMAND_SETTINGS {
         if !commands.contains(&command) && parsed.origin(setting) == Some(startup::Origin::Cli) {
-            return Err(format!(
-                "--{} is only supported by {}",
-                setting.replace('_', "-"),
-                commands.join(" and ")
-            ));
+            return Err(UsageError::CommandScope { flag: UsageError::flag(setting), commands: names });
         }
+    }
+    if command != "serve" && parsed.origin("tool_prefix_file") == Some(startup::Origin::Cli) {
+        return Err(UsageError::CommandScope { flag: "tool-prefix-file".into(), commands: "serve" });
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     if command == "serve" {
-        for setting in SERVE_GENERATION_SETTINGS {
-            if parsed.origin(setting) == Some(startup::Origin::Cli) {
-                return Err(format!("--{setting} is not supported by serve", setting = setting.replace('_', "-")));
+        for flag in SERVE_GENERATION_SETTINGS {
+            if parsed.origin(*flag) == Some(startup::Origin::Cli) {
+                return Err(UsageError::ServeGenerationFlag { flag });
             }
         }
     }
@@ -177,35 +177,30 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
         }
     }
     if c.ctx.is_some_and(|ctx| ctx < 64) {
-        return Err("--ctx must be an integer of at least 64 tokens".into());
-    }
-    if command != "serve" && parsed.origin("tool_prefix_file") == Some(startup::Origin::Cli) {
-        return Err("--tool-prefix-file is only supported by serve".into());
+        return Err(UsageError::CtxMinimum);
     }
     let private_chat = supports_private_chat(command);
     if c.local_slots && !private_chat {
-        return Err("--local-slots is only supported by native GPU chat".into());
+        return Err(UsageError::LocalSlotsBackend);
     }
     if c.reuse_prefix_tokens.is_some() {
         if !private_chat {
-            return Err("--reuse-prefix-tokens is only supported by native GPU chat".into());
+            return Err(UsageError::ReusePrefixBackend);
         }
         if !c.reuse_prefix_tokens.is_some_and(|n| n.is_multiple_of(16)) {
-            return Err("--reuse-prefix-tokens expects a positive multiple of 16".into());
+            return Err(UsageError::ReusePrefixMultiple);
         }
     }
     if c.local_slots && c.reuse_prefix_tokens.is_some() {
-        return Err("--local-slots cannot be combined with --reuse-prefix-tokens".into());
+        return Err(UsageError::SlotsAndReuse);
     }
     if let Some(cap) = c.ctx {
         if c.reuse_prefix_tokens.is_some_and(|prefix| prefix >= cap) {
-            return Err(format!(
-                "--reuse-prefix-tokens must be less than the context cap ({cap})"
-            ));
+            return Err(UsageError::ReusePrefixCap { cap });
         }
     }
     if c.kv8 && c.kv_disk {
-        return Err("--kv8 and --kv-disk are mutually exclusive".into());
+        return Err(UsageError::Kv8AndKvDisk);
     }
     #[cfg(all(
         target_os = "linux",
@@ -215,32 +210,32 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
     {
         use gpu::Profile;
         if c.profile.is_some() && !Profile::selectable(command) {
-            return Err("--profile requires a native GPU inference command".into());
+            return Err(UsageError::ProfileCommand);
         }
         if !matches!(command, "run" | "chat" | "serve") {
             if c.kv_v8_on_spill {
-                return Err("--kv-v8-on-spill is only supported by run, chat, and serve".into());
+                return Err(UsageError::SpillFlagCommand);
             }
             #[cfg(feature = "rocm")]
             if c.kv_exact {
-                return Err("--kv-exact is only supported by run, chat, and serve".into());
+                return Err(UsageError::ExactFlagCommand);
             }
         }
         #[cfg(feature = "rocm")]
         if c.kv_exact && (c.kv8 || c.kv4.is_some() || c.kv_v8_on_spill) {
-            return Err("--kv-exact cannot be combined with lossy cache options".into());
+            return Err(UsageError::ExactWithLossy);
         }
-        if let Err(error) = guidance::select(c.loopcd, true, command) {
-            return Err(error.into());
+        if guidance::select(c.loopcd, true, command).is_err() {
+            return Err(UsageError::LoopcdCommand);
         }
     }
     if c.drafter.explicit() && !matches!(command, "run" | "chat" | "serve") {
-        return Err("native drafters are available for run, chat, and serve".into());
+        return Err(UsageError::DrafterCommand);
     }
     #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
     if command == "serve" {
         if c.active_requests > c.admitted_requests {
-            return Err("--active-requests cannot exceed --admitted-requests".into());
+            return Err(UsageError::ActiveExceedsAdmitted);
         }
         for (flag, value, maximum) in [
             ("--active-requests", c.active_requests, 64),
@@ -249,11 +244,11 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
             ("--output-buffer-kib", c.output_buffer_kib, 1024),
         ] {
             if !(1..=maximum).contains(&value) {
-                return Err(format!("{flag} expects a value from 1 to {maximum}"));
+                return Err(UsageError::Range { flag, maximum });
             }
         }
         if c.active_device_kv_mib.is_some_and(|mib| !(1..=1_048_576).contains(&mib)) {
-            return Err("--active-device-kv-mib expects a nonzero capacity in MiB".into());
+            return Err(UsageError::DeviceKvCapacity);
         }
     }
     Ok(())
@@ -264,55 +259,57 @@ fn explicit_value(parsed: &startup::Parsed, setting: &str) -> Option<String> {
     parsed.startup_field_value(setting)
 }
 
-/// The warnings for explicitly set settings this backend has no use for, one line each.
-pub(crate) fn ignored_warnings(command: &str, parsed: &startup::Parsed) -> Vec<String> {
+/// The settings this backend has no use for, as typed values; the caller prints them.
+pub(crate) fn ignored_warnings(command: &str, parsed: &startup::Parsed) -> Vec<startup::IgnoredSetting> {
     ignored_warnings_on(startup::Backend::current(), command, parsed)
 }
 
 /// [`ignored_warnings`] for an explicit backend, so the policy can be checked on any machine.
-pub(crate) fn ignored_warnings_on(backend: startup::Backend, command: &str, parsed: &startup::Parsed) -> Vec<String> {
-    let mut warnings: Vec<String> = startup::SETTING_FIELDS
+pub(crate) fn ignored_warnings_on(backend: startup::Backend, command: &str, parsed: &startup::Parsed) -> Vec<startup::IgnoredSetting> {
+    let mut warnings: Vec<startup::IgnoredSetting> = startup::SETTING_FIELDS
         .iter()
         .filter_map(|setting| {
             let origin = parsed.origin(setting)?;
             let fallback = startup::ignored(setting, backend, command)?;
-            Some(ignored_warning(setting, origin, backend, fallback))
+            Some(startup::IgnoredSetting { setting, origin, backend, fallback })
         })
         .collect();
     if backend == startup::Backend::Metal && command == "serve" {
         if let Some(origin) = parsed.origin("tool_prefix_file") {
-            warnings.push(ignored_warning(
-                "tool_prefix_file",
+            warnings.push(startup::IgnoredSetting {
+                setting: "tool_prefix_file",
                 origin,
                 backend,
-                "the loopback Multi-Stream WebUI has no Messages request scheduler or checkpoint parking",
-            ));
+                fallback: startup::Fallback::WebuiNoScheduler,
+            });
         }
     }
     warnings
 }
 
-/// One line per ignored setting: the option as it was given, its origin, the backend and the
-/// fallback that applies. Subcommand handlers use the same shape for anything only they know.
-pub(crate) fn warn_ignored_setting(setting: &str, origin: startup::Origin, backend: startup::Backend, fallback: &str) {
-    eprintln!("{}", ignored_warning(setting, origin, backend, fallback));
-}
-
-fn ignored_warning(setting: &str, origin: startup::Origin, backend: startup::Backend, fallback: &str) -> String {
-    let option = match origin {
-        startup::Origin::Cli => format!("--{}", setting.replace('_', "-")),
-        startup::Origin::Env => format!("INKSPREN__{}", setting.to_uppercase()),
-        startup::Origin::File => setting.to_string(),
-    };
-    format!("[inkspren] {option} ({}) is ignored on {backend}; {fallback}", origin.describe())
+/// Warnings for explicitly set settings the cartridge action does not use.
+fn cartridge_warnings(args: &crate::cartridge_cli::CartridgeArgs, parsed: &startup::Parsed) -> Vec<startup::IgnoredSetting> {
+    let backend = startup::Backend::current();
+    startup::SETTING_FIELDS
+        .iter()
+        .filter_map(|setting| {
+            let origin = parsed.origin(setting)?;
+            if args.uses_setting(setting) {
+                return None;
+            }
+            Some(startup::IgnoredSetting { setting, origin, backend, fallback: startup::Fallback::CartridgeAction(args.name()) })
+        })
+        .collect()
 }
 
 /// Resolve the typed layers into [`Opts`] for one command, after [`validate`] accepted them.
-pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result<Opts> {
+pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::result::Result<Opts, startup::StartupError> {
     let c = &parsed.startup;
     let prompt = match c.file.as_ref().filter(|_| parsed.prompt_from_file()) {
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|error| format!("read prompt file {}: {error}", path.display()))?,
+        Some(path) => std::fs::read_to_string(path).map_err(|source| startup::StartupError::PromptFile {
+            path: path.display().to_string(),
+            source,
+        })?,
         None => c.prompt.clone(),
     };
     let webui = matches!(command, "serve" | "multistream");
@@ -399,8 +396,8 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
     };
     if o.seed == 0 {
         o.seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos() as u64;
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
     }
     Ok(o)
 }
@@ -415,11 +412,13 @@ fn backend_is_metal() -> bool {
 }
 
 /// A command's own validation failure is a usage error: reported on stderr, exit code 2.
-fn usage(result: std::result::Result<(), String>) -> Result<()> {
+pub(crate) fn usage<E: Into<startup::UsageError>>(result: std::result::Result<(), E>) -> Result<()> {
     match result {
         Ok(()) => Ok(()),
-        Err(message) => {
-            eprintln!("{message}");
+        Err(error) => {
+            let error = error.into();
+            tracing::error!(error = ?error, "usage error");
+            eprintln!("{error}");
             std::process::exit(2);
         }
     }
@@ -427,7 +426,9 @@ fn usage(result: std::result::Result<(), String>) -> Result<()> {
 
 /// Parse the command line the way the executable does: help prints and exits 0, an invalid
 /// invocation reports and exits 2, anything else becomes the command's [`Opts`].
-pub(crate) fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<(String, Opts)> {
+pub(crate) fn parse_args(
+    argv: impl IntoIterator<Item = String>,
+) -> Result<(String, Opts)> {
     let parsed = parse_layers(argv)?;
     let command = parsed.command.as_str().to_string();
     let options = startup_options(&command, &parsed)?;
@@ -457,8 +458,9 @@ fn parse_layers(argv: impl IntoIterator<Item = String>) -> Result<startup::Parse
         Err(startup::ParseError::Other(error)) => return Err(error.into()),
     };
     let command = parsed.command.as_str();
-    if let Err(message) = validate(command, &parsed) {
-        eprintln!("{message}");
+    if let Err(error) = validate(command, &parsed) {
+        tracing::error!(error = ?error, "usage error");
+        eprintln!("{error}");
         std::process::exit(2);
     }
     Ok(parsed)
@@ -527,18 +529,35 @@ pub(crate) fn resolve_startup(command: &str, options: &mut Opts) -> Result<()> {
     Ok(())
 }
 
+/// Opt-in structured events on stderr: `INKSPREN_LOG=info` (or `RUST_LOG`), off otherwise.
+/// Warnings and errors never depend on it, and no prompt or setting value is ever logged.
+pub(crate) fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+    let filter = EnvFilter::try_from_env("INKSPREN_LOG").or_else(|_| EnvFilter::try_from_default_env());
+    if let Ok(filter) = filter {
+        tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    }
+}
+
 pub(crate) fn main() -> Result<()> {
+    let span = tracing::info_span!("startup");
+    let _guard = span.enter();
     let argv = std::env::args_os()
         .skip(1)
         .map(|arg| arg.into_string())
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(|_| "command-line arguments must be valid UTF-8".to_string())?;
+        .map_err(|_| startup::StartupError::NonUtf8Args)?;
     let parsed = parse_layers(argv)?;
     let command = parsed.command.as_str().to_string();
+    let backend = startup::Backend::current();
+    let set_in = |origin| startup::SETTING_FIELDS.iter().filter(|s| parsed.origin(s) == Some(origin)).count();
+    tracing::info!(command, backend = %backend, cli = set_in(startup::Origin::Cli), env = set_in(startup::Origin::Env), file = set_in(startup::Origin::File), "layers resolved");
     let mut options = startup_options(&command, &parsed)?;
     for warning in ignored_warnings(&command, &parsed) {
+        tracing::warn!(setting = warning.setting, origin = ?warning.origin, backend = %warning.backend, fallback = %warning.fallback, "setting ignored");
         eprintln!("{warning}");
     }
+    tracing::info!(command, "dispatch");
     // Everything that borrows the layers happens before a match arm moves the command away.
     if let startup::Command::Cartridge(args) = &parsed.command {
         let settings = cartridge_settings(&parsed);
@@ -589,7 +608,7 @@ pub(crate) fn main() -> Result<()> {
         }
         #[cfg(all(target_os = "macos", feature = "metal"))]
         startup::Command::Debug(debug) => {
-            usage(debug.action.validate(&options.reference).map_err(str::to_string))?;
+            usage(debug.action.validate(&options.reference))?;
             return metal_cli::diagnostics(debug.action, &options);
         }
         #[cfg(all(target_os = "macos", feature = "metal"))]
@@ -702,28 +721,7 @@ fn cartridge_settings(parsed: &startup::Parsed) -> crate::cartridge_cli::Cartrid
     }
 }
 
-/// Warnings for explicitly set settings the cartridge action does not use.
-fn cartridge_warnings(args: &crate::cartridge_cli::CartridgeArgs, parsed: &startup::Parsed) -> Vec<String> {
-    startup::SETTING_FIELDS
-        .iter()
-        .filter_map(|setting| {
-            let origin = parsed.origin(setting)?;
-            if args.uses_setting(setting) {
-                return None;
-            }
-            Some(warn_cartridge_setting(setting, origin, args.name()))
-        })
-        .collect()
-}
 
-fn warn_cartridge_setting(setting: &str, origin: startup::Origin, action: &str) -> String {
-    let option = match origin {
-        startup::Origin::Cli => format!("--{}", setting.replace('_', "-")),
-        startup::Origin::Env => format!("INKSPREN__{}", setting.to_uppercase()),
-        startup::Origin::File => setting.to_string(),
-    };
-    format!("[inkspren] {option} ({}) is ignored by cartridge {action}; that action does not use it", origin.describe())
-}
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn release_options(parsed: &startup::Parsed, options: &Opts) -> metal_startup::ReleaseOptions {
@@ -749,9 +747,9 @@ fn metal_release(
     model_explicit: bool,
 ) -> Result<()> {
     if !model_explicit {
-        usage(Err("--model PATH is required by Metal serve and the release modes".to_string()))?;
+        usage(Err(startup::UsageError::MetalModelRequired))?;
     }
-    usage(release.validate(action, &options.reference).map_err(str::to_string))?;
+    usage(release.validate(action, &options.reference))?;
     metal_release_cli::command(action, options, &release)
 }
 

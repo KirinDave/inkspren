@@ -370,7 +370,7 @@ fn inspect(paths: Vec<String>) -> crate::Result<()> {
         }
     }
     if failed {
-        return Err("one or more cartridges could not be inspected".into());
+        return Err(crate::cli::startup::StartupError::Reported.into());
     }
     Ok(())
 }

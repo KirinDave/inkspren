@@ -22,6 +22,7 @@ base64 = "0.23.1"
 arrayvec = "0.7"
 bytes = "1"
 facet = "0.46"
+facet-error = "0.46"
 figue = "=4.0.5"
 libc = "0.2"
 memchr = "2"
@@ -51,6 +52,8 @@ cudarc = { version = "0.19.10", default-features = false, features = ["std", "dr
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"], optional = true }
 futures-util = { version = "0.3", default-features = false, optional = true }
 tokio = { version = "1", features = ["net", "rt", "sync", "time"], optional = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 
 [dev-dependencies]
 tempfile = "3"

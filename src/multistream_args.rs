@@ -2,7 +2,8 @@
 //! `serve` (adapter, port, max-kv, max-ticks, silence-penalty, temperature, seed, patches) is a
 //! root setting, so the two backends spell those the same way.
 
-use super::{Opts, startup};
+use super::startup;
+use crate::Opts;
 use figue as args;
 use std::path::PathBuf;
 use facet::Facet;
@@ -49,39 +50,39 @@ pub(crate) struct MultistreamArgs {
 
 impl MultistreamArgs {
     /// The rules that need both the arguments and the shared settings.
-    pub(crate) fn validate(&self, options: &Opts, parsed: &startup::Parsed) -> std::result::Result<(), String> {
+    pub(crate) fn validate(&self, options: &Opts, parsed: &startup::Parsed) -> std::result::Result<(), startup::UsageError> {
+        use startup::UsageError;
         if options.max_kv == 0 {
-            return Err("--max-kv must be a positive number of keys".into());
+            return Err(UsageError::MaxKvPositive);
         }
         if matches!(options.max_ticks, Some(0)) {
-            return Err("--max-ticks must be a positive tick count".into());
+            return Err(UsageError::MaxTicksPositive);
         }
         let adapter_given = parsed.origin("adapter").is_some();
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             if self.base && adapter_given {
-                return Err("--base and --adapter are exclusive".into());
+                return Err(UsageError::BaseAndAdapter);
             }
             if self.layout.is_some() && !self.base {
-                return Err("--layout is only supported with --base; the adapter declares its layout".into());
+                return Err(UsageError::LayoutWithoutBase);
+            }
+            if !adapter_given && !self.base {
+                return Err(UsageError::AdapterOrBaseRequired);
             }
         }
         #[cfg(all(target_os = "macos", feature = "metal"))]
         {
             let _ = self;
             if !adapter_given {
-                return Err("--adapter PATH is required on Metal".into());
+                return Err(UsageError::AdapterRequired);
             }
         }
-        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        #[cfg(not(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", feature = "metal"))))]
         {
+            let _ = self;
             if !adapter_given {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                if !self.base {
-                    return Err("one of --adapter PATH or --base is required".into());
-                }
-                #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-                return Err("--adapter PATH is required".into());
+                return Err(UsageError::AdapterRequired);
             }
         }
         Ok(())
