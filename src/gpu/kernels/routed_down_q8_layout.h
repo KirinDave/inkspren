@@ -10,6 +10,13 @@
 
 namespace ink_routed_gu {
 
+INK_DOWN_LAYOUT uint32_t q2_signed_word(uint32_t packed) {
+    uint32_t lanes = (packed | (packed << 12)) & 0x000f000f;
+    lanes = (lanes | (lanes << 6)) & 0x03030303;
+    // Bias each byte without borrowing from its neighbours.
+    return ((lanes | 0x80808080) - 0x01010101) ^ 0x80808080;
+}
+
 template <Down F>
 INK_DOWN_LAYOUT uint32_t down_q8_word(const uint8_t *block, uint32_t word) {
     uint32_t packed = 0;

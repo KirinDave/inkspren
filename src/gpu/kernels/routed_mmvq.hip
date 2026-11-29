@@ -199,6 +199,21 @@ GU(iq1_s)
 namespace {
 template <Down F>
 __device__ __forceinline__ float down_group(const uint8_t *w, const Q8_1 &q, uint32_t group) {
+#if defined(__gfx1201__)
+    if constexpr (F == Down::q2_0) {
+        const uint8_t *block = w + (group / 2) * down_block_bytes<F>;
+        uint32_t packed[2];
+        ink_memcpy(packed, block + 2 + (group % 2) * 8, sizeof(packed));
+        int low = 0, high = 0;
+        #pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            low = dot4(q2_signed_word((packed[0] >> (8 * i)) & 255), q.q[i], low);
+            high = dot4(q2_signed_word((packed[1] >> (8 * i)) & 255), q.q[i + 4], high);
+        }
+        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
+        return (d * q8_d(q)) * float(low + high);
+    }
+#endif
     const uint8_t *block = w + (group * 32 / down_block_cols<F>) * down_block_bytes<F>;
     const uint32_t first = group * 32 % down_block_cols<F>;
     int low = 0, high = 0;
