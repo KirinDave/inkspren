@@ -973,6 +973,7 @@ dependencies = [
  "serde_json",
  "smallvec 1.16.3",
  "smol_str",
+ "strip-ansi-escapes",
  "tempfile",
  "tokio",
  "tower",

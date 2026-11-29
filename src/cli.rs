@@ -114,9 +114,18 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
     let given = |field: &str| parsed.given_on_cli(field);
     #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "rocm"))]
     if command == "serve" {
-        for flag in ["system", "raw", "prompt", "file", "quiet", "hide-thinking", "reference", "stop"] {
-            if given(flag) {
-                return Err(format!("--{flag} is not supported by serve").into());
+        for (field, flag) in [
+            ("system", "--system"),
+            ("raw", "--raw"),
+            ("prompt", "--prompt"),
+            ("file", "--file"),
+            ("quiet", "--quiet"),
+            ("hide_thinking", "--hide-thinking"),
+            ("ref", "--ref"),
+            ("stop", "--stop"),
+        ] {
+            if given(field) {
+                return Err(format!("{flag} is not supported by serve").into());
             }
         }
     }
@@ -201,7 +210,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
     let mut o = Opts {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         release: metal_release_cli::supports(command)
-            .then(|| metal_release_cli::Options { temp_set: c.temp.is_some(), ..Default::default() }),
+            .then(|| metal_release_cli::Options::from_startup(c.temp.is_some())),
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
         port: c.port,
         #[cfg(all(feature = "serve", target_os = "linux", target_arch = "x86_64"))]
@@ -293,7 +302,11 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> Result
 /// Parse the command line the way the executable does: help prints and exits 0, an invalid
 /// invocation reports and exits 2, anything else becomes the command's [`Opts`].
 pub(crate) fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<(String, Opts)> {
-    let parsed = match startup::parse(argv, None, startup::xdg_config_home()) {
+    let parsed = startup::parse(argv, None, startup::xdg_config_home()).and_then(|parsed| match parsed.command {
+        startup::Command::Help => Err(startup::ParseError::Help),
+        _ => Ok(parsed),
+    });
+    let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(startup::ParseError::Help) => {
             println!("{}", startup::help_text());
@@ -305,12 +318,7 @@ pub(crate) fn parse_args(argv: impl IntoIterator<Item = String>) -> Result<(Stri
         }
         Err(startup::ParseError::Other(error)) => return Err(error.into()),
     };
-    let command = parsed.command;
-    if command == startup::Command::Help {
-        println!("{}", startup::help_text());
-        std::process::exit(0);
-    }
-    let command = command.as_str().to_string();
+    let command = parsed.command.as_str().to_string();
     let options = startup_options(&command, &parsed)?;
     Ok((command, options))
 }

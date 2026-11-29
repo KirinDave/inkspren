@@ -32,6 +32,34 @@ Use `inkling policy` to evaluate a designer-authored policy from JSONL game stat
 and observations. See the [shopkeeper and lift examples](examples/policies/README.md)
 for the CPU interpreter and native GPU commands.
 
+## Configuration
+
+Every option of `run`, `chat`, `serve`, `bench`, and `check` comes from four layers, highest
+first: the command line; `INKLING__<FIELD>` environment variables (`INKLING__TEMP=0.7`,
+`INKLING__PARKING_RAM_MIB=1024`); `--cfg FILE`, or `$XDG_CONFIG_HOME/inky/config.jsonc` when
+present; then the defaults that `inkling help` lists. A missing `--cfg` file is an error; the
+XDG file is optional. Unknown `INKLING__*` variables and unknown file keys are errors rather
+than being ignored, and a higher value replaces a lower one as a whole (a repeated `--patch`
+does not extend a list set in the environment).
+
+```jsonc
+// ~/.config/inky/config.jsonc
+{
+  "model": "iq3",
+  "n": 1024,
+  "effort": "low",
+  "patch": ["loop-escape"],
+  "port": 8899
+}
+```
+
+`-n` and `--temp` stay optional: omitted means the command's own default (`2048` new tokens,
+`128` for `bench`; temperature `1.0`), while an explicit `0` is kept. Lists take an array in
+the file and a comma-separated value in the environment (`INKLING__PATCH=loop-escape,off`; a
+single element cannot be given through the environment). `serve` uses the configured sampling
+as the default for requests that omit `temperature`, `top_p`, or `top_k`; a request's own
+values win for that request.
+
 ## Linux (ROCm)
 
 `run`, `chat`, and `serve` use LoopCD-Hidden guidance by default. Pass

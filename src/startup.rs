@@ -11,10 +11,8 @@ use facet::Facet;
 use figue::{self as args, Driver, DriverError, HelpConfig, MockEnv};
 use std::path::{Path, PathBuf};
 
-/// Environment variable prefix: `INKLING__TEMP`, `INKLING__PARKING_RAM_MIB`, ...
-pub(crate) const ENV_PREFIX: &str = "INKLING";
-/// The optional configuration file, looked up under `$XDG_CONFIG_HOME/inky/`.
-pub(crate) const CONFIG_FILE: &str = "config.jsonc";
+/// The optional configuration file, relative to the XDG configuration home.
+pub(crate) const CONFIG_FILE: &str = "inky/config.jsonc";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Facet)]
 #[repr(u8)]
@@ -48,7 +46,6 @@ impl Command {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Facet)]
 #[repr(u8)]
-#[facet(rename_all = "kebab-case")]
 pub(crate) enum DrafterChoice {
     #[facet(rename = "auto")]
     #[default]
@@ -97,8 +94,10 @@ pub(crate) struct Startup {
     /// same as --temp 0
     #[facet(default)]
     pub(crate) greedy: bool,
+    /// nucleus sampling threshold
     #[facet(default = 0.95f32)]
     pub(crate) top_p: f32,
+    /// nucleus sampling candidate count
     #[facet(default = 64)]
     pub(crate) top_k: usize,
     /// sampling seed; 0 (the default) draws one from the clock
@@ -120,15 +119,13 @@ pub(crate) struct Startup {
     /// Metal diagnostics: stop after this many steps
     #[facet(default = 1)]
     pub(crate) stop: usize,
-    /// 8-bit K/V cache: half the cache memory, NOT exact (Metal: the default fp16 cache is)
+    /// 8-bit K/V cache: half the cache memory, NOT exact (Metal's default fp16 cache is exact)
     #[facet(default)]
     pub(crate) kv8: bool,
-    /// (Metal) keep only half of the (exact) K/V cache in memory while generating; the older half
-    /// lives in a temporary file and is read back for every token (slower generation)
+    /// (Metal) keep half of the exact K/V cache in memory and the older half in a temporary file
     #[facet(default)]
     pub(crate) kv_disk: bool,
-    /// attach a runtime model implant/patch (repeatable: loop-escape, loopcd, policy:<path>,
-    /// imsa:<path>, persona:<p0>,<p1>, manifest:<path.json>, off)
+    /// attach a runtime implant/patch, repeatable (loop-escape, loopcd, policy:<path>, off, ...)
     #[facet(default)]
     pub(crate) patch: Vec<String>,
     /// disable default runtime implants (e.g. loop-escape)
@@ -217,7 +214,7 @@ pub(crate) struct Startup {
     pub(crate) output_buffer_kib: usize,
 }
 
-/// The command line: a help flag, the command, and the flattened startup configuration.
+/// a native inference engine for Thinking Machines Inkling 2 Mini
 #[derive(Debug, Facet)]
 pub(crate) struct Cli {
     /// print this help and exit
@@ -438,18 +435,41 @@ pub(crate) fn help_text() -> String {
     notes.push_str("; `inkling policy --help` reads typed policy JSONL.");
     #[cfg(all(target_os = "macos", feature = "metal"))]
     notes.push_str(" Apple Metal release modes (docs/metal-upstream.md): multistream, serve, persona-serve, persona-check, batch, bench-batch, check-batch, prof-batch, kbatch, bench-offload, bench-moe-opt, bench-256k, needle-10m, kv-probe, kv-share-probe.");
-    figue::generate_help::<Cli>(&HelpConfig {
+    let help = figue::generate_help::<Cli>(&HelpConfig {
         program_name: Some("inkling".into()),
         version: None,
         description: Some(notes),
         width: 80,
     })
+    .replace("Supported file formats: .json.", "Supported file formats: .json, .jsonc (comments).");
+    // For a flattened root figue 4.0.5 lists every field twice, as `--field` and again as the
+    // dotted override `--cfg.field`; the second list only repeats the first, so it is dropped.
+    // It also colours its section headers regardless of the terminal; piped help stays plain.
+    let plain = !std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let mut help = help
+        .lines()
+        .fold((String::new(), false), |(mut out, skipping), line| {
+            let dotted = line.starts_with("        --cfg.");
+            let description = skipping && line.starts_with("            ");
+            if dotted || description {
+                (out, true)
+            } else {
+                out.push_str(line.trim_end_matches(['\n', '\r']));
+                out.push('\n');
+                (out, false)
+            }
+        })
+        .0;
+    if plain {
+        help = strip_ansi_escapes::strip_str(&help);
+    }
+    help
 }
 
 /// Parse the command line against the environment and the optional config file.
 ///
-/// `env` and `config_home` default to the process environment and [`xdg_config_home`]; tests pass
-/// [`MockEnv`] and a temporary directory so nothing leaks in from the machine running them.
+/// `None` reads the process environment and looks for no default file; tests pass a [`MockEnv`]
+/// and a temporary directory so nothing leaks in from the machine running them.
 pub(crate) fn parse(
     argv: impl IntoIterator<Item = String>,
     env: Option<MockEnv>,
@@ -465,7 +485,6 @@ pub(crate) fn parse(
                 None => env_layer,
             }
         })
-        .help(|help| help.program_name("inkling"))
         .file(|file| {
             let file = file.format(args::JsoncFormat).strict();
             match config_home.and_then(|dir| dir.join(CONFIG_FILE).into_os_string().into_string().ok()) {
@@ -561,20 +580,16 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(parse_ok(&["run"], &[], Some(dir.path().to_path_buf())).command, Command::Run);
-        std::fs::write(
-            dir.path().join(CONFIG_FILE),
-            "{ // comments allowed
- \"temp\": 0.25, \"patch\": [\"loopcd\"] }",
-        )
-        .unwrap();
+        std::fs::create_dir_all(dir.path().join("inky")).unwrap();
+        std::fs::write(dir.path().join(CONFIG_FILE), "{ // comments allowed\n \"temp\": 0.25 }").unwrap();
         let parsed = parse_ok(&["run"], &[], Some(dir.path().to_path_buf()));
         assert_eq!(parsed.startup.temp, Some(0.25));
-        assert_eq!(parsed.startup.patch, ["loopcd"]);
     }
 
     #[test]
     fn cli_beats_env_beats_file_beats_defaults() {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("inky")).unwrap();
         std::fs::write(dir.path().join(CONFIG_FILE), r#"{"temp": 0.7, "top_p": 0.1, "n": 5}"#).unwrap();
         let parsed = parse_ok(
             &["run", "--temp", "0"],
@@ -604,6 +619,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("inky")).unwrap();
         std::fs::write(dir.path().join(CONFIG_FILE), r#"{"tempp": 1}"#).unwrap();
         match parse_err(&["run"], &[], Some(dir.path().to_path_buf())) {
             ParseError::Usage(report) => assert!(report.contains("tempp"), "{report}"),

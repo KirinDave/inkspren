@@ -67,6 +67,15 @@ impl Default for Options {
 }
 
 impl Options {
+    /// The release options as the typed startup layers leave them: only an explicit temperature
+    /// is recorded, since the release modes read everything else from `Opts`.
+    pub(super) fn from_startup(temp_set: bool) -> Self {
+        Self {
+            temp_set,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn parse(&mut self, flag: &str, mut value: impl FnMut() -> String) -> Result<bool> {
         match flag {
             "-a" | "--adapter" => self.adapter = value(),
