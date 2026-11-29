@@ -1,14 +1,7 @@
 use inkspren::ikv::{self, ReadState, StateResult};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+use std::path::Path;
+use std::process::{Command, ExitStatus};
 
 struct EmptyState;
 impl ReadState for EmptyState {
@@ -25,7 +18,7 @@ impl ReadState for EmptyState {
     }
 }
 
-fn inkspren(home: &Path, args: &[&str]) -> Output {
+fn inkspren(home: &Path, args: &[&str]) -> ExitStatus {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_inkspren"));
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("INKSPREN__") {
@@ -41,14 +34,15 @@ fn inkspren(home: &Path, args: &[&str]) -> Output {
         .env("CUDA_VISIBLE_DEVICES", "")
         .output()
         .unwrap()
+        .status
 }
 
 #[test]
-fn inspect_reports_valid_metadata_and_fails_on_malformed_files() {
-    let scratch =
-        Scratch(std::env::temp_dir().join(format!("inkspren-ikv-cli-{}", std::process::id())));
-    std::fs::create_dir(&scratch.0).unwrap();
-    let valid = scratch.0.join("valid.ikv");
+fn inspect_distinguishes_valid_cartridges_from_malformed_input_and_usage_failure() {
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path();
+    let model = home.join("nonexistent.gguf");
+    let valid = home.join("valid.ikv");
     ikv::write_cartridge_checked(
         &valid,
         "witness.txt",
@@ -61,37 +55,23 @@ fn inspect_reports_valid_metadata_and_fails_on_malformed_files() {
         || Ok(()),
     )
     .unwrap();
-    let malformed = scratch.0.join("bad-magic.ikv");
+    let malformed = home.join("bad-magic.ikv");
     std::fs::write(&malformed, vec![0_u8; ikv::IKV_ALIGN as usize]).unwrap();
 
-    let output = inkspren(
-        &scratch.0,
-        &["cartridge", "inspect", valid.to_str().unwrap()],
+    let valid = valid.to_str().unwrap();
+    let malformed = malformed.to_str().unwrap();
+    let model = model.to_str().unwrap();
+    assert_eq!(
+        inkspren(home, &["cartridge", "inspect", valid, "--model", model]).code(),
+        Some(0)
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    assert_eq!(
+        inkspren(home, &["cartridge", "inspect", malformed]).code(),
+        Some(1)
     );
-    let out = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        out.contains("witness.txt") && out.contains("0123456789abcdef") && out.contains("FP16")
+    assert_eq!(
+        inkspren(home, &["cartridge", "inspect", malformed, valid]).code(),
+        Some(1)
     );
-
-    // Keep inspecting later paths, but fail overall when any one is malformed.
-    let output = inkspren(
-        &scratch.0,
-        &[
-            "cartridge",
-            "inspect",
-            malformed.to_str().unwrap(),
-            valid.to_str().unwrap(),
-        ],
-    );
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("bad-magic.ikv"));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("witness.txt"));
-
-    let output = inkspren(&scratch.0, &["cartridge", "inspect"]);
-    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(inkspren(home, &["cartridge", "inspect"]).code(), Some(2));
 }

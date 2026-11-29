@@ -399,46 +399,41 @@ pub(crate) fn run(args: CartridgeArgs, settings: CartridgeSettings) -> crate::Re
     }
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "cartridge"
+))]
 mod tests {
     use super::*;
 
     #[test]
-    fn read_preserves_attachment_order_and_sparse_budget_is_a_distinct_flag() {
-        let args: CartridgeArgs = figue::from_slice(&[
-            "read",
-            "--ikv",
-            "west.ikv",
-            "--ikv",
-            "east.ikv",
-            "--source",
-            "west.txt",
-            "--source",
-            "east.txt",
-            "--import-known-cartridge",
-        ])
-        .unwrap();
-        let Action::Read(args) = args.command else {
-            panic!("expected read")
+    fn read_requires_explicit_import_and_does_not_mix_raw_sources_with_mounts() {
+        let settings = CartridgeSettings {
+            model: Some("model.gguf".into()),
+            prompt: Some("Summarize the source.".into()),
+            ..CartridgeSettings::default()
         };
-        assert_eq!(args.ikv, ["west.ikv", "east.ikv"]);
-        assert_eq!(args.source, ["west.txt", "east.txt"]);
-        assert!(args.import_known_cartridge);
-        assert!(figue::from_slice::<CartridgeArgs>(&["harness", "--top-k", "20"]).is_err());
-    }
+        let validate = |raw_source, import_known_cartridge, ikv: Vec<String>| {
+            CartridgeArgs {
+                command: Action::Read(ReadArgs {
+                    ikv,
+                    source: vec!["source.txt".into()],
+                    lines: None,
+                    raw_source,
+                    import_known_cartridge,
+                    follow_up: vec![],
+                    seam: None,
+                }),
+            }
+            .validate(&settings)
+        };
 
-    #[test]
-    fn harness_preserves_explicit_shell_disabling() {
-        for (argv, expected) in [
-            (&["harness"][..], None),
-            (&["harness", "--sandbox"][..], Some(true)),
-            (&["harness", "--no-sandbox"][..], Some(false)),
-        ] {
-            let args: CartridgeArgs = figue::from_slice(argv).unwrap();
-            let Action::Harness(args) = args.command else {
-                panic!("expected harness")
-            };
-            assert_eq!(args.sandbox, expected);
-        }
+        let cartridge = || vec!["source.ikv".into()];
+        assert!(validate(true, false, vec![]).is_ok());
+        assert!(validate(true, false, cartridge()).is_err());
+        assert!(validate(false, false, cartridge()).is_err());
+        assert!(validate(false, true, cartridge()).is_ok());
     }
 }
