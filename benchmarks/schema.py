@@ -142,7 +142,7 @@ ENGINE_REFERENCE_BASELINES: list[dict[str, Any]] = [
 MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
     "models": [
         {"id": "inkling_2_mini_ref", "label": "Inkling 2 Mini (stock)", "params": "5.4B / 26.4B"},
-        {"id": "gpt_6_luna_ref", "label": "GPT-6 Luna", "params": "API"},
+        {"id": "gpt_6_luna_ref", "label": "GPT-6 Luna", "params": "via Codex"},
         {"id": "qwen3_8_27b", "label": "Qwen3.8-27B", "params": "27.0B dense"},
         {"id": "nemotron_3_5_super", "label": "Nemotron 3.5 Super VL", "params": "12.0B / 124.5B"},
         {"id": "muse_glimmer", "label": "Muse Glimmer", "params": "30.0B dense"},
@@ -153,6 +153,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "DeepSWE v1.1",
             "category": "Agentic Coding",
             "harness": "mini-swe-agent v2.4.6",
+            "total_tasks": 113,
             "saturation": "Unsaturated (sweet spot)",
             "scores": {
                 "inkling_2_mini_ref": 48.2,
@@ -167,6 +168,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "Terminal-Bench v2.1",
             "category": "Agentic CLI",
             "harness": "pi v0.83.0 / Docker",
+            "total_tasks": 89,
             "saturation": "Moderate (89 tasks)",
             "scores": {
                 "inkling_2_mini_ref": 71.6,
@@ -181,6 +183,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "Terminal-Bench v4.0",
             "category": "Agentic CLI",
             "harness": "mini-swe-agent v2.4.6",
+            "total_tasks": 66,
             "saturation": "Very unsaturated",
             "scores": {
                 "inkling_2_mini_ref": 5.6,
@@ -195,6 +198,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "SWE-bench Pro v2 (Hard)",
             "category": "Agentic Coding",
             "harness": "mini-swe-agent v2.4.6 (51 tasks)",
+            "total_tasks": 51,
             "saturation": "Compact, high signal",
             "scores": {
                 "inkling_2_mini_ref": 77.9,
@@ -209,6 +213,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "SWE-bench Verified",
             "category": "Agentic Coding",
             "harness": "bash-only / agent",
+            "total_tasks": 500,
             "saturation": "Near-saturated at top",
             "scores": {
                 "inkling_2_mini_ref": 79.2,
@@ -223,6 +228,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "Apex 2025",
             "category": "Competition Math",
             "harness": "exact match (12 olympiad problems)",
+            "total_tasks": 12,
             "saturation": "Very unsaturated",
             "scores": {
                 "inkling_2_mini_ref": 34.4,
@@ -237,6 +243,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "AIME 2025",
             "category": "Competition Math",
             "harness": "MathArena exact integer (30 problems)",
+            "total_tasks": 30,
             "saturation": "Moderate",
             "scores": {
                 "inkling_2_mini_ref": None,
@@ -251,6 +258,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "AIME 2026",
             "category": "Competition Math",
             "harness": "MathArena exact integer (30 problems)",
+            "total_tasks": 30,
             "saturation": "Unsaturated (2026)",
             "scores": {
                 "inkling_2_mini_ref": None,
@@ -265,6 +273,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "HLE-Diamond",
             "category": "Expert Reasoning",
             "harness": "exact / judge",
+            "total_tasks": 1000,
             "saturation": "Very unsaturated",
             "scores": {
                 "inkling_2_mini_ref": 15.2,
@@ -279,6 +288,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
             "benchmark": "LongBench v2",
             "category": "Long Context",
             "harness": "multiple-choice",
+            "total_tasks": 503,
             "saturation": "Good KV-tier discriminator",
             "scores": {
                 "inkling_2_mini_ref": 66.9,

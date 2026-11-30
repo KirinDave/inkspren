@@ -221,8 +221,24 @@ impl Protocol {
                         }));
                     }
                 }
-                Turn::Assistant { text, calls } => {
-                    if !text.is_empty() || calls.is_empty() {
+                Turn::Assistant {
+                    thinking,
+                    text,
+                    calls,
+                } => {
+                    if !thinking.is_empty() {
+                        message(
+                            &mut tokens,
+                            &mut bounds,
+                            self.model,
+                            None,
+                            self.thinking,
+                            thinking,
+                            None,
+                            None,
+                        )?;
+                    }
+                    if !text.is_empty() || (calls.is_empty() && thinking.is_empty()) {
                         message(
                             &mut tokens,
                             &mut bounds,
@@ -495,8 +511,8 @@ pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> 
         return Err(crate::ServeGpuError::ToolPrefixRequiresConcurrent.into());
     }
     let serial = Serial::new(options, tk, &protocol, &effort);
-    Ok(inkspren_serve::run(
-        options.port,
+    Ok(inkspren_serve::run_on(
+        std::net::SocketAddr::from((options.host, options.port)),
         inkspren_serve::Sampling::of(options),
         (
             &mut *session,
@@ -739,6 +755,7 @@ mod tests {
             messages: vec![
                 Turn::User("first".into()),
                 Turn::Assistant {
+                    thinking: String::new(),
                     text: " prior answer\n".into(),
                     calls: vec![],
                 },
@@ -790,6 +807,7 @@ mod tests {
             messages: vec![
                 Turn::User("ask".into()),
                 Turn::Assistant {
+                    thinking: String::new(),
                     text: "checking".into(),
                     calls: vec![lookup, next.clone()],
                 },
@@ -799,6 +817,7 @@ mod tests {
                     is_error: false,
                 },
                 Turn::Assistant {
+                    thinking: String::new(),
                     text: String::new(),
                     calls: vec![next],
                 },
@@ -958,6 +977,7 @@ mod tests {
             cache_marks: Vec::new(),
             system: None,
             messages: vec![Turn::Assistant {
+                thinking: String::new(),
                 text: String::new(),
                 calls: vec![Call {
                     name: "lookup".into(),

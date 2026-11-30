@@ -26,7 +26,11 @@ pub enum Turn {
     User(String),
     /// A plain user turn with at least one image block, as ordered content parts.
     UserMedia(Vec<Part>),
-    Assistant { text: String, calls: Vec<Call> },
+    Assistant {
+        thinking: String,
+        text: String,
+        calls: Vec<Call>,
+    },
     Result {
         name: String,
         text: String,
@@ -273,16 +277,39 @@ fn decode_assistant<'a>(
 ) -> Result<Turn, ApiError> {
     let Some(blocks) = content.as_array() else {
         return Ok(Turn::Assistant {
+            thinking: String::new(),
             text: text(content, field, Site::Text(turn), marks)?,
             calls: Vec::new(),
         });
     };
+    let mut thinking = String::new();
     let mut text = String::new();
     let mut calls = Vec::new();
     for (index, value) in blocks.iter().enumerate() {
         let field = format!("{field}[{index}]");
         let block = object(value, &field)?;
         match string(block, "type", &field)? {
+            "thinking" if text.is_empty() && calls.is_empty() => {
+                check_fields(
+                    block,
+                    &["type", "thinking", "signature", "cache_control"],
+                    &field,
+                )?;
+                thinking.push_str(string(block, "thinking", &field)?);
+                if let Some(sig) = block.get("signature") {
+                    if !sig.is_string() {
+                        return Err(ApiError::invalid(format!(
+                            "{field}.signature must be a string"
+                        )));
+                    }
+                }
+                let _ = cache_control::ttl(block, &field)?;
+            }
+            "thinking" => {
+                return Err(ApiError::invalid(format!(
+                    "{field}: assistant thinking must precede text and tool calls"
+                )));
+            }
             "text" if calls.is_empty() => {
                 check_fields(block, &["type", "text", "cache_control"], &field)?;
                 text.push_str(string(block, "text", &field)?);
@@ -337,7 +364,7 @@ fn decode_assistant<'a>(
             }
         }
     }
-    Ok(Turn::Assistant { text, calls })
+    Ok(Turn::Assistant { thinking, text, calls })
 }
 
 fn decode_results(
@@ -511,11 +538,13 @@ mod tests {
         let expected = [
             Turn::User(" ab ".into()),
             Turn::Assistant {
+                thinking: String::new(),
                 text: "c\nd".into(),
                 calls: vec![],
             },
             Turn::User("e".into()),
             Turn::Assistant {
+                thinking: String::new(),
                 text: String::new(),
                 calls: vec![],
             },
@@ -569,6 +598,7 @@ mod tests {
             [
                 Turn::User("Look up two numbers".into()),
                 Turn::Assistant {
+                    thinking: String::new(),
                     text: "Checking.".into(),
                     calls: vec![
                         Call {
@@ -592,6 +622,7 @@ mod tests {
                     is_error: true,
                 },
                 Turn::Assistant {
+                    thinking: String::new(),
                     text: String::new(),
                     calls: vec![Call {
                         name: "lookup".into(),
@@ -604,6 +635,34 @@ mod tests {
                     is_error: false,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn preserves_assistant_thinking_blocks_in_history() {
+        let (_, turns) = parse(json!({
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+            "messages": [
+                user(json!("hi")),
+                assistant(json!([
+                    {"type": "thinking", "thinking": "step 1", "signature": "sig-1"},
+                    {"type": "text", "text": "checking"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
+                ])),
+                user(json!([{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}])),
+            ],
+        }))
+        .unwrap();
+        assert_eq!(
+            turns[1],
+            Turn::Assistant {
+                thinking: "step 1".into(),
+                text: "checking".into(),
+                calls: vec![Call {
+                    name: "lookup".into(),
+                    input: json!({}),
+                }],
+            }
         );
     }
 

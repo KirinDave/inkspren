@@ -25,7 +25,7 @@ use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 use std::future::IntoFuture;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -409,12 +409,21 @@ pub fn run_worker(
     sampling: Sampling,
     drive: impl FnOnce(Worker) -> inkspren_core::Result<()>,
 ) -> inkspren_core::Result<()> {
+    run_worker_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), limits, sampling, drive)
+}
+
+pub fn run_worker_on(
+    bind: SocketAddr,
+    limits: QueueLimits,
+    sampling: Sampling,
+    drive: impl FnOnce(Worker) -> inkspren_core::Result<()>,
+) -> inkspren_core::Result<()> {
     // Binding is startup, not a worker failure (for example, a configured port in use).
-    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    let listener = std::net::TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
     let (sender, worker, wake) = channel(limits);
     let (shutdown, stopped) = oneshot::channel::<()>();
-    let http = spawn_http(listener, limits, sender, wake, stopped, sampling)?;
+    let http = spawn_http(listener, bind.ip(), limits, sender, wake, stopped, sampling)?;
     let previous = DRIVING_WORKER.replace(true);
     let result = drive(worker);
     DRIVING_WORKER.set(previous);
@@ -443,9 +452,10 @@ fn channel(limits: QueueLimits) -> (mpsc::Sender<Job>, Worker, Arc<Wake>) {
     )
 }
 
-/// The loopback listener thread of `run_worker`.
+/// The listener thread of `run_worker_on`.
 fn spawn_http(
     listener: std::net::TcpListener,
+    bind_ip: IpAddr,
     limits: QueueLimits,
     sender: mpsc::Sender<Job>,
     wake: Arc<Wake>,
@@ -463,7 +473,7 @@ fn spawn_http(
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener)?;
                     let addr = listener.local_addr()?;
-                    let app = router_with_limits(sender, limits, wake, sampling);
+                    let app = router_with_bind(sender, bind_ip, limits, wake, sampling);
                     eprintln!("[inkspren] Messages ready at http://{addr}/v1/messages");
                     let serve = axum::serve(listener, app).into_future();
                     match select(pin!(serve), stopped).await {
@@ -489,7 +499,19 @@ pub fn run<T>(
     infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
     idle: impl FnMut(&mut T) -> inkspren_core::Result<Option<Instant>>,
 ) -> inkspren_core::Result<()> {
-    run_serial(port, serial_limits()?, sampling, state, infer, idle)
+    run_on(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), sampling, state, infer, idle)
+}
+
+pub fn run_on<T>(
+    bind: SocketAddr,
+    sampling: Sampling,
+    state: T,
+    infer: impl FnMut(&mut T, Request, &mut Output, &str) -> Outcome,
+    idle: impl FnMut(&mut T) -> inkspren_core::Result<Option<Instant>>,
+) -> inkspren_core::Result<()> {
+    run_worker_on(bind, serial_limits()?, sampling, |worker| {
+        drive_serial(worker, state, infer, idle)
+    })
 }
 
 pub fn run_serial<T>(
@@ -574,8 +596,19 @@ fn router(jobs: mpsc::Sender<Job>) -> Router {
     )
 }
 
+#[cfg(test)]
 fn router_with_limits(
     jobs: mpsc::Sender<Job>,
+    limits: QueueLimits,
+    wake: Arc<Wake>,
+    sampling: Sampling,
+) -> Router {
+    router_with_bind(jobs, IpAddr::V4(Ipv4Addr::LOCALHOST), limits, wake, sampling)
+}
+
+fn router_with_bind(
+    jobs: mpsc::Sender<Job>,
+    bind_ip: IpAddr,
     limits: QueueLimits,
     wake: Arc<Wake>,
     sampling: Sampling,
@@ -594,7 +627,7 @@ fn router_with_limits(
             ApiError::new(StatusCode::NOT_FOUND, "not_found_error", "unknown route")
         })
         .layer(DefaultBodyLimit::max(MAX_MEDIA_BYTES))
-        .layer(middleware::from_fn(native_loopback_only))
+        .layer(middleware::from_fn_with_state(bind_ip, native_host_check))
         .with_state(App {
             jobs,
             admission: Arc::new(Semaphore::new(limits.admitted)),
@@ -677,23 +710,56 @@ fn admitted_response(response: Response, lease: ClientLease) -> Response {
 
 fn is_loopback_host(authority: &Authority) -> bool {
     let host = authority.host();
-    (host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost"))
+    (host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost"))
         && !authority.as_str().contains('@')
         && (authority.as_str().len() == host.len() || authority.port_u16().is_some())
 }
 
-async fn native_loopback_only(req: HttpRequest, next: Next) -> Result<Response, ApiError> {
+fn is_allowed_host(bind_ip: IpAddr, authority: &Authority) -> bool {
+    if authority.as_str().contains('@') {
+        return false;
+    }
+    let host = authority.host();
+    if authority.as_str().len() != host.len() && authority.port_u16().is_none() {
+        return false;
+    }
+    if bind_ip.is_loopback() {
+        return is_loopback_host(authority);
+    }
+    if bind_ip.is_unspecified() {
+        return !host.is_empty();
+    }
+    if is_loopback_host(authority) || host.eq_ignore_ascii_case("host.docker.internal") {
+        return true;
+    }
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    stripped.parse::<IpAddr>().is_ok_and(|ip| ip == bind_ip)
+}
+
+async fn native_host_check(
+    State(bind_ip): State<IpAddr>,
+    req: HttpRequest,
+    next: Next,
+) -> Result<Response, ApiError> {
     let headers = req.headers();
     let mut hosts = headers.get_all(HOST).iter();
+    let allowed = |a: &Authority| is_allowed_host(bind_ip, a);
     if !hosts
         .next()
         .and_then(|h| Authority::try_from(h.as_bytes()).ok())
         .as_ref()
-        .is_some_and(is_loopback_host)
+        .is_some_and(allowed)
         || hosts.next().is_some()
-        || !req.uri().authority().is_none_or(is_loopback_host)
+        || !req.uri().authority().is_none_or(allowed)
     {
-        return Err(ApiError::forbidden("a loopback Host is required"));
+        return Err(ApiError::forbidden(if bind_ip.is_loopback() {
+            "a loopback Host is required"
+        } else {
+            "Host is not allowed for this listener"
+        }));
     }
     if headers.contains_key("origin") || headers.contains_key("sec-fetch-site") {
         return Err(ApiError::forbidden("browser requests are not supported"));
@@ -1389,6 +1455,7 @@ mod tests {
                 [
                     Turn::User("first".into()),
                     Turn::Assistant {
+                        thinking: String::new(),
                         text: "second".into(),
                         calls: Vec::new()
                     },
@@ -1744,6 +1811,61 @@ mod tests {
             .unwrap();
         assert_error(response, StatusCode::FORBIDDEN, "permission_error").await;
         assert!(worker.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn non_loopback_bind_allows_bound_ip_and_rejects_browsers() {
+        let (sender, _worker) = mpsc::channel(1);
+        let bridge: IpAddr = "172.17.0.1".parse().unwrap();
+        let app = router_with_bind(
+            sender.clone(),
+            bridge,
+            QueueLimits::new(1, 64 * 1024).unwrap(),
+            Arc::new(Wake::default()),
+            Sampling::default(),
+        );
+        let ok_req = HttpRequest::builder()
+            .uri("/v1/models")
+            .header(HOST, "172.17.0.1:8899")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(ok_req).await.unwrap().status(), StatusCode::OK);
+
+        let docker_host_req = HttpRequest::builder()
+            .uri("/v1/models")
+            .header(HOST, "host.docker.internal:8899")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.clone().oneshot(docker_host_req).await.unwrap().status(), StatusCode::OK);
+
+        let foreign_req = HttpRequest::builder()
+            .uri("/v1/models")
+            .header(HOST, "evil.example:8899")
+            .body(Body::empty())
+            .unwrap();
+        assert_error(app.clone().oneshot(foreign_req).await.unwrap(), StatusCode::FORBIDDEN, "permission_error").await;
+
+        let browser_req = HttpRequest::builder()
+            .uri("/v1/models")
+            .header(HOST, "172.17.0.1:8899")
+            .header("origin", "http://172.17.0.1:8899")
+            .body(Body::empty())
+            .unwrap();
+        assert_error(app.oneshot(browser_req).await.unwrap(), StatusCode::FORBIDDEN, "permission_error").await;
+
+        let any_app = router_with_bind(
+            sender,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            QueueLimits::new(1, 64 * 1024).unwrap(),
+            Arc::new(Wake::default()),
+            Sampling::default(),
+        );
+        let any_req = HttpRequest::builder()
+            .uri("/v1/models")
+            .header(HOST, "192.168.1.50:8899")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(any_app.oneshot(any_req).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]

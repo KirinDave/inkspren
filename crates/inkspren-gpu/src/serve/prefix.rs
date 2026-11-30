@@ -833,6 +833,7 @@ mod tests {
             if let Some(branch) = branch {
                 request.messages.extend([
                     Turn::Assistant {
+                        thinking: String::new(),
                         text: "The record is Indigo-39.".into(),
                         calls: vec![],
                     },

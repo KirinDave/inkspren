@@ -41,6 +41,7 @@ fn supports_private_chat(command: &str) -> bool {
 /// line is a usage error, while the same key from the environment or the config file is merely
 /// unused there (a file is shared by every command).
 const COMMAND_SETTINGS: &[(&str, &[&str], &str)] = &[
+    ("host", &["serve"], "serve"),
     ("port", &["serve", "multistream"], "serve and multistream"),
     ("parking_ram_mib", &["serve"], "serve"),
     ("parking_sessions", &["serve"], "serve"),
@@ -96,6 +97,19 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
                 return Err(error);
             }
         }
+    }
+    if let Some(raw) = c.host.as_deref() {
+        if !raw.eq_ignore_ascii_case("localhost") && raw.parse::<std::net::IpAddr>().is_err() {
+            return Err(UsageError::from(format!(
+                "--host `{raw}` must be `localhost` or a valid IP address (e.g. 127.0.0.1, 172.17.0.1, 0.0.0.0)"
+            )));
+        }
+    }
+    if c.loop_break > 3 {
+        return Err(UsageError::from(format!(
+            "--loop-break `{}` must be 0, 1, 2, or 3",
+            c.loop_break
+        )));
     }
     if c.ctx.is_some_and(|ctx| ctx < 64) {
         return Err(UsageError::CtxMinimum);
@@ -245,7 +259,15 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
     } else {
         guidance::Guidance::Off
     };
+    let bind_host = match c.host.as_deref() {
+        None => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+        Some(raw) if raw.eq_ignore_ascii_case("localhost") => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        Some(raw) => raw.parse::<std::net::IpAddr>().expect("validated"),
+    };
     let mut o = Opts {
+        host: bind_host,
         port: c.port.unwrap_or(if backend_is_metal() || command == "multistream" { 8765 } else { 8899 }),
         port_configured: c.port.is_some(),
         stop: 1,
@@ -282,6 +304,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         gpu_profile: c.profile.map(GpuProfile::from),
         patches: c.patches.iter().cloned().chain(parsed.patch.iter().cloned()).collect(),
         no_patch: parsed.no_patch,
+        loop_break: c.loop_break,
         drafter: c.drafter.into(),
         registered_iq3: false,
         model: c.model.clone(),

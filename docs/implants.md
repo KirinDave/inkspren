@@ -230,6 +230,11 @@ We A/B tested two candidate fixes against dormancy (`copy-repeated` 3-row JSON +
    - Periods `p = 9..=32`: requires `≥ 4` consecutive repeats and `≥ 36` tokens.
    - Periods `p = 33..=128`: requires `≥ 3` consecutive repeats and `≥ 99` tokens (catching period-55/60 bullet-list loops).
    - On detection, `CycleEscape` sets a 20-token cooldown and performs a single 4-byte H2D pulse (`5.0`) onto the existing `SignalBus("loop.l17_ema")` slot after `publish_verify_trial`, setting `Detector::CheckLive` so the very next step drops cleanly to scalar `B1` and zeroes `TOP16` for ~16 naturally decaying steps (`0.90^k`).
+   - **Tiered `--loop-break` strength (`0`..`3`, default `2`):**
+     - `0`: disables default `loop-escape` completely.
+     - `1`: Pass-3 L17 sparse MoE sensor → `TOP16=0.0×` only (`CycleEscape-512` dormant; also reachable via `INKSPREN_CYCLE_ESCAPE=0`).
+     - `2` (**default**): L17 sensor + `CycleEscape` (`p <= 128`) → `TOP16=0.0×` (conservative, `25/26` bit-exact dormancy on `AIME 2026`).
+     - `3` (**opt-in**): Widens `CycleEscape` to `p <= 512` (2048-token ring; `≥ 2` consecutive verbatim repeats for `129..=512`, i.e., `258..1024` identical tokens) plus a 2-step host-sampler ban of the exact predicted cycle-continuation token (`ring[head - p]`) **only** if the exact same verbatim period `p` re-triggers a second consecutive time within `max(4p, 64)` tokens (i.e. when `TOP16=0.0×` alone failed to break a degenerate SWA attractor).
 
 ### Held-Out 30-Problem `AIME 2026` A/B Results (`IQ3_XXS`, `--effort medium`, `temp=0.7`, `seed=42`)
 

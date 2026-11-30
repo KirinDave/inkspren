@@ -597,13 +597,15 @@ impl Engine {
         cmd: &str,
         explicit: &[String],
         no_patch: bool,
+        loop_break: u8,
         quiet: bool,
         // A policy circuit reads the tokenizer. Callers that already loaded one pass it;
         // `None` parses it only when such a circuit is actually active.
         tk: Option<&Tokenizer>,
     ) -> Result<()> {
+        let effective_no_patch = no_patch || (loop_break == 0 && explicit.is_empty());
         let fp = inkspren_core::implant::ModelFingerprint::from_gguf(&self.model.g);
-        let plan = inkspren_core::implant::PatchPlan::resolve_for_cli(cmd, explicit, no_patch, &fp)
+        let plan = inkspren_core::implant::PatchPlan::resolve_for_cli(cmd, explicit, effective_no_patch, &fp)
             .map_err(|detail| ImplantGpuError::PatchPlan {
                 detail: detail.into(),
             })?;
@@ -641,7 +643,9 @@ impl Engine {
             )?;
             self.device.policy_head = Some(head);
         }
-        self.device.set_patch_plan(&self.model, plan)
+        self.device.set_patch_plan(&self.model, plan)?;
+        self.device.set_loop_break_strength(loop_break);
+        Ok(())
     }
 
     #[cfg(feature = "serve")]
@@ -785,6 +789,17 @@ impl Engine {
             unreachable!()
         };
         Ok(sampler.sample(logits))
+    }
+
+    fn sample_excluding(&mut self, sampler: &mut Sampler, banned: u32) -> Result<u32> {
+        let input = device::SelectionInput::Logits {
+            offset: self.arena.logits,
+            count: self.model.n_vocab,
+        };
+        let device::Selected::Logits(logits) = self.device.select(input)? else {
+            unreachable!()
+        };
+        Ok(sampler.sample_excluding(logits, banned))
     }
 
     /// Owned logits for tests and witnesses; the sampled hot path reads the pinned row.
@@ -1302,6 +1317,9 @@ impl Session<'_> {
     /// Draws the id that follows the forward at the current position from what is still
     /// live on the device: one wait either way.
     fn choose(&mut self, sampler: &mut Sampler) -> Result<u32> {
+        if let Some(banned) = self.engine.device.take_cycle_ban_token() {
+            return self.engine.sample_excluding(sampler, banned);
+        }
         if sampler.greedy() {
             self.engine.next_token(self.pos)
         } else {
@@ -1961,7 +1979,7 @@ fn load_command_engine(cmd: &str, options: &Opts) -> Result<(Engine, Tokenizer)>
     )?;
     engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
     let tk = Tokenizer::load(&engine.model.g);
-    engine.attach_patches(cmd, &options.patches, options.no_patch, options.quiet, Some(&tk))?;
+    engine.attach_patches(cmd, &options.patches, options.no_patch, options.loop_break, options.quiet, Some(&tk))?;
     if options.kv4.is_some() {
         if engine.model.uses_mixed_iq() {
             return Err(ScheduleError::UnsupportedOption {
@@ -2133,7 +2151,7 @@ fn ordinary_chat(
         }
         engine.pager_policy.v8_on_spill = options.kv_v8_on_spill;
         let tk = Tokenizer::load(&engine.model.g);
-        engine.attach_patches("chat", &options.patches, options.no_patch, options.quiet, Some(&tk))?;
+        engine.attach_patches("chat", &options.patches, options.no_patch, options.loop_break, options.quiet, Some(&tk))?;
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         {
             engine.configure_decode(options, "chat", true)?;

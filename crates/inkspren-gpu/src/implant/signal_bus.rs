@@ -22,14 +22,21 @@ pub(crate) struct SignalBus {
     pub(crate) actuator_fires: Buffer<u32>,
 }
 
-const CYCLE_RING: usize = 512;
+const CYCLE_RING: usize = 2048;
 const CYCLE_MASK: usize = CYCLE_RING - 1;
 
 /// Exact verbatim token-cycle fallback for closed-loop `loop-escape`.
-/// Runs strictly on host-side committed token IDs (<150 ns/tok, zero GPU syncs),
-/// stays 100% dormant on normal text and 3-row verbatim copies, and pulses the
-/// gated `TOP16` attention-zeroing signal bus when an exact cycle locks in
-/// (periods 1..=128 tokens, covering short token loops through period-60+ list loops).
+/// Runs strictly on host-side committed token IDs (zero GPU syncs), stays 100%
+/// dormant on normal text and 3-row verbatim copies, and pulses the gated
+/// `TOP16` attention-zeroing signal bus when an exact cycle locks in.
+///
+/// Tiered `--loop-break` strengths:
+/// - `0`: loop-escape disabled
+/// - `1`: L17 sparse MoE sensor only (`CycleEscape` dormant)
+/// - `2` (default): L17 sensor + `CycleEscape` (`p <= 128`) -> `TOP16=0.0x`
+/// - `3` (opt-in): wider `CycleEscape` (`p <= 512`, 2x verbatim repeats for
+///   `129..=512`) + 2-step cycle-continuation token ban if the exact same
+///   period re-triggers consecutively (meaning `TOP16=0.0x` alone did not break it)
 #[derive(Clone, Debug)]
 pub(crate) struct CycleEscape {
     ring: [u32; CYCLE_RING],
@@ -37,7 +44,12 @@ pub(crate) struct CycleEscape {
     len: usize,
     cooldown: u32,
     armed: bool,
+    last_trigger_period: usize,
+    tokens_since_trigger: u32,
+    consecutive_same_cycle: u32,
+    ban_steps_left: u8,
     pub(crate) triggers: u32,
+    pub(crate) escalated_bans: u32,
 }
 
 impl Default for CycleEscape {
@@ -48,7 +60,12 @@ impl Default for CycleEscape {
             len: 0,
             cooldown: 0,
             armed: false,
+            last_trigger_period: 0,
+            tokens_since_trigger: u32::MAX,
+            consecutive_same_cycle: 0,
+            ban_steps_left: 0,
             triggers: 0,
+            escalated_bans: 0,
         }
     }
 }
@@ -59,27 +76,46 @@ impl CycleEscape {
         self.len = 0;
         self.cooldown = 0;
         self.armed = false;
+        self.last_trigger_period = 0;
+        self.tokens_since_trigger = u32::MAX;
+        self.consecutive_same_cycle = 0;
+        self.ban_steps_left = 0;
         self.triggers = 0;
+        self.escalated_bans = 0;
     }
 
+    #[cfg(test)]
     pub(crate) fn observe(&mut self, token: u32) {
+        self.observe_with_strength(token, 2);
+    }
+
+    pub(crate) fn observe_with_strength(&mut self, token: u32, strength: u8) {
+        if strength < 2 {
+            return;
+        }
         self.ring[self.head] = token;
         self.head = (self.head + 1) & CYCLE_MASK;
         if self.len < CYCLE_RING {
             self.len += 1;
         }
+        self.tokens_since_trigger = self.tokens_since_trigger.saturating_add(1);
         if self.cooldown > 0 {
             self.cooldown -= 1;
             return;
         }
         let last = token;
-        for p in 1..=128 {
+        let max_p = if strength >= 3 { 512 } else { 128 };
+        for p in 1..=max_p {
             let (min_reps, min_span) = if p <= 8 {
                 (6, 18)
             } else if p <= 32 {
                 (4, 36)
-            } else {
+            } else if p <= 128 {
                 (3, 99)
+            } else {
+                // Opt-in level 3 long-period table/enumeration cycles (258..1024
+                // consecutive verbatim identical tokens).
+                (2, 258)
             };
             let need = (p * min_reps).max(min_span);
             if self.len < need {
@@ -99,9 +135,20 @@ impl CycleEscape {
                 }
             }
             if matched {
+                let same_window = (p as u32 * 4).max(64);
+                if self.last_trigger_period == p && self.tokens_since_trigger <= same_window {
+                    self.consecutive_same_cycle = self.consecutive_same_cycle.saturating_add(1);
+                } else {
+                    self.consecutive_same_cycle = 1;
+                }
+                self.last_trigger_period = p;
+                self.tokens_since_trigger = 0;
                 self.armed = true;
                 self.cooldown = 20;
                 self.triggers += 1;
+                if strength >= 3 && self.consecutive_same_cycle >= 2 {
+                    self.ban_steps_left = 2;
+                }
                 return;
             }
         }
@@ -109,6 +156,17 @@ impl CycleEscape {
 
     pub(crate) fn take_armed(&mut self) -> bool {
         std::mem::take(&mut self.armed)
+    }
+
+    /// Returns the predicted next verbatim cycle token to ban on an opt-in
+    /// level-3 escalated scalar step, or `None` when dormant (always `None` at strength <= 2).
+    pub(crate) fn take_banned_token(&mut self) -> Option<u32> {
+        if self.ban_steps_left == 0 || self.last_trigger_period == 0 || self.len < self.last_trigger_period {
+            return None;
+        }
+        self.ban_steps_left -= 1;
+        self.escalated_bans = self.escalated_bans.saturating_add(1);
+        Some(self.ring[(self.head + CYCLE_RING - self.last_trigger_period) & CYCLE_MASK])
     }
 }
 
@@ -353,5 +411,129 @@ mod tests {
             }
         }
         assert_eq!(det.triggers, 1);
+    }
+
+    #[test]
+    fn cycle_escape_tiered_strength_dormancy_and_level3_escalation() {
+        // Strength 1: CycleEscape stays completely dormant even on 40x "Sole." loop.
+        let mut s1 = CycleEscape::default();
+        for _ in 0..40 {
+            s1.observe_with_strength(501, 1);
+            s1.observe_with_strength(502, 1);
+            assert!(!s1.take_armed());
+            assert_eq!(s1.take_banned_token(), None);
+        }
+        assert_eq!(s1.triggers, 0);
+
+        // Strength 2 (default): triggers TOP16 pulse repeatedly on stuck "Sole." loop,
+        // but NEVER bans tokens.
+        let mut s2 = CycleEscape::default();
+        for _ in 0..40 {
+            for tok in [501, 502] {
+                s2.observe_with_strength(tok, 2);
+                let _ = s2.take_armed();
+                assert_eq!(s2.take_banned_token(), None);
+            }
+        }
+        assert!(s2.triggers >= 2);
+        assert_eq!(s2.escalated_bans, 0);
+
+        // Strength 3 (opt-in): 1st trigger uses TOP16 only (no ban); 2nd consecutive
+        // trigger on the same period escalates to a 2-step ban of the exact predicted
+        // next cycle token (if last observed was 501, next in [501, 502] is 502).
+        let mut s3 = CycleEscape::default();
+        let mut first_trigger_bans = 0;
+        let mut second_trigger_banned = Vec::new();
+        for _ in 0..30 {
+            for tok in [501, 502] {
+                s3.observe_with_strength(tok, 3);
+                if s3.take_armed() {
+                    if s3.triggers == 1 {
+                        if s3.take_banned_token().is_some() {
+                            first_trigger_bans += 1;
+                        }
+                    } else if s3.triggers == 2 {
+                        let expected_next = if tok == 501 { 502 } else { 501 };
+                        let b1 = s3.take_banned_token();
+                        assert_eq!(b1, Some(expected_next));
+                        // After emitting a different token, step 2 bans the next cycle slot.
+                        s3.observe_with_strength(999, 3);
+                        let b2 = s3.take_banned_token();
+                        assert_eq!(b2, Some(tok));
+                        assert_eq!(s3.take_banned_token(), None);
+                        second_trigger_banned.extend([b1.unwrap(), b2.unwrap()]);
+                    }
+                }
+            }
+        }
+        assert_eq!(first_trigger_bans, 0, "1st trigger must not ban tokens");
+        assert!(s3.triggers >= 2);
+        assert_eq!(second_trigger_banned.len(), 2);
+
+        // Dormancy at strength 3 on structured repetition (4-row table with varied cells).
+        let mut table = CycleEscape::default();
+        for row in 0..4u32 {
+            for tok in [10, 11, 12, 100 + row, 13, 14, 200 + row, 15] {
+                table.observe_with_strength(tok, 3);
+                assert!(!table.take_armed());
+                assert_eq!(table.take_banned_token(), None);
+            }
+        }
+        assert_eq!(table.triggers, 0);
+        assert_eq!(table.escalated_bans, 0);
+    }
+
+    #[test]
+    fn cycle_escape_level3_catches_long_period_260_cycle_while_level2_stays_at_128() {
+        let unit: Vec<u32> = (2000..2260).collect();
+
+        // Strength 2 (default) stays capped at p <= 128.
+        let mut s2 = CycleEscape::default();
+        for _ in 0..3 {
+            for &tok in &unit {
+                s2.observe_with_strength(tok, 2);
+                assert!(!s2.take_armed());
+                assert_eq!(s2.take_banned_token(), None);
+            }
+        }
+        assert_eq!(s2.triggers, 0);
+
+        // Strength 3 stays dormant if the 2nd pass has even one differing token.
+        let mut varied = CycleEscape::default();
+        for &tok in &unit {
+            varied.observe_with_strength(tok, 3);
+            assert!(!varied.take_armed());
+        }
+        for (idx, &tok) in unit.iter().enumerate() {
+            let t = if idx == 130 { 99999 } else { tok };
+            varied.observe_with_strength(t, 3);
+            assert!(!varied.take_armed());
+        }
+        assert_eq!(varied.triggers, 0);
+
+        // Strength 3 triggers on the 2nd verbatim pass (TOP16 only), then escalates
+        // to a 2-step cycle-continuation ban if it persists past the 20-token cooldown.
+        let mut s3 = CycleEscape::default();
+        let mut escalated = false;
+        for rep in 0..3 {
+            for (j, &tok) in unit.iter().enumerate() {
+                s3.observe_with_strength(tok, 3);
+                if s3.take_armed() {
+                    if s3.triggers == 1 {
+                        assert_eq!((rep, j), (1, 259), "expected 1st trigger at end of 2nd pass");
+                        assert_eq!(s3.take_banned_token(), None);
+                    } else if s3.triggers == 2 {
+                        let expected_next = unit[(j + 1) % unit.len()];
+                        assert_eq!(s3.take_banned_token(), Some(expected_next));
+                        escalated = true;
+                        break;
+                    }
+                }
+            }
+            if escalated {
+                break;
+            }
+        }
+        assert!(escalated, "expected level-3 escalation on persistent p=260 cycle");
     }
 }

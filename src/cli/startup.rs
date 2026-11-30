@@ -335,6 +335,9 @@ pub(crate) struct Settings {
     /// Save this many prefix tokens across /reuse calls; must be a positive multiple of 16 (GPU chat).
     #[facet(default)]
     pub(crate) reuse_prefix_tokens: Option<usize>,
+    /// IP address to bind the Messages server to (default 127.0.0.1; e.g. 172.17.0.1 or 0.0.0.0; Linux serve).
+    #[facet(default)]
+    pub(crate) host: Option<String>,
     /// TCP port to listen on; 0 picks a free port (omitted defaults to 8899 for Messages or 8765 for a WebUI).
     #[facet(default)]
     pub(crate) port: Option<u16>,
@@ -392,6 +395,9 @@ pub(crate) struct Settings {
     /// Emit per-quantum scheduler telemetry to stderr (Linux serve).
     #[facet(default)]
     pub(crate) serve_trace: bool,
+    /// Closed-loop loop-break strength: 0=off, 1=L17 sensor only, 2=default (+CycleEscape-512->TOP16), 3=opt-in (+2nd-trigger cycle-token ban).
+    #[facet(default = 2)]
+    pub(crate) loop_break: u8,
     /// Patches applied before the `--patch` repeats, in order; `off` in either resets all
     /// (config file array or `INKSPREN__PATCHES` list; the command line spells them `--patch`).
     #[facet(default)]
@@ -569,11 +575,11 @@ impl std::fmt::Display for Backend {
 pub(crate) const SETTING_FIELDS: &[&str] = &[
     "model", "prompt", "file", "max_tokens", "ctx", "effort", "system", "temp", "greedy", "top_p", "top_k",
     "seed", "hide_thinking", "raw", "quiet", "reference", "drafter", "kv8", "kv_disk", "loopcd", "profile",
-    "kv_v8_on_spill", "kv4", "kv_exact", "local_slots", "reuse_prefix_tokens", "port", "adapter", "max_kv",
+    "kv_v8_on_spill", "kv4", "kv_exact", "local_slots", "reuse_prefix_tokens", "host", "port", "adapter", "max_kv",
     "max_ticks", "silence_penalty", "parking_ram_mib", "parking_sessions",
     "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "active_requests",
     "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
-    "serve_progress_secs", "serve_log_tokens", "serve_trace", "patches",
+    "serve_progress_secs", "serve_log_tokens", "serve_trace", "loop_break", "patches",
     "tool_prefix_files",
 ];
 
@@ -627,7 +633,7 @@ impl std::fmt::Display for Fallback {
 /// applies instead. `None` means the backend uses the setting (or rejects it, see [`unsupported`]).
 pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<Fallback> {
     match (backend, setting, command) {
-        (Backend::Metal, "loopcd", _) => Some(Fallback::NativeGuidance),
+        (Backend::Metal, "loopcd" | "loop_break", _) => Some(Fallback::NativeGuidance),
         (Backend::Metal, "profile", _) => Some(Fallback::NativeKernels),
         (Backend::Metal, "kv_exact", _) => None, // rejected by `unsupported`: exactness is not negotiable
         (_, "adapter", "serve") if backend != Backend::Metal => Some(Fallback::MessagesHasNoAdapter),
@@ -635,7 +641,7 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
         (_, "max_ticks", "serve") if backend != Backend::Metal => Some(Fallback::MessagesSerial),
         (_, "silence_penalty", "serve") if backend != Backend::Metal => Some(Fallback::MessagesSamplesPerRequest),
         (Backend::Metal, "max_tokens" | "max_ticks", "serve") => Some(Fallback::WebuiPaused),
-        (Backend::Metal, "parking_ram_mib" | "parking_sessions" | "parking_device_after" | "parking_disk"
+        (Backend::Metal, "host" | "parking_ram_mib" | "parking_sessions" | "parking_device_after" | "parking_disk"
             | "parking_disk_mib" | "parking_disk_after" | "active_requests" | "active_kv_mib"
             | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
             | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "tool_prefix_files", "serve") => Some(Fallback::WebuiNoScheduler),

@@ -14,6 +14,7 @@ benchmarks/results/eval_<suite>_<arm>.jsonl and resume cleanly across restarts.
 from __future__ import annotations
 
 import argparse
+from difflib import SequenceMatcher
 import json
 import os
 import re
@@ -118,6 +119,137 @@ def stratified_longbench(rows: list[dict[str, Any]], limit: int, max_chars: int)
             break
         idx += 1
     return selected
+
+
+def fetch_hle_diamond() -> list[dict[str, Any]]:
+    """Fetch and cache text-only rows from gated HF `cais/hle-diamond` via uvx."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = CACHE_DIR / "hle_diamond_text.json"
+    if not cache_path.exists():
+        print(f"[download] extracting text-only cais/hle-diamond -> {cache_path} ...", flush=True)
+        script = (
+            "import json, sys, pyarrow.parquet as pq\n"
+            "from huggingface_hub import hf_hub_download\n"
+            "p = hf_hub_download('cais/hle-diamond', 'data/test-00000-of-00001.parquet', repo_type='dataset')\n"
+            "rows = [r for r in pq.read_table(p).to_pylist() if not r.get('image')]\n"
+            "out = [{k: r.get(k) for k in ('id','question','answer','answer_type','category','raw_subject','partition')} for r in rows]\n"
+            "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(out, ensure_ascii=False))\n"
+            "print(f'cached {len(out)} text-only HLE-Diamond rows')\n"
+        )
+        tmp = cache_path.with_suffix(".tmp")
+        subprocess.run(
+            ["uvx", "--with", "pyarrow", "--with", "huggingface_hub", "python3", "-c", script, str(tmp)],
+            check=True,
+        )
+        tmp.rename(cache_path)
+    return json.loads(cache_path.read_text(encoding="utf-8"))
+
+
+def stratified_hle(rows: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Deterministic stratified slice across (category, answer_type)."""
+    if limit <= 0 or limit >= len(rows):
+        return rows
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        buckets[(str(r.get("category", "?")), str(r.get("answer_type", "?")))].append(r)
+    keys = sorted(buckets.keys())
+    selected: list[dict[str, Any]] = []
+    idx = 0
+    while len(selected) < limit:
+        added = False
+        for k in keys:
+            if idx < len(buckets[k]) and len(selected) < limit:
+                selected.append(buckets[k][idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return selected
+
+
+def fetch_mrcr_v2_8needle(*, min_tokens: int = 262144, max_tokens: int = 524288) -> list[dict[str, Any]]:
+    """Fetch and cache OpenAI MRCR v2 8-needle tasks in the 256K-512K token bin."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = CACHE_DIR / f"mrcr_v2_8needle_{min_tokens}_{max_tokens}.json"
+    if not cache_path.exists():
+        print(f"[download] extracting openai/mrcr 8needle ({min_tokens}..{max_tokens} tok) -> {cache_path} ...", flush=True)
+        script = (
+            "import json, sys, pyarrow.parquet as pq, tiktoken\n"
+            "from huggingface_hub import hf_hub_download\n"
+            "min_t, max_t, out_p = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]\n"
+            "enc = tiktoken.get_encoding('o200k_base')\n"
+            "out = []\n"
+            "for fn in ('8needle/8needle_0.parquet', '8needle/8needle_1.parquet'):\n"
+            "    p = hf_hub_download('openai/mrcr', fn, repo_type='dataset')\n"
+            "    for idx, r in enumerate(pq.read_table(p).to_pylist()):\n"
+            "        nc = int(r.get('n_chars') or 0)\n"
+            "        if nc < min_t * 2 or nc > max_t * 6:\n"
+            "            continue\n"
+            "        msgs = json.loads(r['prompt'])\n"
+            "        ntok = sum(len(enc.encode(m['content'])) for m in msgs) + len(enc.encode(r['answer']))\n"
+            "        if min_t < ntok <= max_t:\n"
+            "            out.append({\n"
+            "                'id': f\"{fn.split('/')[-1].removesuffix('.parquet')}_{idx:04d}\",\n"
+            "                'messages': msgs,\n"
+            "                'answer': r['answer'],\n"
+            "                'random_string_to_prepend': r['random_string_to_prepend'],\n"
+            "                'o200k_tokens': ntok,\n"
+            "                'n_chars': nc,\n"
+            "                'desired_msg_index': int(r.get('desired_msg_index') or 0),\n"
+            "                'total_messages': int(r.get('total_messages') or 0),\n"
+            "            })\n"
+            "out.sort(key=lambda x: x['o200k_tokens'])\n"
+            "open(out_p, 'w', encoding='utf-8').write(json.dumps(out, ensure_ascii=False))\n"
+            "print(f'cached {len(out)} MRCR v2 8-needle rows in ({min_t}, {max_t}]')\n"
+        )
+        tmp = cache_path.with_suffix(".tmp")
+        subprocess.run(
+            ["uvx", "--with", "pyarrow", "--with", "huggingface_hub", "--with", "tiktoken", "python3", "-c", script, str(min_tokens), str(max_tokens), str(tmp)],
+            check=True,
+        )
+        tmp.rename(cache_path)
+    return json.loads(cache_path.read_text(encoding="utf-8"))
+
+
+def grade_mrcr(response_text: str, answer: str, prefix: str) -> tuple[bool, str, float]:
+    """OpenAI official MRCR SequenceMatcher grader."""
+    resp = response_text.strip()
+    if not resp.startswith(prefix):
+        return False, resp[:60], 0.0
+    r_body = resp.removeprefix(prefix)
+    a_body = answer.removeprefix(prefix)
+    ratio = float(SequenceMatcher(None, r_body, a_body).ratio())
+    return ratio >= 0.9, f"ratio={ratio:.3f}", ratio
+
+
+def grade_hle(response_text: str, expected: str, answer_type: str) -> tuple[bool, str]:
+    """Deterministic grader for HLE-Diamond (multipleChoice or exactMatch)."""
+    if answer_type == "multipleChoice":
+        exp = expected.strip().upper()
+        patterns = [
+            r"(?:correct answer|final answer|answer)\s*(?:is|:)\s*\(?([A-Z])\)?",
+            r"\\boxed\{\s*\(?([A-Z])\)?\s*\}",
+            r"^\s*\(?([A-Z])\)?(?:\s*[\.\)]|$)",
+        ]
+        for pat in patterns:
+            matches = re.findall(pat, response_text, re.I | re.M)
+            if matches:
+                got = matches[-1].upper()
+                return got == exp, got
+        tail = re.findall(r"\b([A-Z])\b", response_text[-160:])
+        got = tail[-1].upper() if tail else ""
+        return got == exp, got
+    # exactMatch: try math/boxed equivalence first, then case-insensitive normalized string match
+    ok, got = grade_math(response_text, expected, integer_only=False)
+    if ok:
+        return True, got
+    extracted = extract_boxed(response_text)
+    if extracted is None:
+        m = re.search(r"(?:final answer|exact answer|answer)\s*(?:is|:)\s*([^\n]+)", response_text, re.I)
+        extracted = m.group(1).strip() if m else response_text.strip().splitlines()[-1].strip() if response_text.strip() else ""
+    norm_g = re.sub(r"[\s\.,;:'\"`]+", " ", extracted.strip().lower()).strip()
+    norm_e = re.sub(r"[\s\.,;:'\"`]+", " ", expected.strip().lower()).strip()
+    return (norm_g != "" and norm_g == norm_e), extracted[:120]
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +391,7 @@ def wait_for_server(port: int, proc: subprocess.Popen[str], timeout_s: float = 1
 
 
 def _detect_verbatim_loop(tail: str) -> str | None:
-    """Detect degenerate consecutive verbatim loops (e.g. ' k=l=?' x 30) in streamed output."""
+    """Detect degenerate consecutive verbatim loops (periods 1..1500 chars) in streamed output."""
     n = len(tail)
     if n < 160:
         return None
@@ -275,15 +407,29 @@ def _detect_verbatim_loop(tail: str) -> str | None:
         reps = (need + p - 1) // p
         if seg == (unit * reps)[-need:]:
             return unit
-    # Medium/long phrase or sentence loops (25..240 chars): repeated >= 6 consecutive times
+    # Medium phrase/sentence loops (25..240 chars): repeated >= 6 consecutive times
     for p in range(25, 241):
         need = p * 6
         if n < need:
             break
+        if tail[-1] != tail[-1 - p]:
+            continue
         unit = tail[-p:]
         if not unit.strip():
             continue
         if tail[-need:] == unit * 6:
+            return unit
+    # Long multi-sentence/list cycles (241..1500 chars): repeated >= 4 consecutive times
+    for p in range(241, 1501):
+        need = p * 4
+        if n < need:
+            break
+        if tail[-1] != tail[-1 - p] or tail[-8] != tail[-8 - p]:
+            continue
+        unit = tail[-p:]
+        if not unit.strip():
+            continue
+        if tail[-need:] == unit * 4:
             return unit
     return None
 
@@ -291,18 +437,20 @@ def _detect_verbatim_loop(tail: str) -> str | None:
 def post_message(
     port: int,
     *,
-    prompt: str,
+    prompt: str | None = None,
+    messages: list[dict[str, Any]] | None = None,
     max_tokens: int,
     temperature: float,
     timeout_s: float | None = None,
 ) -> dict[str, Any]:
+    msg_list = messages if messages is not None else [{"role": "user", "content": prompt or ""}]
     body = json.dumps(
         {
             "model": "inkling-2-mini",
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": True,
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": msg_list,
         }
     ).encode("utf-8")
     req = urllib.request.Request(
@@ -347,7 +495,7 @@ def post_message(
                     think_parts.append(piece)
                 if piece:
                     delta_count += 1
-                    tail_buf = (tail_buf + piece)[-1400:]
+                    tail_buf = (tail_buf + piece)[-8000:]
                     chars_since_check += len(piece)
                     if chars_since_check >= 96:
                         chars_since_check = 0
@@ -404,14 +552,16 @@ def post_albedo_chat(
     token: str,
     *,
     model_id: str,
-    prompt: str,
+    prompt: str | None = None,
+    messages: list[dict[str, Any]] | None = None,
     effort: str | None = None,
     timeout_s: float | None = 600.0,
     max_retries: int = 2,
 ) -> dict[str, Any]:
+    msg_list = messages if messages is not None else [{"role": "user", "content": prompt or ""}]
     payload: dict[str, Any] = {
         "model": model_id,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": msg_list,
         "stream": True,
         "stream_options": {"include_usage": True},
     }
@@ -540,7 +690,7 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "meta": {"source": r.get("source", "")},
                 "kind": "math",
                 "integer_only": False,
-                "max_tokens": 131072,
+                "max_tokens": 10_000_000,
                 "temp": 0.7,
                 "timeout_s": None,
             }
@@ -563,7 +713,7 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "meta": {"problem_type": r.get("problem_type", [])},
                 "kind": "math",
                 "integer_only": True,
-                "max_tokens": 131072,
+                "max_tokens": 10_000_000,
                 "temp": 0.7,
                 "timeout_s": None,
             }
@@ -596,12 +746,73 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 },
                 "kind": "mcq",
                 "integer_only": False,
-                "max_tokens": 32768,
-                "temp": 0.0,
+                "max_tokens": 10_000_000,
+                "temp": 0.7,
                 "timeout_s": None,
             }
             for r in rows
         ]
+        return tasks
+
+    if suite == "hle_diamond":
+        rows = stratified_hle(fetch_hle_diamond(), limit=limit)
+        tasks = []
+        for r in rows:
+            atype = str(r.get("answer_type", "exactMatch"))
+            if atype == "multipleChoice":
+                instr = "Answer the following expert multiple-choice question. End with: The correct answer is (X)"
+            else:
+                instr = "Answer the following expert question accurately and concisely. Put your exact final answer inside \\boxed{...}."
+            tasks.append(
+                {
+                    "id": f"hle_{r['id']}",
+                    "prompt": f"{instr}\n\n{r['question']}",
+                    "expected": str(r["answer"]),
+                    "meta": {
+                        "category": r.get("category", ""),
+                        "raw_subject": r.get("raw_subject", ""),
+                        "answer_type": atype,
+                        "partition": r.get("partition", ""),
+                    },
+                    "kind": "hle",
+                    "answer_type": atype,
+                    "integer_only": False,
+                    "max_tokens": 10_000_000,
+                    "temp": 0.7,
+                    "timeout_s": None,
+                }
+            )
+        return tasks
+
+    if suite == "mrcr_v2":
+        rows = fetch_mrcr_v2_8needle()
+        if limit > 0 and limit < len(rows):
+            # Uniformly spaced across the sorted 256K-512K token spectrum
+            step = len(rows) / limit
+            rows = [rows[int(i * step)] for i in range(limit)]
+        tasks = []
+        for r in rows:
+            msgs = r["messages"]
+            tasks.append(
+                {
+                    "id": f"mrcr8_{r['id']}",
+                    "prompt": "",
+                    "messages": msgs,
+                    "expected": str(r["answer"]),
+                    "prefix": str(r["random_string_to_prepend"]),
+                    "meta": {
+                        "n_needles": 8,
+                        "o200k_tokens": r.get("o200k_tokens", 0),
+                        "n_chars": r.get("n_chars", 0),
+                        "total_messages": r.get("total_messages", len(msgs)),
+                    },
+                    "kind": "mrcr",
+                    "integer_only": False,
+                    "max_tokens": 10_000_000,
+                    "temp": 0.0,
+                    "timeout_s": None,
+                }
+            )
         return tasks
 
     raise ValueError(f"Unknown suite: {suite}")
@@ -619,6 +830,7 @@ def run_arm_suites(
     rebuild_report: bool,
     retry_truncated: bool = False,
     log_tokens: bool = False,
+    loop_break: int = 2,
 ) -> None:
     arm = ARMS[arm_name]
     port = find_free_port()
@@ -633,6 +845,8 @@ def run_arm_suites(
         effort,
         "--seed",
         "42",
+        "--loop-break",
+        str(loop_break),
         *(["--serve-log-tokens"] if log_tokens else []),
         *arm["flags"],
     ]
@@ -663,14 +877,16 @@ def run_arm_suites(
             passed_so_far = 0
             ran_so_far = 0
             for idx, task in enumerate(pending, 1):
+                p_chars = sum(len(m.get("content", "")) for m in task["messages"]) if task.get("messages") else len(task["prompt"])
                 print(
-                    f"  [{idx}/{len(pending)}] {suite}/{task['id']} (prompt_chars={len(task['prompt']):,}) ...",
+                    f"\n  [{idx}/{len(pending)}] {suite}/{task['id']} (prompt_chars={p_chars:,}) ...",
                     flush=True,
                 )
                 try:
                     res = post_message(
                         port,
-                        prompt=task["prompt"],
+                        prompt=task["prompt"] if not task.get("messages") else None,
+                        messages=task.get("messages"),
                         max_tokens=task["max_tokens"],
                         temperature=task["temp"],
                         timeout_s=task["timeout_s"],
@@ -680,9 +896,14 @@ def run_arm_suites(
                     res = {"wall_s": 0.0, "input_tokens": 0, "output_tokens": 0, "http_tok_s": 0.0, "text": "", "stop_reason": "error"}
                     status, notes = "error", str(exc)[:300]
 
+                score_val: float | None = None
                 if status == "ok":
                     if task["kind"] == "math":
                         passed, extracted = grade_math(res["text"], task["expected"], integer_only=task["integer_only"])
+                    elif task["kind"] == "hle":
+                        passed, extracted = grade_hle(res["text"], task["expected"], task.get("answer_type", "exactMatch"))
+                    elif task["kind"] == "mrcr":
+                        passed, extracted, score_val = grade_mrcr(res["text"], task["expected"], task["prefix"])
                     else:
                         passed, extracted = grade_mcq(res["text"], task["expected"])
                 else:
@@ -691,6 +912,21 @@ def run_arm_suites(
                 ran_so_far += 1
                 if passed:
                     passed_so_far += 1
+
+                metrics_dict: dict[str, Any] = {
+                    "passed": passed,
+                    "expected": task["expected"][:240],
+                    "extracted": extracted,
+                    "input_tokens": res["input_tokens"],
+                    "output_tokens": res["output_tokens"],
+                    "thinking_chars": res.get("thinking_chars", 0),
+                    "wall_s": res["wall_s"],
+                    "http_tok_s": res["http_tok_s"],
+                    "stop_reason": res["stop_reason"],
+                    "response_tail": res["text"][-400:],
+                }
+                if score_val is not None:
+                    metrics_dict["score"] = round(score_val, 4)
 
                 rec = make_record(
                     suite=f"eval_{suite}",
@@ -705,24 +941,13 @@ def run_arm_suites(
                         "max_tokens": task["max_tokens"],
                         **task["meta"],
                     },
-                    metrics={
-                        "passed": passed,
-                        "expected": task["expected"],
-                        "extracted": extracted,
-                        "input_tokens": res["input_tokens"],
-                        "output_tokens": res["output_tokens"],
-                        "thinking_chars": res.get("thinking_chars", 0),
-                        "wall_s": res["wall_s"],
-                        "http_tok_s": res["http_tok_s"],
-                        "stop_reason": res["stop_reason"],
-                        "response_tail": res["text"][-400:],
-                    },
+                    metrics=metrics_dict,
                     status=status,
                     notes=notes,
                 )
                 append_jsonl(out_path, rec)
                 print(
-                    f"     -> {'PASS' if passed else 'FAIL'} (got={extracted!r} exp={task['expected']!r}) "
+                    f"\n     -> {'PASS' if passed else 'FAIL'} (got={extracted!r} exp={task['expected']!r}) "
                     f"in={res['input_tokens']} out={res['output_tokens']} wall={res['wall_s']:.1f}s "
                     f"[{passed_so_far}/{ran_so_far}]",
                     flush=True,
@@ -777,7 +1002,8 @@ def run_albedo_suites(
                     base_url,
                     token,
                     model_id=model_id,
-                    prompt=task["prompt"],
+                    prompt=task["prompt"] if not task.get("messages") else None,
+                    messages=task.get("messages"),
                     effort=effort,
                     timeout_s=600.0,
                 )
@@ -798,9 +1024,14 @@ def run_albedo_suites(
             futs = [pool.submit(_run_one, task) for task in pending]
             for fut in as_completed(futs):
                 task, res, status, notes = fut.result()
+                score_val: float | None = None
                 if status == "ok":
                     if task["kind"] == "math":
                         passed, extracted = grade_math(res["text"], task["expected"], integer_only=task["integer_only"])
+                    elif task["kind"] == "hle":
+                        passed, extracted = grade_hle(res["text"], task["expected"], task.get("answer_type", "exactMatch"))
+                    elif task["kind"] == "mrcr":
+                        passed, extracted, score_val = grade_mrcr(res["text"], task["expected"], task["prefix"])
                     else:
                         passed, extracted = grade_mcq(res["text"], task["expected"])
                 else:
@@ -809,6 +1040,22 @@ def run_albedo_suites(
                 ran_so_far += 1
                 if passed:
                     passed_so_far += 1
+
+                metrics_dict: dict[str, Any] = {
+                    "passed": passed,
+                    "expected": task["expected"][:240],
+                    "extracted": extracted,
+                    "input_tokens": res["input_tokens"],
+                    "output_tokens": res["output_tokens"],
+                    "reasoning_tokens": res.get("reasoning_tokens", 0),
+                    "thinking_chars": res.get("thinking_chars", 0),
+                    "wall_s": res["wall_s"],
+                    "http_tok_s": res["http_tok_s"],
+                    "stop_reason": res["stop_reason"],
+                    "response_tail": res["text"][-400:],
+                }
+                if score_val is not None:
+                    metrics_dict["score"] = round(score_val, 4)
 
                 rec = make_record(
                     suite=f"eval_{suite}",
@@ -821,19 +1068,7 @@ def run_albedo_suites(
                         "effort": effort,
                         **task["meta"],
                     },
-                    metrics={
-                        "passed": passed,
-                        "expected": task["expected"],
-                        "extracted": extracted,
-                        "input_tokens": res["input_tokens"],
-                        "output_tokens": res["output_tokens"],
-                        "reasoning_tokens": res.get("reasoning_tokens", 0),
-                        "thinking_chars": res.get("thinking_chars", 0),
-                        "wall_s": res["wall_s"],
-                        "http_tok_s": res["http_tok_s"],
-                        "stop_reason": res["stop_reason"],
-                        "response_tail": res["text"][-400:],
-                    },
+                    metrics=metrics_dict,
                     status=status,
                     notes=notes,
                 )
@@ -862,7 +1097,7 @@ def main() -> int:
         "--suites",
         nargs="+",
         default=["apex_2025", "aime_2025", "aime_2026", "longbench_v2"],
-        choices=["apex_2025", "aime_2025", "aime_2026", "longbench_v2"],
+        choices=["apex_2025", "aime_2025", "aime_2026", "longbench_v2", "hle_diamond", "mrcr_v2"],
     )
     ap.add_argument("--effort", default="medium", help="Reasoning effort passed to inkspren serve or albedo proxy (e.g. low, medium, 0.5, high)")
     ap.add_argument("--limit", type=int, default=0, help="Max tasks per suite (0 = all; stratified for longbench_v2)")
@@ -875,6 +1110,7 @@ def main() -> int:
     ap.add_argument("--rebuild-report", action="store_true")
     ap.add_argument("--retry-truncated", action="store_true", help="Drop prior stop_reason=max_tokens rows and re-run them")
     ap.add_argument("--log-tokens", action="store_true", help="Pass --serve-log-tokens and mirror serve stderr live")
+    ap.add_argument("--loop-break", type=int, default=2, choices=(0, 1, 2, 3), help="Closed-loop loop-break strength passed to inkspren serve (default 2)")
     args = ap.parse_args()
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -908,6 +1144,7 @@ def main() -> int:
             rebuild_report=args.rebuild_report,
             retry_truncated=args.retry_truncated,
             log_tokens=args.log_tokens,
+            loop_break=args.loop_break,
         )
     return 0
 

@@ -30,6 +30,7 @@ fn resolve_iq3_model() -> Option<String> {
 
 fn base_opts(model: &str, kv_exact: bool, kv4: Option<Kv4Selection>, drafter: DrafterChoice, no_patch: bool) -> Opts {
     Opts {
+        host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         port: 8899,
         port_configured: false,
         stop: 0,
@@ -47,6 +48,7 @@ fn base_opts(model: &str, kv_exact: bool, kv4: Option<Kv4Selection>, drafter: Dr
         gpu_profile: Some(GpuProfile::Fast),
         patches: Vec::new(),
         no_patch,
+        loop_break: 2,
         drafter,
         registered_iq3: true,
         model: model.to_string(),

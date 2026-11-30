@@ -85,8 +85,13 @@ impl Step<'_> {
                 Ok((nodes, graph)) => {
                     self.device.whole_decode.graphs[index] = Some(graph);
                     self.device.whole_decode.builds += 1;
-                    eprintln!("[inkspren] whole B1 HIP graph: argmax={argmax} taps={} nodes={nodes} build_ms={:.3}",
-                        self.draft_rows != 0, started.elapsed().as_secs_f64() * 1000.);
+                    if std::env::var_os("INKSPREN_TRACE_GRAPHS").is_some() {
+                        eprintln!(
+                            "\n[inkspren] whole B1 HIP graph: argmax={argmax} taps={} nodes={nodes} build_ms={:.3}",
+                            self.draft_rows != 0,
+                            started.elapsed().as_secs_f64() * 1000.
+                        );
+                    }
                 }
                 Err(error) => {
                     self.device.drain_whole_decode()?;

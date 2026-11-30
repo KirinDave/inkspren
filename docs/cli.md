@@ -66,6 +66,7 @@ Omitted optional settings keep their per-command defaults:
 | `--kv4` | `full` / `sparse` | none | ROCm native IQ3 `run`, `chat` (including `/new`, `--local-slots`, and `--reuse-prefix-tokens`), and `serve` (skips exact prefix checkpoint parking while active); error elsewhere. |
 | `--kv-exact` | flag | off | ROCm `run`/`chat`/`serve`; error on Metal, redundant warning on CUDA. |
 | `--local-slots`, `--reuse-prefix-tokens` | flag, count (multiple of 16) | off, none | GPU `chat`; error on Metal. |
+| `--host` | `localhost` or IP | `127.0.0.1` | Linux `serve` bind address (e.g. `172.17.0.1` for Docker bridge or `0.0.0.0`; non-loopback binds still reject browser `Origin`/`Sec-Fetch-Site` headers). |
 | `--port` | `0..65535` | omitted | `serve`, and Linux `multistream --webui` (setting `--port` implies `--webui`). |
 | `--adapter`, `--max-kv`, `--max-ticks`, `--silence-penalty` | path, count, count, f32 | none, `4096`, omitted (Metal `96`), `0` | `serve` and `multistream` on Metal, and `multistream` on Linux ROCm (`--silence-penalty` is WebUI-only); ignored with a warning by the Linux Messages server. |
 | `--tool-prefix-file` (repeatable), `tool_prefix_files` (JSONC/env) | path list | none | Linux `serve` (any CLI `--tool-prefix-file` replaces configured `tool_prefix_files`). |
@@ -73,6 +74,7 @@ Omitted optional settings keep their per-command defaults:
 | `--active-requests`, `--active-kv-mib`, `--active-device-kv-mib`, `--admitted-requests`, `--output-buffer-kib` | counts | `3`, `2048`, headroom, `8`, `64` | Linux `serve`. |
 | `--serve-progress-secs`, `--serve-log-tokens`, `--serve-trace` | s, flag, flag | `5`, off, off | Linux `serve` console telemetry (`0` disables periodic progress; `--serve-log-tokens` streams thinking/text/tool tokens to stderr; `--serve-trace` logs per-quantum scheduler telemetry). |
 | `--patch` (repeatable), `patches` (JSONC/env), `--no-patch` | text list, flag | none, off | Runtime implants/patches (configured `patches` apply before CLI `--patch` repeats in order). |
+| `--loop-break` | `0` / `1` / `2` / `3` | `2` | Closed-loop loop-break strength on GPU `run`/`chat`/`serve`: `0` disables default `loop-escape`; `1` runs the L17 sparse MoE sensor only; `2` (default) adds `CycleEscape` (`p <= 128`) → `TOP16=0.0×`; `3` (opt-in) widens `CycleEscape` to `p <= 512` (2× verbatim repeats for `129..=512`) and adds a 2-step cycle-continuation token ban if the exact same period re-triggers consecutively. |
 | `--cfg` | path | none | Explicit JSONC config file. |
 
 ## Backend policy

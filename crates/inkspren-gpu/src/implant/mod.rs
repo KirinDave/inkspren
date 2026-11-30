@@ -176,6 +176,7 @@ pub(crate) struct GpuPatchStack {
     pb_dirty: bool,
     policy_signal_slot: Option<u32>,
     cycle_target_slot: Option<u32>,
+    cycle_strength: u8,
     cycle: signal_bus::CycleEscape,
     writer_diag: Option<WriterDiag>,
     writer_tx: Option<writer_trial::WriterTrial>,
@@ -202,6 +203,7 @@ impl GpuPatchStack {
             pb_dirty: false,
             policy_signal_slot: None,
             cycle_target_slot: None,
+            cycle_strength: 2,
             cycle: signal_bus::CycleEscape::default(),
             writer_diag: None,
             writer_tx: None,
@@ -655,25 +657,39 @@ impl GpuPatchStack {
         self.hook_mask = plan.hook_mask();
         self.cache_key = plan.cache_key();
         self.plan = plan;
-        let cycle_enabled = std::env::var("INKSPREN_CYCLE_ESCAPE")
-            .map(|v| v != "0")
-            .unwrap_or(true);
-        self.cycle_target_slot = if cycle_enabled {
-            self.attn_actuators
-                .iter()
-                .find_map(|a| a.gate.map(|(slot, _)| slot))
-        } else {
-            None
-        };
+        self.refresh_cycle_target();
         self.cycle.reset();
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         self.bind_transaction(stream)?;
         Ok(())
     }
 
+    pub fn set_loop_break_strength(&mut self, strength: u8) {
+        self.cycle_strength = strength.min(3);
+        self.refresh_cycle_target();
+    }
+
+    fn refresh_cycle_target(&mut self) {
+        let env_disabled = std::env::var("INKSPREN_CYCLE_ESCAPE")
+            .map(|v| v == "0")
+            .unwrap_or(false);
+        let eff = if env_disabled && self.cycle_strength == 2 {
+            1
+        } else {
+            self.cycle_strength
+        };
+        self.cycle_target_slot = if eff >= 2 {
+            self.attn_actuators
+                .iter()
+                .find_map(|a| a.gate.map(|(slot, _)| slot))
+        } else {
+            None
+        };
+    }
+
     pub fn observe_committed_token(&mut self, token: u32) {
         if self.cycle_target_slot.is_some() {
-            self.cycle.observe(token);
+            self.cycle.observe_with_strength(token, self.cycle_strength);
         }
     }
 
@@ -687,6 +703,13 @@ impl GpuPatchStack {
         // Pulse the gated loop signal above threshold (5.0 decays to <1.0 in ~16 steps at 0.90).
         self.bus.write_signal(stream, slot, 5.0)?;
         Ok(true)
+    }
+
+    pub fn take_cycle_ban_token(&mut self) -> Option<u32> {
+        if self.cycle_target_slot.is_none() || self.cycle_strength < 3 {
+            return None;
+        }
+        self.cycle.take_banned_token()
     }
 
     pub fn reset_session(&mut self, stream: &Arc<Stream>) -> Result<()> {
@@ -703,6 +726,9 @@ impl GpuPatchStack {
         let (signals, mut sensor_triggers, actuator_fires) = self.bus.snapshot(stream)?;
         if self.cycle.triggers > 0 {
             sensor_triggers.insert("cycle-escape".into(), self.cycle.triggers);
+        }
+        if self.cycle.escalated_bans > 0 {
+            sensor_triggers.insert("cycle-escape-ban".into(), self.cycle.escalated_bans);
         }
         let mut writer_triggers = [0u32; 2];
         if let Some(d) = &self.writer_diag {

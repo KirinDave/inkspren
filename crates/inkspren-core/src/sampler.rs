@@ -42,13 +42,45 @@ impl Sampler {
     }
 
     pub fn sample(&mut self, logits: &[f32]) -> u32 {
+        self.sample_filtered(logits, None)
+    }
+
+    /// Sample from `logits` while excluding `banned` (used only by opt-in
+    /// `--loop-break 3` on a 2nd consecutive verbatim-cycle trigger).
+    /// Handles both greedy (`temp <= 0`) and stochastic (`temp > 0`) decoding.
+    pub fn sample_excluding(&mut self, logits: &[f32], banned: u32) -> u32 {
+        if self.greedy() {
+            let mut best_id = None;
+            let mut best_val = f32::NEG_INFINITY;
+            for (i, &x) in logits.iter().enumerate() {
+                if i as u32 == banned {
+                    continue;
+                }
+                if best_id.is_none() || x.total_cmp(&best_val) == Ordering::Greater {
+                    best_val = x;
+                    best_id = Some(i as u32);
+                }
+            }
+            return best_id.unwrap_or(banned);
+        }
+        self.sample_filtered(logits, Some(banned))
+    }
+
+    fn sample_filtered(&mut self, logits: &[f32], banned: Option<u32>) -> u32 {
         // top-k on raw logits (softcap is monotonic, so the order is the same).
         // `total_cmp` keeps a NaN logit ordered instead of panicking.
-        let k = self.top_k.min(logits.len());
+        let avail = logits.len().saturating_sub(usize::from(banned.is_some_and(|b| (b as usize) < logits.len())));
+        if avail == 0 {
+            return banned.unwrap_or(0);
+        }
+        let k = self.top_k.min(avail);
         self.cand.clear();
         let mut floor = f32::NEG_INFINITY;
         let mut floor_at = 0;
         for (i, &x) in logits.iter().enumerate() {
+            if banned == Some(i as u32) {
+                continue;
+            }
             if self.cand.len() < k {
                 self.cand.push((x, i as u32));
                 if self.cand.len() == 1 || x.total_cmp(&floor) == Ordering::Less {
@@ -159,5 +191,23 @@ impl Sampler {
             }
         }
         self.cand[n - 1].1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sampler;
+
+    #[test]
+    fn sample_excluding_skips_banned_token_in_greedy_and_sampled() {
+        let logits = [1.0f32, 9.0, 5.0, 2.0];
+        let mut greedy = Sampler::new(0.0, 64, 0.95, 0.0, 42);
+        assert_eq!(greedy.sample_excluding(&logits, 1), 2);
+        assert_eq!(greedy.sample_excluding(&logits, 2), 1);
+
+        let mut sampled = Sampler::new(0.7, 64, 0.95, 0.0, 42);
+        for _ in 0..64 {
+            assert_ne!(sampled.sample_excluding(&logits, 1), 1);
+        }
     }
 }

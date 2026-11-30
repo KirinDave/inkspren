@@ -743,12 +743,17 @@ impl Scheduler<'_> {
                             } else {
                                 String::new()
                             };
+                            let lead = if self.log_tokens && request.log_section != 0 {
+                                "\n"
+                            } else {
+                                ""
+                            };
                             if phase == "prefill" {
                                 let total = request.waiting.tokens.len().max(1);
                                 let dpos = request.live.pos.saturating_sub(request.progress_pos);
                                 let rate = dpos as f64 / dt.as_secs_f64().max(1e-6);
                                 eprintln!(
-                                    "[serve] req={} phase=prefill pos={}/{} ({:.0}%) tok/s={:.0} w={} kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
+                                    "{lead}[serve] req={} phase=prefill pos={}/{} ({:.0}%) tok/s={:.0} w={} kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
                                     request.request(), request.live.pos, total,
                                     100.0 * request.live.pos as f64 / total as f64, rate, request.width,
                                 );
@@ -758,7 +763,7 @@ impl Scheduler<'_> {
                                 let recent = dgen as f64 / dt.as_secs_f64().max(1e-6);
                                 let avg = gen as f64 / request.live.stats.gen_time.as_secs_f64().max(1e-6);
                                 eprintln!(
-                                    "[serve] req={} phase=decode pos={} gen={gen} tok/s={recent:.1} (avg {avg:.1}) kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
+                                    "{lead}[serve] req={} phase=decode pos={} gen={gen} tok/s={recent:.1} (avg {avg:.1}) kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
                                     request.request(), request.live.pos,
                                 );
                             }
@@ -915,7 +920,12 @@ pub(super) fn run(
         log_tokens: cfg.serve_log_tokens,
         vision: vision::Vision::with_trace(cfg.serve_trace),
     };
-    Ok(inkspren_serve::run_worker(opts.port, limits, inkspren_serve::Sampling::of(opts), |worker| {
-        scheduler.drive(worker).map_err(Into::into)
-    })?)
+    Ok(inkspren_serve::run_worker_on(
+        std::net::SocketAddr::from((opts.host, opts.port)),
+        limits,
+        inkspren_serve::Sampling::of(opts),
+        |worker| {
+            scheduler.drive(worker).map_err(Into::into)
+        },
+    )?)
 }

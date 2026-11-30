@@ -232,6 +232,8 @@ pub mod parking {
 /// The runtime's view of the startup configuration: backend code reads this, never the layers.
 #[derive(Clone, Debug)]
 pub struct Opts {
+    /// serve bind address; omitted defaults to 127.0.0.1
+    pub host: std::net::IpAddr,
     /// serve / Multi-Stream WebUI port; omitted means 8899 for Messages, 8765 for a WebUI
     pub port: u16,
     /// whether --port was set by any layer (on Linux multistream it implies the WebUI)
@@ -252,6 +254,8 @@ pub struct Opts {
     pub gpu_profile: Option<GpuProfile>,
     pub patches: Vec<String>,
     pub no_patch: bool,
+    /// Closed-loop loop-break strength: 0=off, 1=L17 sensor only, 2=default (+CycleEscape-512->TOP16), 3=opt-in (+2nd-trigger cycle-token ban).
+    pub loop_break: u8,
     pub drafter: DrafterChoice,
     pub registered_iq3: bool,
     pub model: String,

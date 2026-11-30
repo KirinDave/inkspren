@@ -9,6 +9,7 @@ inline SVG charts & needle-recall heatmap, zero card soup, zero external CDN dep
 from __future__ import annotations
 
 import html
+import math
 import statistics
 import sys
 from collections import defaultdict
@@ -47,22 +48,38 @@ def mean_or_none(vals: list[float]) -> float | None:
     return statistics.mean(clean) if clean else None
 
 
+def wilson_ci95(passed: int, n: int) -> tuple[float, float]:
+    """95% Wilson score confidence interval (returned as percentage bounds)."""
+    if n <= 0:
+        return (0.0, 0.0)
+    z = 1.959963984540054
+    p = passed / n
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
+    return (max(0.0, (center - half) * 100.0), min(100.0, (center + half) * 100.0))
+
+
 def svg_hbar(
     items: list[tuple[str, float, str, str]],
     *,
     unit: str,
     width: int = 860,
     max_val: float | None = None,
+    ci_bounds: list[tuple[float, float] | None] | None = None,
 ) -> str:
-    """Minimal Tufte-style inline SVG horizontal bar chart."""
+    """Minimal Tufte-style inline SVG horizontal bar chart with optional 95% CI whiskers."""
     if not items:
         return '<p class="muted">No measurements recorded yet.</p>'
-    hi = (max_val or max(v for _, v, _, _ in items) or 1.0) * 1.15
+    ci_list = ci_bounds if ci_bounds is not None else [None] * len(items)
+    val_peaks = [v for _, v, _, _ in items] + [b[1] for b in ci_list if b is not None]
+    hi = (max_val or max(val_peaks) or 1.0) * 1.15
     row_h = 34
     max_label_px = max((len(lbl) * 6.8 for lbl, _, _, _ in items), default=180.0)
     max_note_px = max((len(note) * 6.5 for _, _, _, note in items if note), default=0.0)
     label_w = int(max(240.0, max_label_px, max_note_px) + 20)
-    pad_t, pad_b, right_w = 8, 12, 112
+    pad_t, pad_b, right_w = 8, 12, 128
     bar_w = max(240, width - label_w - right_w)
     width = label_w + bar_w + right_w
     height = pad_t + pad_b + len(items) * row_h
@@ -79,6 +96,7 @@ def svg_hbar(
     for idx, (label, val, color, note) in enumerate(items):
         y = pad_t + idx * row_h
         bw = max(2.0, (val / hi) * bar_w)
+        ci = ci_list[idx] if idx < len(ci_list) else None
         lines.append(
             f'<text x="{label_w - 10}" y="{y + 14}" text-anchor="end" fill="var(--ink)" '
             f'font-size="11.5" font-family="var(--font-sans)">{esc(label)}</text>'
@@ -91,9 +109,29 @@ def svg_hbar(
         lines.append(
             f'<rect x="{label_w}" y="{y + 7}" width="{bw:.1f}" height="12" rx="1.5" fill="{color}"/>'
         )
+        text_x = label_w + bw + 8.0
+        val_txt = f"{val:,.1f} {unit}"
+        if ci is not None:
+            x_lo = label_w + max(0.0, (ci[0] / hi) * bar_w)
+            x_hi = label_w + min(bar_w, (ci[1] / hi) * bar_w)
+            ym = y + 13.0
+            ci_tip = f"{label}: {val:,.1f} {unit} · 95% CI [{ci[0]:,.1f}, {ci[1]:,.1f}]"
+            lines.append(
+                f'<g class="svg-pt" data-tip="{esc(ci_tip)}">'
+                f'<rect x="{max(float(label_w), x_lo - 6):.1f}" y="{y + 3:.1f}" '
+                f'width="{max(16.0, x_hi - x_lo + 12):.1f}" height="20" fill="transparent" pointer-events="all"/>'
+                f'<line x1="{x_lo:.1f}" y1="{ym:.1f}" x2="{x_hi:.1f}" y2="{ym:.1f}" '
+                f'stroke="var(--ink)" stroke-width="1.4"/>'
+                f'<line x1="{x_lo:.1f}" y1="{ym - 4:.1f}" x2="{x_lo:.1f}" y2="{ym + 4:.1f}" '
+                f'stroke="var(--ink)" stroke-width="1.4"/>'
+                f'<line x1="{x_hi:.1f}" y1="{ym - 4:.1f}" x2="{x_hi:.1f}" y2="{ym + 4:.1f}" '
+                f'stroke="var(--ink)" stroke-width="1.4"/>'
+                f'</g>'
+            )
+            text_x = max(text_x, x_hi + 7.0)
         lines.append(
-            f'<text x="{label_w + bw + 8:.1f}" y="{y + 17}" fill="var(--ink)" '
-            f'font-size="11.5" font-weight="600" font-family="var(--font-mono)">{val:,.1f} {esc(unit)}</text>'
+            f'<text x="{text_x:.1f}" y="{y + 17}" fill="var(--ink)" '
+            f'font-size="11.5" font-weight="600" font-family="var(--font-mono)">{esc(val_txt)}</text>'
         )
     lines.append("</svg>")
     return "\n".join(lines)
@@ -220,11 +258,381 @@ def svg_needle_matrix(needle_rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def svg_context_scaling(
+    rows: list[dict[str, Any]],
+    *,
+    phase: str,
+    y_max: float,
+    y_ticks: list[float],
+    y_unit: str = "tok/s",
+    x_max: int = 340_000,
+    x_ticks: list[int] | None = None,
+    callouts: list[tuple[int, float, str, str, int, int]] | None = None,
+    transition_x: int = 100_000,
+    transition_label: str = "~100K: dense KV8 ceiling → auto-migrates to sparse KV4 + ColdCache",
+) -> str:
+    """Tufte-style inline SVG line chart for throughput vs. context length."""
+    pts_by_arm: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        if r.get("config", {}).get("phase") == phase:
+            pts_by_arm[str(r["config"].get("arm", "unknown"))].append(r)
+    if not pts_by_arm:
+        return '<p class="muted">No context-scaling measurements recorded yet.</p>'
+
+    for arm in pts_by_arm:
+        pts_by_arm[arm].sort(key=lambda r: int(r["metrics"].get("context_tokens", 0)))
+
+    series_spec = [
+        ("kv8_default", "KV8 default (serve, auto KV8→KV4)", "var(--accent)", "2.2", "", "circle"),
+        ("kv8_default_cli", "KV8 CLI (max-w)", "var(--accent-soft-bar)", "1.8", "5,3", "diamond"),
+        ("kv4_sparse", "KV4 sparse (from tok 0)", "var(--ok)", "2.0", "", "square"),
+        ("fp16_exact", "FP16 exact", "var(--ref)", "1.7", "2,3", "triangle"),
+    ]
+    active_specs = [s for s in series_spec if s[0] in pts_by_arm]
+
+    width, height = 860, 342
+    pad_l, pad_r, pad_t, pad_b = 68, 28, 40, 62
+    plot_w = width - pad_l - pad_r
+    plot_h = height - pad_t - pad_b
+
+    if x_ticks is None:
+        x_ticks = [0, 50_000, 100_000, 150_000, 200_000, 250_000, 300_000]
+
+    def sx(ctx: float) -> float:
+        return pad_l + max(0.0, min(1.0, ctx / x_max)) * plot_w
+
+    def sy(val: float) -> float:
+        return pad_t + (1.0 - max(0.0, min(1.0, val / y_max))) * plot_h
+
+    def fmt_ctx(n: int) -> str:
+        if n == 0:
+            return "0"
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.1f}M"
+        if n >= 1000:
+            return f"{n // 1000}K" if n % 1000 == 0 else f"{n / 1000:.1f}K"
+        return str(n)
+
+    def fmt_y(v: float) -> str:
+        if v == 0:
+            return "0"
+        return f"{v:,.0f}"
+
+    lines = [
+        f'<svg class="svg-fig" viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="{esc(phase.title())} throughput vs. context length ({esc(y_unit)})">',
+    ]
+
+    # Top horizontal legend
+    lx = float(pad_l)
+    ly = 16.0
+    for arm_id, label, color, sw, dash, shape in active_specs:
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        lines.append(
+            f'<line x1="{lx:.1f}" y1="{ly:.1f}" x2="{lx + 18:.1f}" y2="{ly:.1f}" '
+            f'stroke="{color}" stroke-width="{sw}"{dash_attr}/>'
+        )
+        mx = lx + 9.0
+        if shape == "circle":
+            lines.append(f'<circle cx="{mx:.1f}" cy="{ly:.1f}" r="3.4" fill="{color}"/>')
+        elif shape == "square":
+            lines.append(f'<rect x="{mx - 3.2:.1f}" y="{ly - 3.2:.1f}" width="6.4" height="6.4" fill="{color}"/>')
+        elif shape == "diamond":
+            lines.append(
+                f'<polygon points="{mx:.1f},{ly - 3.8:.1f} {mx + 3.8:.1f},{ly:.1f} {mx:.1f},{ly + 3.8:.1f} {mx - 3.8:.1f},{ly:.1f}" fill="{color}"/>'
+            )
+        else:
+            lines.append(
+                f'<polygon points="{mx:.1f},{ly - 3.8:.1f} {mx + 3.6:.1f},{ly + 3.2:.1f} {mx - 3.6:.1f},{ly + 3.2:.1f}" fill="{color}"/>'
+            )
+        lines.append(
+            f'<text x="{lx + 24:.1f}" y="{ly + 3.5:.1f}" fill="var(--ink)" '
+            f'font-size="10.5" font-family="var(--font-sans)">{esc(label)}</text>'
+        )
+        lx += 34.0 + len(label) * 6.0
+
+    # Horizontal gridlines + Y-axis labels
+    for yv in y_ticks:
+        yy = sy(yv)
+        is_zero = yv == 0
+        lines.append(
+            f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{width - pad_r}" y2="{yy:.1f}" '
+            f'stroke="{"var(--ink)" if is_zero else "var(--rule)"}" '
+            f'stroke-width="{"1.1" if is_zero else "1"}" '
+            f'stroke-dasharray="{"" if is_zero else "2,3"}"/>'
+        )
+        lines.append(
+            f'<text x="{pad_l - 8}" y="{yy + 3.5:.1f}" text-anchor="end" fill="var(--ink-dim)" '
+            f'font-size="10" font-family="var(--font-mono)">{esc(fmt_y(yv))}</text>'
+        )
+
+    # Vertical gridlines + X-axis labels
+    for xv in x_ticks:
+        xx = sx(xv)
+        is_zero = xv == 0
+        lines.append(
+            f'<line x1="{xx:.1f}" y1="{pad_t}" x2="{xx:.1f}" y2="{pad_t + plot_h}" '
+            f'stroke="{"var(--ink)" if is_zero else "var(--rule)"}" '
+            f'stroke-width="{"1.1" if is_zero else "0.8"}" '
+            f'stroke-dasharray="{"" if is_zero else "2,4"}"/>'
+        )
+        lines.append(
+            f'<text x="{xx:.1f}" y="{pad_t + plot_h + 17}" text-anchor="middle" fill="var(--ink-dim)" '
+            f'font-size="10" font-family="var(--font-mono)">{esc(fmt_ctx(xv))}</text>'
+        )
+
+    # Axis titles
+    lines.append(
+        f'<text x="{pad_l + plot_w / 2:.1f}" y="{pad_t + plot_h + 34}" text-anchor="middle" fill="var(--ink-dim)" '
+        f'font-size="10.5" font-family="var(--font-sans)">Context length (tokens)</text>'
+    )
+    lines.append(
+        f'<text x="15" y="{pad_t + plot_h / 2:.1f}" text-anchor="middle" fill="var(--ink-dim)" '
+        f'font-size="10.5" font-family="var(--font-sans)" '
+        f'transform="rotate(-90 15 {pad_t + plot_h / 2:.1f})">{esc(y_unit)}</text>'
+    )
+
+    # KV8 -> KV4 auto-migration reference line
+    if 0 < transition_x < x_max:
+        tx = sx(transition_x)
+        lines.append(
+            f'<rect x="{tx:.1f}" y="{pad_t}" width="{width - pad_r - tx:.1f}" height="{plot_h}" '
+            f'fill="var(--bg-tint)" opacity="0.55"/>'
+        )
+        lines.append(
+            f'<line x1="{tx:.1f}" y1="{pad_t}" x2="{tx:.1f}" y2="{pad_t + plot_h}" '
+            f'stroke="var(--rule-strong)" stroke-width="1" stroke-dasharray="4,3"/>'
+        )
+        lines.append(
+            f'<text x="{tx + 6:.1f}" y="{pad_t + 12}" fill="var(--ink-faint)" '
+            f'font-size="9.5" font-family="var(--font-mono)">{esc(transition_label)}</text>'
+        )
+
+    # Plot polylines first, then points on top
+    for arm_id, _, color, sw, dash, _ in active_specs:
+        pts = pts_by_arm[arm_id]
+        if len(pts) < 2:
+            continue
+        coords = " ".join(
+            f'{sx(p["metrics"]["context_tokens"]):.1f},{sy(p["metrics"]["tok_s"]):.1f}'
+            for p in pts
+        )
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        lines.append(
+            f'<polyline fill="none" stroke="{color}" stroke-width="{sw}" '
+            f'stroke-linejoin="round" stroke-linecap="round"{dash_attr} points="{coords}"/>'
+        )
+
+    # Plot markers with native <title> tooltips
+    for arm_id, label, color, _, _, shape in active_specs:
+        for p in pts_by_arm[arm_id]:
+            ctx = int(p["metrics"]["context_tokens"])
+            val = float(p["metrics"]["tok_s"])
+            kv_act = str(p["config"].get("kv_active", "?"))
+            note = str(p["config"].get("notes", ""))
+            hit = p["metrics"].get("cold_hit_pct")
+            px, py = sx(ctx), sy(val)
+            tip_parts = [f"{label}", f"{ctx:,} tok → {val:,.1f} {y_unit}", f"active KV: {kv_act.upper()}"]
+            if hit is not None:
+                tip_parts.append(f"ColdCache hit: {hit:.1f}%")
+            if note:
+                tip_parts.append(note)
+            tip = " · ".join(tip_parts)
+
+            # Hollow ringed marker for auto-migrated KV4 points on kv8_default arm
+            is_migrated = arm_id == "kv8_default" and kv_act == "kv4"
+            lines.append(f'<g class="svg-pt" data-tip="{esc(tip)}">')
+            lines.append(f'<circle cx="{px:.1f}" cy="{py:.1f}" r="11" fill="transparent" pointer-events="all"/>')
+            if shape == "circle":
+                if is_migrated:
+                    lines.append(
+                        f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.3" fill="var(--bg)" '
+                        f'stroke="{color}" stroke-width="2.2"/>'
+                    )
+                else:
+                    lines.append(
+                        f'<circle cx="{px:.1f}" cy="{py:.1f}" r="4.1" fill="{color}" '
+                        f'stroke="var(--bg)" stroke-width="1.2"/>'
+                    )
+            elif shape == "square":
+                lines.append(
+                    f'<rect x="{px - 3.6:.1f}" y="{py - 3.6:.1f}" width="7.2" height="7.2" '
+                    f'fill="{color}" stroke="var(--bg)" stroke-width="1.1"/>'
+                )
+            elif shape == "diamond":
+                lines.append(
+                    f'<polygon points="{px:.1f},{py - 4.4:.1f} {px + 4.4:.1f},{py:.1f} '
+                    f'{px:.1f},{py + 4.4:.1f} {px - 4.4:.1f},{py:.1f}" '
+                    f'fill="{color}" stroke="var(--bg)" stroke-width="1.0"/>'
+                )
+            else:
+                lines.append(
+                    f'<polygon points="{px:.1f},{py - 4.4:.1f} {px + 4.2:.1f},{py + 3.4:.1f} '
+                    f'{px - 4.2:.1f},{py + 3.4:.1f}" fill="{color}" stroke="var(--bg)" stroke-width="1.0"/>'
+                )
+            lines.append("</g>")
+
+    # Optional inline value callouts
+    for cx_tok, cy_val, text, anchor, dx, dy in (callouts or []):
+        tx = sx(cx_tok) + dx
+        ty = sy(cy_val) + dy
+        lines.append(
+            f'<text x="{tx:.1f}" y="{ty:.1f}" text-anchor="{anchor}" fill="var(--ink)" '
+            f'font-size="9.5" font-weight="600" font-family="var(--font-mono)">{esc(text)}</text>'
+        )
+
+    # Compact footer key for filled vs hollow circle on kv8_default
+    if "kv8_default" in pts_by_arm and any(p["config"].get("kv_active") == "kv4" for p in pts_by_arm["kv8_default"]):
+        ky = pad_t + plot_h + 53
+        lines.append(
+            f'<circle cx="{pad_l + 4}" cy="{ky - 3}" r="3.4" fill="var(--accent)"/>'
+            f'<text x="{pad_l + 12}" y="{ky}" fill="var(--ink-faint)" font-size="9.5" font-family="var(--font-sans)">Dense KV8</text>'
+            f'<circle cx="{pad_l + 78}" cy="{ky - 3}" r="3.6" fill="var(--bg)" stroke="var(--accent)" stroke-width="2"/>'
+            f'<text x="{pad_l + 87}" y="{ky}" fill="var(--ink-faint)" font-size="9.5" font-family="var(--font-sans)">Auto-migrated KV4 + ColdCache (hover any point for exact telemetry)</text>'
+        )
+
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
+def svg_benchmark_ci_plot(entries: list[dict[str, Any]]) -> str:
+    """Tufte-style horizontal 95% Wilson CI forest plot for measured benchmarks."""
+    if not entries:
+        return ""
+
+    width = 860
+    label_w = 152
+    right_w = 216
+    plot_w = width - label_w - right_w
+    pad_t = 34
+    pad_b = 34
+    row_h = 40
+    height = pad_t + pad_b + len(entries) * row_h
+
+    def sx(pct: float) -> float:
+        return label_w + max(0.0, min(100.0, pct)) / 100.0 * plot_w
+
+    lines = [
+        f'<svg class="svg-fig" viewBox="0 0 {width} {height}" role="img" '
+        f'aria-label="Measured benchmark scores with 95% Wilson confidence intervals">',
+        # Top legend
+        f'<circle cx="{label_w + 5}" cy="13" r="4" fill="var(--accent)"/>'
+        f'<line x1="{label_w - 5}" y1="13" x2="{label_w + 15}" y2="13" stroke="var(--accent)" stroke-width="1.8"/>'
+        f'<text x="{label_w + 21}" y="16.5" fill="var(--ink)" font-size="10.5" font-family="var(--font-sans)">inkspren IQ3_XXS (95% Wilson CI)</text>'
+        f'<circle cx="{label_w + 212}" cy="13" r="3.8" fill="var(--bg)" stroke="var(--ref)" stroke-width="1.8"/>'
+        f'<line x1="{label_w + 202}" y1="13" x2="{label_w + 222}" y2="13" stroke="var(--ref)" stroke-width="1.4"/>'
+        f'<text x="{label_w + 228}" y="16.5" fill="var(--ink)" font-size="10.5" font-family="var(--font-sans)">GPT-6 Luna same-harness (95% CI)</text>'
+        f'<polygon points="{label_w + 422},8.5 {label_w + 426.5},13 {label_w + 422},17.5 {label_w + 417.5},13" fill="var(--ok)"/>'
+        f'<text x="{label_w + 432}" y="16.5" fill="var(--ink)" font-size="10.5" font-family="var(--font-sans)">Inkling 2 Mini stock (pub)</text>',
+        f'<line x1="{label_w}" y1="{pad_t}" x2="{label_w + plot_w}" y2="{pad_t}" stroke="var(--ink)" stroke-width="1.1"/>',
+    ]
+
+    for pct in (0, 25, 50, 75, 100):
+        xx = sx(pct)
+        lines.append(
+            f'<line x1="{xx:.1f}" y1="{pad_t}" x2="{xx:.1f}" y2="{pad_t + len(entries) * row_h}" '
+            f'stroke="var(--rule)" stroke-width="1" stroke-dasharray="{"" if pct in (0, 100) else "2,3"}"/>'
+        )
+        lines.append(
+            f'<text x="{xx:.1f}" y="{pad_t + len(entries) * row_h + 15}" text-anchor="middle" '
+            f'fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">{pct}%</text>'
+        )
+
+    for idx, e in enumerate(entries):
+        y0 = pad_t + idx * row_h
+        ym = y0 + row_h / 2
+        if idx > 0:
+            lines.append(
+                f'<line x1="0" y1="{y0}" x2="{width}" y2="{y0}" stroke="var(--rule)" stroke-width="0.8"/>'
+            )
+        lines.append(
+            f'<text x="{label_w - 10}" y="{ym + 3.5:.1f}" text-anchor="end" fill="var(--ink)" '
+            f'font-size="11" font-weight="600" font-family="var(--font-sans)">{esc(e["benchmark"])}</text>'
+        )
+
+        # Stock Inkling 2 Mini published diamond (if available)
+        if e.get("stock_pub") is not None:
+            sp = float(e["stock_pub"])
+            dx = sx(sp)
+            lines.append(
+                f'<g class="svg-pt" data-tip="Inkling 2 Mini (stock published): {sp:.1f}%">'
+                f'<circle cx="{dx:.1f}" cy="{ym:.1f}" r="10" fill="transparent" pointer-events="all"/>'
+                f'<line x1="{dx:.1f}" y1="{y0 + 5}" x2="{dx:.1f}" y2="{y0 + row_h - 5}" '
+                f'stroke="var(--ok)" stroke-width="1.1" stroke-dasharray="2,2" opacity="0.7"/>'
+                f'<polygon points="{dx:.1f},{ym - 4.8:.1f} {dx + 4.8:.1f},{ym:.1f} '
+                f'{dx:.1f},{ym + 4.8:.1f} {dx - 4.8:.1f},{ym:.1f}" fill="var(--ok)" stroke="var(--bg)" stroke-width="0.9"/>'
+                f'</g>'
+            )
+
+        # Same-harness Luna (top-offset or bottom-offset if local also present)
+        has_local = e.get("local") is not None
+        has_luna = e.get("luna") is not None
+        y_loc = ym - (6.0 if has_luna else 0.0)
+        y_lun = ym + (7.0 if has_local else 0.0)
+
+        if has_luna:
+            lu = e["luna"]
+            x_lo, x_hi, xp = sx(lu["lo"]), sx(lu["hi"]), sx(lu["pct"])
+            tip = (
+                f'GPT-6 Luna ({lu["eff"]}, same harness): {lu["passed"]}/{lu["n"]} = {lu["pct"]:.1f}% '
+                f'· 95% Wilson CI [{lu["lo"]:.1f}%, {lu["hi"]:.1f}%]'
+            )
+            lines.append(
+                f'<g class="svg-pt" data-tip="{esc(tip)}">'
+                f'<rect x="{x_lo - 4:.1f}" y="{y_lun - 6:.1f}" width="{max(12.0, x_hi - x_lo + 8):.1f}" height="12" fill="transparent" pointer-events="all"/>'
+                f'<line x1="{x_lo:.1f}" y1="{y_lun:.1f}" x2="{x_hi:.1f}" y2="{y_lun:.1f}" '
+                f'stroke="var(--ref)" stroke-width="1.5"/>'
+                f'<line x1="{x_lo:.1f}" y1="{y_lun - 3.2:.1f}" x2="{x_lo:.1f}" y2="{y_lun + 3.2:.1f}" '
+                f'stroke="var(--ref)" stroke-width="1.3"/>'
+                f'<line x1="{x_hi:.1f}" y1="{y_lun - 3.2:.1f}" x2="{x_hi:.1f}" y2="{y_lun + 3.2:.1f}" '
+                f'stroke="var(--ref)" stroke-width="1.3"/>'
+                f'<circle cx="{xp:.1f}" cy="{y_lun:.1f}" r="3.6" fill="var(--bg)" stroke="var(--ref)" stroke-width="1.8"/>'
+                f'</g>'
+            )
+
+        if has_local:
+            lo = e["local"]
+            x_lo, x_hi, xp = sx(lo["lo"]), sx(lo["hi"]), sx(lo["pct"])
+            tip = (
+                f'inkspren IQ3_XXS ({lo["eff"]}): {lo["passed"]}/{lo["n"]} = {lo["pct"]:.1f}% '
+                f'· 95% Wilson CI [{lo["lo"]:.1f}%, {lo["hi"]:.1f}%]'
+            )
+            lines.append(
+                f'<g class="svg-pt" data-tip="{esc(tip)}">'
+                f'<rect x="{x_lo - 4:.1f}" y="{y_loc - 6:.1f}" width="{max(12.0, x_hi - x_lo + 8):.1f}" height="12" fill="transparent" pointer-events="all"/>'
+                f'<line x1="{x_lo:.1f}" y1="{y_loc:.1f}" x2="{x_hi:.1f}" y2="{y_loc:.1f}" '
+                f'stroke="var(--accent)" stroke-width="2.0"/>'
+                f'<line x1="{x_lo:.1f}" y1="{y_loc - 3.8:.1f}" x2="{x_lo:.1f}" y2="{y_loc + 3.8:.1f}" '
+                f'stroke="var(--accent)" stroke-width="1.6"/>'
+                f'<line x1="{x_hi:.1f}" y1="{y_loc - 3.8:.1f}" x2="{x_hi:.1f}" y2="{y_loc + 3.8:.1f}" '
+                f'stroke="var(--accent)" stroke-width="1.6"/>'
+                f'<circle cx="{xp:.1f}" cy="{y_loc:.1f}" r="4.2" fill="var(--accent)" stroke="var(--bg)" stroke-width="1.1"/>'
+                f'</g>'
+            )
+
+        # Right-side numeric summary + uncertainty source
+        rx = label_w + plot_w + 12
+        lines.append(
+            f'<text x="{rx:.1f}" y="{ym - 1:.1f}" fill="var(--ink)" font-size="10" '
+            f'font-weight="600" font-family="var(--font-mono)">{esc(e["summary_top"])}</text>'
+        )
+        lines.append(
+            f'<text x="{rx:.1f}" y="{ym + 11:.1f}" fill="var(--ink-faint)" font-size="9.2" '
+            f'font-family="var(--font-sans)">{esc(e["reason"])}</text>'
+        )
+
+    bot = pad_t + len(entries) * row_h
+    lines.append(f'<line x1="{label_w}" y1="{bot}" x2="{label_w + plot_w}" y2="{bot}" stroke="var(--ink)" stroke-width="1.1"/>')
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
 def build_data(rows: list[dict[str, Any]]) -> dict[str, Any]:
     criterion = [r for r in rows if r.get("suite") == "criterion"]
     decode = [r for r in rows if r.get("suite") == "engine_decode" and r.get("status") == "ok"]
     prefill = [r for r in rows if r.get("suite") == "engine_prefill" and r.get("status") == "ok"]
     long_spill = [r for r in rows if r.get("suite") == "long_context_spill" and r.get("status") == "ok"]
+    context_scaling = [r for r in rows if r.get("suite") == "context_scaling" and r.get("status") == "ok"]
     needle = [r for r in rows if r.get("suite") == "kv_needle"]
     writing = [r for r in rows if r.get("suite") == "writing_freeform" and r.get("status") == "ok"]
     agent = [
@@ -260,6 +668,7 @@ def build_data(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "decode_summary": decode_summary,
         "prefill": prefill,
         "long_spill": long_spill,
+        "context_scaling": context_scaling,
         "needle": needle,
         "writing": writing,
         "agent": agent,
@@ -272,6 +681,16 @@ def render_html(data: dict[str, Any]) -> str:
     def crit_tp(task: str) -> float | None:
         r = crit_by_task.get(task)
         return r["metrics"].get("throughput_value") if r else None
+
+    def crit_tp_ci(task: str) -> tuple[float, float] | None:
+        r = crit_by_task.get(task)
+        if not r:
+            return None
+        m = r["metrics"]
+        tp, mn, lo_ns, hi_ns = m.get("throughput_value"), m.get("mean_ns"), m.get("ci95_low_ns"), m.get("ci95_high_ns")
+        if tp and mn and lo_ns and hi_ns and lo_ns > 0 and hi_ns > 0:
+            return (tp * mn / hi_ns, tp * mn / lo_ns)
+        return None
 
     c_kv8_g = crit_tp("rocm_decode/kv8_default_greedy/128tok")
     c_kv8_noesc = crit_tp("rocm_decode/kv8_no_escape_greedy/128tok")
@@ -306,23 +725,34 @@ def render_html(data: dict[str, Any]) -> str:
 
     # Figure 1: Pure Decode Comparison (Criterion 15-sample ROCm vs Published Reference Runtimes)
     fig_decode_items: list[tuple[str, float, str, str]] = []
+    fig_decode_ci: list[tuple[float, float] | None] = []
     if c_kv8_g:
-        fig_decode_items.append(("inkspren RX 9070 XT · KV8 default (greedy)", c_kv8_g, "var(--accent)", "Criterion 15-sample, DFlash2 + loop-escape"))
+        fig_decode_items.append(("inkspren RX 9070 XT · KV8 default (greedy)", c_kv8_g, "var(--accent)", "Criterion 15-sample, DFlash2 + loop-escape (95% CI)"))
+        fig_decode_ci.append(crit_tp_ci("rocm_decode/kv8_default_greedy/128tok"))
     if c_kv8_noesc:
-        fig_decode_items.append(("inkspren RX 9070 XT · KV8 (loop-escape OFF)", c_kv8_noesc, "var(--accent-soft-bar)", "ablation: loop-escape overhead is 1.9%"))
+        fig_decode_items.append(("inkspren RX 9070 XT · KV8 (loop-escape OFF)", c_kv8_noesc, "var(--accent-soft-bar)", "ablation: loop-escape overhead is 1.9% (95% CI)"))
+        fig_decode_ci.append(crit_tp_ci("rocm_decode/kv8_no_escape_greedy/128tok"))
     if c_fp16_g:
-        fig_decode_items.append(("inkspren RX 9070 XT · FP16 --kv-exact", c_fp16_g, "var(--ink-dim)", "Criterion 15-sample, pure decode"))
+        fig_decode_items.append(("inkspren RX 9070 XT · FP16 --kv-exact", c_fp16_g, "var(--ink-dim)", "Criterion 15-sample, pure decode (95% CI)"))
+        fig_decode_ci.append(crit_tp_ci("rocm_decode/fp16_exact_greedy/128tok"))
     if c_kv8_s:
-        fig_decode_items.append(("inkspren RX 9070 XT · KV8 default (sampled 0.7)", c_kv8_s, "var(--accent-soft-bar)", "Criterion 15-sample, pure decode"))
+        fig_decode_items.append(("inkspren RX 9070 XT · KV8 default (sampled 0.7)", c_kv8_s, "var(--accent-soft-bar)", "Criterion 15-sample, pure decode (95% CI)"))
+        fig_decode_ci.append(crit_tp_ci("rocm_decode/kv8_default_sampled/128tok"))
     if c_nodraft_g:
-        fig_decode_items.append(("inkspren RX 9070 XT · KV8 scalar B1 (no drafter)", c_nodraft_g, "var(--ink-faint)", "ablation: whole-step HIP graph"))
+        fig_decode_items.append(("inkspren RX 9070 XT · KV8 scalar B1 (no drafter)", c_nodraft_g, "var(--ink-faint)", "ablation: whole-step HIP graph (95% CI)"))
+        fig_decode_ci.append(crit_tp_ci("rocm_decode/kv8_no_drafter_greedy/128tok"))
     if c_kv4_g:
-        fig_decode_items.append(("inkspren RX 9070 XT · KV4 sparse (from tok 0)", c_kv4_g, "var(--ink-dim)", "segmented HIP graphs (9 segs) + WHT2 pager"))
+        fig_decode_items.append(("inkspren RX 9070 XT · KV4 sparse (from tok 0)", c_kv4_g, "var(--ink-dim)", "segmented HIP graphs (9 segs) + WHT2 pager (95% CI)"))
+        fig_decode_ci.append(crit_tp_ci("rocm_decode/kv4_sparse_greedy/128tok"))
     fig_decode_items.append(("Eris M5 Pro · Metal 4 WIP speculative (informal)", 131.4, "var(--ref)", "unpublished @eriskii.net: Rust/math exact rej.; 112.6 @ 87K"))
-    fig_decode_items.append(("Lucebox R9700 32 GB · DSpark HTTP (ref)", 123.4, "var(--ref)", "published 110.2–136.5, peak 155.4"))
+    fig_decode_ci.append(None)
+    fig_decode_items.append(("Lucebox R9700 32 GB · DSpark HTTP (ref)", 123.4, "var(--ref)", "published range 110.2–136.5, peak 155.4"))
+    fig_decode_ci.append((110.2, 136.5))
     fig_decode_items.append(("Eris M5 Pro · Metal 4 Q4_K_M scalar (earlier ref)", 63.0, "var(--ref)", "docs/metal-upstream.md, pre-speculative"))
+    fig_decode_ci.append(None)
     fig_decode_items.append(("LM Studio llama.cpp · M5 Pro Q4_K_M (ref)", 33.1, "var(--rule-strong)", "Eris baseline"))
-    fig_decode = svg_hbar(fig_decode_items, unit="tok/s")
+    fig_decode_ci.append(None)
+    fig_decode = svg_hbar(fig_decode_items, unit="tok/s", ci_bounds=fig_decode_ci)
 
     # Figure 2: Single-Shot Full-LTO Prefill Ladder
     fig_pf_items: list[tuple[str, float, str, str]] = []
@@ -336,6 +766,39 @@ def render_html(data: dict[str, Any]) -> str:
     fig_pf_items.append(("Eris M5 Pro Metal 4 @ 2,394 tok (ref)", 2200.0, "var(--ref)", "reference"))
     fig_pf_items.append(("LM Studio llama.cpp @ 2,394 tok (ref)", 381.0, "var(--rule-strong)", "reference"))
     fig_prefill = svg_hbar(fig_pf_items, unit="tok/s")
+
+    # Figures 2b & 2c: Context-Length Scaling Curves (0.1K -> 326K tokens)
+    fig_ctx_prefill = svg_context_scaling(
+        data["context_scaling"],
+        phase="prefill",
+        y_max=4000.0,
+        y_ticks=[0, 1000, 2000, 3000, 4000],
+        x_max=340_000,
+        callouts=[
+            (12_002, 3662.8, "3,663 (CLI)", "start", 7, -6),
+            (25_941, 2903.0, "2,903 (serve w=1792)", "start", 7, -6),
+            (91_453, 913.0, "913 (w=256)", "end", -8, -7),
+            (129_499, 1380.0, "1,380 (KV4 sparse)", "start", 8, -7),
+            (259_091, 984.0, "984", "start", 8, -6),
+            (322_408, 660.0, "660", "end", -6, -9),
+        ],
+    )
+    fig_ctx_decode = svg_context_scaling(
+        data["context_scaling"],
+        phase="decode",
+        y_max=150.0,
+        y_ticks=[0, 30, 60, 90, 120, 150],
+        x_max=340_000,
+        callouts=[
+            (128, 136.3, "136.3", "start", 8, -4),
+            (58_934, 100.5, "100.5", "start", 7, -6),
+            (92_347, 63.5, "63.5 (dense ceiling)", "end", -7, 13),
+            (129_500, 95.1, "95.1 (KV4 VRAM)", "start", 8, -6),
+            (150_945, 76.8, "76.8 (sparse rebound)", "start", 7, -8),
+            (249_486, 77.2, "77.2", "middle", 0, -9),
+            (326_445, 52.3, "52.3", "end", -6, -9),
+        ],
+    )
 
     # E2E HTTP Serve decode rows
     e2e_rows = []
@@ -542,21 +1005,47 @@ def render_html(data: dict[str, Any]) -> str:
 
     def _summarize_stratified(
         grouped: dict[tuple[str, str], list[dict[str, Any]]],
-    ) -> dict[str, list[tuple[str, str, str]]]:
-        by_suite: dict[str, list[tuple[int, str, str, str]]] = defaultdict(list)
+    ) -> dict[str, list[dict[str, Any]]]:
+        by_suite: dict[str, list[tuple[int, str, dict[str, Any]]]] = defaultdict(list)
         for (s_slug, eff), recs in grouped.items():
             deduped = _dedup_tasks(recs)
             graded = [g for g in deduped if g.get("status") == "ok" and g["metrics"].get("passed") is not None]
             if not graded:
                 continue
             errs = sum(1 for g in deduped if g.get("status") != "ok")
+            n = len(graded)
+            cont_scores = [float(g["metrics"]["score"]) for g in graded if isinstance(g["metrics"].get("score"), (int, float))]
             passed = sum(1 for g in graded if g["metrics"].get("passed") is True)
-            pct = 100.0 * passed / len(graded)
+            if len(cont_scores) == n and n > 0:
+                pct = 100.0 * statistics.mean(cont_scores)
+                sd = statistics.stdev(cont_scores) if n > 1 else 0.0
+                half = 100.0 * 1.959963984540054 * sd / math.sqrt(n)
+                lo, hi = max(0.0, pct - half), min(100.0, pct + half)
+                tip = (
+                    f"{eff}: mean {pct:.1f}% (n={n}, 95% CI [{lo:.1f}%, {hi:.1f}%])"
+                    + (f" · {errs} err" if errs else "")
+                )
+            else:
+                pct = 100.0 * passed / n
+                lo, hi = wilson_ci95(passed, n)
+                tip = (
+                    f"{eff}: {passed}/{n} ({pct:.1f}%, 95% Wilson CI [{lo:.1f}%, {hi:.1f}%])"
+                    + (f" · {errs} err" if errs else "")
+                )
             pct_str = f"{pct:.1f}%"
-            tip = f"{eff}: {passed}/{len(graded)} ({pct:.1f}%)" + (f" · {errs} err" if errs else "")
-            by_suite[s_slug].append((effort_order.get(eff, 99), effort_short.get(eff, eff), pct_str, tip))
+            item = {
+                "eff": effort_short.get(eff, eff),
+                "pct_str": pct_str,
+                "tip": tip,
+                "passed": passed,
+                "n": n,
+                "pct": pct,
+                "lo": lo,
+                "hi": hi,
+            }
+            by_suite[s_slug].append((effort_order.get(eff, 99), effort_short.get(eff, eff), item))
         return {
-            s_slug: [(e, p, t) for _, e, p, t in sorted(items, key=lambda x: (x[0], x[1]))]
+            s_slug: [it for _, _, it in sorted(items, key=lambda x: (x[0], x[1]))]
             for s_slug, items in by_suite.items()
         }
 
@@ -564,8 +1053,8 @@ def render_html(data: dict[str, Any]) -> str:
     luna_suite_scores = _summarize_stratified(luna_by_suite_effort)
 
     def _find_stratified(
-        table: dict[str, list[tuple[str, str, str]]], bench_name: str
-    ) -> list[tuple[str, str, str]] | None:
+        table: dict[str, list[dict[str, Any]]], bench_name: str
+    ) -> list[dict[str, Any]] | None:
         b_slug = _slug(bench_name)
         for s_slug, vals in table.items():
             short = s_slug.removeprefix("agent_").removeprefix("eval_")
@@ -573,16 +1062,16 @@ def render_html(data: dict[str, Any]) -> str:
                 return vals
         return None
 
-    def _fmt_eff_inline(vals: list[tuple[str, str, str]]) -> str:
+    def _fmt_eff_inline(vals: list[dict[str, Any]]) -> str:
         return '<span class="eff-sep">/</span>'.join(
-            f'<span class="eff-item" title="{esc(tip)}"><strong>{esc(pct)}</strong></span>'
-            for _, pct, tip in vals
+            f'<span class="eff-item" title="{esc(v["tip"])}"><strong>{esc(v["pct_str"])}</strong></span>'
+            for v in vals
         )
 
-    def _fmt_stratified_cell(vals: list[tuple[str, str, str]] | None, *, css: str, pending_text: str) -> str:
+    def _fmt_stratified_cell(vals: list[dict[str, Any]] | None, *, css: str, pending_text: str) -> str:
         if not vals:
             return f'<td class="num {css} pending">{esc(pending_text)}</td>'
-        all_tip = " · ".join(tip for _, _, tip in vals)
+        all_tip = " · ".join(v["tip"] for v in vals)
         return f'<td class="num {css}"><span class="eff-row" title="{esc(all_tip)}">{_fmt_eff_inline(vals)}</span></td>'
 
     matched_local = sum(1 for row in MODEL_BENCHMARK_REFERENCE["rows"] if _find_stratified(local_suite_scores, row["benchmark"]))
@@ -611,22 +1100,50 @@ def render_html(data: dict[str, Any]) -> str:
         'Inkling-2-Mini-UD-IQ3_XXS (<code>KV8</code> default, auto-migrating older full-attention pages to sparse <code>KV4</code> under VRAM pressure) measured locally.</li>'
         f'<li><span class="swatch swatch-ref"></span><strong>Same-harness API ref ({matched_luna} suites):</strong> '
         'GPT-6 Luna via albedo proxy, shown in ascending effort order (<code>med / high / xhigh</code>; <code>Apex 2025</code> omits <code>xhigh</code> because olympiad chains exceed the upstream 900s Codex SSE stream ceiling). Unshaded columns are upstream published baselines.</li>'
-        '<li><strong>Effort calibration &amp; tooltips:</strong> <code>inkspren</code> maps effort onto Inkling 2\'s <code>0..0.99</code> scale '
+        '<li><strong>Effort calibration &amp; uncertainty:</strong> <code>inkspren</code> maps effort onto Inkling 2\'s <code>0..0.99</code> scale '
         '(<code>low=0.2</code>, <code>med=0.7</code>, <code>high=0.9</code> default, <code>xhigh=0.99</code>), so Inkling <code>med</code> (~10K–45K tok on hard math) aligns closer to Luna <code>xhigh</code> than <code>med</code>. '
-        'Hover any benchmark name or measured score for harness details and exact <code>passed/total</code> counts.</li>'
+        'Hover any benchmark name or measured score for harness details, exact <code>passed/n</code> counts, and <strong>95% Wilson CIs</strong> (non-zero on full sets due to single-seed <code>pass@1</code> sampling variance, wider on stratified sub-samples like <code>LongBench v2</code> <code>n=24/503</code>).</li>'
         '</ul>'
     )
     ref_rows = []
+    ci_plot_entries: list[dict[str, Any]] = []
     for row in MODEL_BENCHMARK_REFERENCE["rows"]:
         scores = row["scores"]
         valid = [v for v in scores.values() if isinstance(v, (int, float))]
         best = max(valid) if valid else None
+        local_vals = _find_stratified(local_suite_scores, row["benchmark"])
         local_cell = _fmt_stratified_cell(
-            _find_stratified(local_suite_scores, row["benchmark"]),
+            local_vals,
             css="col-local",
             pending_text="pending",
         )
         luna_vals = _find_stratified(luna_suite_scores, row["benchmark"])
+        total_n = row.get("total_tasks")
+        if local_vals or luna_vals:
+            loc_best = local_vals[-1] if local_vals else None
+            lun_best = luna_vals[-1] if luna_vals else None
+            ref_it = loc_best or lun_best
+            n_obs = ref_it["n"]
+            if total_n and n_obs < total_n:
+                reason = f"n={n_obs}/{total_n} sub-sample + pass@1"
+            elif total_n:
+                reason = f"n={n_obs}/{total_n} full set · single-seed pass@1"
+            else:
+                reason = f"n={n_obs} · single-seed pass@1"
+            if loc_best:
+                top_txt = f"{loc_best['pct']:.1f}% [{loc_best['lo']:.0f}–{loc_best['hi']:.0f}%]"
+            else:
+                top_txt = f"Luna {lun_best['pct']:.1f}% [{lun_best['lo']:.0f}–{lun_best['hi']:.0f}%]"
+            ci_plot_entries.append(
+                {
+                    "benchmark": row["benchmark"],
+                    "local": loc_best,
+                    "luna": lun_best,
+                    "stock_pub": scores.get("inkling_2_mini_ref"),
+                    "summary_top": top_txt,
+                    "reason": reason,
+                }
+            )
         bench_tip = f'{row["harness"]} · {row["saturation"]}'
         cells = [
             f'<td class="bench-cell"><span class="bench-tip" title="{esc(bench_tip)}"><strong>{esc(row["benchmark"])}</strong></span></td>',
@@ -642,8 +1159,8 @@ def render_html(data: dict[str, Any]) -> str:
                     if v is not None
                     else ""
                 )
-                all_tip = " · ".join(tip for _, _, tip in luna_vals)
-                if _slug(row["benchmark"]) == "apex_2025" and not any(e == "xhigh" for e, _, _ in luna_vals):
+                all_tip = " · ".join(item["tip"] for item in luna_vals)
+                if _slug(row["benchmark"]) == "apex_2025" and not any(item["eff"] == "xhigh" for item in luna_vals):
                     all_tip += " · xhigh omitted (>900s upstream Codex SSE cutoff)"
                 cells.append(
                     f'<td class="num"><span class="cell-replicated" title="{esc(all_tip)}">{pub_part}{_fmt_eff_inline(luna_vals)}</span></td>'
@@ -654,6 +1171,8 @@ def render_html(data: dict[str, Any]) -> str:
                 cls = " best" if (best is not None and v == best) else ""
                 cells.append(f'<td class="num{cls}">{v:.1f}%</td>')
         ref_rows.append(f'<tr data-cat="{esc(row["category"])}">' + "".join(cells) + "</tr>")
+
+    fig_bench_ci = svg_benchmark_ci_plot(ci_plot_entries)
 
     # Live agent & eval runs (including output token usage stats)
     def _fmt_tok(n: float) -> str:
@@ -680,16 +1199,23 @@ def render_html(data: dict[str, Any]) -> str:
             tok_s = f"{_fmt_tok(statistics.mean(out_toks))} / {_fmt_tok(max(out_toks))} ({_fmt_tok(sum(out_toks))} tot)"
         else:
             tok_s = "—"
-        score_s = f"{passed}/{len(graded)} ({100.0 * passed / len(graded):.1f}%)" if graded else f"{len(grp)} runs"
+        if graded:
+            ci_lo, ci_hi = wilson_ci95(passed, len(graded))
+            score_s = f"{passed}/{len(graded)} ({100.0 * passed / len(graded):.1f}%)"
+            score_sub = f"95% CI {ci_lo:.0f}–{ci_hi:.0f}%"
+        else:
+            score_s = f"{len(grp)} runs"
+            score_sub = ""
         if errs:
             score_s += f" · {errs} err"
         is_remote = any(g.get("config", {}).get("kv_mode") == "remote_api" for g in grp)
         model_lbl = f'{esc(model)} <span class="ref-badge">API ref †</span>' if is_remote else esc(model)
         arm_lbl = f'<code>{esc(arm)}</code>' + (f' <span class="eff-tag">{esc(eff)}</span>' if eff else "")
         row_cls = ' class="row-ref"' if is_remote else ""
+        score_html = f'<strong>{esc(score_s)}</strong>' + (f'<div class="th-sub">{esc(score_sub)}</div>' if score_sub else "")
         agent_rows.append(
             f'<tr{row_cls}><td><code>{esc(suite)}</code></td><td>{model_lbl}</td><td>{arm_lbl}</td>'
-            f'<td class="num"><strong>{esc(score_s)}</strong></td>'
+            f'<td class="num">{score_html}</td>'
             f'<td class="num">{esc(tok_s)}</td>'
             f'<td class="num">{mean_wall:.1f} s</td><td class="num">{blocked}</td></tr>'
         )
@@ -848,6 +1374,14 @@ h2 {{
 h3 {{ font-size: 0.96rem; font-weight: 600; margin: 24px 0 10px; color: var(--ink); }}
 .note {{ color: var(--ink-dim); font-size: 0.9rem; max-width: 78ch; margin: 0 0 16px; }}
 .svg-fig {{ width: 100%; height: auto; display: block; margin: 8px 0 18px; }}
+.svg-pt {{ cursor: help; }}
+.rpt-tip {{
+  position: fixed; z-index: 200; pointer-events: none; display: none;
+  max-width: min(380px, calc(100vw - 24px)); padding: 6px 10px;
+  background: var(--ink); color: var(--bg); border-radius: 4px;
+  font-family: var(--font-mono); font-size: 0.76rem; line-height: 1.42;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22); white-space: pre-line;
+}}
 
 /* Booktabs-style tables */
 .tbl-scroll {{ width: 100%; overflow-x: auto; margin: 10px 0 22px; }}
@@ -982,6 +1516,19 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
     <h3>Prefill Ladder (2.4K, 12.0K, 33.6K Tokens, <code>--drafter off</code>)</h3>
     {fig_prefill}
 
+    <h3>Context-Length Scaling: Prefill &amp; Coherent Decode (0.1K–326K Tokens)</h3>
+    <p class="note">
+      How headline short-context throughput degrades across real-world prompts up to <code>326K</code> tokens on a single 16 GiB RX 9070 XT.
+      In live <code>inkspren serve</code> (<code>KV8</code> default), dense 8-bit KV stays fast up to ~<code>60K</code> (<code>2,000–2,900 tok/s</code> prefill, <code>100–136 tok/s</code> coherent sampled decode with <code>DFlash2</code>).
+      Approaching the 16 GiB dense-KV8 ceiling (~<code>92K</code>), prefill narrows to <code>w=256</code> (<code>913 tok/s</code>) and dense decode slows to <code>63.5 tok/s</code>.
+      Past ~<code>100K</code>, <code>KV8 default</code> automatically migrates older full-attention pages to sparse <code>WHT2</code> <code>KV4</code> + <code>ColdCache</code> (hollow markers): decode actually <strong>rebounds</strong> to <code>76.8–77.2 tok/s</code> at <code>151K–249K</code> (reading 24 sparse pages instead of scanning 92K dense KV8 rows) and holds <code>51.7–52.3 tok/s</code> at <code>326K</code> (<code>65–73%</code> <code>ColdCache</code> hit rate, ~<code>8K</code> pages spilled to system RAM).
+      Starting directly in <code>--kv4 sparse</code> crosses above <code>KV8 serve</code> prefill past ~<code>75K</code> (<code>1,380</code> vs. <code>803 tok/s</code> at <code>130K</code>; <code>984</code> vs. <code>697 tok/s</code> at <code>259K–268K</code>) and keeps <code>95.1 tok/s</code> decode at <code>129.5K</code> 100% resident in VRAM.
+    </p>
+    <h4>Prefill Throughput vs. Context Length (2.4K–322K Tokens)</h4>
+    {fig_ctx_prefill}
+    <h4>Coherent Decode Throughput vs. Context Length (0.1K–326K Tokens)</h4>
+    {fig_ctx_decode}
+
     <h3>Long-Context &amp; System-RAM Spill Scaling (45K–129.5K Tokens, Post-Prefill Decode)</h3>
     <p class="note">
       All <code>129.5K</code> rows measure full end-to-end <code>129,499</code>-token prefill followed immediately by post-prefill decode at <code>pos = 129.5K → 129.8K</code> with greedy verbatim needle recall (<code>ZIRCON-7741-QUARTZ</code>). The <code>512 MiB</code> device-cap rows stress-test extreme RAM spilling (91% of KV pages in system RAM, constraining <code>ColdCache</code> to 768 pages); the uncapped <code>45K–52K</code> row reflects live 16 GiB <code>KV8 → KV4</code> auto-migration with the full <code>2,048</code>-page (<code>264 MiB</code>) <code>ColdCache</code>.
@@ -1093,6 +1640,13 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
       </table>
     </div>
 
+    <h3>Measured Uncertainty (95% Wilson Confidence Intervals)</h3>
+    <p class="note">
+      Error bars show <strong>95% Wilson binomial confidence intervals</strong> for our measured runs (highest measured effort per suite).
+      Two distinct uncertainty sources drive bar width: (1) <strong>sub-sampling variance</strong> on sliced benchmarks (e.g., <code>LongBench v2</code> stratified <code>n=24/503</code>), and (2) <strong>single-seed <code>pass@1</code> sampling variance</strong> at <code>temp=0.7</code> even on 100% full benchmarks (<code>AIME</code> <code>30/30</code>, <code>Apex 2025</code> <code>12/12</code>), whereas Thinking Machines' stock <code>Inkling 2 Mini</code> diamond reflects multi-rollout full-set averages.
+    </p>
+    {fig_bench_ci}
+
     <h3>Live Local Eval &amp; Containerized Agent Runs</h3>
     <p class="note">
       Detailed per-suite run telemetry (token usage, wall time, and proxy blocks). Containerized <code>polytoken</code> runs execute with <code>spice_level=2</code>, subagents disabled, zero inherited host config, and either a <code>--network none</code> UNIX-socket bridge or a two-tier MITM page-excerpt anti-spoiler proxy.
@@ -1141,13 +1695,13 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
           </tr>
           <tr>
             <td><strong>Math &amp; Long-Context Evals</strong></td>
-            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code> (streaming SSE <code>thinking_delta</code> + verbatim loop watchdog, <code>131,072</code> max output tokens on math / <code>32,768</code> on <code>LongBench v2</code>): <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) at <code>temp=0.7, seed=42</code> with balanced-brace <code>\\boxed&#123;...&#125;</code> + closed-form numeric equivalence; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code> at <code>temp=0.0</code>.</td>
+            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code> (streaming SSE <code>thinking_delta</code> + verbatim loop watchdog, <code>temp=0.7, seed=42</code>, <code>131,072</code> max output tokens on math / <code>32,768</code> on <code>LongBench v2</code>): <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) with balanced-brace <code>\\boxed&#123;...&#125;</code> + closed-form numeric equivalence; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code>.</td>
             <td>Single-seed pass@1 has inherent sampling variance on small math sets (n=12–30). Output token usage (mean, max, total) is reported per suite. Datasets are cached under <code>~/.cache/inkspren-bench/</code> outside git.</td>
           </tr>
           <tr>
-            <td><strong>Containerized Agent Harness</strong></td>
-            <td><code>benchmarks/harness/run_agent_bench.py</code> runs <code>polytoken</code> inside a clean Debian Docker image (<code>spice_level=2</code>, subagents disabled, zero inherited host config, <code>500K</code> context window with local compaction at <code>400K</code> / <code>0.8</code> threshold). Offline suites use <code>--network none</code> + host UNIX-socket bridge; web suites route through a two-tier MITM page-excerpt anti-spoiler proxy.</td>
-            <td>Prevents accidental answer/PR/dataset leakage during web-enabled runs while preserving full tool-use fidelity.</td>
+            <td><strong>Agent &amp; Tool-Use Harnesses</strong></td>
+            <td>Where a benchmark defines a stock harness, we run the <strong>exact official harness</strong> inside Docker via <code>harbor</code> (e.g. <code>mini-swe-agent==2.4.6</code> for <code>DeepSWE v1.1</code>, <code>SWE-bench Pro v2</code>, <code>SWE-bench Verified</code>, and <code>Terminal-Bench v4.0</code>; <code>pi v0.83.0</code> for <code>Terminal-Bench v2.1</code>), pointing directly at local <code>inkspren serve --host 172.17.0.1</code> (<code>--n-concurrent 1</code>). For benchmarks or custom coding/CLI decks without a fixed stock harness, we run containerized <code>polytoken</code> inside a clean Debian Docker image (<code>spice_level=2</code>, subagents disabled, zero inherited host config, <code>500K</code> context / <code>400K</code> compaction) with <code>--network none</code> + UNIX-socket bridge or a two-tier MITM page-excerpt anti-spoiler proxy.</td>
+            <td>Stock harnesses maximize 1:1 comparability against upstream Thinking Machines numbers; containerized <code>polytoken</code> covers custom/open-harness tasks while preventing answer/PR leakage. Representative sub-samples carry explicit 95% Wilson CIs before full sweeps.</td>
           </tr>
         </tbody>
       </table>
@@ -1201,6 +1755,71 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
       }});
     }});
   }});
+
+  // Instant custom tooltips for all HTML [title] and SVG [data-tip] elements
+  const tip = document.createElement('div');
+  tip.className = 'rpt-tip';
+  tip.setAttribute('role', 'tooltip');
+  document.body.appendChild(tip);
+
+  document.querySelectorAll('[title]').forEach(el => {{
+    const t = el.getAttribute('title');
+    if (t) {{
+      el.setAttribute('data-tip', t);
+      el.removeAttribute('title');
+    }}
+  }});
+
+  let activeTipEl = null;
+  const placeTip = (x, y) => {{
+    const pad = 12;
+    tip.style.left = '0px';
+    tip.style.top = '0px';
+    const rect = tip.getBoundingClientRect();
+    let tx = x + 14;
+    let ty = y + 16;
+    if (tx + rect.width + pad > window.innerWidth) tx = Math.max(pad, x - rect.width - 14);
+    if (ty + rect.height + pad > window.innerHeight) ty = Math.max(pad, y - rect.height - 14);
+    tip.style.left = tx + 'px';
+    tip.style.top = ty + 'px';
+  }};
+
+  document.addEventListener('pointerover', e => {{
+    const target = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+    if (!target) return;
+    activeTipEl = target;
+    tip.textContent = target.getAttribute('data-tip') || '';
+    tip.style.display = 'block';
+    placeTip(e.clientX, e.clientY);
+  }});
+  document.addEventListener('pointermove', e => {{
+    if (!activeTipEl) return;
+    const target = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+    if (!target) {{
+      activeTipEl = null;
+      tip.style.display = 'none';
+      return;
+    }}
+    if (target !== activeTipEl) {{
+      activeTipEl = target;
+      tip.textContent = target.getAttribute('data-tip') || '';
+    }}
+    placeTip(e.clientX, e.clientY);
+  }});
+  document.addEventListener('pointerout', e => {{
+    if (!activeTipEl) return;
+    const rel = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest('[data-tip]') : null;
+    if (!rel) {{
+      activeTipEl = null;
+      tip.style.display = 'none';
+    }}
+  }});
+  window.addEventListener('scroll', () => {{
+    if (activeTipEl) {{
+      activeTipEl = null;
+      tip.style.display = 'none';
+    }}
+  }}, {{ passive: true }});
 }})();
 </script>
 </body>

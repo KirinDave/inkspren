@@ -429,13 +429,15 @@ impl Step<'_> {
                     let verify = self.device.whole_decode.verify.as_mut().unwrap();
                     verify.graphs[slot] = Some((key, graph));
                     verify.builds += 1;
-                    eprintln!(
-                        "[inkspren] whole W{width} HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={}",
-                        key.tapped,
-                        key.head.sampled(),
-                        started.elapsed().as_secs_f64() * 1000.,
-                        key.head.label(),
-                    );
+                    if std::env::var_os("INKSPREN_TRACE_GRAPHS").is_some() {
+                        eprintln!(
+                            "\n[inkspren] whole W{width} HIP graph: taps={} sampled={} nodes={nodes} build_ms={:.3} head={}",
+                            key.tapped,
+                            key.head.sampled(),
+                            started.elapsed().as_secs_f64() * 1000.,
+                            key.head.label(),
+                        );
+                    }
                 }
                 Err(error) => {
                     // Nothing of this graph executed: body launches were held
