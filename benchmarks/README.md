@@ -38,10 +38,17 @@ python3 benchmarks/engine/run_ultra_needle.py \
   --model iq3 --arms kv4_sparse --contexts 10000000 --depths 50pct --rebuild-report
 
 # Resumable competition math & long-context evals (cached under ~/.cache/inkspren-bench/)
+# Non-medium local efforts write to eval_<suite>_<arm>_<effort>.jsonl; SSE streaming
+# includes live thinking_delta + a verbatim loop circuit-breaker (--log-tokens mirrors stderr).
 python3 benchmarks/engine/run_eval_suites.py \
-  --model iq3 --arms kv8_default --suites apex_2025 aime_2025 aime_2026 --rebuild-report
+  --model iq3 --arms kv8_default --effort high --suites apex_2025 aime_2026 --log-tokens --rebuild-report
 python3 benchmarks/engine/run_eval_suites.py \
-  --model iq3 --arms kv8_default --suites longbench_v2 --limit 60 --rebuild-report
+  --model iq3 --arms kv8_default --effort high --suites longbench_v2 --limit 24 --log-tokens --rebuild-report
+
+# Same-harness API reference runs via local albedo proxy (e.g. codex/gpt-6-luna)
+python3 benchmarks/engine/run_eval_suites.py \
+  --albedo-model codex/gpt-6-luna --albedo-arm-name codex_gpt-6-luna_high \
+  --suites aime_2025 aime_2026 longbench_v2 --limit 24 --effort high --albedo-concurrency 4 --rebuild-report
 
 # Later: compare LuceLoop-26B-Fast or Q4_K_M using the exact same script
 python3 benchmarks/engine/run_rocm_matrix.py \

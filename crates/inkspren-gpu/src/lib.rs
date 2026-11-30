@@ -1287,6 +1287,7 @@ impl Session<'_> {
         if !self.offer_token(token, remaining, on_token) {
             return Ok(true);
         }
+        let _ = self.engine.device.flush_cycle_escape()?;
         self.decode_forward(first, hot_pairs, sampler)?;
         Ok(false)
     }
@@ -1294,6 +1295,7 @@ impl Session<'_> {
     fn offer_token(&mut self, token: u32, remaining: usize, on_token: &mut impl FnMut(u32) -> bool) -> bool {
         self.stats.gen_tokens += 1;
         self.pending = Some(token);
+        self.engine.device.observe_committed_token(token);
         token != self.eos && on_token(token) && remaining > 1 && self.ctx_left() != 0
     }
 

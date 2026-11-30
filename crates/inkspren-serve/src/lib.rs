@@ -219,6 +219,19 @@ impl Output {
             .is_none_or(|stream| stream.delta(text) && (!self.serial || stream.drain_serial()))
     }
 
+    /// Emit UTF-8 thinking text as an Anthropic `thinking_delta` SSE event.
+    pub fn thinking_delta(&mut self, text: &str) -> bool {
+        if self.cancelled() {
+            return false;
+        }
+        if text.is_empty() {
+            return true;
+        }
+        self.stream.as_mut().is_none_or(|stream| {
+            stream.thinking_delta(text) && (!self.serial || stream.drain_serial())
+        })
+    }
+
     pub fn cancelled(&self) -> bool {
         self.reply.is_closed()
             || self
@@ -2170,11 +2183,11 @@ mod tests {
             message["usage"],
             json!({"input_tokens": 56, "output_tokens": 0})
         );
+        prefill.send(()).unwrap();
         let block = next_event(&mut body, "content_block_start").await;
         assert_eq!(block["index"], 0);
         assert_eq!(block["content_block"], json!({"type": "text", "text": ""}));
 
-        prefill.send(()).unwrap();
         let first = next_event(&mut body, "content_block_delta").await;
         assert_eq!(first["index"], 0);
         assert_eq!(
@@ -2197,6 +2210,80 @@ mod tests {
         next_event(&mut body, "message_stop").await;
         assert!(within(body.next()).await.is_none());
         within(fake).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stream_emits_thinking_deltas_before_text_and_tool_blocks() {
+        let (sender, mut worker) = mpsc::channel(1);
+        let app = router(sender);
+        let answer = tokio::spawn(app.oneshot(post_request(tools_body(true))));
+        let job = within(worker.recv()).await.unwrap();
+        job.execute(&mut |_, output, _| {
+            assert!(output.start(42));
+            assert!(output.thinking_delta("step 1"));
+            assert!(output.thinking_delta(" -> step 2"));
+            assert!(output.delta("Answer"));
+            Ok(tool_reply("Answer", false))
+        });
+
+        let mut body = sse_body(within(answer).await.unwrap().unwrap());
+        next_event(&mut body, "message_start").await;
+        let t_start = next_event(&mut body, "content_block_start").await;
+        assert_eq!(t_start["index"], 0);
+        assert_eq!(
+            t_start["content_block"],
+            json!({"type": "thinking", "thinking": ""})
+        );
+        let t_d1 = next_event(&mut body, "content_block_delta").await;
+        assert_eq!(t_d1["index"], 0);
+        assert_eq!(
+            t_d1["delta"],
+            json!({"type": "thinking_delta", "thinking": "step 1"})
+        );
+        let t_d2 = next_event(&mut body, "content_block_delta").await;
+        assert_eq!(t_d2["index"], 0);
+        assert_eq!(
+            t_d2["delta"],
+            json!({"type": "thinking_delta", "thinking": " -> step 2"})
+        );
+        assert_eq!(
+            next_event(&mut body, "content_block_stop").await["index"],
+            0
+        );
+
+        let x_start = next_event(&mut body, "content_block_start").await;
+        assert_eq!(x_start["index"], 1);
+        assert_eq!(x_start["content_block"], json!({"type": "text", "text": ""}));
+        let x_d1 = next_event(&mut body, "content_block_delta").await;
+        assert_eq!(x_d1["index"], 1);
+        assert_eq!(
+            x_d1["delta"],
+            json!({"type": "text_delta", "text": "Answer"})
+        );
+        assert_eq!(
+            next_event(&mut body, "content_block_stop").await["index"],
+            1
+        );
+
+        let tool_start = next_event(&mut body, "content_block_start").await;
+        assert_eq!(tool_start["index"], 2);
+        assert_eq!(tool_start["content_block"]["type"], "tool_use");
+        next_event(&mut body, "content_block_delta").await;
+        assert_eq!(
+            next_event(&mut body, "content_block_stop").await["index"],
+            2
+        );
+        // Drain second tool block from tool_reply + closing events
+        let tool2 = next_event(&mut body, "content_block_start").await;
+        assert_eq!(tool2["index"], 3);
+        next_event(&mut body, "content_block_delta").await;
+        assert_eq!(
+            next_event(&mut body, "content_block_stop").await["index"],
+            3
+        );
+        next_event(&mut body, "message_delta").await;
+        next_event(&mut body, "message_stop").await;
+        assert!(within(body.next()).await.is_none());
     }
 
     #[tokio::test]

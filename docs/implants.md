@@ -212,13 +212,48 @@ The transaction layer (`crates/inkspren-gpu/src/implant/speculation.rs` and `wri
 4. **Exact commit and crossing handoff:** `valid = offered.min(cutoff)`. After the sampler accepts `keep` tokens, `k_implant_publish_trial(keep)` copies snapshot row `keep - 1` onto live `SignalBus` (`keep == 0` writes nothing). If the walk stops right at the crossing boundary (`keep == cutoff`), `crossing_offer` sets `Detector::Scalar` so that exact crossing token executes on scalar `B1`, matching single-token decode bit-for-bit.
 5. **Slot-keyed writer sidecar (`writer_trial.rs`):** `SparseMoeWriter` uses the same pattern—staging amplitudes in a `(slot, writer, row)` buffer (`STAGE_WIDTH = 8`) with no per-trial counters, folding only rows `< cutoff`, and publishing row `keep - 1` onto `WriterDiag` on commit—so optional FFN writers replay deterministically inside captured HIP graphs.
 
+## Stage 7: Catching Below-Threshold & Long-Period Verbatim Loops (`CycleEscape`)
+
+Running uncapped `IQ3_XXS` evaluations on `AIME 2025` and `AIME 2026` (`--effort medium`, `temp = 0.7`, `seed = 42`, `KV8 → KV4`) exposed a residual gap in the neural-only L17 sensor:
+
+- On `aime_2025_15`, generation locked into a tight 4-token loop (`k=l=? k=l=? ...`) at token ~15,600 and ran for 267K tokens with **`0` L17 sensor triggers and `0` actuator fires** (even on scalar `B1`, ruling out a `DFlash2` staging bug).
+- Probing the frozen L17 sensor directly on the `k=l=?` loop snippet showed why: `score_t` hovered at **`~6–8`**, well below `LOOP_ESCAPE_TAU17 = 15.274`. Yet forcing `TOP16 = 0.0×` broke `k=l=?` back into coherent math on the **very first token** (`Actually k=l=1 gives m=1 yes...`).
+- On `aime_2026_15`, a separate failure mode locked into a **~55-token periodic bullet-list loop** (`(4,4,2) done. (2,2,6) done. ...`) around token `91.7K`.
+
+### Dual-Rate Neural Sensor vs. Host-Side Exact-Cycle Fallback
+
+We A/B tested two candidate fixes against dormancy (`copy-repeated` 3-row JSON + healthy math) and escape:
+
+1. **Dual-rate neural L17 (`fast 15.274 / 0.90` + `slow 5.0 / 0.96, gt = 1.0`):** Stayed dormant on `copy-repeated` and 512-token `AIME 2025 #1`, and escaped `aime_2025_15` cleanly (`94/40,000 = 0.23%` damped tokens), but lowering a neural threshold still carries regression risk on long non-looping trajectories.
+2. **Exact-token-cycle fallback (`CycleEscape` in `crates/inkspren-gpu/src/implant/signal_bus.rs`, default on with `loop-escape`; `INKSPREN_CYCLE_ESCAPE=0` to disable):** Keeps the calibrated `tau = 15.274` L17 neural sensor untouched for soft/semantic loops, and maintains a per-sequence **512-token ring buffer** (`2 KiB`/seq, swapped inside `SignalState` under `serve`) watching committed decode token IDs on the CPU (<150 ns/tok, zero GPU syncs, `0.000e0` logit diff while dormant):
+   - Periods `p = 1..=8`: requires `≥ 6` consecutive repeats and `≥ 18` tokens (leaves 3-row `copy-repeated` JSON untouched).
+   - Periods `p = 9..=32`: requires `≥ 4` consecutive repeats and `≥ 36` tokens.
+   - Periods `p = 33..=128`: requires `≥ 3` consecutive repeats and `≥ 99` tokens (catching period-55/60 bullet-list loops).
+   - On detection, `CycleEscape` sets a 20-token cooldown and performs a single 4-byte H2D pulse (`5.0`) onto the existing `SignalBus("loop.l17_ema")` slot after `publish_verify_trial`, setting `Detector::CheckLive` so the very next step drops cleanly to scalar `B1` and zeroes `TOP16` for ~16 naturally decaying steps (`0.90^k`).
+
+### Held-Out 30-Problem `AIME 2026` A/B Results (`IQ3_XXS`, `--effort medium`, `temp=0.7`, `seed=42`)
+
+- **`copy-repeated` JSON dormancy:** `0` triggers, `0` fires, exact 3/3 verbatim rows.
+- **`aime_2025_15` (`k=l=?` trap):** `3` `cycle-escape` ticks, `48 / 45,975` (`0.10%`) tokens damped, reached natural EOS (`116.1 tok/s` average) instead of looping past `267K` tokens.
+- **Full 30-problem `AIME 2026` regression & rescue A/B:**
+
+| Metric (`AIME 2026`, 30 problems) | Stock `loop-escape` | `loop-escape` + `CycleEscape-512` | Delta |
+| :--- | ---: | ---: | ---: |
+| **Solved (exact integer)** | `26/30` (`86.7%`) | **`29/30` (`96.7%`)** | **`+3` rescues, `0` regressions** |
+| **Natural `end_turn` (non-capped)** | `26/30` (4 hit 65K cap) | **`30/30` (`100%`)** | **0 caps, 0 loop aborts** |
+| **Total output tokens (all 30)** | `449,074` | **`344,246`** | **`-104,828` tok (`-23.3%`)** |
+| **Total wall time (all 30)** | `3,189.1 s` (53.2 min) | **`2,814.4 s`** (46.9 min) | **`-374.6 s` (`-11.7%`)** |
+| **Bit-exact shared solves (`0` tok diff)** | — | **`25 / 26`** (incl. `37.3K`-tok `#11`) | **strict dormancy preserved** |
+
+Per-item rescues on the 4 previously-capped problems: `aime_2026_07` (`65,536t / 382s FAIL → 1,835t / 12.4s PASS`, `31×` faster), `aime_2026_29` (`65,536t / 431s FAIL → 32,018t / 226.9s PASS`), `aime_2026_15` (`65,536t FAIL → 95,522t / 950.4s PASS`, rescued past the 91.7K period-55 loop at `100.5 tok/s` avg with `KV8→KV4` spill), and `aime_2026_30` (`65,536t / 427.5s cap → 24,896t / 184.1s` natural `end_turn`, wrong answer `435` vs `393`). Across the 26 baseline solves, `25/26` matched to the single token (`+0` tok diff) and `#17` shifted `7,505 → 10,550` tok while still passing (`243`).
+
 ## Built-In Presets and Sibling Implants
 
 All presets share the same CLI surface (`--patch <spec>`, repeatable, or configured in JSONC) and `HookSite` architecture (`crates/inkspren-core/src/implant/{presets.rs,manifest.rs}`):
 
 | Preset / Spec | Hook Sites | Purpose |
 | :--- | :--- | :--- |
-| `loop-escape` *(default on)* | `PostMoeExperts` (L17 slot 47) → `SignalBus` → `PreAttnOutProj` (`TOP16`) | Closed-loop repetition escape (`tau = 15.274164`, `decay = 0.90`, `gt = 1.0`, `scale = 0.0`). |
+| `loop-escape` *(default on)* | `PostMoeExperts` (L17 slot 47) + host `CycleEscape` (`p=1..=128`) → `SignalBus` → `PreAttnOutProj` (`TOP16`) | Closed-loop repetition escape (`tau = 15.274164`, `decay = 0.90`, `gt = 1.0`, `scale = 0.0`, plus exact-cycle fallback toggleable via `INKSPREN_CYCLE_ESCAPE=0`). |
 | `loop-escape:static` | `PreAttnOutProj` (`TOP16`) | Wave A unconditional `0.25×` head damping (kept for ablations). |
 | `loopcd[:alpha]` | `PreVisit`, `PostVisit` | Built-in `LoopCD-Hidden` pass-boundary residual guidance (default `alpha = 0.30`). |
 | `policy:<path>` | `PreOutputHead` | Compiled 4-matrix ReLU finite-state policy (`inkspren policy`, up to 26 single-token ASCII codes, `16×` RMS injection). |

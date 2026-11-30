@@ -1,4 +1,4 @@
-use super::{Protocol, VisibleText};
+use super::{Protocol, ThinkingStream, VisibleText};
 use inkspren_serve::tools::{Call, Tool};
 use inkspren_serve::Failure;
 use serde_json::Value;
@@ -93,6 +93,12 @@ fn json_value(out: &mut String, value: &Value) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum EmitKind {
+    Text,
+    Thinking,
+}
+
 #[derive(Default)]
 enum Frame {
     #[default]
@@ -113,6 +119,7 @@ pub(super) struct Decoder<'a> {
     tools: Cow<'a, [Tool]>,
     frame: Frame,
     visible: VisibleText,
+    thinking: ThinkingStream,
     calls: Vec<Call>,
 }
 
@@ -130,6 +137,7 @@ impl<'a> Decoder<'a> {
             tools,
             frame: Frame::default(),
             visible: VisibleText::default(),
+            thinking: ThinkingStream::default(),
             calls: Vec::new(),
         }
     }
@@ -140,11 +148,16 @@ impl<'a> Decoder<'a> {
         token: u32,
         special: bool,
         decode: impl FnOnce() -> &'t [u8],
-        emit: impl FnOnce(&str) -> bool,
+        mut emit: impl FnMut(EmitKind, &str) -> bool,
     ) -> Result<bool, Failure> {
         if !special {
             match &mut self.frame {
-                Frame::Text => return Ok(self.visible.push(decode, emit)),
+                Frame::Text => {
+                    return Ok(self.visible.push(decode, |s| emit(EmitKind::Text, s)));
+                }
+                Frame::Thinking => {
+                    return Ok(self.thinking.push(decode, |s| emit(EmitKind::Thinking, s)));
+                }
                 Frame::Between if !self.tools.is_empty() => {
                     self.frame = Frame::Header {
                         explicit: false,
@@ -203,9 +216,15 @@ impl<'a> Decoder<'a> {
             _ if token == protocol.thinking => Frame::Thinking,
             _ => Frame::Between,
         };
-        Ok(self
+        let ok_text = self
             .visible
-            .boundary(matches!(self.frame, Frame::Text), emit))
+            .boundary(matches!(self.frame, Frame::Text), |s| emit(EmitKind::Text, s));
+        let ok_thinking = self
+            .thinking
+            .boundary(matches!(self.frame, Frame::Thinking), |s| {
+                emit(EmitKind::Thinking, s)
+            });
+        Ok(ok_text && ok_thinking)
     }
 
     fn parse_call(&self, header: &[u8], json: &[u8]) -> Result<Call, Failure> {
@@ -232,7 +251,7 @@ impl<'a> Decoder<'a> {
     pub(super) fn finish(
         mut self,
         capped: bool,
-        emit: impl FnOnce(&str) -> bool,
+        mut emit: impl FnMut(EmitKind, &str) -> bool,
     ) -> Result<(String, Vec<Call>), Failure> {
         if capped {
             self.calls.clear();
@@ -241,7 +260,11 @@ impl<'a> Decoder<'a> {
         {
             return Err(invalid_call("incomplete tool call"));
         }
-        if !self.visible.boundary(false, emit) {
+        if !self.visible.boundary(false, |s| emit(EmitKind::Text, s))
+            || !self
+                .thinking
+                .boundary(false, |s| emit(EmitKind::Thinking, s))
+        {
             return Err(Failure::Cancelled);
         }
         Ok((self.visible.text, self.calls))
@@ -264,9 +287,10 @@ mod tests {
     }
     use Event::{Bytes, Id};
 
-    fn generated(
+    fn generated_with_thinking(
         events: &[Event<'_>],
         streamed: &mut String,
+        thinking: &mut String,
     ) -> Result<(String, Vec<Call>), Failure> {
         let tools = ["lookup", "next"].map(|name| Tool {
             name: name.into(),
@@ -274,8 +298,11 @@ mod tests {
             input_schema: json!({}),
         });
         let mut decoder = Decoder::new(&tools);
-        let mut emit = |text: &str| {
-            streamed.push_str(text);
+        let mut emit = |kind: EmitKind, text: &str| {
+            match kind {
+                EmitKind::Text => streamed.push_str(text),
+                EmitKind::Thinking => thinking.push_str(text),
+            }
             true
         };
         // ROCm counts EOS but does not pass it to the token callback.
@@ -287,14 +314,53 @@ mod tests {
                     *id,
                     true,
                     || panic!("decoded marker"),
-                    &mut emit
+                    &mut emit,
                 )?),
-                Bytes(bytes) => {
-                    assert!(decoder.push(&PROTOCOL, 0, false, || &bytes[..], &mut emit)?)
-                }
+                Bytes(bytes) => assert!(decoder.push(
+                    &PROTOCOL,
+                    0,
+                    false,
+                    || &bytes[..],
+                    &mut emit,
+                )?),
             }
         }
         decoder.finish(true, emit)
+    }
+
+    fn generated(
+        events: &[Event<'_>],
+        streamed: &mut String,
+    ) -> Result<(String, Vec<Call>), Failure> {
+        let mut thinking = String::new();
+        generated_with_thinking(events, streamed, &mut thinking)
+    }
+
+    #[test]
+    fn model_ids_stream_thinking_separately_from_visible_text() {
+        let mut streamed = String::new();
+        let mut thinking = String::new();
+        let (text, calls) = generated_with_thinking(
+            &[
+                Id(MODEL),
+                Id(THINKING),
+                Bytes(b"step 1 \xc3"),
+                Bytes(b"\xa9"),
+                Id(END),
+                Id(MODEL),
+                Id(TEXT),
+                Bytes(b"done"),
+                Id(END),
+                Id(EOS),
+            ],
+            &mut streamed,
+            &mut thinking,
+        )
+        .unwrap();
+        assert_eq!(thinking, "step 1 é");
+        assert_eq!(text, "done");
+        assert_eq!(streamed, "done");
+        assert!(calls.is_empty());
     }
 
     #[test]

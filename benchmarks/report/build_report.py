@@ -608,7 +608,7 @@ def render_html(data: dict[str, Any]) -> str:
     local_note_html = (
         '<ul class="legend-list">'
         f'<li><span class="swatch swatch-local"></span><strong>Local RX 9070 XT ({matched_local}/{len(MODEL_BENCHMARK_REFERENCE["rows"])} suites):</strong> '
-        'Inkling-2-Mini-UD-IQ3_XXS (KV8) measured locally.</li>'
+        'Inkling-2-Mini-UD-IQ3_XXS (<code>KV8</code> default, auto-migrating older full-attention pages to sparse <code>KV4</code> under VRAM pressure) measured locally.</li>'
         f'<li><span class="swatch swatch-ref"></span><strong>Same-harness API ref ({matched_luna} suites):</strong> '
         'GPT-6 Luna via albedo proxy, shown in ascending effort order (<code>med / high / xhigh</code>; <code>Apex 2025</code> omits <code>xhigh</code> because olympiad chains exceed the upstream 900s Codex SSE stream ceiling). Unshaded columns are upstream published baselines.</li>'
         '<li><strong>Effort calibration &amp; tooltips:</strong> <code>inkspren</code> maps effort onto Inkling 2\'s <code>0..0.99</code> scale '
@@ -932,7 +932,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
     <h1>Inkling 2 Mini on RDNA 4: Engine Throughput, KV-Tier Tradeoffs, Writing &amp; Agent Benchmarks</h1>
     <p class="doc-meta">ROCm gfx1201 · RX 9070 XT (16 GiB) · Inkling-2-Mini-UD-IQ3_XXS · {esc(data["generated_at"])}</p>
     <p class="abstract">
-      Statistical microbenchmarks (<code>criterion</code>), full-LTO engine throughput across KV cache configurations (<code>KV8</code> default, <code>FP16</code> exact, <code>KV4 sparse</code>),
+      Statistical microbenchmarks (<code>criterion</code>), full-LTO engine throughput across KV cache configurations (<code>KV8</code> default—dense 8-bit KV that automatically migrates older full-attention pages to sparse <code>WHT2</code> <code>KV4</code> under VRAM pressure—<code>FP16</code> exact, and <code>KV4 sparse</code> from token 0),
       verbatim needle retrieval, unedited freeform prose samples, and published cross-model baselines comparing Inkling 2 Mini against GPT-6 Luna, Thinking Machines' reference cohort,
       Eris's M5 Pro Metal 4 engine, and Lucebox / LuceLoop.
     </p>
@@ -1036,7 +1036,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
   <section id="needle">
     <h2>2. KV Cache Precision vs. Verbatim Needle Recall</h2>
     <p class="note">
-      Exact passkey recall across 10%, 50%, and 90% haystack depths up to {esc(needle_max_lbl)} actual input tokens ({needle_ok}/{needle_tot} = {needle_pct:.1f}% exact match). Wall times next to each marker reflect full prompt prefill plus generation.
+      Exact passkey recall across 10%, 50%, and 90% haystack depths up to {esc(needle_max_lbl)} actual input tokens ({needle_ok}/{needle_tot} = {needle_pct:.1f}% exact match). Wall times next to each marker reflect full prompt prefill plus generation. Note: at long contexts (128K–256K on 16 GiB VRAM), <code>KV8 (default)</code> starts in dense 8-bit KV and automatically migrates older full-attention pages to sparse <code>WHT2</code> <code>KV4</code> (spilling cold pages to RAM via <code>ColdCache</code>)—which is why it fits 256K while taking longer than <code>--kv4 sparse</code> from token 0 (paying the mid-prefill migration pass).
     </p>
     {needle_fig}
   </section>
@@ -1132,7 +1132,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
           <tr>
             <td><strong>HTTP Serve Matrix</strong></td>
             <td><code>benchmarks/engine/run_rocm_matrix.py</code> drives live <code>inkspren serve</code> over loopback HTTP (1 warmup turn before timed prompts). Reports end-to-end HTTP wall tok/s (including ~145 ms prompt prefill).</td>
-            <td><code>KV4 sparse</code> forces WHT2 paging from token 0, uses segmented HIP verify graphs across the 9 non-full-attention segments around the 8 pager cuts, and caches hot cold pages in a GPU-resident scan-resistant <code>ColdCache</code> when spilling to system RAM.</td>
+            <td><code>KV8 (default)</code> runs dense 8-bit KV and automatically migrates older full-attention pages to sparse <code>WHT2</code> <code>KV4</code> (spilling cold pages to RAM via <code>ColdCache</code>) under VRAM pressure. <code>KV4 sparse</code> forces WHT2 paging from token 0, uses segmented HIP verify graphs across the 9 non-full-attention segments around the 8 pager cuts, and caches hot cold pages in the GPU-resident scan-resistant <code>ColdCache</code> when spilling to system RAM.</td>
           </tr>
           <tr>
             <td><strong>Needle Recall</strong></td>
@@ -1141,7 +1141,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
           </tr>
           <tr>
             <td><strong>Math &amp; Long-Context Evals</strong></td>
-            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code> (<code>--effort medium</code> / <code>0.7</code>, uncapped up to <code>1M+</code> / <code>1,048,576</code> output tokens so thinking is never prematurely clipped): <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) at <code>temp=0.7, seed=42</code> with balanced-brace <code>\\boxed&#123;...&#125;</code> + closed-form numeric equivalence; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code> at <code>temp=0.0</code>.</td>
+            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code> (streaming SSE <code>thinking_delta</code> + verbatim loop watchdog, <code>131,072</code> max output tokens on math / <code>32,768</code> on <code>LongBench v2</code>): <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) at <code>temp=0.7, seed=42</code> with balanced-brace <code>\\boxed&#123;...&#125;</code> + closed-form numeric equivalence; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code> at <code>temp=0.0</code>.</td>
             <td>Single-seed pass@1 has inherent sampling variance on small math sets (n=12–30). Output token usage (mean, max, total) is reported per suite. Datasets are cached under <code>~/.cache/inkspren-bench/</code> outside git.</td>
           </tr>
           <tr>

@@ -327,7 +327,12 @@ impl Active {
                                     token,
                                     tk.is_special(token),
                                     || tk.decode_bytes(token),
-                                    |text| output.delta(text),
+                                    |kind, text| match kind {
+                                        tool_codec::EmitKind::Text => output.delta(text),
+                                        tool_codec::EmitKind::Thinking => {
+                                            output.thinking_delta(text)
+                                        }
+                                    },
                                 )?
                                 .then_some(())
                                 .ok_or(Failure::Cancelled)
@@ -374,8 +379,15 @@ impl Active {
             if output.cancelled() {
                 return Err(Failure::Cancelled);
             }
-            let reply =
-                protocol.reply(decoder, live.stats, live.pending, |text| output.delta(text))?;
+            let reply = protocol.reply(
+                decoder,
+                live.stats,
+                live.pending,
+                |kind, text| match kind {
+                    tool_codec::EmitKind::Text => output.delta(text),
+                    tool_codec::EmitKind::Thinking => output.thinking_delta(text),
+                },
+            )?;
             if output.cancelled() {
                 return Err(Failure::Cancelled);
             }

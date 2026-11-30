@@ -582,6 +582,9 @@ impl Session<'_> {
             if let Some(id) = checked.crossing_offer(keep, next) {
                 runtime.detector = Detector::Scalar { pos: pos + keep, id };
             }
+            if self.engine.device.flush_cycle_escape()? {
+                runtime.detector = Detector::CheckLive;
+            }
             if keep > 0 {
                 self.engine.device.publish_draft(pos, &ids[..keep])?;
                 self.pos = pos + keep;

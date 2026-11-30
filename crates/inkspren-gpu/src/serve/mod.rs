@@ -301,7 +301,7 @@ impl Protocol {
         decoder: tool_codec::Decoder<'_>,
         stats: Stats,
         pending: Option<u32>,
-        emit: impl FnOnce(&str) -> bool,
+        emit: impl FnMut(tool_codec::EmitKind, &str) -> bool,
     ) -> std::result::Result<Reply, Failure> {
         let capped = pending != Some(self.eos);
         let (text, calls) = decoder.finish(capped, emit)?;
@@ -338,6 +338,56 @@ fn token_prefix<'t>(
             }
         })
         .count()
+}
+
+#[derive(Default)]
+struct ThinkingStream {
+    active: bool,
+    carry: Vec<u8>,
+    scratch: String,
+}
+
+impl ThinkingStream {
+    fn boundary(&mut self, active: bool, emit: impl FnOnce(&str) -> bool) -> bool {
+        self.active = active;
+        if self.carry.is_empty() {
+            return true;
+        }
+        self.carry.clear();
+        emit("\u{fffd}")
+    }
+
+    fn push<'t>(&mut self, decode: impl FnOnce() -> &'t [u8], emit: impl FnOnce(&str) -> bool) -> bool {
+        if !self.active {
+            return true;
+        }
+        if self.carry.is_empty() {
+            return self.chunks(decode(), emit);
+        }
+        self.carry.extend_from_slice(decode());
+        let repaired = std::mem::take(&mut self.carry);
+        self.chunks(&repaired, emit)
+    }
+
+    fn chunks(&mut self, bytes: &[u8], emit: impl FnOnce(&str) -> bool) -> bool {
+        self.scratch.clear();
+        let mut chunks = bytes.utf8_chunks().peekable();
+        while let Some(chunk) = chunks.next() {
+            self.scratch.push_str(chunk.valid());
+            let invalid = chunk.invalid();
+            if invalid.is_empty() {
+                continue;
+            }
+            if chunks.peek().is_none()
+                && std::str::from_utf8(invalid).is_err_and(|err| err.error_len().is_none())
+            {
+                self.carry.extend_from_slice(invalid);
+            } else {
+                self.scratch.push('\u{fffd}');
+            }
+        }
+        self.scratch.is_empty() || emit(&self.scratch)
+    }
 }
 
 #[derive(Default)]
@@ -555,7 +605,10 @@ impl<'a> Serial<'a> {
                                 token,
                                 self.tk.is_special(token),
                                 || self.tk.decode_bytes(token),
-                                |delta| output.delta(delta),
+                                |kind, delta| match kind {
+                                    tool_codec::EmitKind::Text => output.delta(delta),
+                                    tool_codec::EmitKind::Thinking => output.thinking_delta(delta),
+                                },
                             )
                             .and_then(|keep_going| {
                                 keep_going.then_some(()).ok_or(Failure::Cancelled)
@@ -568,9 +621,15 @@ impl<'a> Serial<'a> {
             if output.cancelled() {
                 return Err(Failure::Cancelled);
             }
-            let reply = self.protocol.reply(decoder, session.stats(), session.pending, |delta| {
-                output.delta(delta)
-            })?;
+            let reply = self.protocol.reply(
+                decoder,
+                session.stats(),
+                session.pending,
+                |kind, delta| match kind {
+                    tool_codec::EmitKind::Text => output.delta(delta),
+                    tool_codec::EmitKind::Thinking => output.thinking_delta(delta),
+                },
+            )?;
             if output.cancelled() {
                 return Err(Failure::Cancelled);
             }
@@ -954,17 +1013,23 @@ mod tests {
             gen_tokens: 1,
             ..Stats::default()
         };
-        let Ok(natural) =
-            PROTOCOL.reply(tool_codec::Decoder::new(&[]), at_limit, Some(EOS), |_| true)
-        else {
+        let Ok(natural) = PROTOCOL.reply(
+            tool_codec::Decoder::new(&[]),
+            at_limit,
+            Some(EOS),
+            |_, _| true,
+        ) else {
             panic!("natural EOS failed");
         };
         assert_eq!(natural.input_tokens, 63);
         assert_eq!(natural.output_tokens, 1);
         assert!(!natural.capped);
-        let Ok(capped) =
-            PROTOCOL.reply(tool_codec::Decoder::new(&[]), at_limit, Some(END), |_| true)
-        else {
+        let Ok(capped) = PROTOCOL.reply(
+            tool_codec::Decoder::new(&[]),
+            at_limit,
+            Some(END),
+            |_, _| true,
+        ) else {
             panic!("cap failed");
         };
         assert!(capped.capped);

@@ -1934,6 +1934,14 @@ impl Device {
         self.implants.reset_session(&self.stream)
     }
 
+    pub(super) fn observe_committed_token(&mut self, token: u32) {
+        self.implants.observe_committed_token(token);
+    }
+
+    pub(super) fn flush_cycle_escape(&mut self) -> Result<bool> {
+        self.implants.flush_cycle_escape(&self.stream)
+    }
+
     pub(super) fn read_implant_trace(&self) -> Result<inkspren_core::implant::FireTrace> {
         self.implants.read_fire_trace(&self.stream)
     }

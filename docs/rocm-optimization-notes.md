@@ -1,6 +1,6 @@
 # Making Inkling 2 Mini Fast on RDNA 4 (`gfx1201`): Methodology, Wins, and Dead Ends
 
-On a single 16 GiB Radeon RX 9070 XT (`gfx1201`, 64 CUs, 640 GB/s GDDR6), `inkspren` runs Unsloth's 11.66 GB `Inkling-2-Mini-UD-IQ3_XXS` checkpoint (48 logical execution slots, 128-expert top-8 MoE, `LoopCD-Hidden`, `KV8`, `loop-escape` implant, `DFlash2` drafter) at **137.8 tok/s** mean sampled decode (`--temp 0.7`, peaking over **162 tok/s** on structured code), **138.6 tok/s** mean greedy decode with bit-exact autoregressive parity against `--drafter off`, and **3,628–3,904 tok/s** prefill out to 32.7K tokens.
+On a single 16 GiB Radeon RX 9070 XT (`gfx1201`, 64 CUs, 640 GB/s GDDR6), `inkspren` runs Unsloth's 11.66 GB `Inkling-2-Mini-UD-IQ3_XXS` checkpoint (48 logical execution slots, 128-expert top-8 MoE, `LoopCD-Hidden`, `KV8`, `loop-escape` implant, `DFlash2` drafter) at **145.6 tok/s** Criterion 15-sample pure greedy decode (**137.8 tok/s** 5-prompt sampled CLI mean, peaking over **162 tok/s** on structured code), **3,574–3,904 tok/s** prefill out to 33.6K tokens, **123.2 tok/s** pure short-context `--kv4 sparse` decode, and **90–149 tok/s** decode even when >90% of `KV4` pages spill to system RAM (`45K–267K` tokens, `92–98%` `ColdCache` hit rate).
 
 Getting there took several optimization passes across the ROCm stack—from replacing GGML with native IQ3/WMMA kernels, host-side zero-alloc scheduling, and whole-step HIP graphs, through three deeper RDNA 4 kernel and speculation waves—plus several plausible ideas that made the GPU slower once measured. This document records the methodology, the full sequence of changes that improved throughput, and the dead ends we reverted.
 
@@ -141,6 +141,24 @@ Measured head-to-head (`INK_CONF_GATE=0` vs `INK_CONF_GATE=1`, same `LTO=off` bi
 | :--- | ---: | ---: | ---: |
 | Greedy 5-prompt mean | 132.92 tok/s | **141.76 tok/s** | **+6.66%** |
 | Sampled (`--temp 0.7`) 5-prompt mean | 126.10 tok/s | **134.52 tok/s** | **+6.68%** |
+
+## What Worked in Wave 4: `KV4 Sparse` Segmented Graphs, GPU `ColdCache`, Spilling Wide Prefill, and WHT2 Fast Paths
+
+After Wave 3 saturated short-context dense `KV8`, the largest remaining gap was `KV4 sparse` (`--kv4 sparse` and automatic `KV8 → KV4` long-context migration), which previously ran ungraphed at **56.7 tok/s** short-context and thrashed PCIe (`221.7 GiB` H2D, `731 tok/s`) when spilling to system RAM. Four coordinated changes closed that gap:
+
+1. **Segmented paged HIP verify graphs (`verify_graph.rs`):** Captured the 9 non-full-attention segments around the 8 WHT2 full-attention pager cuts into reusable HIP graphs with a pre-allocated `EXT` SWA ring and coalesced empty cold-batch centroid folds. Pure short-context `--kv4 sparse` decode jumped **+117.1%** (**`56.7 → 123.2 tok/s`**, 93% of FP16, 85% of dense KV8).
+2. **GPU-resident scan-resistant `ColdCache` (`cache/pager/wht/cold.rs`):** Replaced per-step full PCIe fetches of spilled RAM pages with a GPU-resident cold-page cache (`COLD_CACHE_TIERS = [2048, 1536, 1024, 768, 512, 256, 128, 64]` sized proportionally to headroom), double-buffered dynamic page tables, coalesced contiguous-slot H2D DMAs, single-pass `fold` over `0..hot.start`, and frequency-capped (`4`, aged `>>= 1` every `32` calls) + MRU-probation eviction (eliminating cyclic 8-visit Belady thrashing under pure LRU, where hit rate was `0.0%` whenever the `~1,520`-page 8-visit working set exceeded a small cache). Verified against the GPU oracle (`3.353e-9` max abs attention error, `0` H2D bytes on warm pass 2).
+3. **Persistent spilling wide prefill & `max_split=1` KV4 arenas (`serve/quantum.rs`, `model/arena.rs`, `serve/concurrent.rs`):** Kept WHT wide prefill alive across `Phase::Capture` (avoiding ROCm `sysfs` `pci_free` stale-allocator false OOMs that previously dropped `w=2176` back to `w=256` at `pos=10,880`), enabled `solo` wide prefill and decode graphs under `--active-device-kv-mib`, and specialized pure KV4 wide arenas to `max_split=1` (**-26%** wide arena VRAM: `-173 MiB` at `B1024`, `-347 MiB` at `B2048`).
+4. **Hoisted WHT2 HIP kernels (`wht_attention.hip`):** Hoisted 2-bit `Wht2` sketch loads/decoding out of the `r=0..16` query-group and `h=0..3` head loops in `k_wht_select`, specialized `accumulate_centroid` for `sp::Wht2` (`logf(128)` fast path), and hoisted KV4 scales out of inner loops in `dot_kv4_group` and `accumulate_page<true>`.
+
+| Wave 4 Workload (RX 9070 XT, `--model iq3`) | Before Wave 4 | After Wave 4 (`56ddedf6`) | Gain |
+| :--- | ---: | ---: | ---: |
+| **Pure short-context `--kv4 sparse` decode (Criterion)** | 56.7 tok/s | **123.2 tok/s** | **+117.1% (2.17×)** |
+| **`129.5K` forced RAM spill prefill (512 MiB cap, 91% RAM)** | 731 tok/s (`177.1 s`, `B256`) | **1,380 tok/s (`93.8 s`, `B2048`)** | **+88.8%** |
+| **`129.5K` forced RAM spill PCIe H2D traffic** | 221.7 GiB | **66.1 GiB (`81.0%` hit, 768-pg)** | **-70.2% (3.36× less)** |
+| **`129.5K` forced RAM spill post-prefill decode** | 48.8 tok/s | **53.9 tok/s** (exact recall) | **+10.5%** |
+| **Live uncapped `KV8→KV4` RAM spill decode (`45K–267K`)** | — | **90–149 tok/s (`92–98%` hit, 2048-pg)** | resident-like decode |
+| **`kv4_sparse` verbatim needle wall time (`4K / 32K / 129.6K / 259.1K`)** | `8.3 / 38.6 / 165.0 / 369.5 s` | **`4.2 / 21.8 / 99.9 / 266.7 s`** (39/39 exact) | **-28% to -50% wall** |
 
 ## What Didn't Work (and Why)
 

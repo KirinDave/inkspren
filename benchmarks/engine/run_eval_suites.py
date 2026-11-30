@@ -258,6 +258,36 @@ def wait_for_server(port: int, proc: subprocess.Popen[str], timeout_s: float = 1
     raise TimeoutError(f"inkspren serve did not become ready within {timeout_s}s")
 
 
+def _detect_verbatim_loop(tail: str) -> str | None:
+    """Detect degenerate consecutive verbatim loops (e.g. ' k=l=?' x 30) in streamed output."""
+    n = len(tail)
+    if n < 160:
+        return None
+    # Short token loops (1..24 chars): repeated >= 16 times and >= 160 chars
+    for p in range(1, 25):
+        need = max(160, p * 16)
+        if n < need:
+            continue
+        unit = tail[-p:]
+        if not unit.strip():
+            continue
+        seg = tail[-need:]
+        reps = (need + p - 1) // p
+        if seg == (unit * reps)[-need:]:
+            return unit
+    # Medium/long phrase or sentence loops (25..240 chars): repeated >= 6 consecutive times
+    for p in range(25, 241):
+        need = p * 6
+        if n < need:
+            break
+        unit = tail[-p:]
+        if not unit.strip():
+            continue
+        if tail[-need:] == unit * 6:
+            return unit
+    return None
+
+
 def post_message(
     port: int,
     *,
@@ -271,6 +301,7 @@ def post_message(
             "model": "inkling-2-mini",
             "max_tokens": max_tokens,
             "temperature": temperature,
+            "stream": True,
             "messages": [{"role": "user", "content": prompt}],
         }
     ).encode("utf-8")
@@ -282,14 +313,66 @@ def post_message(
     )
     t0 = time.monotonic()
     urlopen_kwargs = {"timeout": timeout_s} if timeout_s is not None else {}
+    text_parts: list[str] = []
+    think_parts: list[str] = []
+    tail_buf = ""
+    chars_since_check = 0
+    in_tok = 0
+    out_tok = 0
+    delta_count = 0
+    stop_reason: str | None = None
+    loop_unit: str | None = None
+
     with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            payload_str = line[5:].strip()
+            if not payload_str or payload_str == "[DONE]":
+                continue
+            ev = json.loads(payload_str)
+            ev_type = ev.get("type", "")
+            if ev_type == "message_start":
+                usage = (ev.get("message") or {}).get("usage") or {}
+                in_tok = int(usage.get("input_tokens", in_tok))
+            elif ev_type == "content_block_delta":
+                delta = ev.get("delta") or {}
+                piece = ""
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    piece = delta["text"]
+                    text_parts.append(piece)
+                elif delta.get("type") == "thinking_delta" and delta.get("thinking"):
+                    piece = delta["thinking"]
+                    think_parts.append(piece)
+                if piece:
+                    delta_count += 1
+                    tail_buf = (tail_buf + piece)[-1400:]
+                    chars_since_check += len(piece)
+                    if chars_since_check >= 96:
+                        chars_since_check = 0
+                        hit = _detect_verbatim_loop(tail_buf)
+                        if hit is not None:
+                            loop_unit = hit
+                            stop_reason = "loop_abort"
+                            break
+            elif ev_type == "message_delta":
+                usage = ev.get("usage") or {}
+                if usage.get("output_tokens"):
+                    out_tok = int(usage["output_tokens"])
+                d = ev.get("delta") or {}
+                if d.get("stop_reason"):
+                    stop_reason = d["stop_reason"]
+            elif ev_type == "message_stop":
+                break
+            elif ev_type == "error":
+                raise RuntimeError(f"serve stream error: {ev.get('error')}")
+
     wall_s = time.monotonic() - t0
-    usage = data.get("usage", {})
-    text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
-    thinking = "".join(b.get("thinking", "") for b in data.get("content", []) if b.get("type") == "thinking")
-    in_tok = int(usage.get("input_tokens", 0))
-    out_tok = int(usage.get("output_tokens", 0))
+    text = "".join(text_parts)
+    thinking = "".join(think_parts)
+    if out_tok == 0 and delta_count > 0:
+        out_tok = delta_count
     return {
         "wall_s": round(wall_s, 3),
         "input_tokens": in_tok,
@@ -297,7 +380,8 @@ def post_message(
         "http_tok_s": round(out_tok / wall_s, 2) if wall_s > 0 and out_tok > 0 else 0.0,
         "text": text,
         "thinking_chars": len(thinking),
-        "stop_reason": data.get("stop_reason"),
+        "stop_reason": stop_reason,
+        "loop_unit": loop_unit,
     }
 
 
@@ -456,7 +540,7 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "meta": {"source": r.get("source", "")},
                 "kind": "math",
                 "integer_only": False,
-                "max_tokens": 10000000,
+                "max_tokens": 131072,
                 "temp": 0.7,
                 "timeout_s": None,
             }
@@ -479,7 +563,7 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "meta": {"problem_type": r.get("problem_type", [])},
                 "kind": "math",
                 "integer_only": True,
-                "max_tokens": 10000000,
+                "max_tokens": 131072,
                 "temp": 0.7,
                 "timeout_s": None,
             }
@@ -512,7 +596,7 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 },
                 "kind": "mcq",
                 "integer_only": False,
-                "max_tokens": 10000000,
+                "max_tokens": 32768,
                 "temp": 0.0,
                 "timeout_s": None,
             }
@@ -591,7 +675,7 @@ def run_arm_suites(
                         temperature=task["temp"],
                         timeout_s=task["timeout_s"],
                     )
-                    status, notes = "ok", ""
+                    status, notes = "ok", (f"loop_abort: {res['loop_unit']!r}" if res.get("loop_unit") else "")
                 except Exception as exc:
                     res = {"wall_s": 0.0, "input_tokens": 0, "output_tokens": 0, "http_tok_s": 0.0, "text": "", "stop_reason": "error"}
                     status, notes = "error", str(exc)[:300]

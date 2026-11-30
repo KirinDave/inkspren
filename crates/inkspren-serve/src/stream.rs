@@ -21,7 +21,14 @@ pub enum OutputReady {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DeltaKind {
+    Text,
+    Thinking,
+}
+
 struct Delta {
+    kind: DeltaKind,
     text: String,
     _bytes: OwnedSemaphorePermit,
 }
@@ -29,17 +36,17 @@ struct Delta {
 pub(super) struct Producer {
     startup: Option<oneshot::Sender<Startup>>,
     deltas: mpsc::Sender<Delta>,
-    trailing: oneshot::Sender<Option<String>>,
+    trailing: oneshot::Sender<Option<(DeltaKind, String)>>,
     available: Arc<Semaphore>,
     max_delta: usize,
-    pending: Option<(String, Instant)>,
+    pending: Option<(DeltaKind, String, Instant)>,
     stalled: bool,
 }
 
 pub(super) struct Consumer {
     startup: oneshot::Receiver<Startup>,
     deltas: mpsc::Receiver<Delta>,
-    trailing: oneshot::Receiver<Option<String>>,
+    trailing: oneshot::Receiver<Option<(DeltaKind, String)>>,
     wake: Arc<Wake>,
 }
 
@@ -79,7 +86,9 @@ impl Producer {
     }
 
     pub(super) fn finish(self, completion: oneshot::Sender<Outcome>, outcome: Outcome) {
-        let _ = self.trailing.send(self.pending.map(|(text, _)| text));
+        let _ = self
+            .trailing
+            .send(self.pending.map(|(kind, text, _)| (kind, text)));
         drop(self.deltas);
         if let Some(startup) = self.startup {
             let failure = outcome.err().unwrap_or_else(|| {
@@ -96,13 +105,21 @@ impl Producer {
     }
 
     pub(super) fn delta(&mut self, text: &str) -> bool {
+        self.push_delta(DeltaKind::Text, text)
+    }
+
+    pub(super) fn thinking_delta(&mut self, text: &str) -> bool {
+        self.push_delta(DeltaKind::Thinking, text)
+    }
+
+    fn push_delta(&mut self, kind: DeltaKind, text: &str) -> bool {
         debug_assert!(self.startup.is_none(), "start before emitting text");
         if text.len() > self.max_delta || self.cancelled() || self.pending.is_some() {
             self.stalled = true;
             return false;
         }
-        if let Err(text) = self.send(text.to_owned()) {
-            self.pending = Some((text, Instant::now() + STALL_TIMEOUT));
+        if let Err(text) = self.send(kind, text.to_owned()) {
+            self.pending = Some((kind, text, Instant::now() + STALL_TIMEOUT));
         }
         !self.cancelled()
     }
@@ -111,16 +128,16 @@ impl Producer {
         if self.cancelled() {
             return OutputReady::Cancelled;
         }
-        if let Some((text, deadline)) = self.pending.take() {
+        if let Some((kind, text, deadline)) = self.pending.take() {
             if now >= deadline {
                 self.stalled = true;
                 return OutputReady::Cancelled;
             }
-            if let Err(text) = self.send(text) {
+            if let Err(text) = self.send(kind, text) {
                 if self.cancelled() {
                     return OutputReady::Cancelled;
                 }
-                self.pending = Some((text, deadline));
+                self.pending = Some((kind, text, deadline));
                 return OutputReady::Blocked(deadline);
             }
         }
@@ -144,7 +161,7 @@ impl Producer {
         }
     }
 
-    fn send(&self, text: String) -> Result<(), String> {
+    fn send(&self, kind: DeltaKind, text: String) -> Result<(), String> {
         let bytes = match self
             .available
             .clone()
@@ -155,6 +172,7 @@ impl Producer {
         };
         self.deltas
             .try_send(Delta {
+                kind,
                 text,
                 _bytes: bytes,
             })
@@ -162,11 +180,50 @@ impl Producer {
     }
 }
 
+struct StreamState {
+    deltas: mpsc::Receiver<Delta>,
+    trailing: Option<oneshot::Receiver<Option<(DeltaKind, String)>>>,
+    completion: Option<oneshot::Receiver<Outcome>>,
+    wake: Arc<Wake>,
+    suffix: String,
+    open: Option<(DeltaKind, usize)>,
+    next_index: usize,
+    done: bool,
+}
+
+fn push_delta_events(
+    events: &mut Vec<Event>,
+    open: &mut Option<(DeltaKind, usize)>,
+    next_index: &mut usize,
+    kind: DeltaKind,
+    text: String,
+) {
+    let index = match *open {
+        Some((active, idx)) if active == kind => idx,
+        Some((_, prev_idx)) => {
+            events.push(block_stop(prev_idx));
+            let idx = *next_index;
+            *next_index += 1;
+            events.push(block_start(kind, idx));
+            *open = Some((kind, idx));
+            idx
+        }
+        None => {
+            let idx = *next_index;
+            *next_index += 1;
+            events.push(block_start(kind, idx));
+            *open = Some((kind, idx));
+            idx
+        }
+    };
+    events.push(block_delta(kind, index, text));
+}
+
 impl Consumer {
     pub(super) async fn into_response(
         self,
         completion: oneshot::Receiver<Outcome>,
-        tools_enabled: bool,
+        _tools_enabled: bool,
         suffix: String,
     ) -> Result<Response, ApiError> {
         let input_tokens = self.startup.await.map_err(|_| ApiError::unavailable())??;
@@ -175,39 +232,44 @@ impl Consumer {
             "message_start",
             json!({ "message": message(&suffix, json!([]), None, input_tokens, 0) }),
         );
-        let content = stream::once(async move {
-            let deltas = stream::unfold((self.deltas, self.wake), |(mut deltas, wake)| async {
-                let Delta { text, _bytes } = deltas.recv().await?;
+        let state = StreamState {
+            deltas: self.deltas,
+            trailing: Some(self.trailing),
+            completion: Some(completion),
+            wake: self.wake,
+            suffix,
+            open: None,
+            next_index: 0,
+            done: false,
+        };
+        let content = stream::unfold(state, |mut st| async move {
+            if st.done {
+                return None;
+            }
+            if let Some(Delta { kind, text, _bytes }) = st.deltas.recv().await {
                 drop(_bytes);
-                wake.notify();
-                Some((text, (deltas, wake)))
-            });
-            let trailing = stream::once(async move { self.trailing.await.ok().flatten() })
-                .filter_map(std::future::ready);
-            let mut deltas = Box::pin(deltas.chain(trailing));
-            // Preserve the eager start for text-only requests, but don't create
-            // a text block ahead of a possibly tool-only response.
-            let first = if tools_enabled {
-                deltas.next().await
-            } else {
-                None
-            };
-            let has_text_block = !tools_enabled || first.is_some();
-            let initial = stream::iter(
-                [has_text_block.then(text_block_start), first.map(text_delta)]
-                    .into_iter()
-                    .flatten(),
-            );
-            let deltas = deltas.map(text_delta);
-            let finale = stream::once(async move {
-                let outcome = completion
-                    .await
-                    .map_err(|_| ApiError::unavailable())
-                    .and_then(|outcome| outcome.map_err(ApiError::from));
-                closing_events(outcome, &suffix, has_text_block)
-            })
-            .flat_map(stream::iter);
-            initial.chain(deltas).chain(finale)
+                st.wake.notify();
+                let mut events = Vec::with_capacity(3);
+                push_delta_events(&mut events, &mut st.open, &mut st.next_index, kind, text);
+                return Some((stream::iter(events), st));
+            }
+            if let Some(trailing) = st.trailing.take() {
+                if let Ok(Some((kind, text))) = trailing.await {
+                    let mut events = Vec::with_capacity(3);
+                    push_delta_events(&mut events, &mut st.open, &mut st.next_index, kind, text);
+                    return Some((stream::iter(events), st));
+                }
+            }
+            st.done = true;
+            let outcome = st
+                .completion
+                .take()
+                .expect("completion consumed once")
+                .await
+                .map_err(|_| ApiError::unavailable())
+                .and_then(|outcome| outcome.map_err(ApiError::from));
+            let events = closing_events(outcome, &st.suffix, st.open, st.next_index);
+            Some((stream::iter(events), st))
         })
         .flatten();
         let events = stream::iter([start])
@@ -223,7 +285,8 @@ impl Consumer {
 fn closing_events(
     outcome: Result<Reply, ApiError>,
     suffix: &str,
-    has_text_block: bool,
+    open: Option<(DeltaKind, usize)>,
+    mut next_index: usize,
 ) -> Vec<Event> {
     let reply = match outcome {
         Ok(reply) => reply,
@@ -237,15 +300,14 @@ fn closing_events(
 
     let calls = reply.tool_calls();
     let mut events = Vec::new();
-    let first_tool = if has_text_block || calls.is_empty() {
-        if !has_text_block {
-            events.push(text_block_start());
-        }
+    if let Some((_, idx)) = open {
+        events.push(block_stop(idx));
+    } else if calls.is_empty() {
+        events.push(block_start(DeltaKind::Text, 0));
         events.push(block_stop(0));
-        1
-    } else {
-        0
-    };
+        next_index = 1;
+    }
+    let first_tool = next_index;
     for (index, call) in calls.iter().enumerate() {
         let index = first_tool + index;
         let content_block = tool_block(suffix, index, &call.name, &json!({}));
@@ -278,17 +340,25 @@ fn closing_events(
     events
 }
 
-fn text_block_start() -> Event {
+fn block_start(kind: DeltaKind, index: usize) -> Event {
+    let content_block = match kind {
+        DeltaKind::Text => json!({ "type": "text", "text": "" }),
+        DeltaKind::Thinking => json!({ "type": "thinking", "thinking": "" }),
+    };
     event(
         "content_block_start",
-        json!({ "index": 0, "content_block": { "type": "text", "text": "" } }),
+        json!({ "index": index, "content_block": content_block }),
     )
 }
 
-fn text_delta(text: String) -> Event {
+fn block_delta(kind: DeltaKind, index: usize, text: String) -> Event {
+    let delta = match kind {
+        DeltaKind::Text => json!({ "type": "text_delta", "text": text }),
+        DeltaKind::Thinking => json!({ "type": "thinking_delta", "thinking": text }),
+    };
     event(
         "content_block_delta",
-        json!({ "index": 0, "delta": { "type": "text_delta", "text": text } }),
+        json!({ "index": index, "delta": delta }),
     )
 }
 

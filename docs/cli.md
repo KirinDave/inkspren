@@ -49,7 +49,7 @@ Omitted optional settings keep their per-command defaults:
 
 | Flag | Type | Default | Used by |
 |---|---|---|---|
-| `--model` | text | `auto` | Inference commands; takes `auto`, a named quant (`iq3`, `iq2`, `q4`), or a local GGUF path. `auto` picks by free VRAM + KV headroom (≥20 GiB: `q4`, ≥13 GiB: `iq3`, ≥10 GiB: `iq2`; under 10 GiB or unknown falls back to `iq3` on IQ3 builds because `iq3` currently has cold-bank staging, drafting, and growing `KV4` while `iq2` does not yet). |
+| `--model` | text | `auto` | Inference commands; takes `auto`, a named quant (`iq3`, `iq2`, `q4`), or a local GGUF path. `auto` picks by free VRAM + KV headroom (≥20 GiB: `q4`, ≥13 GiB: `iq3`, ≥10 GiB: `iq2`; under 10 GiB or unknown falls back to `iq3` on IQ3 builds because speculative drafting and growing `KV4` are currently still gated to `iq3`, though `iq2` already supports native kernels and cold-bank staging). |
 | `--prompt`, `--file` | text, path | built-in haiku prompt, none | `run`, `bench`, `chat`, and `cartridge read`/`verify`. |
 | `--max-tokens` | count | omitted | Inference commands and Metal modes. |
 | `--ctx` | count ≥ 64 | omitted | Inference commands (Metal Multi-Stream uses `--max-kv` instead). |
@@ -96,7 +96,8 @@ When an option would change numerical exactness or request an unsupported semant
 | Linux `serve` budgets on Metal `serve` | warn: WebUI has no Messages scheduler or parking | used | used |
 | `--tick-script`, `--layout`, `--scheduling`, `--device` | warn (uses prompt-driven runner, adapter layout, Metal device) | used (`multistream`) | used |
 | `--ctx` on `serve` / `multistream` | warn: `--max-kv` sets the key cache | used | used |
-| `--prompt`, `--file`, `--system`, `--effort` on `serve` | warn: browser supplies inputs | error on CLI (Messages carries them per request); unused from env/file | error / unused |
+| `--prompt`, `--file`, `--system` on `serve` | warn: browser supplies inputs | error on CLI (Messages carries them per request); unused from env/file | error / unused |
+| `--effort` on `serve` | warn: browser supplies inputs | used (sets default reasoning effort for served requests) | used |
 | `--system`, `--effort` on `multistream` | warn: adapter frames the prompt | used | used |
 
 Passing a command-specific setting on the command line to a command that doesn't accept it is a usage error (for example, `--port is only supported by serve and multistream`). Having that same key in your environment or shared config file is fine—commands that don't need it simply leave it unused.
