@@ -161,6 +161,30 @@ def normalize_math_answer(ans: str | None) -> str:
     return s
 
 
+def _try_eval_math_expr(expr: str) -> float | None:
+    """Safely evaluate simple closed-form LaTeX/arithmetic expressions (pi, sqrt, +, -, *, /, ^)."""
+    import math as _math
+
+    s = expr.strip()
+    if not s:
+        return None
+    s = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"(\1)/(\2)", s)
+    s = re.sub(r"\\sqrt\{([^{}]+)\}", r"sqrt(\1)", s)
+    s = re.sub(r"\\sqrt\s*(\d+)", r"sqrt(\1)", s)
+    s = s.replace("\\pi", "pi").replace("\\cdot", "*").replace("\\times", "*").replace("^", "**")
+    s = s.replace("{", "(").replace("}", ")")
+    # Insert implicit multiplication: 2pi -> 2*pi, 2sqrt -> 2*sqrt, 2( -> 2*(, )pi -> )*pi
+    s = re.sub(r"(\d)(pi|sqrt|\()", r"\1*\2", s)
+    s = re.sub(r"(\)|pi)(\d|pi|sqrt|\()", r"\1*\2", s)
+    if not re.fullmatch(r"[0-9a-zA-Z_+\-*/().\s]+", s):
+        return None
+    try:
+        val = eval(s, {"__builtins__": {}}, {"pi": _math.pi, "sqrt": _math.sqrt, "e": _math.e})
+        return float(val) if isinstance(val, (int, float)) and _math.isfinite(val) else None
+    except Exception:
+        return None
+
+
 def grade_math(response_text: str, expected: Any, *, integer_only: bool = False) -> tuple[bool, str]:
     extracted = extract_boxed(response_text)
     if extracted is None:
@@ -175,7 +199,13 @@ def grade_math(response_text: str, expected: Any, *, integer_only: bool = False)
     norm_exp = normalize_math_answer(str(expected))
     if integer_only and re.fullmatch(r"\d+", norm_got) and re.fullmatch(r"\d+", norm_exp):
         return int(norm_got) == int(norm_exp), norm_got
-    return (norm_got != "" and norm_got == norm_exp), norm_got
+    if norm_got != "" and norm_got == norm_exp:
+        return True, norm_got
+    if not integer_only and norm_got:
+        vg, ve = _try_eval_math_expr(norm_got), _try_eval_math_expr(norm_exp)
+        if vg is not None and ve is not None and abs(vg - ve) <= 1e-9 * max(1.0, abs(ve)):
+            return True, norm_got
+    return False, norm_got
 
 
 def grade_mcq(response_text: str, expected: str) -> tuple[bool, str]:
