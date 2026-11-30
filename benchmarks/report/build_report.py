@@ -224,6 +224,7 @@ def build_data(rows: list[dict[str, Any]]) -> dict[str, Any]:
     criterion = [r for r in rows if r.get("suite") == "criterion"]
     decode = [r for r in rows if r.get("suite") == "engine_decode" and r.get("status") == "ok"]
     prefill = [r for r in rows if r.get("suite") == "engine_prefill" and r.get("status") == "ok"]
+    long_spill = [r for r in rows if r.get("suite") == "long_context_spill" and r.get("status") == "ok"]
     needle = [r for r in rows if r.get("suite") == "kv_needle"]
     writing = [r for r in rows if r.get("suite") == "writing_freeform" and r.get("status") == "ok"]
     agent = [
@@ -258,6 +259,7 @@ def build_data(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "criterion": criterion,
         "decode_summary": decode_summary,
         "prefill": prefill,
+        "long_spill": long_spill,
         "needle": needle,
         "writing": writing,
         "agent": agent,
@@ -279,7 +281,14 @@ def render_html(data: dict[str, Any]) -> str:
     c_nodraft_g = crit_tp("rocm_decode/kv8_no_drafter_greedy/128tok")
 
     pf_32k = [r for r in data["prefill"] if r["config"].get("arm") == "kv8_default" and r["metrics"].get("target_tokens", 0) >= 30000]
+    pf_32k_fp16 = [r for r in data["prefill"] if r["config"].get("arm") == "fp16_exact" and r["metrics"].get("target_tokens", 0) >= 30000]
     pf_32k_rate = pf_32k[-1]["metrics"].get("prefill_tok_s") if pf_32k else None
+    pf_32k_s = (pf_32k[-1]["metrics"].get("prefill_ms", 0.0) / 1000.0) if pf_32k else None
+    pf_32k_fp16_s = (pf_32k_fp16[-1]["metrics"].get("prefill_ms", 0.0) / 1000.0) if pf_32k_fp16 else None
+    if pf_32k_s and pf_32k_fp16_s:
+        pf_32k_note = f"{pf_32k_s:.2f} s vs. {pf_32k_fp16_s:.2f} s on <code>FP16</code> ({100.0 * (pf_32k_fp16_s / pf_32k_s - 1.0):+.1f}%)"
+    else:
+        pf_32k_note = "single-shot full-LTO prefill"
     needle_ok = sum(1 for r in data["needle"] if r["metrics"].get("exact_match"))
     needle_tot = len(data["needle"])
     needle_max_tok = max((int(r["metrics"].get("input_tokens", 0)) for r in data["needle"]), default=0)
@@ -367,6 +376,95 @@ def render_html(data: dict[str, Any]) -> str:
     # Needle SVG matrix
     needle_fig = svg_needle_matrix(data["needle"])
 
+    # Long-context & system-RAM spill performance table + charts
+    long_spill_rows_html: list[str] = []
+    long_prefill_bars: list[tuple[str, float, str, str]] = []
+    long_decode_bars: list[tuple[str, float, str, str]] = []
+    short_names = {
+        "forced_512m_baseline": ("KV4 sparse · Forced RAM spill (pre-opt)", "512 MiB cap · 129.5K ctx"),
+        "forced_512m_opt": ("KV4 sparse · Forced RAM spill (ColdCache)", "512 MiB cap · 129.5K ctx"),
+        "resident_serve": ("KV4 sparse · Resident VRAM (serve)", "uncapped · 129.5K ctx"),
+        "resident_cli": ("KV4 sparse · Resident VRAM (cli run)", "uncapped · 129.5K ctx"),
+        "live_automigrate_uncapped": ("KV8→KV4 · Live auto-migration spill", "uncapped · 45K–52K ctx"),
+    }
+    for r in data["long_spill"]:
+        c = r["config"]
+        m = r["metrics"]
+        regime = str(c.get("spill_regime", ""))
+        title_s, sub_s = short_names.get(regime, (str(c.get("label", r["task"])), ""))
+        w_s = f"B{c['prefill_width']}" if c.get("prefill_width") else ""
+        rev = c.get("git_rev_measured", r.get("host", {}).get("git_rev", ""))
+        meta_bits = " · ".join(x for x in (sub_s, w_s, rev) if x)
+        pf_s = (
+            f'<strong>{m["prefill_tok_s"]:,.0f} tok/s</strong><div class="th-sub">{m["prefill_s"]:.1f} s</div>'
+            if m.get("prefill_tok_s")
+            else '<span class="muted">—</span>'
+        )
+        if m.get("decode_tok_s"):
+            dec_sub = (
+                f'overall {m["decode_tok_s_overall"]:.1f} tok/s'
+                if m.get("decode_tok_s_overall")
+                else f'@ {int(c.get("context_tokens", 0)) / 1000:.1f}K'
+            )
+            dec_s = f'<strong>{m["decode_tok_s"]:.1f} tok/s</strong><div class="th-sub">{esc(dec_sub)}</div>'
+        else:
+            dec_s = '<span class="muted">—</span>'
+        gp, rp = int(m.get("gpu_pages", 0)), int(m.get("ram_pages", 0))
+        tot_p = gp + rp
+        if rp > 0 and tot_p > 0:
+            res_top = f"{100.0 * rp / tot_p:.0f}% RAM"
+        else:
+            res_top = "100% VRAM"
+        res_s = f'<strong>{esc(res_top)}</strong><div class="th-sub">{gp:,} / {rp:,} pg</div>'
+        cc_pages = int(c.get("cold_cache_pages", 0))
+        if m.get("cold_hit_pct") is not None and cc_pages > 0:
+            hit_s = f'<strong>{m["cold_hit_pct"]:.1f}%</strong><div class="th-sub">{cc_pages:,} pg cache</div>'
+        elif rp > 0:
+            hit_s = '<span class="muted">none</span><div class="th-sub">0 pg</div>'
+        else:
+            hit_s = '<span class="muted">—</span>'
+        h2d_mib = float(m.get("h2d_mib", 0.0))
+        h2d_top = f"{h2d_mib / 1024.0:.1f} GiB" if h2d_mib >= 1024.0 else f"{h2d_mib:.1f} MiB"
+        recall_sub = "exact recall" if m.get("exact_match") is True else ("live gen" if m.get("exact_match") is None else "miss")
+        h2d_s = f'<strong>{esc(h2d_top)}</strong><div class="th-sub">{esc(recall_sub)}</div>'
+        detail_tip = str(c.get("notes", ""))
+        title_html = (
+            f'<span class="bench-tip" title="{esc(detail_tip)}"><strong>{esc(title_s)}</strong></span>'
+            if detail_tip
+            else f'<strong>{esc(title_s)}</strong>'
+        )
+        long_spill_rows_html.append(
+            f"<tr>"
+            f'<td class="bench-cell">{title_html}<div class="th-sub">{esc(meta_bits)}</div></td>'
+            f'<td class="num">{pf_s}</td>'
+            f'<td class="num">{dec_s}</td>'
+            f'<td class="num">{res_s}</td>'
+            f'<td class="num">{hit_s}</td>'
+            f'<td class="num">{h2d_s}</td>'
+            f"</tr>"
+        )
+        color = "var(--ref)" if "baseline" in regime else ("var(--accent)" if "opt" in regime or "live" in regime else "var(--accent-soft-bar)")
+        short_lbl = {
+            "forced_512m_baseline": "129.5K KV4 forced spill (pre-opt B256)",
+            "forced_512m_opt": "129.5K KV4 forced spill (ColdCache + B2048)",
+            "resident_serve": "129.5K KV4 resident (serve B640)",
+            "resident_cli": "129.5K KV4 resident (cli run)",
+            "live_automigrate_uncapped": "45K–52K KV8→KV4 live RAM spill (2048-pg ColdCache)",
+        }.get(regime, title_s)
+        if m.get("prefill_tok_s"):
+            note = f"{m['prefill_s']:.1f}s · H2D {h2d_top}" if rp > 0 else f"{m['prefill_s']:.1f}s · 100% VRAM"
+            long_prefill_bars.append((short_lbl, float(m["prefill_tok_s"]), color, note))
+        if m.get("decode_tok_s"):
+            note = (
+                f"{100.0 * rp / tot_p:.0f}% RAM · hit {m['cold_hit_pct']:.1f}%"
+                if rp > 0 and m.get("cold_hit_pct") is not None and cc_pages > 0
+                else (f"{100.0 * rp / tot_p:.0f}% RAM · no cache" if rp > 0 else "100% VRAM @ 129.5K")
+            )
+            long_decode_bars.append((short_lbl, float(m["decode_tok_s"]), color, note))
+
+    fig_long_prefill = svg_hbar(long_prefill_bars, unit="tok/s")
+    fig_long_decode = svg_hbar(long_decode_bars, unit="tok/s")
+
     # Freeform writing: native collapsible <details> per prompt, flat layout without card wrappers
     writing_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in data["writing"]:
@@ -407,69 +505,150 @@ def render_html(data: dict[str, Any]) -> str:
             f'</details>'
         )
 
-    # Reference model table + local IQ3_XXS placeholder column (auto-populates from agent_* suites)
+    # Reference model table + local IQ3_XXS column + replicated-harness Luna API ref column (stratified by effort)
     def _slug(s: str) -> str:
         return "".join(ch if ch.isalnum() else "_" for ch in s.lower()).strip("_")
 
-    local_suite_scores: dict[str, str] = {}
-    agent_by_suite: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for r in data["agent"]:
-        if r.get("config", {}).get("arm", "kv8_default") == "kv8_default":
-            agent_by_suite[_slug(r["suite"])].append(r)
-    for slug, grp in agent_by_suite.items():
-        graded = [g for g in grp if g["metrics"].get("passed") is not None]
-        if graded:
-            passed = sum(1 for g in graded if g["metrics"].get("passed") is True)
-            local_suite_scores[slug] = f"{100.0 * passed / len(graded):.1f}% ({passed}/{len(graded)})"
+    def _dedup_tasks(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Keep one latest record per task, preferring status=='ok' over earlier transient errors."""
+        by_task: dict[str, dict[str, Any]] = {}
+        for rec in records:
+            tid = str(rec.get("task", ""))
+            prev = by_task.get(tid)
+            if prev is None:
+                by_task[tid] = rec
+            elif rec.get("status") == "ok" or prev.get("status") != "ok":
+                by_task[tid] = rec
+        return list(by_task.values())
 
-    def find_local_score(bench_name: str) -> str | None:
+    effort_order = {"low": 0, "medium": 1, "high": 2, "xhigh": 3}
+    effort_short = {"low": "low", "medium": "med", "high": "high", "xhigh": "xhigh"}
+
+    local_suite_scores: dict[str, list[tuple[str, str]]] = {}
+    luna_suite_scores: dict[str, list[tuple[str, str]]] = {}
+
+    local_by_suite_effort: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    luna_by_suite_effort: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+
+    for r in data["agent"]:
+        cfg = r.get("config", {})
+        arm = str(cfg.get("arm", "kv8_default"))
+        eff = str(cfg.get("effort", "medium"))
+        s_slug = _slug(r["suite"])
+        if cfg.get("kv_mode") == "remote_api" and "luna" in str(r.get("model", "")).lower():
+            luna_by_suite_effort[(s_slug, eff)].append(r)
+        elif arm == "kv8_default":
+            local_by_suite_effort[(s_slug, eff)].append(r)
+
+    def _summarize_stratified(
+        grouped: dict[tuple[str, str], list[dict[str, Any]]],
+    ) -> dict[str, list[tuple[str, str, str]]]:
+        by_suite: dict[str, list[tuple[int, str, str, str]]] = defaultdict(list)
+        for (s_slug, eff), recs in grouped.items():
+            deduped = _dedup_tasks(recs)
+            graded = [g for g in deduped if g.get("status") == "ok" and g["metrics"].get("passed") is not None]
+            if not graded:
+                continue
+            errs = sum(1 for g in deduped if g.get("status") != "ok")
+            passed = sum(1 for g in graded if g["metrics"].get("passed") is True)
+            pct = 100.0 * passed / len(graded)
+            pct_str = f"{pct:.1f}%"
+            tip = f"{eff}: {passed}/{len(graded)} ({pct:.1f}%)" + (f" · {errs} err" if errs else "")
+            by_suite[s_slug].append((effort_order.get(eff, 99), effort_short.get(eff, eff), pct_str, tip))
+        return {
+            s_slug: [(e, p, t) for _, e, p, t in sorted(items, key=lambda x: (x[0], x[1]))]
+            for s_slug, items in by_suite.items()
+        }
+
+    local_suite_scores = _summarize_stratified(local_by_suite_effort)
+    luna_suite_scores = _summarize_stratified(luna_by_suite_effort)
+
+    def _find_stratified(
+        table: dict[str, list[tuple[str, str, str]]], bench_name: str
+    ) -> list[tuple[str, str, str]] | None:
         b_slug = _slug(bench_name)
-        for s_slug, val in local_suite_scores.items():
+        for s_slug, vals in table.items():
             short = s_slug.removeprefix("agent_").removeprefix("eval_")
             if len(short) >= 4 and (b_slug in s_slug or short in b_slug):
-                return val
+                return vals
         return None
 
-    matched_local = sum(1 for row in MODEL_BENCHMARK_REFERENCE["rows"] if find_local_score(row["benchmark"]))
+    def _fmt_eff_inline(vals: list[tuple[str, str, str]]) -> str:
+        return '<span class="eff-sep">/</span>'.join(
+            f'<span class="eff-item" title="{esc(tip)}"><strong>{esc(pct)}</strong></span>'
+            for _, pct, tip in vals
+        )
+
+    def _fmt_stratified_cell(vals: list[tuple[str, str, str]] | None, *, css: str, pending_text: str) -> str:
+        if not vals:
+            return f'<td class="num {css} pending">{esc(pending_text)}</td>'
+        all_tip = " · ".join(tip for _, _, tip in vals)
+        return f'<td class="num {css}"><span class="eff-row" title="{esc(all_tip)}">{_fmt_eff_inline(vals)}</span></td>'
+
+    matched_local = sum(1 for row in MODEL_BENCHMARK_REFERENCE["rows"] if _find_stratified(local_suite_scores, row["benchmark"]))
+    matched_luna = sum(1 for row in MODEL_BENCHMARK_REFERENCE["rows"] if _find_stratified(luna_suite_scores, row["benchmark"]))
     local_status = (
         f"local RX 9070 XT · {matched_local}/{len(MODEL_BENCHMARK_REFERENCE['rows'])} measured"
         if matched_local > 0
         else "local RX 9070 XT · pending"
     )
+    luna_status = (
+        f"same harness · albedo proxy · {matched_luna} suites"
+        if matched_luna > 0
+        else "same harness · albedo proxy"
+    )
     ref_models = MODEL_BENCHMARK_REFERENCE["models"]
     ref_hdr = (
         f'<th class="num col-local">inkspren IQ3_XXS · KV8<div class="th-sub">{esc(local_status)}</div></th>'
-        + "".join(f'<th class="num">{esc(m["label"])}<div class="th-sub">{esc(m["params"])}</div></th>' for m in ref_models)
+        + "".join(
+            f'<th class="num">{esc(m["label"])}<div class="th-sub">{esc(m["params"])}</div></th>'
+            for m in ref_models
+        )
     )
     local_note_html = (
-        f'<strong>Local coverage ({matched_local}/{len(MODEL_BENCHMARK_REFERENCE["rows"])} target suites measured):</strong> '
-        'The shaded left column reports local RX 9070 XT <code>Inkling-2-Mini-UD-IQ3_XXS</code> (<code>KV8</code>) results recorded in '
-        '<code>benchmarks/results/</code> (<code>pending</code> marks suites not yet run locally). '
-        'Columns to the right of the divider are upstream published baselines (Thinking Machines\' full-precision <code>NVFP4/MXFP8</code> checkpoint and peer models).'
-        if matched_local > 0
-        else '<strong>Local runs pending:</strong> Only the 3-task containerized smoke suite above has been run locally on <code>Inkling-2-Mini-UD-IQ3_XXS</code> (<code>KV8</code>) so far. '
-        'The shaded left column holds placeholder slots for this local quantized configuration (auto-populating as sweeps land in <code>benchmarks/results/</code>); '
-        'columns to the right of the divider are upstream published baselines (Thinking Machines\' full-precision <code>NVFP4/MXFP8</code> checkpoint and peer models).'
+        '<ul class="legend-list">'
+        f'<li><span class="swatch swatch-local"></span><strong>Local RX 9070 XT ({matched_local}/{len(MODEL_BENCHMARK_REFERENCE["rows"])} suites):</strong> '
+        'Inkling-2-Mini-UD-IQ3_XXS (KV8) measured locally.</li>'
+        f'<li><span class="swatch swatch-ref"></span><strong>Same-harness API ref ({matched_luna} suites):</strong> '
+        'GPT-6 Luna via albedo proxy, shown in ascending effort order (<code>med / high / xhigh</code>; <code>Apex 2025</code> omits <code>xhigh</code> because olympiad chains exceed the upstream 900s Codex SSE stream ceiling). Unshaded columns are upstream published baselines.</li>'
+        '<li><strong>Effort calibration &amp; tooltips:</strong> <code>inkspren</code> maps effort onto Inkling 2\'s <code>0..0.99</code> scale '
+        '(<code>low=0.2</code>, <code>med=0.7</code>, <code>high=0.9</code> default, <code>xhigh=0.99</code>), so Inkling <code>med</code> (~10K–45K tok on hard math) aligns closer to Luna <code>xhigh</code> than <code>med</code>. '
+        'Hover any benchmark name or measured score for harness details and exact <code>passed/total</code> counts.</li>'
+        '</ul>'
     )
     ref_rows = []
     for row in MODEL_BENCHMARK_REFERENCE["rows"]:
         scores = row["scores"]
         valid = [v for v in scores.values() if isinstance(v, (int, float))]
         best = max(valid) if valid else None
-        local_val = find_local_score(row["benchmark"])
-        local_cell = (
-            f'<td class="num col-local"><strong>{esc(local_val)}</strong></td>'
-            if local_val
-            else '<td class="num col-local pending">pending</td>'
+        local_cell = _fmt_stratified_cell(
+            _find_stratified(local_suite_scores, row["benchmark"]),
+            css="col-local",
+            pending_text="pending",
         )
+        luna_vals = _find_stratified(luna_suite_scores, row["benchmark"])
+        bench_tip = f'{row["harness"]} · {row["saturation"]}'
         cells = [
-            f'<td><strong>{esc(row["benchmark"])}</strong><div class="th-sub">{esc(row["harness"])} · {esc(row["saturation"])}</div></td>',
+            f'<td class="bench-cell"><span class="bench-tip" title="{esc(bench_tip)}"><strong>{esc(row["benchmark"])}</strong></span></td>',
             f'<td class="cat-cell">{esc(row["category"])}</td>',
             local_cell,
         ]
         for m in ref_models:
             v = scores.get(m["id"])
-            if v is None:
+            if m["id"] == "gpt_6_luna_ref" and luna_vals:
+                pub_part = (
+                    f'<span class="pub-item" title="Published baseline: {v:.1f}%">pub {v:.1f}%</span>'
+                    f'<span class="eff-sep">│</span>'
+                    if v is not None
+                    else ""
+                )
+                all_tip = " · ".join(tip for _, _, tip in luna_vals)
+                if _slug(row["benchmark"]) == "apex_2025" and not any(e == "xhigh" for e, _, _ in luna_vals):
+                    all_tip += " · xhigh omitted (>900s upstream Codex SSE cutoff)"
+                cells.append(
+                    f'<td class="num"><span class="cell-replicated" title="{esc(all_tip)}">{pub_part}{_fmt_eff_inline(luna_vals)}</span></td>'
+                )
+            elif v is None:
                 cells.append('<td class="num muted">—</td>')
             else:
                 cls = " best" if (best is not None and v == best) else ""
@@ -484,23 +663,32 @@ def render_html(data: dict[str, Any]) -> str:
             return f"{n / 1000:.1f}K"
         return f"{int(round(n))}"
 
-    agent_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    agent_groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in data["agent"]:
-        agent_groups[(r["suite"], r["model"], r["config"].get("arm", "default"))].append(r)
+        cfg = r.get("config", {})
+        agent_groups[(r["suite"], r["model"], str(cfg.get("arm", "default")), str(cfg.get("effort", "")))].append(r)
     agent_rows = []
-    for (suite, model, arm), grp in sorted(agent_groups.items()):
-        graded = [g for g in grp if g["metrics"].get("passed") is not None]
+    for (suite, model, arm, eff), raw_grp in sorted(agent_groups.items()):
+        grp = _dedup_tasks(raw_grp)
+        graded = [g for g in grp if g.get("status") == "ok" and g["metrics"].get("passed") is not None]
+        errs = sum(1 for g in grp if g.get("status") != "ok")
         passed = sum(1 for g in graded if g["metrics"].get("passed") is True)
         blocked = sum(int(g["metrics"].get("proxy_blocked_requests", 0)) for g in grp)
-        mean_wall = mean_or_none([g["metrics"].get("wall_s", 0.0) for g in grp]) or 0.0
-        out_toks = [int(g["metrics"].get("output_tokens", 0)) for g in grp if g["metrics"].get("output_tokens", 0) > 0]
+        mean_wall = mean_or_none([g["metrics"].get("wall_s", 0.0) for g in graded]) or 0.0
+        out_toks = [int(g["metrics"].get("output_tokens", 0)) for g in graded if g["metrics"].get("output_tokens", 0) > 0]
         if out_toks:
             tok_s = f"{_fmt_tok(statistics.mean(out_toks))} / {_fmt_tok(max(out_toks))} ({_fmt_tok(sum(out_toks))} tot)"
         else:
             tok_s = "—"
         score_s = f"{passed}/{len(graded)} ({100.0 * passed / len(graded):.1f}%)" if graded else f"{len(grp)} runs"
+        if errs:
+            score_s += f" · {errs} err"
+        is_remote = any(g.get("config", {}).get("kv_mode") == "remote_api" for g in grp)
+        model_lbl = f'{esc(model)} <span class="ref-badge">API ref †</span>' if is_remote else esc(model)
+        arm_lbl = f'<code>{esc(arm)}</code>' + (f' <span class="eff-tag">{esc(eff)}</span>' if eff else "")
+        row_cls = ' class="row-ref"' if is_remote else ""
         agent_rows.append(
-            f'<tr><td><code>{esc(suite)}</code></td><td>{esc(model)}</td><td><code>{esc(arm)}</code></td>'
+            f'<tr{row_cls}><td><code>{esc(suite)}</code></td><td>{model_lbl}</td><td>{arm_lbl}</td>'
             f'<td class="num"><strong>{esc(score_s)}</strong></td>'
             f'<td class="num">{esc(tok_s)}</td>'
             f'<td class="num">{mean_wall:.1f} s</td><td class="num">{blocked}</td></tr>'
@@ -676,8 +864,24 @@ th.num, td.num {{ text-align: right; font-family: var(--font-mono); white-space:
 .muted {{ color: var(--ink-faint); }}
 .best {{ color: var(--accent); font-weight: 700; }}
 .col-local {{ background: var(--bg-tint); border-left: 1px solid var(--rule); border-right: 1.5px solid var(--rule-strong); }}
+.cell-replicated {{ display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; background: color-mix(in srgb, var(--accent) 7%, var(--bg)); border-radius: 3px; padding: 2px 6px; font-size: 0.82rem; }}
+.eff-row {{ display: inline-flex; align-items: baseline; gap: 3px; white-space: nowrap; font-size: 0.84rem; }}
+.eff-item {{ cursor: help; }}
+.eff-item strong {{ border-bottom: 1px dotted var(--rule-strong); }}
+.eff-sep {{ color: var(--ink-faint); font-size: 0.76rem; }}
+.pub-item {{ font-size: 0.74rem; color: var(--ink-dim); cursor: help; }}
+.eff-tag {{ display: inline-block; font-family: var(--font-mono); font-size: 0.68rem; color: var(--ink-dim); background: var(--bg-tint); border: 1px solid var(--rule); border-radius: 3px; padding: 0 3px; vertical-align: baseline; }}
+.ref-badge {{ display: inline-block; font-family: var(--font-mono); font-size: 0.68rem; color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); border-radius: 3px; padding: 0 4px; margin-left: 4px; vertical-align: middle; }}
+tr.row-ref td {{ background: color-mix(in srgb, var(--accent) 3.5%, var(--bg)); }}
 .pending {{ color: var(--ink-faint); font-style: italic; }}
 .cat-cell {{ font-size: 0.78rem; color: var(--ink-dim); white-space: nowrap; }}
+.bench-cell {{ white-space: nowrap; }}
+.bench-tip {{ border-bottom: 1px dotted var(--rule-strong); cursor: help; }}
+.legend-list {{ list-style: none; padding: 0; margin: 0 0 14px; max-width: 82ch; font-size: 0.86rem; color: var(--ink-dim); display: grid; gap: 5px; }}
+.legend-list li {{ line-height: 1.48; }}
+.swatch {{ display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 7px; vertical-align: -1px; }}
+.swatch-local {{ background: var(--bg-tint); border: 1px solid var(--rule-strong); }}
+.swatch-ref {{ background: color-mix(in srgb, var(--accent) 14%, var(--bg)); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent); }}
 code {{ font-family: var(--font-mono); font-size: 0.84em; background: var(--bg-tint); padding: 1px 4px; border-radius: 3px; }}
 
 .tabs {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 16px; border-bottom: 1px solid var(--rule); padding-bottom: 10px; }}
@@ -748,7 +952,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
     <div class="stat">
       <h3>33.6K Prefill (KV8)</h3>
       <p class="stat-v">{f"{pf_32k_rate:,.0f}" if pf_32k_rate else "—"} tok/s</p>
-      <p class="stat-n">9.32 s vs. 10.09 s on <code>FP16</code> (+8.3%)</p>
+      <p class="stat-n">{pf_32k_note}</p>
     </div>
     <div class="stat">
       <h3>Needle Recall (up to {esc(needle_max_lbl)})</h3>
@@ -772,11 +976,35 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
     <h3>Pure GPU Decode vs. Published Reference Runtimes</h3>
     {fig_decode}
     <p class="note">
-      <strong>Note on <code>KV4 sparse</code> throughput:</strong> With segmented paged HIP verify graphs (capturing all 9 non-full-attention segments around the 8 WHT2 full-attention pager cuts, pre-allocated <code>EXT</code> SWA ring, and coalesced empty cold-batch centroid folds), <code>--kv4 sparse</code> pure decode jumped <strong>+117.1%</strong> from <code>56.7</code> to <code>123.2 tok/s</code> (93% of <code>FP16</code>, 85% of dense <code>KV8</code>), leaving PCIe cold-page DMA as the primary bottleneck at ultra-long context. Prefill still runs the unbatched WHT2 path rather than dense-KV prefill graphs.
+      <strong>Note on <code>KV4 sparse</code> throughput:</strong> With segmented paged HIP verify graphs (capturing all 9 non-full-attention segments around the 8 WHT2 full-attention pager cuts, pre-allocated <code>EXT</code> SWA ring, and coalesced empty cold-batch centroid folds), <code>--kv4 sparse</code> pure short-context decode jumped <strong>+117.1%</strong> from <code>56.7</code> to <code>123.2 tok/s</code> (93% of <code>FP16</code>, 85% of dense <code>KV8</code>). On long/spilled contexts, the GPU-resident scan-resistant <code>ColdCache</code>, persistent spilling wide prefill with <code>max_split=1</code> KV4 arenas, and hoisted WHT2 HIP kernels lift <code>129.5K</code> forced-RAM-spill prefill by <strong>+88.8%</strong> (<code>731 → 1,380 tok/s</code>) while cutting PCIe H2D traffic by <strong>70.2%</strong> (<code>221.7 → 66.1 GiB</code>).
     </p>
 
     <h3>Prefill Ladder (2.4K, 12.0K, 33.6K Tokens, <code>--drafter off</code>)</h3>
     {fig_prefill}
+
+    <h3>Long-Context &amp; System-RAM Spill Scaling (45K–129.5K Tokens, Post-Prefill Decode)</h3>
+    <p class="note">
+      All <code>129.5K</code> rows measure full end-to-end <code>129,499</code>-token prefill followed immediately by post-prefill decode at <code>pos = 129.5K → 129.8K</code> with greedy verbatim needle recall (<code>ZIRCON-7741-QUARTZ</code>). The <code>512 MiB</code> device-cap rows stress-test extreme RAM spilling (91% of KV pages in system RAM, constraining <code>ColdCache</code> to 768 pages); the uncapped <code>45K–52K</code> row reflects live 16 GiB <code>KV8 → KV4</code> auto-migration with the full <code>2,048</code>-page (<code>264 MiB</code>) <code>ColdCache</code>.
+    </p>
+    <h4>129.5K Prefill Throughput (Resident vs. Forced System-RAM Spill)</h4>
+    {fig_long_prefill}
+    <h4>Post-Prefill Decode Throughput at 45K–129.5K Context</h4>
+    {fig_long_decode}
+    <div class="tbl-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Regime</th>
+            <th class="num">Prefill</th>
+            <th class="num">Post-Prefill Decode</th>
+            <th class="num">KV Residency</th>
+            <th class="num">ColdCache</th>
+            <th class="num">PCIe H2D</th>
+          </tr>
+        </thead>
+        <tbody>{"".join(long_spill_rows_html)}</tbody>
+      </table>
+    </div>
 
     <h3>End-to-End HTTP Serve Matrix (5-Prompt Mean, 256 Tokens, Includes Prefill)</h3>
     <div class="tabs" id="e2e-tabs">
@@ -846,20 +1074,9 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
 
   <section id="agents">
     <h2>5. Agent, Math &amp; Long-Context Benchmarks</h2>
-    <p class="note">
-      Containerized <code>polytoken</code> runs execute with <code>spice_level=2</code>, subagents disabled, zero inherited host config, and either a <code>--network none</code> UNIX-socket bridge or a two-tier MITM page-excerpt anti-spoiler proxy (TypeSafe Jev <code>Noul</code> / Codex gatekeeper).
-    </p>
-
-    <h3>Live Local Eval &amp; Containerized Agent Runs</h3>
-    <div class="tbl-scroll">
-      <table>
-        <thead><tr><th>Suite</th><th>Model</th><th>Arm</th><th class="num">Score</th><th class="num">Out Tok (Mean / Max / Tot)</th><th class="num">Mean Wall</th><th class="num">Proxy Blocks</th></tr></thead>
-        <tbody>{"".join(agent_rows)}</tbody>
-      </table>
-    </div>
 
     <h3>Target Benchmarks &amp; Published Reference Baselines</h3>
-    <p class="note">{local_note_html}</p>
+    {local_note_html}
     <div class="tabs" id="ref-tabs">
       <button class="tab-btn active" data-cat="all" type="button">All</button>
       <button class="tab-btn" data-cat="Agentic Coding" type="button">Agentic Coding</button>
@@ -873,6 +1090,17 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
       <table id="ref-tbl">
         <thead><tr><th>Benchmark</th><th>Category</th>{ref_hdr}</tr></thead>
         <tbody>{"".join(ref_rows)}</tbody>
+      </table>
+    </div>
+
+    <h3>Live Local Eval &amp; Containerized Agent Runs</h3>
+    <p class="note">
+      Detailed per-suite run telemetry (token usage, wall time, and proxy blocks). Containerized <code>polytoken</code> runs execute with <code>spice_level=2</code>, subagents disabled, zero inherited host config, and either a <code>--network none</code> UNIX-socket bridge or a two-tier MITM page-excerpt anti-spoiler proxy.
+    </p>
+    <div class="tbl-scroll">
+      <table>
+        <thead><tr><th>Suite</th><th>Model</th><th>Arm</th><th class="num">Score</th><th class="num">Out Tok (Mean / Max / Tot)</th><th class="num">Mean Wall</th><th class="num">Proxy Blocks</th></tr></thead>
+        <tbody>{"".join(agent_rows)}</tbody>
       </table>
     </div>
   </section>
@@ -904,7 +1132,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
           <tr>
             <td><strong>HTTP Serve Matrix</strong></td>
             <td><code>benchmarks/engine/run_rocm_matrix.py</code> drives live <code>inkspren serve</code> over loopback HTTP (1 warmup turn before timed prompts). Reports end-to-end HTTP wall tok/s (including ~145 ms prompt prefill).</td>
-            <td><code>KV4 sparse</code> forces WHT2 paging from token 0 and currently bypasses captured HIP decode/verifier/tail graphs and dense-KV fast paths.</td>
+            <td><code>KV4 sparse</code> forces WHT2 paging from token 0, uses segmented HIP verify graphs across the 9 non-full-attention segments around the 8 pager cuts, and caches hot cold pages in a GPU-resident scan-resistant <code>ColdCache</code> when spilling to system RAM.</td>
           </tr>
           <tr>
             <td><strong>Needle Recall</strong></td>

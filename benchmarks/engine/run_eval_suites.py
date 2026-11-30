@@ -25,6 +25,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -151,9 +152,13 @@ def normalize_math_answer(ans: str | None) -> str:
         return ""
     s = str(ans).strip()
     s = s.replace("\\$", "").replace("$", "").replace(",", "").replace(" ", "")
+    s = s.replace("\\displaystyle", "").replace("\\left", "").replace("\\right", "")
+    if "=" in s:
+        s = s.rsplit("=", 1)[-1]
     s = re.sub(r"^\\text\{(.+)\}$", r"\1", s)
     s = re.sub(r"^\\mathrm\{(.+)\}$", r"\1", s)
     s = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"\1/\2", s)
+    s = re.sub(r"\\(?:d|t)?frac(\d)(\d)", r"\1/\2", s)
     s = s.rstrip(".")
     # Canonicalize pure integers (e.g., "070" -> "70")
     if re.fullmatch(r"-?\d+", s):
@@ -294,6 +299,117 @@ def post_message(
         "thinking_chars": len(thinking),
         "stop_reason": data.get("stop_reason"),
     }
+
+
+def load_albedo_daemon() -> tuple[str, str]:
+    daemon_path = Path.home() / ".albedo" / "daemon.json"
+    if not daemon_path.exists():
+        raise FileNotFoundError(f"albedo daemon record not found at {daemon_path}")
+    info = json.loads(daemon_path.read_text(encoding="utf-8"))
+    host = info.get("host", "127.0.0.1")
+    port = info["port"]
+    base = (info.get("endpoint") or info.get("url") or f"http://{host}:{port}").rstrip("/")
+    token = info.get("token") or info.get("auth_token") or info.get("bearer_token")
+    if not token:
+        raise RuntimeError(f"no bearer token in {daemon_path}")
+    return base, str(token)
+
+
+def post_albedo_chat(
+    base_url: str,
+    token: str,
+    *,
+    model_id: str,
+    prompt: str,
+    effort: str | None = None,
+    timeout_s: float | None = 600.0,
+    max_retries: int = 2,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    if effort:
+        payload["reasoning_effort"] = effort
+    raw_body = json.dumps(payload).encode("utf-8")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    url = f"{base_url}/extensions/proxy/v1/chat/completions"
+    urlopen_kwargs = {"timeout": timeout_s} if timeout_s is not None else {}
+
+    t0 = time.monotonic()
+    for attempt in range(max_retries + 1):
+        t0 = time.monotonic()
+        req = urllib.request.Request(url, data=raw_body, headers=headers, method="POST")
+        try:
+            text_parts: list[str] = []
+            think_parts: list[str] = []
+            usage: dict[str, Any] = {}
+            finish_reason: str | None = None
+            with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    chunk = json.loads(data_str)
+                    if "error" in chunk and chunk["error"]:
+                        raise RuntimeError(f"stream error: {chunk['error']}")
+                    if chunk.get("usage"):
+                        usage = chunk["usage"]
+                    choices = chunk.get("choices") or []
+                    if choices:
+                        c0 = choices[0]
+                        if c0.get("finish_reason"):
+                            finish_reason = c0["finish_reason"]
+                        delta = c0.get("delta") or {}
+                        if delta.get("content"):
+                            text_parts.append(delta["content"])
+                        if delta.get("reasoning_content"):
+                            think_parts.append(delta["reasoning_content"])
+            wall_s = time.monotonic() - t0
+            text = "".join(text_parts)
+            thinking = "".join(think_parts)
+            in_tok = int(usage.get("prompt_tokens", 0))
+            out_tok = int(usage.get("completion_tokens", 0))
+            reasoning_tok = int((usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0))
+            return {
+                "wall_s": round(wall_s, 3),
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "reasoning_tokens": reasoning_tok,
+                "http_tok_s": round(out_tok / wall_s, 2) if wall_s > 0 and out_tok > 0 else 0.0,
+                "text": text,
+                "thinking_chars": len(thinking),
+                "stop_reason": finish_reason,
+            }
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                delay = min(30.0, 2.0 * (2 ** attempt))
+                print(f"  [retry] HTTP {exc.code} on {model_id} (attempt {attempt + 1}/{max_retries + 1}), sleeping {delay:.0f}s ...", flush=True)
+                time.sleep(delay)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
+            elapsed = time.monotonic() - t0
+            # Never retry long-running (>=300s) stream cutoffs (e.g. 900s proxy/upstream ceiling).
+            if attempt < max_retries and elapsed < 300.0:
+                delay = min(30.0, 2.0 * (2 ** attempt))
+                print(
+                    f"  [retry] {type(exc).__name__} ({exc}) after {elapsed:.1f}s on {model_id} "
+                    f"(attempt {attempt + 1}/{max_retries + 1}), sleeping {delay:.0f}s ...",
+                    flush=True,
+                )
+                time.sleep(delay)
+                continue
+            raise
+    raise RuntimeError("unreachable")
 
 
 def load_completed_tasks(out_path: Path, *, retry_truncated: bool = False) -> set[str]:
@@ -450,8 +566,9 @@ def run_arm_suites(
         print(f"[eval] arm={arm_name} ready in {load_s:.2f}s", flush=True)
         _ = post_message(port, prompt="Reply OK.", max_tokens=16, temperature=0.0, timeout_s=60.0)
 
+        eff_suffix = "" if effort == "medium" else f"_{effort}"
         for suite in suites:
-            out_path = RESULTS_DIR / f"eval_{suite}_{arm_name}.jsonl"
+            out_path = RESULTS_DIR / f"eval_{suite}_{arm_name}{eff_suffix}.jsonl"
             done = load_completed_tasks(out_path, retry_truncated=retry_truncated)
             tasks = build_suite_tasks(suite, limit=limit, longbench_max_chars=longbench_max_chars)
             pending = [t for t in tasks if t["id"] not in done]
@@ -543,18 +660,127 @@ def run_arm_suites(
         time.sleep(0.5)
 
 
+def run_albedo_suites(
+    model_id: str,
+    arm_name: str,
+    suites: list[str],
+    *,
+    effort: str,
+    limit: int,
+    longbench_max_chars: int,
+    concurrency: int,
+    rebuild_report: bool,
+    retry_truncated: bool = False,
+) -> None:
+    base_url, token = load_albedo_daemon()
+    print(f"[eval] using albedo proxy at {base_url} model={model_id} effort={effort} concurrency={concurrency}", flush=True)
+
+    for suite in suites:
+        out_path = RESULTS_DIR / f"eval_{suite}_{arm_name}.jsonl"
+        done = load_completed_tasks(out_path, retry_truncated=retry_truncated)
+        tasks = build_suite_tasks(suite, limit=limit, longbench_max_chars=longbench_max_chars)
+        pending = [t for t in tasks if t["id"] not in done]
+        print(
+            f"\n[suite] {suite} arm={arm_name} (albedo {model_id}): total={len(tasks)} already_done={len(done)} pending={len(pending)}",
+            flush=True,
+        )
+        passed_so_far = 0
+        ran_so_far = 0
+
+        def _run_one(task: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str, str]:
+            try:
+                res = post_albedo_chat(
+                    base_url,
+                    token,
+                    model_id=model_id,
+                    prompt=task["prompt"],
+                    effort=effort,
+                    timeout_s=600.0,
+                )
+                return task, res, "ok", ""
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                except Exception:
+                    pass
+                res = {"wall_s": 0.0, "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "http_tok_s": 0.0, "text": "", "stop_reason": "error"}
+                return task, res, "error", f"HTTP {exc.code}: {err_body}"
+            except Exception as exc:
+                res = {"wall_s": 0.0, "input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0, "http_tok_s": 0.0, "text": "", "stop_reason": "error"}
+                return task, res, "error", str(exc)[:300]
+
+        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+            futs = [pool.submit(_run_one, task) for task in pending]
+            for fut in as_completed(futs):
+                task, res, status, notes = fut.result()
+                if status == "ok":
+                    if task["kind"] == "math":
+                        passed, extracted = grade_math(res["text"], task["expected"], integer_only=task["integer_only"])
+                    else:
+                        passed, extracted = grade_mcq(res["text"], task["expected"])
+                else:
+                    passed, extracted = False, ""
+
+                ran_so_far += 1
+                if passed:
+                    passed_so_far += 1
+
+                rec = make_record(
+                    suite=f"eval_{suite}",
+                    task=task["id"],
+                    model=model_id,
+                    config={
+                        "arm": arm_name,
+                        "label": f"{model_id} (albedo ref, effort={effort})",
+                        "kv_mode": "remote_api",
+                        "effort": effort,
+                        **task["meta"],
+                    },
+                    metrics={
+                        "passed": passed,
+                        "expected": task["expected"],
+                        "extracted": extracted,
+                        "input_tokens": res["input_tokens"],
+                        "output_tokens": res["output_tokens"],
+                        "reasoning_tokens": res.get("reasoning_tokens", 0),
+                        "thinking_chars": res.get("thinking_chars", 0),
+                        "wall_s": res["wall_s"],
+                        "http_tok_s": res["http_tok_s"],
+                        "stop_reason": res["stop_reason"],
+                        "response_tail": res["text"][-400:],
+                    },
+                    status=status,
+                    notes=notes,
+                )
+                append_jsonl(out_path, rec)
+                print(
+                    f"  [{ran_so_far}/{len(pending)}] {suite}/{task['id']} -> {'PASS' if passed else 'FAIL'} "
+                    f"(got={extracted!r} exp={task['expected']!r}) "
+                    f"in={res['input_tokens']} out={res['output_tokens']} wall={res['wall_s']:.1f}s "
+                    f"[{passed_so_far}/{ran_so_far}]" + (f" err={notes}" if notes else ""),
+                    flush=True,
+                )
+
+        if rebuild_report:
+            subprocess.run([sys.executable, str(REPO_ROOT / "benchmarks" / "report" / "build_report.py")], check=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bin", type=Path, default=REPO_ROOT / "target" / "release" / "inkspren")
     ap.add_argument("--model", default="iq3")
     ap.add_argument("--arms", nargs="+", default=["kv8_default"], choices=list(ARMS.keys()))
+    ap.add_argument("--albedo-model", default=None, help="Run against local albedo proxy /extensions/proxy/v1/chat/completions with this model ID")
+    ap.add_argument("--albedo-arm-name", default=None, help="Custom arm slug for --albedo-model output filename")
+    ap.add_argument("--albedo-concurrency", type=int, default=4, help="Parallel worker threads for --albedo-model")
     ap.add_argument(
         "--suites",
         nargs="+",
         default=["apex_2025", "aime_2025", "aime_2026", "longbench_v2"],
         choices=["apex_2025", "aime_2025", "aime_2026", "longbench_v2"],
     )
-    ap.add_argument("--effort", default="medium", help="Reasoning effort passed to inkspren serve (e.g. low, medium, 0.5, high)")
+    ap.add_argument("--effort", default="medium", help="Reasoning effort passed to inkspren serve or albedo proxy (e.g. low, medium, 0.5, high)")
     ap.add_argument("--limit", type=int, default=0, help="Max tasks per suite (0 = all; stratified for longbench_v2)")
     ap.add_argument(
         "--longbench-max-chars",
@@ -567,9 +793,24 @@ def main() -> int:
     ap.add_argument("--log-tokens", action="store_true", help="Pass --serve-log-tokens and mirror serve stderr live")
     args = ap.parse_args()
 
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    if args.albedo_model:
+        arm_slug = args.albedo_arm_name or re.sub(r"[^a-zA-Z0-9._-]+", "_", args.albedo_model).strip("_")
+        run_albedo_suites(
+            args.albedo_model,
+            arm_slug,
+            args.suites,
+            effort=args.effort,
+            limit=args.limit,
+            longbench_max_chars=args.longbench_max_chars,
+            concurrency=args.albedo_concurrency,
+            rebuild_report=args.rebuild_report,
+            retry_truncated=args.retry_truncated,
+        )
+        return 0
+
     if not args.bin.exists():
         sys.exit(f"binary not found: {args.bin}")
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
     for arm in args.arms:
         run_arm_suites(
