@@ -251,6 +251,7 @@ def post_message(
     wall_s = time.monotonic() - t0
     usage = data.get("usage", {})
     text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+    thinking = "".join(b.get("thinking", "") for b in data.get("content", []) if b.get("type") == "thinking")
     in_tok = int(usage.get("input_tokens", 0))
     out_tok = int(usage.get("output_tokens", 0))
     return {
@@ -259,6 +260,7 @@ def post_message(
         "output_tokens": out_tok,
         "http_tok_s": round(out_tok / wall_s, 2) if wall_s > 0 and out_tok > 0 else 0.0,
         "text": text,
+        "thinking_chars": len(thinking),
         "stop_reason": data.get("stop_reason"),
     }
 
@@ -300,9 +302,9 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "meta": {"source": r.get("source", "")},
                 "kind": "math",
                 "integer_only": False,
-                "max_tokens": 16384,
+                "max_tokens": 65536,
                 "temp": 0.7,
-                "timeout_s": 600.0,
+                "timeout_s": 1200.0,
             }
             for r in rows
         ]
@@ -323,9 +325,9 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "meta": {"problem_type": r.get("problem_type", [])},
                 "kind": "math",
                 "integer_only": True,
-                "max_tokens": 16384,
+                "max_tokens": 65536,
                 "temp": 0.7,
-                "timeout_s": 480.0,
+                "timeout_s": 1200.0,
             }
             for r in rows
         ]
@@ -356,9 +358,9 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 },
                 "kind": "mcq",
                 "integer_only": False,
-                "max_tokens": 2048,
+                "max_tokens": 8192,
                 "temp": 0.0,
-                "timeout_s": 900.0,
+                "timeout_s": 1200.0,
             }
             for r in rows
         ]
@@ -373,6 +375,7 @@ def run_arm_suites(
     arm_name: str,
     suites: list[str],
     *,
+    effort: str,
     limit: int,
     longbench_max_chars: int,
     rebuild_report: bool,
@@ -386,6 +389,8 @@ def run_arm_suites(
         model,
         "--port",
         str(port),
+        "--effort",
+        effort,
         "--seed",
         "42",
         *arm["flags"],
@@ -448,6 +453,7 @@ def run_arm_suites(
                         "arm": arm_name,
                         "label": arm["label"],
                         "kv_mode": arm["kv_mode"],
+                        "effort": effort,
                         "temp": task["temp"],
                         "max_tokens": task["max_tokens"],
                         **task["meta"],
@@ -458,6 +464,7 @@ def run_arm_suites(
                         "extracted": extracted,
                         "input_tokens": res["input_tokens"],
                         "output_tokens": res["output_tokens"],
+                        "thinking_chars": res.get("thinking_chars", 0),
                         "wall_s": res["wall_s"],
                         "http_tok_s": res["http_tok_s"],
                         "stop_reason": res["stop_reason"],
@@ -499,6 +506,7 @@ def main() -> int:
         default=["apex_2025", "aime_2025", "aime_2026", "longbench_v2"],
         choices=["apex_2025", "aime_2025", "aime_2026", "longbench_v2"],
     )
+    ap.add_argument("--effort", default="medium", help="Reasoning effort passed to inkspren serve (e.g. low, medium, 0.5, high)")
     ap.add_argument("--limit", type=int, default=0, help="Max tasks per suite (0 = all; stratified for longbench_v2)")
     ap.add_argument(
         "--longbench-max-chars",
@@ -519,6 +527,7 @@ def main() -> int:
             args.model,
             arm,
             args.suites,
+            effort=args.effort,
             limit=args.limit,
             longbench_max_chars=args.longbench_max_chars,
             rebuild_report=args.rebuild_report,

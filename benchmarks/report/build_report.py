@@ -843,7 +843,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
           </tr>
           <tr>
             <td><strong>Math &amp; Long-Context Evals</strong></td>
-            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code>: <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) at <code>temp=0.7, seed=42, max_tokens=16384</code> with balanced-brace <code>\\boxed&#123;...&#125;</code> + fraction/integer normalization; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code> at <code>temp=0.0, max_tokens=2048</code>.</td>
+            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code> (<code>--effort medium</code> / <code>0.7</code>): <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) at <code>temp=0.7, seed=42, max_tokens=65536</code> with balanced-brace <code>\\boxed&#123;...&#125;</code> + fraction/integer normalization; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code> at <code>temp=0.0, max_tokens=8192</code>.</td>
             <td>Single-seed pass@1 has inherent sampling variance on small math sets (n=12–30). Datasets are cached under <code>~/.cache/inkspren-bench/</code> outside git.</td>
           </tr>
           <tr>
