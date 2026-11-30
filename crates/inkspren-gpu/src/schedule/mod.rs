@@ -549,43 +549,82 @@ impl<'a> Step<'a> {
                 } else {
                     None
                 };
-                use super::cache::pager::wht::cold::FETCH_PAGES;
-                let mut empty_start: Option<usize> = None;
-                let mut stage_slot = 0usize;
-                for start in (0..hot.start).step_by(FETCH_PAGES) {
-                    let stop = (start + FETCH_PAGES).min(hot.start);
-                    let mut places = [None; FETCH_PAGES];
-                    let mut any_selected = false;
-                    for logical in start..stop {
-                        let selected = union
-                            .as_ref()
-                            .map_or(sparse.is_none_or(|a| a.top >= a.far), |mask| {
-                                mask[logical / 32] & (1 << (logical % 32)) != 0
-                            });
-                        if selected {
+                let all_selected = union.is_none() && sparse.is_none_or(|a| a.top >= a.far);
+                let mut selected: Vec<(usize, super::cache::pager::wht::cold::Location)> = Vec::new();
+                if let Some(mask) = union.as_ref() {
+                    for (word_idx, &word) in mask.iter().enumerate() {
+                        let mut bits = word;
+                        let base = word_idx * 32;
+                        while bits != 0 {
+                            let bit = bits.trailing_zeros() as usize;
+                            let logical = base + bit;
+                            if logical >= hot.start {
+                                break;
+                            }
                             let Page::Backed(place) = visit.pages[logical] else {
                                 unreachable!("cold prefix")
                             };
-                            places[logical - start] = Some(place);
-                            any_selected = true;
+                            selected.push((logical, place));
+                            bits &= bits - 1;
                         }
                     }
-                    if any_selected {
-                        if let Some(es) = empty_start.take() {
-                            // Coalesce contiguous unselected cold spans into a single centroid-only fold.
-                            fold(device, 0, es..start, false)?;
-                        }
-                        let staged = cold.fetch_batch(&stream, &places[..stop - start], stage_slot % 2)?;
-                        stage_slot += 1;
-                        let (ptr, guard) = staged.device_ptr(&stream);
-                        fold(device, ptr as usize, start..stop, false)?;
-                        drop(guard);
-                    } else if empty_start.is_none() {
-                        empty_start = Some(start);
+                } else if all_selected {
+                    selected.reserve(hot.start);
+                    for logical in 0..hot.start {
+                        let Page::Backed(place) = visit.pages[logical] else {
+                            unreachable!("cold prefix")
+                        };
+                        selected.push((logical, place));
                     }
                 }
-                if let Some(es) = empty_start.take() {
-                    fold(device, 0, es..hot.start, false)?;
+                if selected.is_empty() {
+                    cold.traffic.skipped_cold += hot.start as u64;
+                    fold(device, 0, 0..hot.start, false)?;
+                } else if let Some(table_buf) =
+                    cold.fetch_cached_range(&stream, hot.start, &selected)?
+                {
+                    let (ptr, guard) = table_buf.device_ptr(&stream);
+                    fold(device, ptr as usize, 0..hot.start, false)?;
+                    drop(guard);
+                } else {
+                    use super::cache::pager::wht::cold::FETCH_PAGES;
+                    let mut empty_start: Option<usize> = None;
+                    let mut stage_slot = 0usize;
+                    for start in (0..hot.start).step_by(FETCH_PAGES) {
+                        let stop = (start + FETCH_PAGES).min(hot.start);
+                        let mut places = [None; FETCH_PAGES];
+                        let mut any_selected = false;
+                        for logical in start..stop {
+                            let is_sel = union
+                                .as_ref()
+                                .map_or(all_selected, |mask| {
+                                    mask[logical / 32] & (1 << (logical % 32)) != 0
+                                });
+                            if is_sel {
+                                let Page::Backed(place) = visit.pages[logical] else {
+                                    unreachable!("cold prefix")
+                                };
+                                places[logical - start] = Some(place);
+                                any_selected = true;
+                            }
+                        }
+                        if any_selected {
+                            if let Some(es) = empty_start.take() {
+                                // Coalesce contiguous unselected cold spans into a single centroid-only fold.
+                                fold(device, 0, es..start, false)?;
+                            }
+                            let staged = cold.fetch_batch(&stream, &places[..stop - start], stage_slot % 2)?;
+                            stage_slot += 1;
+                            let (ptr, guard) = staged.device_ptr(&stream);
+                            fold(device, ptr as usize, start..stop, false)?;
+                            drop(guard);
+                        } else if empty_start.is_none() {
+                            empty_start = Some(start);
+                        }
+                    }
+                    if let Some(es) = empty_start.take() {
+                        fold(device, 0, es..hot.start, false)?;
+                    }
                 }
             }
             if !hot.is_empty() {
@@ -2039,7 +2078,11 @@ impl<'a> Step<'a> {
     fn row_args(&self, (base, swa): &(AttnArgs, bool), pos: usize) -> AttnArgs {
         let tau = if *swa { 1.0 } else { full_tau(self.model, pos) };
         let nkeys = if *swa { (pos + 1).min(EXT) } else { pos + 1 };
-        let (kps, nsplit) = split_work(nkeys);
+        let (kps, nsplit) = if self.ar.max_split <= 1 {
+            (nkeys.next_multiple_of(32).max(32), 1)
+        } else {
+            split_work(nkeys)
+        };
         AttnArgs {
             pos: pos as u32,
             nkeys: nkeys as u32,

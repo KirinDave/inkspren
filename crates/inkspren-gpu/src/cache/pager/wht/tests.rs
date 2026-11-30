@@ -534,6 +534,126 @@ fn cuda_hip_kv4_oracle() -> Result<()> {
             }
         }
     }
+    // Verify GPU-resident ColdCache single-pass fold matches reference and hits 100% on reuse.
+    let dir_cached = tempfile::tempdir()?;
+    let mut cached_cold = cold::Cold::new(cold::Backing::new(
+        PAGE_BYTES,
+        (FAR * PAGE_BYTES) as u64,
+        (FAR * PAGE_BYTES) as u64,
+        Some(dir_cached.path().to_owned()),
+    ))
+    .with_cache_reserve(64);
+    let cached_places: Vec<_> = (0..FAR)
+        .map(|i| {
+            let words = cold.read_page(places[i])?;
+            cached_cold.spill_host(&stream, &words, |_| Ok(()))
+        })
+        .collect::<Result<_>>()?;
+    for pass in 0..2 {
+        let rows = ROWS;
+        let base = args(POS, rows);
+        let selection = Some(sparse(base));
+        let mut arena = stream.clone_htod(&input(POS, rows, true))?;
+        launch(
+            KernelId::WhtQuery,
+            ArgPack::new(&[base]),
+            &mut arena,
+            (rows as u32, NKV as u32, 1),
+            128,
+        )?;
+        let s = selection.unwrap();
+        launch(
+            KernelId::WhtSelect,
+            ArgPack::new(&[s]),
+            &mut arena,
+            (1, NKV as u32, 1),
+            256,
+        )?;
+        let fetch = FetchArgs::new(s, union_buf.device_ptr(&stream).0 as usize, words);
+        launch(
+            KernelId::WhtFetchUnion,
+            ArgPack::new(&[fetch]),
+            &mut arena,
+            (1, 1, 1),
+            128,
+        )?;
+        let union = stream.clone_dtoh(&union_buf)?;
+        stream.synchronize()?;
+        let selected_cold: Vec<_> = (0..FAR)
+            .filter(|&p| union[p / 32] & (1 << (p % 32)) != 0)
+            .map(|p| (p, cached_places[p]))
+            .collect();
+        let h2d_before = cached_cold.traffic.h2d;
+        let hits_before = cached_cold.traffic.cache_hits;
+        let table_buf = cached_cold
+            .fetch_cached_range(&stream, FAR, &selected_cold)?
+            .expect("ColdCache should be allocated for 64-page reserve");
+        let (cold_ptr, cold_guard) = table_buf.device_ptr(&stream);
+        let fold_cold = FoldArgs::new(
+            base,
+            selection,
+            cold_ptr as usize,
+            partial_addr,
+            0..FAR,
+            rows,
+            false,
+        );
+        launch(
+            KernelId::WhtFoldPagesKv4,
+            ArgPack::new(&[fold_cold]),
+            &mut arena,
+            (rows as u32, NKV as u32, 1),
+            128,
+        )?;
+        drop(cold_guard);
+        let end = (POS + rows).div_ceil(PAGE_ROWS);
+        let hot = page_table.slice(FAR..);
+        let (hot_ptr, hot_guard) = hot.device_ptr(&stream);
+        let fold_hot = FoldArgs::new(
+            base,
+            selection,
+            hot_ptr as usize,
+            partial_addr,
+            FAR..end,
+            rows,
+            true,
+        );
+        launch(
+            KernelId::WhtFoldPagesKv4,
+            ArgPack::new(&[fold_hot]),
+            &mut arena,
+            (rows as u32, NKV as u32, 1),
+            128,
+        )?;
+        drop(hot_guard);
+        let data = stream.clone_dtoh(&arena)?;
+        stream.synchronize()?;
+        if pass == 0 {
+            assert_eq!(
+                cached_cold.traffic.h2d - h2d_before,
+                (selected_cold.len() * PAGE_BYTES) as u64
+            );
+            assert_eq!(cached_cold.traffic.cache_hits - hits_before, 0);
+        } else {
+            assert_eq!(cached_cold.traffic.h2d - h2d_before, 0);
+            assert_eq!(
+                cached_cold.traffic.cache_hits - hits_before,
+                selected_cold.len() as u64
+            );
+        }
+        for r in 0..rows {
+            let expected = attention_ref(&pages, POS + r, FAR, true, true);
+            let got = &data[(rows - 1 - r) * STRIDE + OUT..][..NH * HD];
+            for (i, (&a, &b)) in got.iter().zip(&expected).enumerate() {
+                let err = (f64::from(a) - b).abs();
+                assert!(
+                    err < 2e-6,
+                    "cached cold attention pass={pass} row={r} coord={i}: {a} vs {b}"
+                );
+                max_err = max_err.max(err);
+            }
+        }
+    }
     eprintln!(
         "KV4 verified {} exact packed bytes (including zeroed tail); max abs attention error {max_err:.3e}",
         PAGES * PAGE_BYTES

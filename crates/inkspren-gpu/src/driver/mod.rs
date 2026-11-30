@@ -67,5 +67,26 @@ impl<T, S: HostSlice<T> + ?Sized> HostSlice<T> for HostPrefix<'_, S> {
     }
 }
 
+pub(crate) struct HostRange<'a, S: ?Sized>(pub &'a mut S, pub std::ops::Range<usize>);
+
+impl<T, S: HostSlice<T> + ?Sized> HostSlice<T> for HostRange<'_, S> {
+    fn len(&self) -> usize {
+        self.1.len()
+    }
+
+    unsafe fn stream_synced_slice<'a>(&'a self, stream: &'a Stream) -> (&'a [T], SyncOnDrop<'a>) {
+        let (values, guard) = unsafe { self.0.stream_synced_slice(stream) };
+        (&values[self.1.clone()], guard)
+    }
+
+    unsafe fn stream_synced_mut_slice<'a>(
+        &'a mut self,
+        stream: &'a Stream,
+    ) -> (&'a mut [T], SyncOnDrop<'a>) {
+        let (values, guard) = unsafe { self.0.stream_synced_mut_slice(stream) };
+        (&mut values[self.1.clone()], guard)
+    }
+}
+
 #[cfg(test)]
 mod tests;

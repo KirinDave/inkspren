@@ -494,7 +494,8 @@ impl Pool {
             pages: 0,
             partial: None,
             selection: None,
-            cold: cold::Cold::new(cold::Backing::new(mode.page_bytes(), bytes, bytes, None)),
+            cold: cold::Cold::new(cold::Backing::new(mode.page_bytes(), bytes, bytes, None))
+                .with_cache_reserve(2048),
             fetch: None,
             recent: None,
             payload_cap,
@@ -583,7 +584,7 @@ impl Pool {
             let charge = overhead + self.allocation();
             let mut resident = None;
             if !migrating {
-                let free = device.pager_headroom(charge, self.cold.staging_pending_bytes())?.available();
+                let free = device.pager_headroom(charge, self.headroom_reserve())?.available();
                 let (_, len) = self.page_growth(slot, end)?;
                 if self.payload_room(free.saturating_sub(len * size_of::<u64>())) > 0 {
                     resident = DevicePage::allocate_words(&device.stream, self.mode.page_bytes() / size_of::<u16>())?;
@@ -718,6 +719,13 @@ impl Pool {
         bytes / self.mode.page_bytes()
     }
 
+    fn headroom_reserve(&self) -> usize {
+        self.cold.staging_pending_bytes()
+            + self
+                .cold
+                .proportional_cache_reserve_bytes(self.pages, self.payload_cap)
+    }
+
     pub fn can_reserve_prefill(
         &self,
         device: &Device,
@@ -749,10 +757,42 @@ impl Pool {
         let free = device
             .pager_headroom(
                 overhead + self.allocation(),
-                self.cold.staging_pending_bytes(),
+                self.headroom_reserve(),
             )?
             .available();
         Ok(workspace <= free && payload <= self.payload_room(free - workspace))
+    }
+
+    /// Physical VRAM reserve required for KV metadata, cold staging/cache, and a minimal
+    /// unsealed working window when running wide prefill over a spilling prompt.
+    pub fn spilling_prefill_reserve_bytes(
+        &self,
+        slots: impl Iterator<Item = usize>,
+        end: usize,
+        next: usize,
+    ) -> Result<Option<usize>> {
+        if self.trial.is_some() {
+            return Ok(None);
+        }
+        let mut workspace =
+            self.next_partial_bytes(next) + self.fetch_growth(end)? * size_of::<u32>();
+        if let Some(selection) = &self.selection {
+            workspace += selection.scratch_growth_bytes(end);
+        }
+        for slot in slots {
+            let (_, table) = self.page_growth(slot, end)?;
+            workspace += table * size_of::<u64>();
+            workspace += self
+                .selection
+                .as_ref()
+                .map_or(0, |s| s.summary_growth(slot, end) * size_of::<u32>());
+        }
+        let min_working = (128 * self.mode.page_bytes()).saturating_sub(self.bytes());
+        let reserve = workspace
+            + self.cold.staging_pending_bytes()
+            + self.cold.cache_reserve_bytes()
+            + min_working;
+        Ok(Some(reserve))
     }
 
     fn fetch_growth(&self, end: usize) -> Result<usize> {
@@ -864,7 +904,7 @@ impl Pool {
             let free = device
                 .pager_headroom(
                     overhead + self.allocation(),
-                    self.cold.staging_pending_bytes(),
+                    self.headroom_reserve(),
                 )?
                 .available();
             if free >= bytes {
@@ -1106,7 +1146,7 @@ impl Pool {
             let free = device
                 .pager_headroom(
                     overhead + self.allocation(),
-                    self.cold.staging_pending_bytes(),
+                    self.headroom_reserve(),
                 )?
                 .available();
             let can_fit = self.payload_room(free);

@@ -1418,17 +1418,21 @@ impl Device {
         self.pager_headroom(0, reserve)
     }
 
+    pub(super) fn physical_headroom(&self, reserve: usize) -> Result<super::cache::Headroom> {
+        let (hip_free, pci_free) = crate::driver::device_free(&self.ctx, &self.sysfs)?;
+        Ok(super::cache::Headroom {
+            hip_free,
+            pci_free,
+            reserve_bytes: DRIVER_HEADROOM + reserve,
+        })
+    }
+
     pub(super) fn pager_headroom(
         &self,
         _pager_bytes: usize,
         reserve: usize,
     ) -> Result<super::cache::Headroom> {
-        let (hip_free, pci_free) = crate::driver::device_free(&self.ctx, &self.sysfs)?;
-        let physical = super::cache::Headroom {
-            hip_free,
-            pci_free,
-            reserve_bytes: DRIVER_HEADROOM + reserve,
-        };
+        let physical = self.physical_headroom(reserve)?;
         if let Some(remaining) = self.remaining_device_budget(_pager_bytes) {
             let available = physical.available().min(remaining.saturating_sub(reserve));
             return Ok(super::cache::Headroom {
@@ -1459,7 +1463,7 @@ impl Device {
         Ok(())
     }
 
-    fn remaining_device_budget(&self, _pager_bytes: usize) -> Option<usize> {
+    pub(super) fn remaining_device_budget(&self, _pager_bytes: usize) -> Option<usize> {
         #[cfg(feature = "serve")]
         if let Some((cap, others)) = self.live_device_capacity {
             let committed = others

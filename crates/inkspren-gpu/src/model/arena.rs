@@ -30,6 +30,7 @@ pub struct Arena {
     pub logits: u32,
     pub amax: u32,
     pub loopcd_reference: Option<u32>,
+    pub max_split: u32,
     pub stride: u32,
 }
 pub(crate) const N_VEC: usize = 16;
@@ -105,6 +106,7 @@ impl Arena {
             logits,
             amax,
             loopcd_reference,
+            max_split: max_split as u32,
             stride,
         }
     }

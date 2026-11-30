@@ -581,7 +581,7 @@ impl Scheduler<'_> {
                     request.blocked = false;
                     let phase = request.phase.label();
                     request.width = 0;
-                    let solo = self.budget.active == 1 && self.device_cap.is_none();
+                    let solo = self.budget.active == 1;
                     self.engine.device.serve_graphs_enabled(solo);
                     let before = request.live.pos;
                     let other_device: usize =
@@ -695,34 +695,58 @@ impl Scheduler<'_> {
                                 |p| if p.wht.is_some() { "kv4" } else if p.total_packed_pages() > 0 { "v8" } else { "paged" },
                             );
                             let elapsed_s = request.waiting.queued_at.elapsed().as_secs_f64();
+                            let (gpu_p, ram_p, disk_p, h2d_mib, c_hits, c_misses) =
+                                request.live.pager.as_ref().map_or(
+                                    (0usize, 0usize, 0usize, 0.0f64, 0u64, 0u64),
+                                    |p| {
+                                        let (g, r, d, _) = p.serving_memory();
+                                        if let Some(w) = &p.wht {
+                                            let pb = w.mode.page_bytes().max(1);
+                                            (
+                                                g / pb,
+                                                r / pb,
+                                                d / pb,
+                                                w.cold.traffic.h2d as f64 / (1024.0 * 1024.0),
+                                                w.cold.traffic.cache_hits,
+                                                w.cold.traffic.cache_misses,
+                                            )
+                                        } else {
+                                            (
+                                                p.traffic.gpu_pages,
+                                                p.traffic.ram_pages,
+                                                p.traffic.disk_pages,
+                                                p.traffic.h2d as f64 / (1024.0 * 1024.0),
+                                                0,
+                                                0,
+                                            )
+                                        }
+                                    },
+                                );
+                            let cache_tag = if c_hits + c_misses > 0 {
+                                format!(
+                                    " cold_hit={:.1}%({c_hits}/{})",
+                                    100.0 * c_hits as f64 / (c_hits + c_misses) as f64,
+                                    c_hits + c_misses
+                                )
+                            } else {
+                                String::new()
+                            };
                             if phase == "prefill" {
                                 let total = request.waiting.tokens.len().max(1);
                                 let dpos = request.live.pos.saturating_sub(request.progress_pos);
                                 let rate = dpos as f64 / dt.as_secs_f64().max(1e-6);
                                 eprintln!(
-                                    "[serve] req={} phase=prefill pos={}/{} ({:.0}%) tok/s={:.0} kv={enc} elapsed={elapsed_s:.1}s",
+                                    "[serve] req={} phase=prefill pos={}/{} ({:.0}%) tok/s={:.0} w={} kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
                                     request.request(), request.live.pos, total,
-                                    100.0 * request.live.pos as f64 / total as f64, rate,
+                                    100.0 * request.live.pos as f64 / total as f64, rate, request.width,
                                 );
                             } else {
                                 let gen = request.live.stats.gen_tokens;
                                 let dgen = gen.saturating_sub(request.progress_gen);
                                 let recent = dgen as f64 / dt.as_secs_f64().max(1e-6);
                                 let avg = gen as f64 / request.live.stats.gen_time.as_secs_f64().max(1e-6);
-                                let (gpu_p, ram_p, disk_p, h2d_mib) = request.live.pager.as_ref().map_or(
-                                    (0usize, 0usize, 0usize, 0.0f64),
-                                    |p| {
-                                        let (g, r, d, _) = p.serving_memory();
-                                        if let Some(w) = &p.wht {
-                                            let pb = w.mode.page_bytes().max(1);
-                                            (g / pb, r / pb, d / pb, w.cold.traffic.h2d as f64 / (1024.0 * 1024.0))
-                                        } else {
-                                            (p.traffic.gpu_pages, p.traffic.ram_pages, p.traffic.disk_pages, p.traffic.h2d as f64 / (1024.0 * 1024.0))
-                                        }
-                                    },
-                                );
                                 eprintln!(
-                                    "[serve] req={} phase=decode pos={} gen={gen} tok/s={recent:.1} (avg {avg:.1}) kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB elapsed={elapsed_s:.1}s",
+                                    "[serve] req={} phase=decode pos={} gen={gen} tok/s={recent:.1} (avg {avg:.1}) kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB{cache_tag} elapsed={elapsed_s:.1}s",
                                     request.request(), request.live.pos,
                                 );
                             }

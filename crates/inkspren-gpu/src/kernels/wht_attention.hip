@@ -239,10 +239,45 @@ __device__ __forceinline__ void select_pages(SparseArgs a, float *A) {
     for (uint p = wave; p < a.far; p += 8) {
         const bool pinned = pins && ((pins[p/32] >> (p%32)) & 1u);
         float best = pinned ? sp::pin_score : -INFINITY;
-        if (!pinned) for (uint r = 0; r < end-first; ++r) {
-            const uint at = p*NKV+g;
-            best = max(best, a.style == 1 ? sp::sketch_score(wht[at],q[r],sink[r],lane)
-                                          : sp::quest_score(quest[at],q[r],sink[r],lane));
+        if (!pinned) {
+            const uint at = p * NKV + g;
+            if (a.style == 1) {
+                const auto &s = wht[at];
+                const uint sb = lane >> 2, d0 = (lane & 3u) * 32;
+                const float scale = ink_from_f16(s.sc_sk[sb]);
+                float local_best = -INFINITY;
+                if (scale > 0.f) {
+                    constexpr float lm2[4] = {-1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f};
+                    const uint w0 = s.k_sk[sb][(lane & 3u) * 2];
+                    const uint w1 = s.k_sk[sb][(lane & 3u) * 2 + 1];
+                    float sk[32];
+                    #pragma unroll
+                    for (uint i = 0; i < 16; ++i) {
+                        sk[i]      = lm2[(w0 >> (2u * i)) & 3u];
+                        sk[16 + i] = lm2[(w1 >> (2u * i)) & 3u];
+                    }
+                    const uint nrows = end - first;
+                    for (uint r = 0; r < nrows; ++r) {
+                        const float *qr = q[r];
+                        const float *sr = sink[r];
+                        #pragma unroll
+                        for (uint h = 0; h < 3; ++h) {
+                            const float *qh = qr + h * HD + d0;
+                            float x = 0.f;
+                            #pragma unroll
+                            for (uint i = 0; i < 32; ++i) x += qh[i] * sk[i];
+                            x += ink_subwarp_xor<4>(x, 1);
+                            x += ink_subwarp_xor<4>(x, 2);
+                            local_best = max(local_best, x * scale - sr[h]);
+                        }
+                    }
+                }
+                best = simd_max(local_best);
+            } else {
+                for (uint r = 0; r < end - first; ++r) {
+                    best = max(best, sp::quest_score(quest[at], q[r], sink[r], lane));
+                }
+            }
         }
         if (lane == 0) score[p] = sp::order(best);
     }
@@ -444,11 +479,11 @@ INK_KERNEL(k_wht_finish) {
 #endif
 
 namespace {
-__device__ __forceinline__ float4 unpack_kv4x4(uint word, float scale) {
-    return make_float4(float(int(word & 15u) - 8) * scale,
-                       float(int((word >> 4) & 15u) - 8) * scale,
-                       float(int((word >> 8) & 15u) - 8) * scale,
-                       float(int((word >> 12) & 15u) - 8) * scale);
+__device__ __forceinline__ float4 unpack_kv4x4_raw(uint word) {
+    return make_float4(float(int(word & 15u) - 8),
+                       float(int((word >> 4) & 15u) - 8),
+                       float(int((word >> 8) & 15u) - 8),
+                       float(int((word >> 12) & 15u) - 8));
 }
 
 __device__ __forceinline__ void dot_kv4_group(
@@ -456,6 +491,7 @@ __device__ __forceinline__ void dot_kv4_group(
     float (&acc)[3]) {
     const auto *words = reinterpret_cast<const uint *>(kv) + l.word(0, 0, head, false, row);
     const float scale = ink_from_f16(scales(kv, l)[l.scale(0, 0, head, false, row)]);
+    float raw[3] = {};
 #if defined(__CUDACC__)
     #pragma unroll 1
 #else
@@ -464,22 +500,23 @@ __device__ __forceinline__ void dot_kv4_group(
     for (uint i = 0; i < 4; ++i) {
         const uint at = quarter * 8 + i * 2;
         const uint code = words[quarter * 4 + i];
-        const float4 lo = unpack_kv4x4(code, scale);
-        const float4 hi = unpack_kv4x4(code >> 16, scale);
+        const float4 lo = unpack_kv4x4_raw(code);
+        const float4 hi = unpack_kv4x4_raw(code >> 16);
         #pragma unroll
         for (uint h = 0; h < 3; ++h) {
-            acc[h] += dot(tile.q[h][at], lo);
-            acc[h] += dot(tile.q[h][at + 1], hi);
+            raw[h] += dot(tile.q[h][at], lo);
+            raw[h] += dot(tile.q[h][at + 1], hi);
         }
     }
+    #pragma unroll
+    for (uint h = 0; h < 3; ++h) acc[h] += raw[h] * scale;
 }
 
-__device__ __forceinline__ float4 load_kv4_value(half *kv, pool::Layout l, uint row, uint head, uint lane) {
+__device__ __forceinline__ float4 load_kv4_value_raw(half *kv, pool::Layout l, uint row, uint head, uint lane) {
     const auto *words = reinterpret_cast<const uint *>(kv) + l.word(0, 0, head, true, row);
     uint16_t packed;
     ink_memcpy(&packed, reinterpret_cast<const uint16_t *>(words) + lane, sizeof(packed));
-    const float scale = ink_from_f16(scales(kv, l)[l.scale(0, 0, head, true, row)]);
-    return unpack_kv4x4(packed, scale);
+    return unpack_kv4x4_raw(packed);
 }
 
 // Stage Q and R once per CTA. The four wave32 accumulators persist across
@@ -521,22 +558,59 @@ __device__ __forceinline__ void accumulate_page(
             val[h] = make_float4(val[h].x * w, val[h].y * w, val[h].z * w, val[h].w * w);
             m[h] = high;
         }
-        for (uint k = 0; k < 8 && j + k < count; ++k) {
-            const float4 v = Kv4 ? load_kv4_value(kv, l, j + k, g, lane)
-                                 : read4(kv, l, j + k, g, lane * 4, true);
-            for (uint h = 0; h < 3; ++h) {
-                const float w = simd_shuffle(p[h], int(k * 4));
-                val[h] = make_float4(val[h].x + v.x * w, val[h].y + v.y * w,
-                                     val[h].z + v.z * w, val[h].w + v.w * w);
+        if constexpr (Kv4) {
+            const auto *v_scales = scales(kv, l) + l.scale(0, 0, g, true, j);
+            for (uint k = 0; k < 8 && j + k < count; ++k) {
+                const float4 v = load_kv4_value_raw(kv, l, j + k, g, lane);
+                const float vsc = ink_from_f16(v_scales[k]);
+                #pragma unroll
+                for (uint h = 0; h < 3; ++h) {
+                    const float w = simd_shuffle(p[h], int(k * 4)) * vsc;
+                    val[h] = make_float4(val[h].x + v.x * w, val[h].y + v.y * w,
+                                         val[h].z + v.z * w, val[h].w + v.w * w);
+                }
+            }
+        } else {
+            for (uint k = 0; k < 8 && j + k < count; ++k) {
+                const float4 v = read4(kv, l, j + k, g, lane * 4, true);
+                for (uint h = 0; h < 3; ++h) {
+                    const float w = simd_shuffle(p[h], int(k * 4));
+                    val[h] = make_float4(val[h].x + v.x * w, val[h].y + v.y * w,
+                                         val[h].z + v.z * w, val[h].w + v.w * w);
+                }
             }
         }
     }
 
 }
 
-template<class Summary>
 __device__ __forceinline__ void accumulate_centroid(
-    const Fold &tile, const Summary &s, uint lane, const float (&sink)[3],
+    const Fold &tile, const sp::Wht2 &s, uint lane, const float (&sink)[3],
+    float (&m)[3], float (&z)[3], float4 (&val)[3]) {
+    uint16_t kw, vw;
+    ink_memcpy(&kw, reinterpret_cast<const uint16_t *>(s.k_mean4) + lane, sizeof(kw));
+    ink_memcpy(&vw, reinterpret_cast<const uint16_t *>(s.v_mean4) + lane, sizeof(vw));
+    const float sc_k = ink_from_f16(s.sc_kmean);
+    const float sc_v = ink_from_f16(s.sc_vmean);
+    const float4 raw_k = unpack_kv4x4_raw(kw);
+    const float4 raw_v = unpack_kv4x4_raw(vw);
+    const float log_mass = s.count == page_rows ? 4.85203026f : logf(float(s.count));
+    #pragma unroll
+    for (uint h = 0; h < 3; ++h) {
+        const float t = simd_sum(dot(tile.q[h][lane], raw_k)) * sc_k + log_mass - sink[h];
+        const float high = max(m[h], t);
+        const float old = expf(m[h] - high), fresh = expf(t - high);
+        const float fv = fresh * sc_v;
+        m[h] = high;
+        z[h] = z[h] * old + fresh;
+        val[h] = make_float4(val[h].x * old + raw_v.x * fv,
+            val[h].y * old + raw_v.y * fv, val[h].z * old + raw_v.z * fv,
+            val[h].w * old + raw_v.w * fv);
+    }
+}
+
+__device__ __forceinline__ void accumulate_centroid(
+    const Fold &tile, const sp::Quest &s, uint lane, const float (&sink)[3],
     float (&m)[3], float (&z)[3], float4 (&val)[3]) {
     const uint dim = 4 * lane;
     const float4 key = make_float4(sp::centroid(s, dim, false),
@@ -545,7 +619,7 @@ __device__ __forceinline__ void accumulate_centroid(
     const float4 value = make_float4(sp::centroid(s, dim, true),
         sp::centroid(s, dim + 1, true), sp::centroid(s, dim + 2, true),
         sp::centroid(s, dim + 3, true));
-    const float log_mass = logf(float(s.count));
+    const float log_mass = s.count == page_rows ? 4.85203026f : logf(float(s.count));
     for (uint h = 0; h < 3; ++h) {
         const float t = simd_sum(dot(tile.q[h][lane], key)) + log_mass - sink[h];
         const float high = max(m[h], t);

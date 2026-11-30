@@ -1,15 +1,17 @@
 use super::super::{PageBacking, host_fits_page, open_disk};
 use super::Result;
 use crate::driver::{
-    Buffer, DevicePtr, DeviceRepr, HostBuffer, HostPrefix, Stream, ValidAsZeroBits, alloc_pinned,
+    Buffer, DevicePtr, DeviceRepr, HostBuffer, HostPrefix, HostRange, Stream, ValidAsZeroBits,
+    alloc_pinned,
 };
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Location {
     Ram(u64),
     File(u64),
@@ -30,6 +32,8 @@ pub struct Traffic {
     pub skipped_cold: u64,
     pub selector_readback: u64,
     pub selector_wait: Duration,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
 }
 
 pub(super) struct Backing {
@@ -145,8 +149,73 @@ impl Stage {
     }
 }
 
+const COLD_CACHE_TIERS: &[usize] = &[2048, 1536, 1024, 768, 512, 256, 128, 64];
+
+struct ColdCache {
+    pool: Buffer<u16>,
+    pool_base: u64,
+    cap: usize,
+    slots: Vec<Option<Location>>,
+    used_at: Vec<u64>,
+    hits: Vec<u32>,
+    index: HashMap<Location, usize>,
+    tick: u64,
+    table_host: [HostBuffer<u64>; 2],
+    table_dev: [Buffer<u64>; 2],
+    table_cap: usize,
+    table_stage: usize,
+    dma_stage: usize,
+}
+
+impl ColdCache {
+    fn new(stream: &Arc<Stream>, cap: usize, page_words: usize) -> Result<Self> {
+        let pool = stream.alloc_zeros(cap * page_words)?;
+        let (base, access) = pool.device_ptr(stream);
+        let pool_base = base as u64;
+        drop(access);
+        let init_table = 256;
+        Ok(Self {
+            pool,
+            pool_base,
+            cap,
+            slots: vec![None; cap],
+            used_at: vec![0; cap],
+            hits: vec![0; cap],
+            index: HashMap::with_capacity(cap),
+            tick: 0,
+            table_host: [pinned(stream, init_table)?, pinned(stream, init_table)?],
+            table_dev: [
+                stream.alloc_zeros(init_table)?,
+                stream.alloc_zeros(init_table)?,
+            ],
+            table_cap: init_table,
+            table_stage: 0,
+            dma_stage: 0,
+        })
+    }
+
+    fn bytes(&self, page_bytes: usize) -> [usize; 2] {
+        let table = 2 * self.table_cap * size_of::<u64>();
+        [self.cap * page_bytes + table, table]
+    }
+
+    fn ensure_table(&mut self, stream: &Arc<Stream>, needed: usize) -> Result<()> {
+        if needed <= self.table_cap {
+            return Ok(());
+        }
+        let next = needed.next_power_of_two().max(256);
+        stream.synchronize()?;
+        self.table_host = [pinned(stream, next)?, pinned(stream, next)?];
+        self.table_dev = [stream.alloc_zeros(next)?, stream.alloc_zeros(next)?];
+        self.table_cap = next;
+        Ok(())
+    }
+}
+
 pub(crate) struct Cold {
     stages: Option<[Stage; 2]>,
+    cache: Option<ColdCache>,
+    cache_reserve_pages: usize,
     backing: Backing,
     pub(crate) traffic: Traffic,
 }
@@ -155,9 +224,16 @@ impl Cold {
     pub(super) fn new(backing: Backing) -> Self {
         Self {
             stages: None,
+            cache: None,
+            cache_reserve_pages: 0,
             backing,
             traffic: Traffic::default(),
         }
+    }
+
+    pub(super) fn with_cache_reserve(mut self, pages: usize) -> Self {
+        self.cache_reserve_pages = pages;
+        self
     }
 
     pub(super) fn bytes(&self) -> [u64; 2] {
@@ -178,19 +254,89 @@ impl Cold {
 
     pub(crate) fn staging_pending_bytes(&self) -> usize {
         if self.stages.is_none() {
-            2 * FETCH_PAGES * (self.backing.page_bytes + size_of::<u64>())
+            self.stage_bytes()
         } else {
             0
         }
     }
 
+    pub(crate) fn cache_reserve_bytes(&self) -> usize {
+        if self.stages.is_none() {
+            self.cache_reserve_pages * self.backing.page_bytes
+        } else {
+            0
+        }
+    }
+
+    /// Largest cold-cache tier that stays proportional to the current resident page count.
+    pub(crate) fn proportional_cache_reserve_bytes(
+        &self,
+        resident_pages: usize,
+        payload_cap: Option<usize>,
+    ) -> usize {
+        if self.stages.is_some() || self.cache_reserve_pages == 0 {
+            return 0;
+        }
+        let max_pages = (resident_pages * 3 / 2).min(self.cache_reserve_pages);
+        let page_bytes = self.backing.page_bytes;
+        COLD_CACHE_TIERS
+            .iter()
+            .copied()
+            .find(|&tier| {
+                tier <= max_pages
+                    && payload_cap.is_none_or(|cap| cap >= 2 * tier * page_bytes)
+            })
+            .map_or(0, |tier| tier * page_bytes)
+    }
+
     pub(super) fn workspace(&self) -> [usize; 2] {
         let staged = self.stages.as_ref().map_or(0, |_| self.stage_bytes());
-        [staged, staged]
+        let [cdev, chost] = self
+            .cache
+            .as_ref()
+            .map_or([0, 0], |c| c.bytes(self.backing.page_bytes));
+        [staged + cdev, staged + chost]
     }
 
     fn stage_bytes(&self) -> usize {
         2 * FETCH_PAGES * (self.backing.page_bytes + size_of::<u64>())
+    }
+
+    fn ensure_stages(
+        &mut self,
+        stream: &Arc<Stream>,
+        mut admit_stages: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
+        if self.stages.is_some() {
+            return Ok(());
+        }
+        let stage_bytes = self.stage_bytes();
+        admit_stages(stage_bytes)?;
+        let page_words = self.backing.page_bytes / size_of::<u16>();
+        self.stages = Some([
+            Stage::new(stream, page_words)?,
+            Stage::new(stream, page_words)?,
+        ]);
+        if self.cache_reserve_pages > 0 {
+            for &cap in COLD_CACHE_TIERS {
+                if cap > self.cache_reserve_pages {
+                    continue;
+                }
+                let cache_bytes = cap * self.backing.page_bytes + 2 * 256 * size_of::<u64>();
+                if admit_stages(stage_bytes + cache_bytes).is_ok() {
+                    if let Ok(cache) = ColdCache::new(stream, cap, page_words) {
+                        eprintln!(
+                            "[wht] cold cache allocated: {} pages ({:.1} MiB)",
+                            cap,
+                            cache_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                        self.cache = Some(cache);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn read_page(&self, place: Location) -> Result<Vec<u16>> {
@@ -203,14 +349,10 @@ impl Cold {
         &mut self,
         stream: &Arc<Stream>,
         words: &[u16],
-        admit_stages: impl FnOnce(usize) -> Result<()>,
+        admit_stages: impl FnMut(usize) -> Result<()>,
     ) -> Result<Location> {
         self.backing.reserve()?;
-        if self.stages.is_none() {
-            admit_stages(self.stage_bytes())?;
-            let page_words = self.backing.page_bytes / size_of::<u16>();
-            self.stages = Some([Stage::new(stream, page_words)?, Stage::new(stream, page_words)?]);
-        }
+        self.ensure_stages(stream, admit_stages)?;
         let place = self.backing.append(words)?;
         if matches!(place, Location::File(_)) {
             self.traffic.disk_written += self.backing.page_bytes as u64;
@@ -222,14 +364,10 @@ impl Cold {
         &mut self,
         stream: &Arc<Stream>,
         page: &Buffer<u16>,
-        admit_stages: impl FnOnce(usize) -> Result<()>,
+        admit_stages: impl FnMut(usize) -> Result<()>,
     ) -> Result<Location> {
         self.backing.reserve()?;
-        if self.stages.is_none() {
-            admit_stages(self.stage_bytes())?;
-            let words = self.backing.page_bytes / size_of::<u16>();
-            self.stages = Some([Stage::new(stream, words)?, Stage::new(stream, words)?]);
-        }
+        self.ensure_stages(stream, admit_stages)?;
         let n = self.backing.page_bytes;
         let host = &mut self.stages.as_mut().unwrap()[0].host;
         let words = n / size_of::<u16>();
@@ -244,6 +382,138 @@ impl Cold {
             self.traffic.disk_written += n as u64;
         }
         Ok(place)
+    }
+
+    /// Resolve all selected cold pages in `0..range_len` via the GPU-resident LRU cache,
+    /// DMA'ing only missed pages from RAM/disk and returning a single device pointer table
+    /// covering `0..range_len`. Returns `Ok(None)` if the cache is absent or too small
+    /// for `selected.len()` (caller falls back to chunked `fetch_batch` streaming).
+    pub(crate) fn fetch_cached_range(
+        &mut self,
+        stream: &Arc<Stream>,
+        range_len: usize,
+        selected: &[(usize, Location)],
+    ) -> Result<Option<&Buffer<u64>>> {
+        let Some(cache) = self.cache.as_mut() else {
+            return Ok(None);
+        };
+        if selected.len() > cache.cap {
+            return Ok(None);
+        }
+        cache.ensure_table(stream, range_len)?;
+        cache.tick = cache.tick.wrapping_add(1);
+        let now = cache.tick;
+        // Periodically age hit counts so old working sets (e.g. prefill -> decode)
+        // decay quickly while active recurrent pages stay pinned.
+        if now.is_multiple_of(32) {
+            for h in &mut cache.hits {
+                *h >>= 1;
+            }
+        }
+
+        // Pass 1: pin all currently cached entries used by this call so misses cannot evict them.
+        for &(_, loc) in selected {
+            if let Some(&slot) = cache.index.get(&loc) {
+                cache.used_at[slot] = now;
+                cache.hits[slot] = cache.hits[slot].saturating_add(1).min(4);
+            }
+        }
+
+        // Pass 2: assign scan-resistant victim slots for unique missed pages.
+        // Prefer empty slots first, then cold probation slots (hits == 0) in MRU order to
+        // prevent cyclic Belady thrashing across the 8 full-attention visits, and finally
+        // lowest-frequency / oldest hot slots.
+        let mut misses: Vec<(Location, usize)> = Vec::new();
+        for &(_, loc) in selected {
+            if cache.index.contains_key(&loc) {
+                self.traffic.cache_hits += 1;
+            } else {
+                let victim = (0..cache.cap)
+                    .filter(|&i| cache.used_at[i] != now)
+                    .min_by_key(|&i| {
+                        if cache.slots[i].is_none() {
+                            (0u8, 0u32, 0u64)
+                        } else if cache.hits[i] <= 1 {
+                            (1u8, cache.hits[i], u64::MAX - cache.used_at[i])
+                        } else {
+                            (2u8, cache.hits[i], cache.used_at[i])
+                        }
+                    })
+                    .unwrap();
+                debug_assert!(cache.used_at[victim] != now);
+                if let Some(old) = cache.slots[victim] {
+                    cache.index.remove(&old);
+                }
+                cache.slots[victim] = Some(loc);
+                cache.used_at[victim] = now;
+                cache.hits[victim] = 0;
+                cache.index.insert(loc, victim);
+                misses.push((loc, victim));
+                self.traffic.cache_misses += 1;
+            }
+        }
+
+        let n = self.backing.page_bytes;
+        let page_words = n / size_of::<u16>();
+
+        // Pass 3: stage and DMA ONLY missed pages into their assigned GPU cache slots.
+        if !misses.is_empty() {
+            let stages = self.stages.as_mut().expect("cold pages have staging");
+            for chunk in misses.chunks(FETCH_PAGES) {
+                let st = cache.dma_stage % 2;
+                cache.dma_stage += 1;
+                let io = &mut stages[st];
+                let started = Instant::now();
+                let words = io.host.as_mut_slice()?;
+                self.traffic.pinned_reuse_wait += started.elapsed();
+                for (i, &(loc, _)) in chunk.iter().enumerate() {
+                    let dst = &mut words[i * page_words..(i + 1) * page_words];
+                    self.backing.read(loc, dst)?;
+                    match loc {
+                        Location::Ram(_) => self.traffic.ram_read += n as u64,
+                        Location::File(_) => self.traffic.disk_read += n as u64,
+                    }
+                }
+                let mut idx = 0;
+                while idx < chunk.len() {
+                    let start_slot = chunk[idx].1;
+                    let mut len = 1;
+                    while idx + len < chunk.len() && chunk[idx + len].1 == start_slot + len {
+                        len += 1;
+                    }
+                    let src_range = idx * page_words..(idx + len) * page_words;
+                    let dst_range = start_slot * page_words..(start_slot + len) * page_words;
+                    stream.memcpy_htod(
+                        &HostRange(&mut io.host, src_range),
+                        &mut cache.pool.slice_mut(dst_range),
+                    )?;
+                    self.traffic.h2d += (len * n) as u64;
+                    self.traffic.h2d_calls += 1;
+                    idx += len;
+                }
+            }
+        }
+
+        // Pass 4: populate device pointer table for selected entries and upload in one DMA.
+        let tslot = cache.table_stage % 2;
+        cache.table_stage += 1;
+        let pool_base = cache.pool_base;
+        let started = Instant::now();
+        let pointers = cache.table_host[tslot].as_mut_slice()?;
+        self.traffic.pinned_reuse_wait += started.elapsed();
+        pointers[..range_len].fill(0);
+        for &(logical, loc) in selected {
+            let slot = cache.index[&loc];
+            pointers[logical] = pool_base + (slot * n) as u64;
+        }
+        stream.memcpy_htod(
+            &HostPrefix(&mut cache.table_host[tslot], range_len),
+            &mut cache.table_dev[tslot],
+        )?;
+        self.traffic.table_h2d += (range_len * size_of::<u64>()) as u64;
+        self.traffic.table_uploads += 1;
+        self.traffic.skipped_cold += range_len.saturating_sub(selected.len()) as u64;
+        Ok(Some(&cache.table_dev[tslot]))
     }
 
     /// Logical entries correspond to the caller's contiguous window; holes remain zero.

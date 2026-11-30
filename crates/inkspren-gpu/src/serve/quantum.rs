@@ -32,9 +32,14 @@ pub(super) fn prefill(
     let started = Instant::now();
     let engine = &mut session.engine;
     let boundary = capture_at.unwrap_or(full.len());
-    if plan_wide {
+    let wide_end = if engine.uses_wht_pager() {
+        full.len()
+    } else {
+        boundary
+    };
+    if plan_wide && !engine.device.has_wide_prefill() {
         engine
-            .try_wide_prefill(boundary, boundary - session.pos, images.is_empty())
+            .try_wide_prefill(wide_end, wide_end - session.pos, images.is_empty())
             .map_err(internal)?;
     }
     let (_, width) = engine
@@ -52,7 +57,7 @@ pub(super) fn prefill(
         fail_if_context_lost(&error);
     }
     if width > engine.prefill_width
-        && (end == boundary || !matches!(result, Ok(true)) || cancelled())
+        && (end == wide_end || !matches!(result, Ok(true)) || cancelled())
     {
         engine
             .device

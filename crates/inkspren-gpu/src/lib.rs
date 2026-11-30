@@ -793,6 +793,11 @@ impl Engine {
         self.device.read_logits(self.arena, self.model.n_vocab)
     }
 
+    #[cfg(feature = "serve")]
+    pub(crate) fn uses_wht_pager(&self) -> bool {
+        self.pager_policy.kv4.is_some() || self.pager.as_ref().is_some_and(|p| p.wht.is_some())
+    }
+
     fn try_wide_prefill(&mut self, end: usize, new_ids: usize, _text_only: bool) -> Result<bool> {
         let iq3 = self.model.uses_packed_iq();
         if !prefill::wide_prefill_eligible(self.prefill, new_ids)
@@ -800,21 +805,47 @@ impl Engine {
         {
             return Ok(false);
         }
-        let pager_bytes = if self.pager_policy.kv4.is_some() {
-            let Some(bytes) = self.prepare_wht_prefill(end - new_ids, end)? else {
+        let wht_active =
+            self.pager_policy.kv4.is_some() || self.pager.as_ref().is_some_and(|p| p.wht.is_some());
+        let (pager_bytes, wht_plan) = if wht_active {
+            let Some((bytes, reserve, half_cap)) = self.prepare_wht_prefill(end - new_ids, end)?
+            else {
                 return Ok(false);
             };
-            bytes
+            (bytes, Some((reserve, half_cap)))
         } else if self.dense_covers(end) {
-            0
+            (0, None)
         } else {
             return Ok(false);
         };
         let row_bytes = self.model.tok_embd.row_bytes as usize;
         let vocab_pad = self.model.output.rows as usize;
         let guidance = self.guidance();
-        let arena = |width| Arena::new(8, vocab_pad, width, guidance);
-        let mut live = self.device.pager_headroom(pager_bytes, 0)?;
+        let wide_splits = if cfg!(feature = "rocm")
+            && self.pager_policy.kv4.is_some()
+            && !self
+                .pager
+                .as_ref()
+                .is_some_and(|p| p.wht.as_ref().is_some_and(|w| w.recent.is_some()))
+        {
+            1
+        } else {
+            8
+        };
+        let arena = |width| Arena::new(wide_splits, vocab_pad, width, guidance);
+        let headroom = |device: &Device| -> Result<cache::Headroom> {
+            match wht_plan {
+                Some((reserve, _)) => device.physical_headroom(reserve),
+                None => device.pager_headroom(pager_bytes, 0),
+            }
+        };
+        let cap_spare = |avail: usize| -> usize {
+            match wht_plan {
+                Some((_, true)) => avail / 2,
+                _ => avail,
+            }
+        };
+        let mut live = headroom(&self.device)?;
         let new_ids = if iq3 {
             new_ids.min(prefill::MAX_IQ3_WIDE)
         } else {
@@ -822,7 +853,7 @@ impl Engine {
         };
         let q4_integer = self.device.q4_integer_prefill();
         let widths = |spare| {
-            prefill::transient_widths(new_ids, spare, |width| {
+            prefill::transient_widths(new_ids, cap_spare(spare), |width| {
                 Device::wide_prefill_bytes(arena(width), width, row_bytes, iq3, q4_integer)
             })
         };
@@ -832,7 +863,7 @@ impl Engine {
                 != widths(live.with_reclaim(reclaim).available()).next()
         {
             self.device.release_hot_pairs()?;
-            live = self.device.pager_headroom(pager_bytes, 0)?;
+            live = headroom(&self.device)?;
         }
         for width in widths(live.available()) {
             if self
@@ -858,7 +889,8 @@ impl Engine {
         Ok(false)
     }
 
-    fn prepare_wht_prefill(&mut self, start: usize, end: usize) -> Result<Option<usize>> {
+    /// Returns `(pager_bytes, extra_physical_reserve, cap_wide_to_half_free)` for WHT wide prefill.
+    fn prepare_wht_prefill(&mut self, start: usize, end: usize) -> Result<Option<(usize, usize, bool)>> {
         self.prepare_range(start, end)?;
         self.reserve_token_tape(end)?;
         let next = (end + 1).min(self.position_limit());
@@ -866,21 +898,35 @@ impl Engine {
         let overhead = pager.allocated_workspace().0;
         let pool = pager.wht.as_mut().unwrap();
         let slots = (0..N_SLOT).filter(|&slot| self.cache.is_full(slot));
-        if !pool.can_reserve_prefill(&self.device, overhead, slots.clone(), end, next)? {
-            return Ok(None);
-        }
-        // Admit pages, tables, summaries and the anticipated decode workspace
-        // before optional prefill scratch competes for the remaining VRAM.
-        for slot in slots {
-            if !pool.reserve_prefill(&self.device, overhead, slot, end)? {
-                return Ok(None);
+        if pool.can_reserve_prefill(&self.device, overhead, slots.clone(), end, next)? {
+            // Admit pages, tables, summaries and the anticipated decode workspace
+            // before optional prefill scratch competes for the remaining VRAM.
+            let mut all_reserved = true;
+            for slot in slots.clone() {
+                if !pool.reserve_prefill(&self.device, overhead, slot, end)? {
+                    all_reserved = false;
+                    break;
+                }
+            }
+            if all_reserved {
+                if next > end {
+                    pool.reserve_decode_partial(&self.device, overhead, next)?;
+                }
+                self.device.stream.synchronize()?;
+                return Ok(Some((pager.allocated_device_bytes(), 0, false)));
             }
         }
-        if next > end {
-            pool.reserve_decode_partial(&self.device, overhead, next)?;
-        }
-        self.device.stream.synchronize()?;
-        Ok(Some(pager.allocated_device_bytes()))
+        // Spilling KV4 prefill: allow wide activation scratch as long as physical VRAM
+        // retains room for KV metadata growth, cold staging/cache, and any remaining KV cap.
+        let Some(kv_reserve) = pool.spilling_prefill_reserve_bytes(slots, end, next)? else {
+            return Ok(None);
+        };
+        let pager_bytes = pager.allocated_device_bytes();
+        let (extra_reserve, cap_half) = match self.device.remaining_device_budget(pager_bytes) {
+            Some(rem) => (rem.max(kv_reserve), false),
+            None => (kv_reserve, true),
+        };
+        Ok(Some((pager_bytes, extra_reserve, cap_half)))
     }
 
     fn prefill_with_lease(
