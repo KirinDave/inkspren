@@ -3,9 +3,12 @@
 use ring::digest::{Context, SHA256};
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+const STAMP_MIN_BYTES: u64 = 16 * 1024 * 1024;
+const SAMPLE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DraftKind {
@@ -151,7 +154,15 @@ pub fn resolve_target(choice: TargetChoice) -> io::Result<PathBuf> {
 }
 
 pub fn is_draft_target(path: &Path) -> io::Result<bool> {
-    verified(path, IQ3)
+    let cache = Cache::from_env();
+    let stamps = cache.stamp_dir();
+    verified_cached(
+        path,
+        IQ3,
+        stamps.as_deref(),
+        STAMP_MIN_BYTES,
+        enabled("INK_VERIFY_ASSETS"),
+    )
 }
 
 pub fn resolve_draft(kind: DraftKind) -> io::Result<DraftAssets> {
@@ -232,6 +243,10 @@ impl Cache {
         }
     }
 
+    fn stamp_dir(&self) -> Option<PathBuf> {
+        self.local.as_ref().map(|p| p.join(".verified"))
+    }
+
     fn resolve<R: Read>(
         &self,
         asset: Asset,
@@ -239,9 +254,11 @@ impl Cache {
         legacy: Option<&Path>,
         fetch: impl FnOnce(Asset) -> io::Result<R>,
     ) -> io::Result<PathBuf> {
+        let stamps = self.stamp_dir();
+        let force_full = enabled("INK_VERIFY_ASSETS");
         if let Some(path) = explicit {
             let path = local_file(path)?;
-            return match verified(&path, asset)? {
+            return match verified_cached(&path, asset, stamps.as_deref(), STAMP_MIN_BYTES, force_full)? {
                 true => Ok(path),
                 false => Err(at_path("verify explicit asset", &path, invalid(asset))),
             };
@@ -251,23 +268,23 @@ impl Cache {
             let snapshot = repo.join("snapshots").join(source.rev).join(asset.name);
             let blob = repo.join("blobs").join(asset.sha256);
             // On a normal HF snapshot, both names point at the same blob. Hash it once.
-            if let Some(path) = verified_path(&snapshot, asset)? {
+            if let Some(path) = verified_path(&snapshot, asset, stamps.as_deref(), force_full)? {
                 return Ok(path);
             }
             if fs::canonicalize(&snapshot).ok().as_ref() != Some(&blob) {
-                if let Some(path) = verified_path(&blob, asset)? {
+                if let Some(path) = verified_path(&blob, asset, stamps.as_deref(), force_full)? {
                     return Ok(path);
                 }
             }
         }
         if let Some(legacy) = legacy {
-            if let Some(path) = verified_path(legacy, asset)? {
+            if let Some(path) = verified_path(legacy, asset, stamps.as_deref(), force_full)? {
                 return Ok(path);
             }
         }
         let dir = self.local.as_ref().map(|p| p.join(asset.sha256));
         if let Some(dir) = &dir {
-            if let Some(path) = verified_path(&dir.join(asset.name), asset)? {
+            if let Some(path) = verified_path(&dir.join(asset.name), asset, stamps.as_deref(), force_full)? {
                 return Ok(path);
             }
         }
@@ -303,7 +320,7 @@ impl Cache {
             .open(dir.join("download.lock"))?;
         lock.lock()?;
         let dest = dir.join(asset.name);
-        if let Some(path) = verified_path(&dest, asset)? {
+        if let Some(path) = verified_path(&dest, asset, stamps.as_deref(), force_full)? {
             return Ok(path);
         }
         // Under the per-digest lock, this name can only be an interrupted prior write.
@@ -333,7 +350,15 @@ impl Cache {
         })();
         transfer.map_err(|e: io::Error| at_path("fetch pinned asset to", &dest, e))?;
         eprintln!("[inkspren] verified {}", asset.name);
-        fs::canonicalize(dest)
+        let canonical = fs::canonicalize(dest)?;
+        if asset.bytes >= STAMP_MIN_BYTES {
+            if let (Some(stamp_dir), Ok(meta)) = (stamps.as_deref(), fs::metadata(&canonical)) {
+                if let Ok(fp) = file_fingerprint(&canonical, &meta) {
+                    write_stamp(stamp_dir, asset.sha256, &fp);
+                }
+            }
+        }
+        Ok(canonical)
     }
 }
 
@@ -344,13 +369,18 @@ impl Drop for Partial {
     }
 }
 
-fn verified_path(path: &Path, asset: Asset) -> io::Result<Option<PathBuf>> {
+fn verified_path(
+    path: &Path,
+    asset: Asset,
+    stamp_dir: Option<&Path>,
+    force_full: bool,
+) -> io::Result<Option<PathBuf>> {
     let canonical = match fs::canonicalize(path) {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(at_path("find cached asset", path, e)),
     };
-    match verified(&canonical, asset) {
+    match verified_cached(&canonical, asset, stamp_dir, STAMP_MIN_BYTES, force_full) {
         Ok(true) => Ok(Some(canonical)),
         Ok(false) => Ok(None),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -358,16 +388,107 @@ fn verified_path(path: &Path, asset: Asset) -> io::Result<Option<PathBuf>> {
     }
 }
 
-fn verified(path: &Path, asset: Asset) -> io::Result<bool> {
+fn verified_cached(
+    path: &Path,
+    asset: Asset,
+    stamp_dir: Option<&Path>,
+    stamp_min_bytes: u64,
+    force_full: bool,
+) -> io::Result<bool> {
     let metadata = fs::metadata(path)?;
     if !metadata.is_file() || metadata.len() != asset.bytes {
         return Ok(false);
     }
+    let use_stamp = asset.bytes >= stamp_min_bytes && stamp_dir.is_some();
+    if use_stamp && !force_full {
+        if let (Some(dir), Ok(fp)) = (stamp_dir, file_fingerprint(path, &metadata)) {
+            if read_stamp(dir, asset.sha256).as_deref() == Some(fp.as_str()) {
+                return Ok(true);
+            }
+        }
+    }
     let mut file = File::open(path)?;
     match transfer(asset, &mut file, None) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            if use_stamp {
+                if let (Some(dir), Ok(fp)) = (stamp_dir, file_fingerprint(path, &metadata)) {
+                    write_stamp(dir, asset.sha256, &fp);
+                }
+            }
+            Ok(true)
+        }
         Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+fn file_fingerprint(path: &Path, metadata: &fs::Metadata) -> io::Result<String> {
+    let len = metadata.len();
+    let mut file = File::open(path)?;
+    let mut digest = Context::new(&SHA256);
+    let mut buf = vec![0u8; (len as usize).min(SAMPLE_BYTES)];
+    let chunk = buf.len() as u64;
+    let offsets = [
+        0u64,
+        (len / 2).saturating_sub(chunk / 2),
+        len.saturating_sub(chunk),
+    ];
+    for offset in offsets {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut buf)?;
+        digest.update(&buf);
+    }
+    let sample: String = digest
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(format!(
+            "v1:{}:{}:{}:{}:{}:{}:{}:{sample}",
+            metadata.dev(),
+            metadata.ino(),
+            len,
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+        Ok(format!("v1:{len}:{}:{}:{sample}", mtime.0, mtime.1))
+    }
+}
+
+fn stamp_path(dir: &Path, sha256: &str) -> PathBuf {
+    dir.join(format!("{sha256}.stamp"))
+}
+
+fn read_stamp(dir: &Path, sha256: &str) -> Option<String> {
+    fs::read_to_string(stamp_path(dir, sha256))
+        .ok()
+        .map(|s| s.trim().to_owned())
+}
+
+fn write_stamp(dir: &Path, sha256: &str, fingerprint: &str) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let dst = stamp_path(dir, sha256);
+    let tmp = dir.join(format!("{sha256}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, fingerprint).is_ok() {
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -644,5 +765,28 @@ mod tests {
         });
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
         assert_eq!(fs::read(dest).unwrap(), b"abc");
+    }
+
+    #[test]
+    fn verification_stamp_caches_valid_asset_and_rejects_mutations() {
+        let (dir, _) = fixture();
+        let stamp_dir = dir.path().join("stamps");
+        let file = dir.path().join("target.gguf");
+        fs::write(&file, b"abc").unwrap();
+
+        assert!(verified_cached(&file, TARGET, Some(&stamp_dir), 1, false).unwrap());
+        assert!(stamp_path(&stamp_dir, TARGET.sha256).exists());
+
+        // Second check hits the stamp cleanly.
+        assert!(verified_cached(&file, TARGET, Some(&stamp_dir), 1, false).unwrap());
+
+        // Mutating content in-place invalidates the sample fingerprint even if timestamps match.
+        fs::write(&file, b"axc").unwrap();
+        assert!(!verified_cached(&file, TARGET, Some(&stamp_dir), 1, false).unwrap());
+
+        // Restoring valid bytes re-verifies and refreshes the stamp, and force_full still works.
+        fs::write(&file, b"abc").unwrap();
+        assert!(verified_cached(&file, TARGET, Some(&stamp_dir), 1, true).unwrap());
+        assert!(verified_cached(&file, TARGET, Some(&stamp_dir), 1, false).unwrap());
     }
 }
