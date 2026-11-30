@@ -94,6 +94,8 @@ pub(super) struct Step<'a> {
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     verify_live: Option<verify_graph::LiveInputs>,
     #[cfg(all(feature = "rocm", feature = "iq3"))]
+    paged_capture: Option<verify_graph::PagedCapture>,
+    #[cfg(all(feature = "rocm", feature = "iq3"))]
     verify_patch_eager: bool,
     prefill: PrefillPolicy,
     ms_strict_width: Option<usize>,
@@ -146,6 +148,8 @@ impl<'a> Step<'a> {
             verifier_prefix: [0; 3],
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             verify_live: None,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            paged_capture: None,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             verify_patch_eager: false,
             prefill,
@@ -546,9 +550,12 @@ impl<'a> Step<'a> {
                     None
                 };
                 use super::cache::pager::wht::cold::FETCH_PAGES;
-                for (batch, start) in (0..hot.start).step_by(FETCH_PAGES).enumerate() {
+                let mut empty_start: Option<usize> = None;
+                let mut stage_slot = 0usize;
+                for start in (0..hot.start).step_by(FETCH_PAGES) {
                     let stop = (start + FETCH_PAGES).min(hot.start);
                     let mut places = [None; FETCH_PAGES];
+                    let mut any_selected = false;
                     for logical in start..stop {
                         let selected = union
                             .as_ref()
@@ -560,12 +567,25 @@ impl<'a> Step<'a> {
                                 unreachable!("cold prefix")
                             };
                             places[logical - start] = Some(place);
+                            any_selected = true;
                         }
                     }
-                    let staged = cold.fetch_batch(&stream, &places[..stop - start], batch % 2)?;
-                    let (ptr, guard) = staged.device_ptr(&stream);
-                    fold(device, ptr as usize, start..stop, false)?;
-                    drop(guard);
+                    if any_selected {
+                        if let Some(es) = empty_start.take() {
+                            // Coalesce contiguous unselected cold spans into a single centroid-only fold.
+                            fold(device, 0, es..start, false)?;
+                        }
+                        let staged = cold.fetch_batch(&stream, &places[..stop - start], stage_slot % 2)?;
+                        stage_slot += 1;
+                        let (ptr, guard) = staged.device_ptr(&stream);
+                        fold(device, ptr as usize, start..stop, false)?;
+                        drop(guard);
+                    } else if empty_start.is_none() {
+                        empty_start = Some(start);
+                    }
+                }
+                if let Some(es) = empty_start.take() {
+                    fold(device, 0, es..hot.start, false)?;
                 }
             }
             if !hot.is_empty() {
@@ -2289,6 +2309,10 @@ impl<'a> Step<'a> {
         let tokens = positions.len();
         self.arena_index = 0;
         if !self.sliding && self.pager.is_some() {
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            if let Some(cap) = &mut self.paged_capture {
+                return cap.cut(visit.slot, visit.layer, self.weight, remaining);
+            }
             return self.paged_attention(
                 visit.slot,
                 self.attention_args(positions.start, visit),

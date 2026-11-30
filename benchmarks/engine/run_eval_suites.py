@@ -418,6 +418,7 @@ def run_arm_suites(
     longbench_max_chars: int,
     rebuild_report: bool,
     retry_truncated: bool = False,
+    log_tokens: bool = False,
 ) -> None:
     arm = ARMS[arm_name]
     port = find_free_port()
@@ -432,12 +433,18 @@ def run_arm_suites(
         effort,
         "--seed",
         "42",
+        *(["--serve-log-tokens"] if log_tokens else []),
         *arm["flags"],
     ]
     print(f"[eval] starting inkspren serve arm={arm_name} on :{port} ...", flush=True)
-    stderr_log = tempfile.NamedTemporaryFile(mode="w+", prefix=f"inkspren-eval-{arm_name}-", suffix=".log", delete=False)
-    stderr_path = Path(stderr_log.name)
-    proc = subprocess.Popen(cmd, cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=stderr_log, text=True)
+    stderr_log = None
+    stderr_path = None
+    if log_tokens:
+        proc = subprocess.Popen(cmd, cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=None, text=True)
+    else:
+        stderr_log = tempfile.NamedTemporaryFile(mode="w+", prefix=f"inkspren-eval-{arm_name}-", suffix=".log", delete=False)
+        stderr_path = Path(stderr_log.name)
+        proc = subprocess.Popen(cmd, cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=stderr_log, text=True)
     try:
         load_s = wait_for_server(port, proc)
         print(f"[eval] arm={arm_name} ready in {load_s:.2f}s", flush=True)
@@ -529,8 +536,10 @@ def run_arm_suites(
                 proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        stderr_log.close()
-        stderr_path.unlink(missing_ok=True)
+        if stderr_log is not None:
+            stderr_log.close()
+        if stderr_path is not None:
+            stderr_path.unlink(missing_ok=True)
         time.sleep(0.5)
 
 
@@ -555,6 +564,7 @@ def main() -> int:
     )
     ap.add_argument("--rebuild-report", action="store_true")
     ap.add_argument("--retry-truncated", action="store_true", help="Drop prior stop_reason=max_tokens rows and re-run them")
+    ap.add_argument("--log-tokens", action="store_true", help="Pass --serve-log-tokens and mirror serve stderr live")
     args = ap.parse_args()
 
     if not args.bin.exists():
@@ -572,6 +582,7 @@ def main() -> int:
             longbench_max_chars=args.longbench_max_chars,
             rebuild_report=args.rebuild_report,
             retry_truncated=args.retry_truncated,
+            log_tokens=args.log_tokens,
         )
     return 0
 

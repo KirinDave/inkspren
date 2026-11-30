@@ -18,6 +18,25 @@ pub(super) struct Vision {
     projector: Option<inkspren_vision::Projector>,
     #[cfg(feature = "vision")]
     retained: ImageCache,
+    #[cfg(feature = "vision")]
+    trace: bool,
+}
+
+impl Vision {
+    pub(super) fn with_trace(trace: bool) -> Self {
+        #[cfg(feature = "vision")]
+        {
+            Self {
+                trace,
+                ..Self::default()
+            }
+        }
+        #[cfg(not(feature = "vision"))]
+        {
+            let _ = trace;
+            Self::default()
+        }
+    }
 }
 
 pub(super) struct Prompt {
@@ -87,7 +106,7 @@ impl Vision {
                     "request exceeds 4096 projected image positions".into(),
                 ));
             }
-            if std::env::var_os("INK_CONCURRENCY_TRACE").is_some() {
+            if self.trace {
                 eprintln!("[inkspren] vision cache=hit rows={rows}");
             }
             return Ok(values);
@@ -107,7 +126,7 @@ impl Vision {
             .unwrap()
             .project(&image.encoded, &image.media_type, remaining)
             .map_err(|error| Failure::Invalid(error.to_string()))?;
-        if std::env::var_os("INK_CONCURRENCY_TRACE").is_some() {
+        if self.trace {
             eprintln!("[inkspren] vision cache=miss plan=cpu decoded_to={}x{} rows={} load_us={} preprocess_us={} encode_us={}",
                 projected.width, projected.height, projected.values.len() / crate::model::E,
                 load.as_micros(), projected.preprocess.as_micros(), projected.encode.as_micros());

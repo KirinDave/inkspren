@@ -127,6 +127,10 @@ impl Waiting {
             width: 0,
             drafted: None,
             used_tool_cut: false,
+            progress_at: Instant::now(),
+            progress_gen: 0,
+            progress_pos: 0,
+            log_section: 0,
         })
     }
 }
@@ -163,6 +167,10 @@ struct Active {
     width: usize,
     drafted: Option<(&'static str, u64, u64)>,
     used_tool_cut: bool,
+    progress_at: Instant,
+    progress_gen: usize,
+    progress_pos: usize,
+    log_section: u8,
 }
 
 impl Active {
@@ -178,6 +186,7 @@ impl Active {
         protocol: &Protocol,
         active: usize,
         solo: bool,
+        log_tokens: bool,
     ) -> std::result::Result<bool, Failure> {
         let tool_request = self.waiting.pack.is_some();
         let Waiting {
@@ -274,7 +283,10 @@ impl Active {
                 let begin_solo = solo && !self.solo_decode_started;
                 self.solo_decode_started = solo;
                 self.width = 1;
-                return engine.with_live(&mut self.live, tk.eos, |session| {
+                let mut trace_buf = Vec::new();
+                let req_id = completion.request_id();
+                let log_section = &mut self.log_section;
+                let outcome = engine.with_live(&mut self.live, tk.eos, |session| {
                     quantum::decode(
                         session,
                         *max_tokens,
@@ -285,6 +297,26 @@ impl Active {
                                 (self.token_digest ^ u64::from(token)).wrapping_mul(0x100000001b3);
                             if output.cancelled() {
                                 return Err(Failure::Cancelled);
+                            }
+                            if log_tokens {
+                                use std::io::Write as _;
+                                if token == protocol.thinking {
+                                    *log_section = 1;
+                                    let _ = write!(trace_buf, "\n[serve req={req_id} thinking] ");
+                                } else if token == protocol.text {
+                                    *log_section = 2;
+                                    let _ = write!(trace_buf, "\n[serve req={req_id} output] ");
+                                } else if token == protocol.invoke || token == protocol.xml {
+                                    *log_section = 3;
+                                    let _ = write!(trace_buf, "\n[serve req={req_id} tool] ");
+                                } else if token == tk.eos || token == protocol.end_message {
+                                    if *log_section != 0 {
+                                        trace_buf.push(b'\n');
+                                        *log_section = 0;
+                                    }
+                                } else if !tk.is_special(token) {
+                                    trace_buf.extend_from_slice(tk.decode_bytes(token));
+                                }
                             }
                             if token == tk.eos {
                                 return Ok(());
@@ -302,6 +334,13 @@ impl Active {
                         },
                     )
                 });
+                if !trace_buf.is_empty() {
+                    use std::io::Write as _;
+                    let mut err = std::io::stderr().lock();
+                    let _ = err.write_all(&trace_buf);
+                    let _ = err.flush();
+                }
+                return outcome;
             }
         }
         Ok(false)
@@ -390,9 +429,13 @@ struct Scheduler<'a> {
     approved: tool_prefix::ApprovedFiles,
     packs: VecDeque<tool_prefix::Plan>,
     packing: Option<tool_prefix::Pack>,
-    /// Per-quantum telemetry is opt-in (`INK_CONCURRENCY_TRACE`): it costs a formatted
+    /// Per-quantum telemetry is opt-in (`--serve-trace` / `INKSPREN__SERVE_TRACE`): it costs a formatted
     /// line on the critical path of every decode step.
     trace: bool,
+    /// Periodic live console telemetry during long prefill/decode (`--serve-progress-secs` / `INKSPREN__SERVE_PROGRESS_SECS`, default 5s, 0 disables).
+    progress_interval: Option<Duration>,
+    /// Stream decoded thinking + output tokens live to stderr (`--serve-log-tokens` / `INKSPREN__SERVE_LOG_TOKENS`).
+    log_tokens: bool,
     vision: vision::Vision,
 }
 
@@ -558,6 +601,7 @@ impl Scheduler<'_> {
                             self.protocol,
                             self.budget.active,
                             solo,
+                            self.log_tokens,
                         )
                     });
                     self.engine.device.set_live_device_capacity(None, 0);
@@ -643,6 +687,49 @@ impl Scheduler<'_> {
                         let graphs = request.live.graph_count();
                         eprintln!("[concurrency] event=quantum request={} active={} phase={phase} pos={} device_bytes={device} host_bytes={host} total_device_bytes={total_device} total_host_bytes={total_host} elapsed_us={} t_us={} forward={} path={path} drafter={drafter} W4_windows={windows} W4_kept={kept} W4_delta={delta} encoding={encoding} origin={page_origin} gpu_pages={gpu_pages} ram_pages={ram_pages} disk_pages={disk_pages} gpu_page_bytes={gpu_page_bytes} ram_page_bytes={ram_page_bytes} disk_page_bytes={disk_page_bytes} populated_rows={populated_rows} h2d_bytes={h2d_bytes} d2h_bytes={d2h_bytes} packed_pages={packed_pages} parked_ram_bytes={parked_ram} parked_disk_bytes={parked_disk} width={width} solo={} graphs={graphs}",
                             request.request(), self.budget.active, request.live.pos, started.elapsed().as_micros(), self.origin.elapsed().as_micros(), usize::from(phase == "decode" && request.live.pos > before), usize::from(solo));
+                    } else if let Some(interval) = self.progress_interval {
+                        let dt = request.progress_at.elapsed();
+                        if dt >= interval && (phase == "prefill" || phase == "decode") {
+                            let enc = request.live.pager.as_ref().map_or(
+                                if self.engine.cache.encoding().is_kv8() { "kv8" } else { "fp16" },
+                                |p| if p.wht.is_some() { "kv4" } else if p.total_packed_pages() > 0 { "v8" } else { "paged" },
+                            );
+                            let elapsed_s = request.waiting.queued_at.elapsed().as_secs_f64();
+                            if phase == "prefill" {
+                                let total = request.waiting.tokens.len().max(1);
+                                let dpos = request.live.pos.saturating_sub(request.progress_pos);
+                                let rate = dpos as f64 / dt.as_secs_f64().max(1e-6);
+                                eprintln!(
+                                    "[serve] req={} phase=prefill pos={}/{} ({:.0}%) tok/s={:.0} kv={enc} elapsed={elapsed_s:.1}s",
+                                    request.request(), request.live.pos, total,
+                                    100.0 * request.live.pos as f64 / total as f64, rate,
+                                );
+                            } else {
+                                let gen = request.live.stats.gen_tokens;
+                                let dgen = gen.saturating_sub(request.progress_gen);
+                                let recent = dgen as f64 / dt.as_secs_f64().max(1e-6);
+                                let avg = gen as f64 / request.live.stats.gen_time.as_secs_f64().max(1e-6);
+                                let (gpu_p, ram_p, disk_p, h2d_mib) = request.live.pager.as_ref().map_or(
+                                    (0usize, 0usize, 0usize, 0.0f64),
+                                    |p| {
+                                        let (g, r, d, _) = p.serving_memory();
+                                        if let Some(w) = &p.wht {
+                                            let pb = w.mode.page_bytes().max(1);
+                                            (g / pb, r / pb, d / pb, w.cold.traffic.h2d as f64 / (1024.0 * 1024.0))
+                                        } else {
+                                            (p.traffic.gpu_pages, p.traffic.ram_pages, p.traffic.disk_pages, p.traffic.h2d as f64 / (1024.0 * 1024.0))
+                                        }
+                                    },
+                                );
+                                eprintln!(
+                                    "[serve] req={} phase=decode pos={} gen={gen} tok/s={recent:.1} (avg {avg:.1}) kv={enc} pages={gpu_p}/{ram_p}/{disk_p} h2d={h2d_mib:.1}MiB elapsed={elapsed_s:.1}s",
+                                    request.request(), request.live.pos,
+                                );
+                            }
+                            request.progress_at = Instant::now();
+                            request.progress_gen = request.live.stats.gen_tokens;
+                            request.progress_pos = request.live.pos;
+                        }
                     }
                     match step {
                         Ok(false) => {
@@ -786,8 +873,11 @@ pub(super) fn run(
         approved,
         packs: VecDeque::new(),
         packing: None,
-        trace: std::env::var_os("INK_CONCURRENCY_TRACE").is_some(),
-        vision: vision::Vision::default(),
+        trace: cfg.serve_trace,
+        progress_interval: (cfg.serve_progress_secs > 0)
+            .then(|| Duration::from_secs(cfg.serve_progress_secs)),
+        log_tokens: cfg.serve_log_tokens,
+        vision: vision::Vision::with_trace(cfg.serve_trace),
     };
     Ok(inkspren_serve::run_worker(opts.port, limits, inkspren_serve::Sampling::of(opts), |worker| {
         scheduler.drive(worker).map_err(Into::into)

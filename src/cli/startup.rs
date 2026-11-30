@@ -383,6 +383,15 @@ pub(crate) struct Settings {
     /// Maximum queued response text per request in KiB in concurrent mode (Linux serve).
     #[facet(default = 64)]
     pub(crate) output_buffer_kib: usize,
+    /// Periodic stderr telemetry interval in seconds during long prefill/decode; 0 disables (Linux serve).
+    #[facet(default = 5)]
+    pub(crate) serve_progress_secs: u64,
+    /// Stream decoded model thinking, text, and tool tokens live to stderr (Linux serve).
+    #[facet(default)]
+    pub(crate) serve_log_tokens: bool,
+    /// Emit per-quantum scheduler telemetry to stderr (Linux serve).
+    #[facet(default)]
+    pub(crate) serve_trace: bool,
     /// Patches applied before the `--patch` repeats, in order; `off` in either resets all
     /// (config file array or `INKSPREN__PATCHES` list; the command line spells them `--patch`).
     #[facet(default)]
@@ -563,7 +572,8 @@ pub(crate) const SETTING_FIELDS: &[&str] = &[
     "kv_v8_on_spill", "kv4", "kv_exact", "local_slots", "reuse_prefix_tokens", "port", "adapter", "max_kv",
     "max_ticks", "silence_penalty", "parking_ram_mib", "parking_sessions",
     "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "active_requests",
-    "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib", "patches",
+    "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
+    "serve_progress_secs", "serve_log_tokens", "serve_trace", "patches",
     "tool_prefix_files",
 ];
 
@@ -627,7 +637,8 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
         (Backend::Metal, "max_tokens" | "max_ticks", "serve") => Some(Fallback::WebuiPaused),
         (Backend::Metal, "parking_ram_mib" | "parking_sessions" | "parking_device_after" | "parking_disk"
             | "parking_disk_mib" | "parking_disk_after" | "active_requests" | "active_kv_mib"
-            | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib" | "tool_prefix_files", "serve") => Some(Fallback::WebuiNoScheduler),
+            | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
+            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "tool_prefix_files", "serve") => Some(Fallback::WebuiNoScheduler),
         (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
         (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),
         (Backend::Metal, "device", "multistream") => Some(Fallback::MetalDevice),

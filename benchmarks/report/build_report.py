@@ -308,7 +308,7 @@ def render_html(data: dict[str, Any]) -> str:
     if c_nodraft_g:
         fig_decode_items.append(("inkspren RX 9070 XT · KV8 scalar B1 (no drafter)", c_nodraft_g, "var(--ink-faint)", "ablation: whole-step HIP graph"))
     if c_kv4_g:
-        fig_decode_items.append(("inkspren RX 9070 XT · KV4 sparse (from tok 0)", c_kv4_g, "var(--ink-faint)", "eager path; skips HIP graphs & dense KV8 opts"))
+        fig_decode_items.append(("inkspren RX 9070 XT · KV4 sparse (from tok 0)", c_kv4_g, "var(--ink-dim)", "segmented HIP graphs (9 segs) + WHT2 pager"))
     fig_decode_items.append(("Eris M5 Pro · Metal 4 WIP speculative (informal)", 131.4, "var(--ref)", "unpublished @eriskii.net: Rust/math exact rej.; 112.6 @ 87K"))
     fig_decode_items.append(("Lucebox R9700 32 GB · DSpark HTTP (ref)", 123.4, "var(--ref)", "published 110.2–136.5, peak 155.4"))
     fig_decode_items.append(("Eris M5 Pro · Metal 4 Q4_K_M scalar (earlier ref)", 63.0, "var(--ref)", "docs/metal-upstream.md, pre-speculative"))
@@ -521,6 +521,62 @@ def render_html(data: dict[str, Any]) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>inkspren — RX 9070 XT Benchmarks, KV Tiers &amp; Model Comparison</title>
 <style>
+@font-face {{
+  font-family: "Proza Libre";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-Regular.woff2") format("woff2");
+}}
+@font-face {{
+  font-family: "Proza Libre";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-Italic.woff2") format("woff2");
+}}
+@font-face {{
+  font-family: "Proza Libre";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-Medium.woff2") format("woff2");
+}}
+@font-face {{
+  font-family: "Proza Libre";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-SemiBold.woff2") format("woff2");
+}}
+@font-face {{
+  font-family: "Proza Libre";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-Bold.woff2") format("woff2");
+}}
+@font-face {{
+  font-family: "Ioskeley Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/IoskeleyMono-Regular.woff2") format("woff2");
+}}
+@font-face {{
+  font-family: "Ioskeley Mono";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/IoskeleyMono-Italic.woff2") format("woff2");
+}}
+@font-face {{
+  font-family: "Ioskeley Mono";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("./fonts/IoskeleyMono-Bold.woff2") format("woff2");
+}}
 :root {{
   --bg: #ffffff;
   --bg-tint: #f6f7f9;
@@ -535,8 +591,8 @@ def render_html(data: dict[str, Any]) -> str:
   --ok: #15803d;
   --bad: #b91c1c;
   --font-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
-  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --font-sans: "Proza Libre", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Ioskeley Mono", "IBM Plex Mono", ui-monospace, Consolas, monospace;
 }}
 [data-theme="dark"] {{
   --bg: #0f1115;
@@ -716,7 +772,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
     <h3>Pure GPU Decode vs. Published Reference Runtimes</h3>
     {fig_decode}
     <p class="note">
-      <strong>Note on <code>KV4 sparse</code> throughput:</strong> The <code>KV4</code> / WHT2 pager path does not yet take advantage of several of <code>inkspren</code>'s existing ROCm optimizations—most notably captured HIP graphs (whole-step decode, DFlash2 verifier, and tail graphs) and the dense-KV prefill/attention fast paths—and this benchmark arm forces <code>--kv4 sparse</code> active from token 0 rather than only spilling under VRAM pressure. Today it is a VRAM-capacity tier for long contexts on 16 GiB cards, not an optimized short-context decode path.
+      <strong>Note on <code>KV4 sparse</code> throughput:</strong> With segmented paged HIP verify graphs (capturing all 9 non-full-attention segments around the 8 WHT2 full-attention pager cuts, pre-allocated <code>EXT</code> SWA ring, and coalesced empty cold-batch centroid folds), <code>--kv4 sparse</code> pure decode jumped <strong>+117.1%</strong> from <code>56.7</code> to <code>123.2 tok/s</code> (93% of <code>FP16</code>, 85% of dense <code>KV8</code>), leaving PCIe cold-page DMA as the primary bottleneck at ultra-long context. Prefill still runs the unbatched WHT2 path rather than dense-KV prefill graphs.
     </p>
 
     <h3>Prefill Ladder (2.4K, 12.0K, 33.6K Tokens, <code>--drafter off</code>)</h3>

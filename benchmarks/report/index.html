@@ -5,6 +5,62 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>inkspren — RX 9070 XT Benchmarks, KV Tiers &amp; Model Comparison</title>
 <style>
+@font-face {
+  font-family: "Proza Libre";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-Regular.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Proza Libre";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-Italic.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Proza Libre";
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-Medium.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Proza Libre";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-SemiBold.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Proza Libre";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("./fonts/ProzaLibre-Bold.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Ioskeley Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/IoskeleyMono-Regular.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Ioskeley Mono";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/IoskeleyMono-Italic.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Ioskeley Mono";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("./fonts/IoskeleyMono-Bold.woff2") format("woff2");
+}
 :root {
   --bg: #ffffff;
   --bg-tint: #f6f7f9;
@@ -19,8 +75,8 @@
   --ok: #15803d;
   --bad: #b91c1c;
   --font-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
-  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --font-sans: "Proza Libre", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Ioskeley Mono", "IBM Plex Mono", ui-monospace, Consolas, monospace;
 }
 [data-theme="dark"] {
   --bg: #0f1115;
@@ -154,7 +210,7 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
 <main class="page">
   <header class="doc-head">
     <h1>Inkling 2 Mini on RDNA 4: Engine Throughput, KV-Tier Tradeoffs, Writing &amp; Agent Benchmarks</h1>
-    <p class="doc-meta">ROCm gfx1201 · RX 9070 XT (16 GiB) · Inkling-2-Mini-UD-IQ3_XXS · 2026-11-30 14:02 UTC</p>
+    <p class="doc-meta">ROCm gfx1201 · RX 9070 XT (16 GiB) · Inkling-2-Mini-UD-IQ3_XXS · 2026-11-30 14:28 UTC</p>
     <p class="abstract">
       Statistical microbenchmarks (<code>criterion</code>), full-LTO engine throughput across KV cache configurations (<code>KV8</code> default, <code>FP16</code> exact, <code>KV4 sparse</code>),
       verbatim needle retrieval, unedited freeform prose samples, and published cross-model baselines comparing Inkling 2 Mini against GPT-6 Luna, Thinking Machines' reference cohort,
@@ -225,9 +281,9 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
 <rect x="403" y="151" width="225.5" height="12" rx="1.5" fill="var(--ink-faint)"/>
 <text x="636.5" y="161" fill="var(--ink)" font-size="11.5" font-weight="600" font-family="var(--font-mono)">111.0 tok/s</text>
 <text x="393" y="192" text-anchor="end" fill="var(--ink)" font-size="11.5" font-family="var(--font-sans)">inkspren RX 9070 XT · KV4 sparse (from tok 0)</text>
-<text x="393" y="205" text-anchor="end" fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">eager path; skips HIP graphs &amp; dense KV8 opts</text>
-<rect x="403" y="185" width="115.3" height="12" rx="1.5" fill="var(--ink-faint)"/>
-<text x="526.3" y="195" fill="var(--ink)" font-size="11.5" font-weight="600" font-family="var(--font-mono)">56.7 tok/s</text>
+<text x="393" y="205" text-anchor="end" fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">segmented HIP graphs (9 segs) + WHT2 pager</text>
+<rect x="403" y="185" width="250.3" height="12" rx="1.5" fill="var(--ink-dim)"/>
+<text x="661.3" y="195" fill="var(--ink)" font-size="11.5" font-weight="600" font-family="var(--font-mono)">123.2 tok/s</text>
 <text x="393" y="226" text-anchor="end" fill="var(--ink)" font-size="11.5" font-family="var(--font-sans)">Eris M5 Pro · Metal 4 WIP speculative (informal)</text>
 <text x="393" y="239" text-anchor="end" fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">unpublished @eriskii.net: Rust/math exact rej.; 112.6 @ 87K</text>
 <rect x="403" y="219" width="267.0" height="12" rx="1.5" fill="var(--ref)"/>
@@ -246,7 +302,7 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
 <text x="478.3" y="331" fill="var(--ink)" font-size="11.5" font-weight="600" font-family="var(--font-mono)">33.1 tok/s</text>
 </svg>
     <p class="note">
-      <strong>Note on <code>KV4 sparse</code> throughput:</strong> The <code>KV4</code> / WHT2 pager path does not yet take advantage of several of <code>inkspren</code>'s existing ROCm optimizations—most notably captured HIP graphs (whole-step decode, DFlash2 verifier, and tail graphs) and the dense-KV prefill/attention fast paths—and this benchmark arm forces <code>--kv4 sparse</code> active from token 0 rather than only spilling under VRAM pressure. Today it is a VRAM-capacity tier for long contexts on 16 GiB cards, not an optimized short-context decode path.
+      <strong>Note on <code>KV4 sparse</code> throughput:</strong> With segmented paged HIP verify graphs (capturing all 9 non-full-attention segments around the 8 WHT2 full-attention pager cuts, pre-allocated <code>EXT</code> SWA ring, and coalesced empty cold-batch centroid folds), <code>--kv4 sparse</code> pure decode jumped <strong>+117.1%</strong> from <code>56.7</code> to <code>123.2 tok/s</code> (93% of <code>FP16</code>, 85% of dense <code>KV8</code>), leaving PCIe cold-page DMA as the primary bottleneck at ultra-long context. Prefill still runs the unbatched WHT2 path rather than dense-KV prefill graphs.
     </p>
 
     <h3>Prefill Ladder (2.4K, 12.0K, 33.6K Tokens, <code>--drafter off</code>)</h3>
@@ -320,7 +376,7 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
             <th class="num">E2E Mean tok/s</th><th class="num">E2E Peak tok/s</th>
           </tr>
         </thead>
-        <tbody><tr data-mode="greedy"><td><code>fp16_exact</code></td><td>fp16</td><td>greedy</td><td>auto</td><td>on</td><td class="num"><strong>125.0</strong></td><td class="num">134.5</td></tr><tr data-mode="sampled"><td><code>fp16_exact</code></td><td>fp16</td><td>sampled</td><td>auto</td><td>on</td><td class="num"><strong>122.7</strong></td><td class="num">137.4</td></tr><tr data-mode="greedy"><td><code>kv4_sparse</code></td><td>kv4_sparse</td><td>greedy</td><td>auto</td><td>on</td><td class="num"><strong>52.6</strong></td><td class="num">59.5</td></tr><tr data-mode="sampled"><td><code>kv4_sparse</code></td><td>kv4_sparse</td><td>sampled</td><td>auto</td><td>on</td><td class="num"><strong>52.8</strong></td><td class="num">60.8</td></tr><tr data-mode="greedy"><td><code>kv8_default</code></td><td>kv8</td><td>greedy</td><td>auto</td><td>on</td><td class="num"><strong>121.0</strong></td><td class="num">131.9</td></tr><tr data-mode="sampled"><td><code>kv8_default</code></td><td>kv8</td><td>sampled</td><td>auto</td><td>on</td><td class="num"><strong>119.0</strong></td><td class="num">135.5</td></tr><tr data-mode="greedy"><td><code>kv8_no_drafter</code></td><td>kv8</td><td>greedy</td><td>off</td><td>on</td><td class="num"><strong>90.0</strong></td><td class="num">92.8</td></tr><tr data-mode="sampled"><td><code>kv8_no_drafter</code></td><td>kv8</td><td>sampled</td><td>off</td><td>on</td><td class="num"><strong>99.0</strong></td><td class="num">101.0</td></tr><tr data-mode="greedy"><td><code>kv8_no_escape</code></td><td>kv8</td><td>greedy</td><td>auto</td><td>off</td><td class="num"><strong>120.1</strong></td><td class="num">132.0</td></tr><tr data-mode="sampled"><td><code>kv8_no_escape</code></td><td>kv8</td><td>sampled</td><td>auto</td><td>off</td><td class="num"><strong>117.8</strong></td><td class="num">138.6</td></tr></tbody>
+        <tbody><tr data-mode="greedy"><td><code>fp16_exact</code></td><td>fp16</td><td>greedy</td><td>auto</td><td>on</td><td class="num"><strong>125.0</strong></td><td class="num">134.5</td></tr><tr data-mode="sampled"><td><code>fp16_exact</code></td><td>fp16</td><td>sampled</td><td>auto</td><td>on</td><td class="num"><strong>122.7</strong></td><td class="num">137.4</td></tr><tr data-mode="greedy"><td><code>kv4_sparse</code></td><td>kv4_sparse</td><td>greedy</td><td>auto</td><td>on</td><td class="num"><strong>121.8</strong></td><td class="num">133.4</td></tr><tr data-mode="sampled"><td><code>kv4_sparse</code></td><td>kv4_sparse</td><td>sampled</td><td>auto</td><td>on</td><td class="num"><strong>119.7</strong></td><td class="num">136.7</td></tr><tr data-mode="greedy"><td><code>kv8_default</code></td><td>kv8</td><td>greedy</td><td>auto</td><td>on</td><td class="num"><strong>121.0</strong></td><td class="num">131.9</td></tr><tr data-mode="sampled"><td><code>kv8_default</code></td><td>kv8</td><td>sampled</td><td>auto</td><td>on</td><td class="num"><strong>119.0</strong></td><td class="num">135.5</td></tr><tr data-mode="greedy"><td><code>kv8_no_drafter</code></td><td>kv8</td><td>greedy</td><td>off</td><td>on</td><td class="num"><strong>90.0</strong></td><td class="num">92.8</td></tr><tr data-mode="sampled"><td><code>kv8_no_drafter</code></td><td>kv8</td><td>sampled</td><td>off</td><td>on</td><td class="num"><strong>99.0</strong></td><td class="num">101.0</td></tr><tr data-mode="greedy"><td><code>kv8_no_escape</code></td><td>kv8</td><td>greedy</td><td>auto</td><td>off</td><td class="num"><strong>120.1</strong></td><td class="num">132.0</td></tr><tr data-mode="sampled"><td><code>kv8_no_escape</code></td><td>kv8</td><td>sampled</td><td>auto</td><td>off</td><td class="num"><strong>117.8</strong></td><td class="num">138.6</td></tr></tbody>
       </table>
     </div>
 
@@ -502,7 +558,7 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
     <div class="tbl-scroll">
       <table>
         <thead><tr><th>Benchmark</th><th class="num">Mean</th><th class="num">Median</th><th class="num">95% CI</th><th class="num">Std Dev</th><th class="num">Throughput</th></tr></thead>
-        <tbody><tr><td><code>rocm_decode/fp16_exact_greedy/128tok</code></td><td class="num"><strong>963.5 ms</strong></td><td class="num">952.6 ms</td><td class="num">[954.7 ms, 974.4 ms]</td><td class="num">±20.1 ms</td><td class="num"><strong>132.85 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv4_sparse_greedy/128tok</code></td><td class="num"><strong>2.26 s</strong></td><td class="num">2.26 s</td><td class="num">[2.25 s, 2.27 s]</td><td class="num">±19.5 ms</td><td class="num"><strong>56.73 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv8_default_greedy/128tok</code></td><td class="num"><strong>883.6 ms</strong></td><td class="num">884.6 ms</td><td class="num">[880.2 ms, 886.8 ms]</td><td class="num">±6.7 ms</td><td class="num"><strong>144.87 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv8_default_sampled/128tok</code></td><td class="num"><strong>1.06 s</strong></td><td class="num">1.06 s</td><td class="num">[1.05 s, 1.06 s]</td><td class="num">±4.9 ms</td><td class="num"><strong>121.19 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv8_no_drafter_greedy/128tok</code></td><td class="num"><strong>1.15 s</strong></td><td class="num">1.15 s</td><td class="num">[1.15 s, 1.15 s]</td><td class="num">±1.7 ms</td><td class="num"><strong>110.97 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv8_no_escape_greedy/128tok</code></td><td class="num"><strong>867.0 ms</strong></td><td class="num">865.3 ms</td><td class="num">[864.9 ms, 869.4 ms]</td><td class="num">±4.6 ms</td><td class="num"><strong>147.64 tok/s</strong></td></tr><tr><td><code>rocm_prefill/fp16_exact/long_11.4k_9565tok</code></td><td class="num"><strong>3.96 s</strong></td><td class="num">2.70 s</td><td class="num">[3.22 s, 4.70 s]</td><td class="num">±1.44 s</td><td class="num"><strong>2,414.07 tok/s</strong></td></tr><tr><td><code>rocm_prefill/fp16_exact/medium_2.4k_2392tok</code></td><td class="num"><strong>930.0 ms</strong></td><td class="num">933.0 ms</td><td class="num">[884.7 ms, 981.9 ms]</td><td class="num">±100.8 ms</td><td class="num"><strong>2,571.94 tok/s</strong></td></tr><tr><td><code>rocm_prefill/fp16_exact/short_64_31tok</code></td><td class="num"><strong>134.6 ms</strong></td><td class="num">134.7 ms</td><td class="num">[134.3 ms, 134.8 ms]</td><td class="num">±413.1 µs</td><td class="num"><strong>230.38 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv4_sparse/long_11.4k_9565tok</code></td><td class="num"><strong>4.37 s</strong></td><td class="num">4.34 s</td><td class="num">[4.30 s, 4.45 s]</td><td class="num">±152.2 ms</td><td class="num"><strong>2,188.95 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv4_sparse/medium_2.4k_2392tok</code></td><td class="num"><strong>941.8 ms</strong></td><td class="num">944.9 ms</td><td class="num">[924.8 ms, 959.6 ms]</td><td class="num">±35.6 ms</td><td class="num"><strong>2,539.93 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv4_sparse/short_64_31tok</code></td><td class="num"><strong>135.9 ms</strong></td><td class="num">136.0 ms</td><td class="num">[135.7 ms, 136.1 ms]</td><td class="num">±453.1 µs</td><td class="num"><strong>228.13 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv8_default/long_11.4k_9565tok</code></td><td class="num"><strong>5.57 s</strong></td><td class="num">3.23 s</td><td class="num">[4.00 s, 7.15 s]</td><td class="num">±3.10 s</td><td class="num"><strong>1,716.73 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv8_default/medium_2.4k_2392tok</code></td><td class="num"><strong>902.9 ms</strong></td><td class="num">895.1 ms</td><td class="num">[848.3 ms, 966.7 ms]</td><td class="num">±121.8 ms</td><td class="num"><strong>2,649.12 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv8_default/short_64_31tok</code></td><td class="num"><strong>133.2 ms</strong></td><td class="num">132.7 ms</td><td class="num">[132.5 ms, 134.1 ms]</td><td class="num">±1.6 ms</td><td class="num"><strong>232.82 tok/s</strong></td></tr></tbody>
+        <tbody><tr><td><code>rocm_decode/fp16_exact_greedy/128tok</code></td><td class="num"><strong>963.5 ms</strong></td><td class="num">952.6 ms</td><td class="num">[954.7 ms, 974.4 ms]</td><td class="num">±20.1 ms</td><td class="num"><strong>132.85 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv4_sparse_greedy/128tok</code></td><td class="num"><strong>1.04 s</strong></td><td class="num">1.04 s</td><td class="num">[1.03 s, 1.04 s]</td><td class="num">±9.6 ms</td><td class="num"><strong>123.16 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv8_default_greedy/128tok</code></td><td class="num"><strong>883.6 ms</strong></td><td class="num">884.6 ms</td><td class="num">[880.2 ms, 886.8 ms]</td><td class="num">±6.7 ms</td><td class="num"><strong>144.87 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv8_default_sampled/128tok</code></td><td class="num"><strong>1.06 s</strong></td><td class="num">1.06 s</td><td class="num">[1.05 s, 1.06 s]</td><td class="num">±4.9 ms</td><td class="num"><strong>121.19 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv8_no_drafter_greedy/128tok</code></td><td class="num"><strong>1.15 s</strong></td><td class="num">1.15 s</td><td class="num">[1.15 s, 1.15 s]</td><td class="num">±1.7 ms</td><td class="num"><strong>110.97 tok/s</strong></td></tr><tr><td><code>rocm_decode/kv8_no_escape_greedy/128tok</code></td><td class="num"><strong>867.0 ms</strong></td><td class="num">865.3 ms</td><td class="num">[864.9 ms, 869.4 ms]</td><td class="num">±4.6 ms</td><td class="num"><strong>147.64 tok/s</strong></td></tr><tr><td><code>rocm_prefill/fp16_exact/long_11.4k_9565tok</code></td><td class="num"><strong>3.96 s</strong></td><td class="num">2.70 s</td><td class="num">[3.22 s, 4.70 s]</td><td class="num">±1.44 s</td><td class="num"><strong>2,414.07 tok/s</strong></td></tr><tr><td><code>rocm_prefill/fp16_exact/medium_2.4k_2392tok</code></td><td class="num"><strong>930.0 ms</strong></td><td class="num">933.0 ms</td><td class="num">[884.7 ms, 981.9 ms]</td><td class="num">±100.8 ms</td><td class="num"><strong>2,571.94 tok/s</strong></td></tr><tr><td><code>rocm_prefill/fp16_exact/short_64_31tok</code></td><td class="num"><strong>134.6 ms</strong></td><td class="num">134.7 ms</td><td class="num">[134.3 ms, 134.8 ms]</td><td class="num">±413.1 µs</td><td class="num"><strong>230.38 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv4_sparse/long_11.4k_9565tok</code></td><td class="num"><strong>4.37 s</strong></td><td class="num">4.34 s</td><td class="num">[4.30 s, 4.45 s]</td><td class="num">±152.2 ms</td><td class="num"><strong>2,188.95 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv4_sparse/medium_2.4k_2392tok</code></td><td class="num"><strong>941.8 ms</strong></td><td class="num">944.9 ms</td><td class="num">[924.8 ms, 959.6 ms]</td><td class="num">±35.6 ms</td><td class="num"><strong>2,539.93 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv4_sparse/short_64_31tok</code></td><td class="num"><strong>135.9 ms</strong></td><td class="num">136.0 ms</td><td class="num">[135.7 ms, 136.1 ms]</td><td class="num">±453.1 µs</td><td class="num"><strong>228.13 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv8_default/long_11.4k_9565tok</code></td><td class="num"><strong>5.57 s</strong></td><td class="num">3.23 s</td><td class="num">[4.00 s, 7.15 s]</td><td class="num">±3.10 s</td><td class="num"><strong>1,716.73 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv8_default/medium_2.4k_2392tok</code></td><td class="num"><strong>902.9 ms</strong></td><td class="num">895.1 ms</td><td class="num">[848.3 ms, 966.7 ms]</td><td class="num">±121.8 ms</td><td class="num"><strong>2,649.12 tok/s</strong></td></tr><tr><td><code>rocm_prefill/kv8_default/short_64_31tok</code></td><td class="num"><strong>133.2 ms</strong></td><td class="num">132.7 ms</td><td class="num">[132.5 ms, 134.1 ms]</td><td class="num">±1.6 ms</td><td class="num"><strong>232.82 tok/s</strong></td></tr></tbody>
       </table>
     </div>
 

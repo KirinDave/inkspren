@@ -2207,7 +2207,9 @@ impl Device {
         let table = model.weights[crate::model::EMBED_SET].packed_span(&model.g, embed.off as usize,
             embed.rows as usize * embed.row_bytes as usize);
         self.whole_decode.verify = Some(whole_decode::VerifyBuffers {
-            graphs: std::array::from_fn(|_| None), table: Arc::new(self.stream.clone_htod(table)?),
+            graphs: std::array::from_fn(|_| None),
+            paged_graphs: std::array::from_fn(|_| None),
+            table: Arc::new(self.stream.clone_htod(table)?),
             proposals: self.stream.alloc_zeros(width)?, metadata: self.stream.alloc_zeros(8 * width)?,
             receipt: self.stream.alloc_zeros(super::schedule::verify_graph::RECEIPT_WORDS)?,
             builds: 0, replays: 0,

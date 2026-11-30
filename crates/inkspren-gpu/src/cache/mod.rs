@@ -365,17 +365,25 @@ impl Geometry {
     }
 
     pub fn reserve_swa(&mut self, required: usize, device: &mut Device) -> Result<()> {
-        let to = required.min(EXT);
-        if to > self.cap[0] && !self.resize(device, [to, self.cap[1]])? {
-            if device.hot_pair_bytes() != 0 {
-                device.release_hot_pairs()?;
-                if self.resize(device, [to, self.cap[1]])? {
-                    return Ok(());
-                }
-            }
-            return Err(crate::CacheError::AllocationFailed { buffer: "live SWA ring" }.into());
+        let needed = required.min(EXT);
+        if needed <= self.cap[0] {
+            return Ok(());
         }
-        Ok(())
+        // Pre-allocate the bounded SWA ring (`EXT` rows) once so paged/KV4 decode
+        // does not reallocate `device.swa` and invalidate captured HIP graphs per step.
+        if self.resize(device, [EXT, self.cap[1]])? {
+            return Ok(());
+        }
+        if device.hot_pair_bytes() != 0 {
+            device.release_hot_pairs()?;
+            if self.resize(device, [EXT, self.cap[1]])? {
+                return Ok(());
+            }
+        }
+        if needed < EXT && self.resize(device, [needed, self.cap[1]])? {
+            return Ok(());
+        }
+        Err(crate::CacheError::AllocationFailed { buffer: "live SWA ring" }.into())
     }
 
     #[cfg(feature = "serve")]

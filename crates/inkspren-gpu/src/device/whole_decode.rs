@@ -8,10 +8,26 @@ use crate::schedule::verify_graph::{VerifyKey, WIDTH as VERIFY_MAX_WIDTH};
 pub(crate) const VERIFY_GRAPH_SLOTS: usize = VERIFY_MAX_WIDTH - 1;
 
 #[cfg(all(feature = "rocm", feature = "iq3"))]
+#[derive(Clone, Copy)]
+pub(crate) struct PagedCut {
+    pub slot: usize,
+    pub layer: usize,
+    pub weight: usize,
+    pub remaining: usize,
+}
+
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub(crate) struct PagedVerifyGraph {
+    pub segments: Vec<DecodeGraph>,
+    pub cuts: Vec<PagedCut>,
+}
+
+#[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(crate) struct VerifyBuffers {
     // Drop executables before they can lose any of their operands.
     // Indexed by `width - 2` for widths `2..=VERIFY_MAX_WIDTH`.
     pub graphs: [Option<(VerifyKey, DecodeGraph)>; VERIFY_GRAPH_SLOTS],
+    pub paged_graphs: [Option<(VerifyKey, PagedVerifyGraph)>; VERIFY_GRAPH_SLOTS],
     pub table: std::sync::Arc<crate::driver::Buffer<u8>>,
     pub proposals: crate::driver::Buffer<u32>,
     pub metadata: crate::driver::Buffer<u32>,
@@ -23,11 +39,12 @@ pub(crate) struct VerifyBuffers {
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 impl VerifyBuffers {
     pub(crate) fn has_graphs(&self) -> bool {
-        self.graphs.iter().any(Option::is_some)
+        self.graphs.iter().any(Option::is_some) || self.paged_graphs.iter().any(Option::is_some)
     }
 
     pub(crate) fn clear_graphs(&mut self) {
         self.graphs = std::array::from_fn(|_| None);
+        self.paged_graphs = std::array::from_fn(|_| None);
     }
 }
 
@@ -39,6 +56,7 @@ impl VerifyBuffers {
     pub(crate) fn for_sequence(&self, stream: &std::sync::Arc<crate::driver::Stream>) -> Result<Self> {
         Ok(Self {
             graphs: std::array::from_fn(|_| None),
+            paged_graphs: std::array::from_fn(|_| None),
             table: self.table.clone(),
             proposals: stream.alloc_zeros(VERIFY_MAX_WIDTH)?,
             metadata: stream.alloc_zeros(8 * VERIFY_MAX_WIDTH)?,

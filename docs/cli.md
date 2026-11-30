@@ -71,6 +71,7 @@ Omitted optional settings keep their per-command defaults:
 | `--tool-prefix-file` (repeatable), `tool_prefix_files` (JSONC/env) | path list | none | Linux `serve` (any CLI `--tool-prefix-file` replaces configured `tool_prefix_files`). |
 | `--parking-ram-mib`, `--parking-sessions`, `--parking-device-after`, `--parking-disk`, `--parking-disk-mib`, `--parking-disk-after` | MiB, count, s, path, MiB, s | `512`, `8`, `60`, none, `2048`, `900` | Linux `serve`. |
 | `--active-requests`, `--active-kv-mib`, `--active-device-kv-mib`, `--admitted-requests`, `--output-buffer-kib` | counts | `3`, `2048`, headroom, `8`, `64` | Linux `serve`. |
+| `--serve-progress-secs`, `--serve-log-tokens`, `--serve-trace` | s, flag, flag | `5`, off, off | Linux `serve` console telemetry (`0` disables periodic progress; `--serve-log-tokens` streams thinking/text/tool tokens to stderr; `--serve-trace` logs per-quantum scheduler telemetry). |
 | `--patch` (repeatable), `patches` (JSONC/env), `--no-patch` | text list, flag | none, off | Runtime implants/patches (configured `patches` apply before CLI `--patch` repeats in order). |
 | `--cfg` | path | none | Explicit JSONC config file. |
 

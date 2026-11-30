@@ -9,11 +9,43 @@ use super::{
     whole_decode::step_meta,
 };
 use crate::{
-    Engine, Sampler,
+    decode_graph::DecodeGraph,
+    device::whole_decode::{PagedCut, PagedVerifyGraph},
     driver::{self, DevicePtr, DevicePtrMut, LaunchConfig},
     model::{EMBED_SET, EXT},
+    Engine, Sampler,
 };
-use std::{ops::Range, ptr::NonNull, time::Instant};
+use std::{ops::Range, ptr::NonNull, sync::Arc, time::Instant};
+
+pub(super) struct PagedCapture {
+    stream: Arc<driver::Stream>,
+    segments: Vec<DecodeGraph>,
+    cuts: Vec<PagedCut>,
+    total_nodes: usize,
+}
+
+impl PagedCapture {
+    pub(super) fn cut(
+        &mut self,
+        slot: usize,
+        layer: usize,
+        weight: usize,
+        remaining: usize,
+    ) -> Result<()> {
+        let graph = driver::end_graph_capture(&self.stream)?;
+        self.total_nodes += driver::graph_nodes(graph)?;
+        self.segments
+            .push(GraphBuilder::finish_captured(&self.stream, graph)?);
+        self.cuts.push(PagedCut {
+            slot,
+            layer,
+            weight,
+            remaining,
+        });
+        driver::begin_graph_capture(&self.stream)?;
+        Ok(())
+    }
+}
 
 pub(crate) const WIDTH: usize = 8;
 pub(crate) const JOURNAL_SLOTS: usize = WIDTH - 3;
@@ -418,6 +450,131 @@ impl Step<'_> {
             verify.replays += 1;
         }
         Ok(())
+    }
+
+    // Segmented HIP graph capture for paged (KV4 / auto-sparse / V8-on-spill) trials:
+    // captures every non-full-attention segment (embed, SWA layers, MoE/MLP, batched LM head)
+    // around the dynamic `paged_attention` calls so only full-attention paging runs eagerly.
+    fn verify_paged_graph(&mut self, pos: usize, key: VerifyKey) -> Result<()> {
+        let width = key.width;
+        assert!((2..=WIDTH).contains(&width));
+        let slot = width - 2;
+        let stream = self.device.stream.clone();
+        stream.context().bind_to_thread()?;
+        let metadata: [[u32; 8]; WIDTH] = std::array::from_fn(|i| {
+            if i < width {
+                step_meta(pos + i, full_tau(self.model, pos + i))
+            } else {
+                [0; 8]
+            }
+        });
+        let rebuild = {
+            let verify = self.device.whole_decode.verify.as_mut().unwrap();
+            stream.memcpy_htod(
+                metadata[..width].as_flattened(),
+                &mut verify.metadata.slice_mut(..width * 8),
+            )?;
+            self.verify_live = Some(LiveInputs {
+                metadata: driver::address(verify.metadata.device_ptr(&stream).0),
+                proposals: driver::address(verify.proposals.device_ptr(&stream).0),
+                table: driver::address(verify.table.device_ptr(&stream).0),
+                head: key.head,
+                patch_transaction: key.patch_transaction,
+            });
+            !verify.paged_graphs[slot]
+                .as_ref()
+                .is_some_and(|(old, _)| *old == key)
+        };
+        self.verifier_prefix = key.journal;
+        if rebuild {
+            let started = Instant::now();
+            stream
+                .synchronize()
+                .map_err(|e| capture_unavailable(e.into()))?;
+            let captured = driver::without_capture_waits(&stream, || -> Result<_> {
+                driver::begin_graph_capture(&stream)?;
+                self.paged_capture = Some(PagedCapture {
+                    stream: stream.clone(),
+                    segments: Vec::new(),
+                    cuts: Vec::new(),
+                    total_nodes: 0,
+                });
+                let body = (|| -> Result<()> {
+                    self.prefill_body(0, width, false, None, None, &[], false)?;
+                    if key.patch_transaction {
+                        self.device.finish_verify_trial(width)?;
+                    }
+                    Ok(())
+                })();
+                let tail = driver::end_graph_capture(&stream);
+                let mut cap = self.paged_capture.take().unwrap();
+                body?;
+                let tail_graph = tail?;
+                cap.total_nodes += driver::graph_nodes(tail_graph)?;
+                cap.segments
+                    .push(GraphBuilder::finish_captured(&stream, tail_graph)?);
+                Ok(cap)
+            });
+            match captured {
+                Ok(cap) => {
+                    let segs = cap.segments.len();
+                    let cuts = cap.cuts.len();
+                    let nodes = cap.total_nodes;
+                    let verify = self.device.whole_decode.verify.as_mut().unwrap();
+                    verify.paged_graphs[slot] = Some((
+                        key,
+                        PagedVerifyGraph {
+                            segments: cap.segments,
+                            cuts: cap.cuts,
+                        },
+                    ));
+                    verify.builds += 1;
+                    eprintln!(
+                        "[inkspren] paged W{width} HIP graph: segments={segs} cuts={cuts} taps={} sampled={} nodes={nodes} build_ms={:.3} head={}",
+                        key.tapped,
+                        key.head.sampled(),
+                        started.elapsed().as_secs_f64() * 1000.,
+                        key.head.label(),
+                    );
+                }
+                Err(error) => {
+                    return Err(capture_unavailable(error));
+                }
+            }
+        }
+        let taken = self
+            .device
+            .whole_decode
+            .verify
+            .as_mut()
+            .unwrap()
+            .paged_graphs[slot]
+            .take()
+            .unwrap();
+        let replay_res = (|| -> Result<()> {
+            for (idx, cut) in taken.1.cuts.iter().enumerate() {
+                taken.1.segments[idx].launch()?;
+                self.weight = cut.weight;
+                self.sliding = false;
+                self.arena_index = 0;
+                let base = self.attention_args(
+                    pos,
+                    Visit {
+                        slot: cut.slot,
+                        layer: cut.layer,
+                    },
+                );
+                self.paged_attention(cut.slot, base, width, cut.remaining)?;
+            }
+            taken.1.segments[taken.1.cuts.len()].launch()?;
+            Ok(())
+        })();
+        let verify = self.device.whole_decode.verify.as_mut().unwrap();
+        verify.paged_graphs[slot] = Some(taken);
+        if replay_res.is_ok() {
+            verify.replays += 1;
+        }
+        replay_res
     }
 
     fn verify_collect(
@@ -854,10 +1011,11 @@ impl Verify {
         let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
         let tapped = e.device.draft_capacity().is_some();
         let patch_transaction = e.device.implants.has_verify_transaction();
-        let graph = (2..=WIDTH).contains(&width)
-            && matches!(pager, TrialPager::Dense)
+        let can_graph = (2..=WIDTH).contains(&width)
             && pos % EXT + width <= e.cache.capacities_now()[0]
             && e.device.can_capture_whole_decode();
+        let dense_graph = can_graph && matches!(pager, TrialPager::Dense);
+        let paged_graph = can_graph && !matches!(pager, TrialPager::Dense);
         let key = VerifyKey {
             journal: [lo, hi, 0],
             width,
@@ -866,13 +1024,21 @@ impl Verify {
             patch_transaction,
         };
         assert!(!sampled || tapped);
-        if graph {
+        if dense_graph || paged_graph {
             let mut step = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill);
+            if paged_graph {
+                step.use_pager(e.pager.as_mut());
+            }
             if tapped {
                 step.enable_draft_taps(width);
             }
             let head = VerifyHead::new(sampled, step.verify_head_scratch(width));
-            match step.verify_graph(pos, VerifyKey { head, ..key }) {
+            let res = if dense_graph {
+                step.verify_graph(pos, VerifyKey { head, ..key })
+            } else {
+                step.verify_paged_graph(pos, VerifyKey { head, ..key })
+            };
+            match res {
                 Ok(()) => {
                     let read_gate = step.device.implants.can_cut_verify();
                     let gate = if !sampled {
@@ -912,7 +1078,10 @@ impl Verify {
         } else {
             width as u32
         };
-        step.device.check_experts()?;
+        self.expert_checks = self.expert_checks.wrapping_add(1);
+        if self.expert_checks == 1 || self.expert_checks.is_multiple_of(16) {
+            step.device.check_experts()?;
+        }
         Ok((key.head, gate))
     }
 }

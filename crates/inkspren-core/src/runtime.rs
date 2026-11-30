@@ -128,6 +128,9 @@ pub struct ConcurrencyOptions {
     pub active_device_kv_mib: Option<usize>,
     pub admitted_requests: usize,
     pub output_buffer_kib: usize,
+    pub serve_progress_secs: u64,
+    pub serve_log_tokens: bool,
+    pub serve_trace: bool,
 }
 
 impl Default for ConcurrencyOptions {
@@ -138,6 +141,9 @@ impl Default for ConcurrencyOptions {
             active_device_kv_mib: None,
             admitted_requests: 8,
             output_buffer_kib: 64,
+            serve_progress_secs: 5,
+            serve_log_tokens: false,
+            serve_trace: false,
         }
     }
 }
