@@ -63,7 +63,7 @@ Omitted optional settings keep their per-command defaults:
 | `--loopcd` | `hidden` / `off` | `hidden` on GPU `run`/`chat`/`serve` | GPU backends; ignored with a warning on Metal. |
 | `--profile` | `fast` / `reference` | `fast` | GPU backends; ignored with a warning on Metal. |
 | `--kv-v8-on-spill` | flag | off | GPU `run`/`chat`/`serve`; error on Metal. |
-| `--kv4` | `full` / `sparse` | none | ROCm native IQ3 `run` and `chat` (including `/new` checkpoints, `--local-slots`, and `--reuse-prefix-tokens`); error elsewhere. |
+| `--kv4` | `full` / `sparse` | none | ROCm native IQ3 `run`, `chat` (including `/new`, `--local-slots`, and `--reuse-prefix-tokens`), and `serve` (skips exact prefix checkpoint parking while active); error elsewhere. |
 | `--kv-exact` | flag | off | ROCm `run`/`chat`/`serve`; error on Metal, redundant warning on CUDA. |
 | `--local-slots`, `--reuse-prefix-tokens` | flag, count (multiple of 16) | off, none | GPU `chat`; error on Metal. |
 | `--port` | `0..65535` | omitted | `serve`, and Linux `multistream --webui` (setting `--port` implies `--webui`). |
@@ -86,7 +86,7 @@ When an option would change numerical exactness or request an unsupported semant
 | `--loopcd` | warn: uses native hidden guidance | used | used |
 | `--profile` | warn: uses native kernel selection | used | used |
 | `--kv-exact` | error (no pager; cache is already exact) | used | warn: CUDA never migrates KV |
-| `--kv4` | error | used (native IQ3 `run` / `chat`) | error |
+| `--kv4` | error | used (native IQ3 `run` / `chat` / `serve`) | error |
 | `--kv-v8-on-spill` | error | used | used |
 | `--local-slots`, `--reuse-prefix-tokens` | error: GPU chat mode | used (`chat`) | used (`chat`) |
 | `--drafter dspark` / `dflash2` | error | used (IQ3 build), else error | error |

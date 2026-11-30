@@ -73,7 +73,7 @@ impl Engine {
 
     fn live_geometry(&self, extent: usize) -> Geometry {
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        if !self.pager_policy.auto_sparse && self.draft_charge() != 0 {
+        if !self.pager_policy.auto_sparse && self.pager_policy.kv4.is_none() && self.draft_charge() != 0 {
             return self.cache.private_tail_geometry(extent);
         }
         self.cache.initial_sequence(extent)

@@ -39,4 +39,10 @@ cudarc = { version = "0.19.10", default-features = false, features = ["std", "dr
 tokio = { version = "1", features = ["net", "rt", "sync", "time"], optional = true }
 
 [dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"
+
+[[bench]]
+name = "rocm_criterion"
+harness = false
+required-features = ["rocm", "iq3"]

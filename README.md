@@ -26,6 +26,8 @@ Every command and option is documented in [docs/cli.md](docs/cli.md). Shared set
 
 A few other entry points worth knowing about:
 
+- **ROCm architecture, optimizations & implants:** See [docs/rocm-architecture.md](docs/rocm-architecture.md), [docs/rocm-optimization-notes.md](docs/rocm-optimization-notes.md), and [docs/implants.md](docs/implants.md).
+- **Benchmarks & interactive report:** Open [benchmarks/report/index.html](benchmarks/report/index.html) for the self-contained RX 9070 XT benchmark report (Criterion suites, KV-tier throughput & needle recall, writing samples, and agent baselines), and see [benchmarks/README.md](benchmarks/README.md) to reproduce or extend runs.
 - **CUDA smoke testing (T4 or L4):** See [docs/cuda-colab.md](docs/cuda-colab.md).
 - **Policy evaluation:** Use `inkspren policy` to evaluate a designer-authored policy against JSONL game state and observations. See [examples/policies/README.md](examples/policies/README.md) for the shopkeeper and lift examples on both the CPU reference interpreter and the native GPU backend.
 
@@ -114,7 +116,7 @@ On native ROCm IQ3 Fast/Hidden sessions (`run`, `chat`, and `serve`), `inkspren`
 
 - **Automatic growing KV migration (ROCm IQ3 default):** Resident native IQ3 `run`, `chat` (including `--local-slots` and `--reuse-prefix-tokens`), and `serve` start in dense `KV8` under Fast/Hidden. Under memory pressure, older full-attention pages migrate automatically to sparse Walsh-Hadamard Transform (WHT) 4-bit KV (`KV4`) without disturbing patches or adapters; recent full-attention pages and sliding-window pages remain `KV8`, while cold pages move to RAM or a private temporary file. The Messages server won't publish migrated state as an exact checkpoint. Pass `--kv-exact` if you want guaranteed FP16 end-to-end.
 
-- **4-bit KV from token zero (`--kv4 full` or `--kv4 sparse`):** Opt-in on native ROCm IQ3 `run` and `chat` (including `/new` checkpoints, `--local-slots`, and `--reuse-prefix-tokens`) with the `fast` profile (exits with an error on other backends). Both modes store lossy 4-bit keys and values for full-attention layers from the first token while keeping sliding-window attention in FP16. `full` scans every page; `sparse` uses 2-bit Walsh-Hadamard summaries (`WHT2`) to select up to 24 older pages per KV head and query group, while always reading recent pages. Both modes grow automatically with your input (pass `--ctx` if you want an explicit cap), and long prompts use wider prefill batches when VRAM allows. Under memory pressure, older sealed pages spill to RAM and then to a private temporary file in the cache directory; `full` streams every backed page, while `sparse` fetches only the selected pages and relies on summaries for the rest. You can't combine `--kv4` with `--kv8`, `--kv-v8-on-spill`, [pre-compiled KV cartridges](docs/ikv/README.md), or `fork-exact`.
+- **4-bit KV from token zero (`--kv4 full` or `--kv4 sparse`):** Opt-in on native ROCm IQ3 `run`, `chat` (including `/new` checkpoints, `--local-slots`, and `--reuse-prefix-tokens`), and `serve` (where exact prefix checkpoint parking / `--tool-prefix-file` is skipped while `WHT2` KV4 is active) with the `fast` profile (exits with an error on other backends). Both modes store lossy 4-bit keys and values for full-attention layers from the first token while keeping sliding-window attention in FP16. `full` scans every page; `sparse` uses 2-bit Walsh-Hadamard summaries (`WHT2`) to select up to 24 older pages per KV head and query group, while always reading recent pages. Both modes grow automatically with your input (pass `--ctx` if you want an explicit cap), and long prompts use wider prefill batches when VRAM allows. Under memory pressure, older sealed pages spill to RAM and then to a private temporary file in the cache directory; `full` streams every backed page, while `sparse` fetches only the selected pages and relies on summaries for the rest. You can't combine `--kv4` with `--kv8`, `--kv-v8-on-spill`, [pre-compiled KV cartridges](docs/ikv/README.md), or `fork-exact`.
 
   ```sh
   inkspren run --model /path/to/model.gguf --kv4 full --file prompt.txt
@@ -216,6 +218,20 @@ You can guide checkpoint placement with `cache_control`:
 On Apple Silicon, `--kv-disk` trades generation speed for lower RAM usage without changing cache precision. `--kv8` cuts KV memory in half by quantizing the cache, which can change model output. See [docs/metal.md](docs/metal.md) for the Metal kernel architecture, benchmarks, and profiling commands.
 
 The upstream Metal release also includes sparse KV paging, multi-agent KV sharing, parallel batching, expert offloading, and two opt-in loopback WebUIs. See [docs/metal-upstream.md](docs/metal-upstream.md) for the release commands and backend map, and [docs/technical_report.html](docs/technical_report.html) for the upstream technical report.
+
+## Documentation & Benchmarks
+
+- **[docs/cli.md](docs/cli.md)** — Complete CLI reference, shared config keys, environment variables, and subcommands.
+- **[docs/rocm-architecture.md](docs/rocm-architecture.md)** — ROCm `gfx1201` engine architecture, memory layout, HIP graphs, KV tiers, and speculative drafting.
+- **[docs/rocm-optimization-notes.md](docs/rocm-optimization-notes.md)** — RDNA 4 (`gfx1201`) kernel optimization notes, wave-by-wave engineering log, and hardware lessons.
+- **[docs/implants.md](docs/implants.md)** — Native inference-time implants (`loop-escape`, `loopcd`, semantic probes / WSP, latent-write patches, `.imsa` adapters).
+- **[docs/iq3.md](docs/iq3.md)** — Native IQ3/IQ2 quantization fast path, setup, and override flags.
+- **[docs/ikv/README.md](docs/ikv/README.md)** — Pre-compiled `.ikv` KV cartridges.
+- **[docs/multistream.md](docs/multistream.md)** — Multi-stream concurrent inference design.
+- **[docs/metal.md](docs/metal.md)** & **[docs/metal-upstream.md](docs/metal-upstream.md)** — Apple Silicon Metal 4 backend documentation and upstream technical report ([docs/technical_report.html](docs/technical_report.html)).
+- **[docs/cuda-colab.md](docs/cuda-colab.md)** — Experimental CUDA kernel smoke testing on T4/L4.
+- **[benchmarks/report/index.html](benchmarks/report/index.html)** — Self-contained interactive HTML benchmark report (RX 9070 XT Criterion suites, KV-tier decode/prefill/needle recall, freeform writing samples, and agentic benchmark baselines).
+- **[benchmarks/README.md](benchmarks/README.md)** — Benchmark suite runner, Criterion harnesses, containerized `polytoken` eval setup, and report builder.
 
 ## License
 

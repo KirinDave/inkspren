@@ -1,0 +1,8 @@
+# Never copy local secrets or temporary files into the Docker build context.
+.env
+*.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+decks/

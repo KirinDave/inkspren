@@ -27,6 +27,71 @@ pub use inkspren_core::{GpuProfile as Profile, Kv4Selection, Scheduling};
 pub use chat::fork as local_fork;
 pub use implant::policy_head;
 
+#[cfg(all(feature = "rocm", feature = "iq3"))]
+pub mod bench_api {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Owns one loaded ROCm `Engine` + `Tokenizer` for multi-sample Criterion benchmarks
+    /// without reloading weights between iterations. Always drop one `BenchSession` before
+    /// opening another on a 16 GiB GPU.
+    pub struct BenchSession {
+        engine: Engine,
+        tk: Tokenizer,
+    }
+
+    impl BenchSession {
+        pub fn open(options: &Opts) -> Result<Self> {
+            let (engine, tk) = load_command_engine("run", options)?;
+            Ok(Self { engine, tk })
+        }
+
+        pub fn close(self) -> Result<()> {
+            reload::retire(self.engine)
+        }
+
+        pub fn encode_turn(&self, opts: &Opts, prompt: &str) -> Vec<u32> {
+            let framed = inkspren_core::first_turn(opts, prompt);
+            self.tk.encode(&framed, true)
+        }
+
+        pub fn prefill_timed(&mut self, tokens: &[u32]) -> inkspren_core::Result<Duration> {
+            let mut session = fresh_session(&mut self.engine, self.tk.eos);
+            session.reset()?;
+            session.prepare(tokens.len())?;
+            session.engine.device.stream.synchronize().map_err(GpuError::from)?;
+            let started = Instant::now();
+            let _ = session.prefill(tokens, true)?;
+            session.engine.device.stream.synchronize().map_err(GpuError::from)?;
+            Ok(started.elapsed())
+        }
+
+        pub fn decode_timed(
+            &mut self,
+            prompt: &[u32],
+            max_tokens: usize,
+            temp: f32,
+            seed: u64,
+        ) -> inkspren_core::Result<(usize, Duration)> {
+            let softcap = self.engine.model.softcap;
+            let mut session = fresh_session(&mut self.engine, self.tk.eos);
+            session.reset()?;
+            session.prepare(prompt.len() + max_tokens + 16)?;
+            let first = session.prefill(prompt, temp <= 0.0)?;
+            session.engine.device.stream.synchronize().map_err(GpuError::from)?;
+            let mut sampler = Sampler::new(temp, 64, 0.95, softcap, seed);
+            let started = Instant::now();
+            let mut count = 0usize;
+            session.generate(first, max_tokens, &mut sampler, |_| {
+                count += 1;
+                true
+            })?;
+            session.engine.device.stream.synchronize().map_err(GpuError::from)?;
+            Ok((count, started.elapsed()))
+        }
+    }
+}
+
 pub fn available_vram_bytes() -> Option<u64> {
     driver::available_vram_bytes()
 }
@@ -1931,10 +1996,10 @@ fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<(
     if options.kv4.is_none() {
         return Ok(());
     }
-    if !matches!(cmd, "run" | "chat") {
+    if !matches!(cmd, "run" | "chat" | "serve") {
         return Err(ScheduleError::UnsupportedOption {
             option: "--kv4",
-            requirement: "available for native GPU run and chat",
+            requirement: "available for native GPU run, chat, and serve",
         }
         .into());
     }

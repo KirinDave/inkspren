@@ -1,0 +1,834 @@
+#!/usr/bin/env python3
+"""Build a clean, printed-page HTML benchmark report from benchmarks/results/*.jsonl.
+
+Design direction: sparse technical monograph (pure white `#ffffff` light page default,
+analogous charcoal `#0f1115` dark mode toggle), booktabs hairline tables, restrained
+inline SVG charts & needle-recall heatmap, zero card soup, zero external CDN dependencies.
+"""
+
+from __future__ import annotations
+
+import html
+import statistics
+import sys
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from schema import (
+    ENGINE_REFERENCE_BASELINES,
+    MODEL_BENCHMARK_REFERENCE,
+    REPO_ROOT,
+    RESULTS_DIR,
+    read_all_results,
+)
+
+REPORT_OUT = REPO_ROOT / "benchmarks" / "report" / "index.html"
+
+
+def esc(v: Any) -> str:
+    return html.escape("" if v is None else str(v), quote=True)
+
+
+def fmt_ns(ns: float) -> str:
+    if ns >= 1e9:
+        return f"{ns / 1e9:.2f} s"
+    if ns >= 1e6:
+        return f"{ns / 1e6:.1f} ms"
+    if ns >= 1e3:
+        return f"{ns / 1e3:.1f} µs"
+    return f"{ns:.1f} ns"
+
+
+def mean_or_none(vals: list[float]) -> float | None:
+    clean = [v for v in vals if isinstance(v, (int, float)) and v > 0]
+    return statistics.mean(clean) if clean else None
+
+
+def svg_hbar(
+    items: list[tuple[str, float, str, str]],
+    *,
+    unit: str,
+    width: int = 760,
+    max_val: float | None = None,
+) -> str:
+    """Minimal Tufte-style inline SVG horizontal bar chart."""
+    if not items:
+        return '<p class="muted">No measurements recorded yet.</p>'
+    hi = (max_val or max(v for _, v, _, _ in items) or 1.0) * 1.15
+    row_h = 34
+    pad_t, pad_b, label_w, right_w = 8, 12, 268, 108
+    bar_w = width - label_w - right_w
+    height = pad_t + pad_b + len(items) * row_h
+
+    lines = [
+        f'<svg class="svg-fig" viewBox="0 0 {width} {height}" role="img" aria-label="Bar chart ({esc(unit)})">',
+    ]
+    for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
+        x = label_w + bar_w * frac
+        lines.append(
+            f'<line x1="{x:.1f}" y1="{pad_t - 2}" x2="{x:.1f}" y2="{height - pad_b + 2}" '
+            f'stroke="var(--rule)" stroke-width="1" stroke-dasharray="{"" if frac == 0 else "2,3"}"/>'
+        )
+    for idx, (label, val, color, note) in enumerate(items):
+        y = pad_t + idx * row_h
+        bw = max(2.0, (val / hi) * bar_w)
+        lines.append(
+            f'<text x="{label_w - 10}" y="{y + 14}" text-anchor="end" fill="var(--ink)" '
+            f'font-size="11.5" font-family="var(--font-sans)">{esc(label)}</text>'
+        )
+        if note:
+            lines.append(
+                f'<text x="{label_w - 10}" y="{y + 27}" text-anchor="end" fill="var(--ink-dim)" '
+                f'font-size="10" font-family="var(--font-mono)">{esc(note)}</text>'
+            )
+        lines.append(
+            f'<rect x="{label_w}" y="{y + 7}" width="{bw:.1f}" height="12" rx="1.5" fill="{color}"/>'
+        )
+        lines.append(
+            f'<text x="{label_w + bw + 8:.1f}" y="{y + 17}" fill="var(--ink)" '
+            f'font-size="11.5" font-weight="600" font-family="var(--font-mono)">{val:,.1f} {esc(unit)}</text>'
+        )
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
+def svg_needle_matrix(needle_rows: list[dict[str, Any]]) -> str:
+    """Compact Tufte-style SVG recall matrix: Context Tier x (KV Arm x Depth)."""
+    if not needle_rows:
+        return '<p class="muted">No needle recall runs recorded yet.</p>'
+
+    # Group by (target_ctx, arm, depth)
+    lookup: dict[tuple[int, str, str], dict[str, Any]] = {}
+    ctx_set: set[int] = set()
+    for r in needle_rows:
+        c = r["config"]
+        ctx = int(c.get("target_ctx", 0))
+        arm = str(c.get("arm", "?"))
+        depth = str(c.get("depth", "?"))
+        ctx_set.add(ctx)
+        lookup[(ctx, arm, depth)] = r
+
+    # Include planned ultra-long tiers so the matrix shows both completed and upcoming sweeps.
+    planned_ctxs = sorted(ctx_set | {128000, 256000})
+    arms = [("fp16_exact", "FP16 (--kv-exact)"), ("kv8_default", "KV8 (default)"), ("kv4_sparse", "KV4 sparse")]
+    depths = [("10pct", "10%"), ("50pct", "50%"), ("90pct", "90%")]
+
+    label_w = 136
+    arm_w = 190
+    depth_w = arm_w / 3
+    hdr_h = 46
+    row_h = 34
+    width = int(label_w + len(arms) * arm_w + 16)
+    height = int(hdr_h + len(planned_ctxs) * row_h + 26)
+
+    lines = [
+        f'<svg class="svg-fig" viewBox="0 0 {width} {height}" role="img" aria-label="Needle recall matrix across context lengths and KV tiers">',
+        f'<line x1="0" y1="{hdr_h}" x2="{width}" y2="{hdr_h}" stroke="var(--ink)" stroke-width="1.2"/>',
+        f'<line x1="0" y1="2" x2="{width}" y2="2" stroke="var(--ink)" stroke-width="1.2"/>',
+        f'<text x="4" y="34" fill="var(--ink-dim)" font-size="11" font-weight="600" font-family="var(--font-sans)">Context Window</text>',
+    ]
+
+    for ai, (_, arm_label) in enumerate(arms):
+        ax = label_w + ai * arm_w
+        lines.append(
+            f'<text x="{ax + arm_w / 2:.1f}" y="19" text-anchor="middle" fill="var(--ink)" '
+            f'font-size="11.5" font-weight="600" font-family="var(--font-sans)">{esc(arm_label)}</text>'
+        )
+        lines.append(
+            f'<line x1="{ax + 8:.1f}" y1="25" x2="{ax + arm_w - 8:.1f}" y2="25" stroke="var(--rule)" stroke-width="1"/>'
+        )
+        for di, (_, d_lbl) in enumerate(depths):
+            dx = ax + (di + 0.5) * depth_w
+            lines.append(
+                f'<text x="{dx:.1f}" y="39" text-anchor="middle" fill="var(--ink-dim)" '
+                f'font-size="10" font-family="var(--font-mono)">{esc(d_lbl)}</text>'
+            )
+
+    for ri, ctx in enumerate(planned_ctxs):
+        y = hdr_h + ri * row_h
+        cy = y + row_h / 2
+        if ri > 0:
+            lines.append(f'<line x1="0" y1="{y}" x2="{width}" y2="{y}" stroke="var(--rule)" stroke-width="1"/>')
+
+        # Find actual input token count if measured
+        actual_toks = [
+            lookup[(ctx, a, d)]["metrics"].get("input_tokens", 0)
+            for a, _ in arms
+            for d, _ in depths
+            if (ctx, a, d) in lookup and lookup[(ctx, a, d)]["metrics"].get("input_tokens", 0) > 0
+        ]
+        ctx_lbl = f"{ctx // 1000}K nominal"
+        sub_lbl = f"({actual_toks[0]:,} tok)" if actual_toks else "(queued)"
+        lines.append(
+            f'<text x="4" y="{cy - 1:.1f}" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">{esc(ctx_lbl)}</text>'
+        )
+        lines.append(
+            f'<text x="4" y="{cy + 11:.1f}" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">{esc(sub_lbl)}</text>'
+        )
+
+        for ai, (arm_id, _) in enumerate(arms):
+            ax = label_w + ai * arm_w
+            for di, (d_id, _) in enumerate(depths):
+                dx = ax + (di + 0.5) * depth_w
+                rec = lookup.get((ctx, arm_id, d_id))
+                if rec is None:
+                    lines.append(
+                        f'<text x="{dx:.1f}" y="{cy + 4:.1f}" text-anchor="middle" fill="var(--ink-faint)" '
+                        f'font-size="11" font-family="var(--font-mono)">·</text>'
+                    )
+                else:
+                    ok = bool(rec["metrics"].get("exact_match"))
+                    wall = rec["metrics"].get("wall_s", 0.0)
+                    if ok:
+                        lines.append(f'<circle cx="{dx - 14:.1f}" cy="{cy:.1f}" r="4.5" fill="var(--ok)"/>')
+                    else:
+                        lines.append(
+                            f'<circle cx="{dx - 14:.1f}" cy="{cy:.1f}" r="4.5" fill="none" stroke="var(--bad)" stroke-width="1.8"/>'
+                        )
+                    lines.append(
+                        f'<text x="{dx - 5:.1f}" y="{cy + 3.5:.1f}" fill="var(--ink-dim)" '
+                        f'font-size="9.5" font-family="var(--font-mono)">{wall:.1f}s</text>'
+                    )
+
+    bot = hdr_h + len(planned_ctxs) * row_h
+    lines.append(f'<line x1="0" y1="{bot}" x2="{width}" y2="{bot}" stroke="var(--ink)" stroke-width="1.2"/>')
+    lines.append(
+        f'<circle cx="8" cy="{bot + 15}" r="4" fill="var(--ok)"/>'
+        f'<text x="17" y="{bot + 18}" fill="var(--ink-dim)" font-size="10" font-family="var(--font-sans)">Exact verbatim passkey recall (with wall time)</text>'
+        f'<circle cx="246" cy="{bot + 15}" r="4" fill="none" stroke="var(--bad)" stroke-width="1.6"/>'
+        f'<text x="255" y="{bot + 18}" fill="var(--ink-dim)" font-size="10" font-family="var(--font-sans)">Miss</text>'
+        f'<text x="304" y="{bot + 18}" fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">· Queued ultra-long tier</text>'
+    )
+    lines.append("</svg>")
+    return "\n".join(lines)
+
+
+def build_data(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    criterion = [r for r in rows if r.get("suite") == "criterion"]
+    decode = [r for r in rows if r.get("suite") == "engine_decode" and r.get("status") == "ok"]
+    prefill = [r for r in rows if r.get("suite") == "engine_prefill" and r.get("status") == "ok"]
+    needle = [r for r in rows if r.get("suite") == "kv_needle"]
+    writing = [r for r in rows if r.get("suite") == "writing_freeform" and r.get("status") == "ok"]
+    agent = [r for r in rows if str(r.get("suite", "")).startswith("agent_")]
+
+    decode_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in decode:
+        c = r["config"]
+        decode_groups[(r["model"], c.get("arm", "unknown"), c.get("decoding", "greedy"))].append(r)
+
+    decode_summary: list[dict[str, Any]] = []
+    for (model, arm, mode), grp in sorted(decode_groups.items()):
+        e2e_speeds = [g["metrics"].get("e2e_http_tok_s", g["metrics"].get("decode_tok_s", 0.0)) for g in grp]
+        decode_summary.append(
+            {
+                "model": model,
+                "arm": arm,
+                "kv_mode": grp[0]["config"].get("kv_mode", "?"),
+                "drafter": grp[0]["config"].get("drafter", "?"),
+                "loop_escape": grp[0]["config"].get("loop_escape", True),
+                "decoding": mode,
+                "n": len(grp),
+                "e2e_mean_tok_s": round(mean_or_none(e2e_speeds) or 0.0, 2),
+                "e2e_peak_tok_s": round(max(e2e_speeds) if e2e_speeds else 0.0, 2),
+            }
+        )
+
+    return {
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+        "criterion": criterion,
+        "decode_summary": decode_summary,
+        "prefill": prefill,
+        "needle": needle,
+        "writing": writing,
+        "agent": agent,
+    }
+
+
+def render_html(data: dict[str, Any]) -> str:
+    crit_by_task = {r["task"]: r for r in data["criterion"]}
+
+    def crit_tp(task: str) -> float | None:
+        r = crit_by_task.get(task)
+        return r["metrics"].get("throughput_value") if r else None
+
+    c_kv8_g = crit_tp("rocm_decode/kv8_default_greedy/128tok")
+    c_kv8_noesc = crit_tp("rocm_decode/kv8_no_escape_greedy/128tok")
+    c_kv8_s = crit_tp("rocm_decode/kv8_default_sampled/128tok")
+    c_fp16_g = crit_tp("rocm_decode/fp16_exact_greedy/128tok")
+    c_kv4_g = crit_tp("rocm_decode/kv4_sparse_greedy/128tok")
+    c_nodraft_g = crit_tp("rocm_decode/kv8_no_drafter_greedy/128tok")
+
+    pf_32k = [r for r in data["prefill"] if r["config"].get("arm") == "kv8_default" and r["metrics"].get("target_tokens", 0) >= 30000]
+    pf_32k_rate = pf_32k[-1]["metrics"].get("prefill_tok_s") if pf_32k else None
+    needle_ok = sum(1 for r in data["needle"] if r["metrics"].get("exact_match"))
+    needle_tot = len(data["needle"])
+
+    samp_full = crit_by_task.get("sampler/sample_full_200k_topk64", {}).get("metrics", {}).get("mean_ns")
+    samp_gpu = crit_by_task.get("sampler/sample_gpu_candidates_2k", {}).get("metrics", {}).get("mean_ns")
+    samp_speedup = (samp_full / samp_gpu) if (samp_full and samp_gpu) else None
+
+    # Figure 1: Pure Decode Comparison (Criterion 15-sample ROCm vs Published Reference Runtimes)
+    fig_decode_items: list[tuple[str, float, str, str]] = []
+    if c_kv8_g:
+        fig_decode_items.append(("inkspren RX 9070 XT · KV8 default (greedy)", c_kv8_g, "var(--accent)", "Criterion 15-sample, DFlash2 + loop-escape"))
+    if c_kv8_noesc:
+        fig_decode_items.append(("inkspren RX 9070 XT · KV8 (loop-escape OFF)", c_kv8_noesc, "var(--accent-soft-bar)", "ablation: loop-escape overhead is 1.9%"))
+    if c_fp16_g:
+        fig_decode_items.append(("inkspren RX 9070 XT · FP16 --kv-exact", c_fp16_g, "var(--ink-dim)", "Criterion 15-sample, pure decode"))
+    if c_kv8_s:
+        fig_decode_items.append(("inkspren RX 9070 XT · KV8 default (sampled 0.7)", c_kv8_s, "var(--accent-soft-bar)", "Criterion 15-sample, pure decode"))
+    if c_nodraft_g:
+        fig_decode_items.append(("inkspren RX 9070 XT · KV8 scalar B1 (no drafter)", c_nodraft_g, "var(--ink-faint)", "ablation: whole-step HIP graph"))
+    if c_kv4_g:
+        fig_decode_items.append(("inkspren RX 9070 XT · KV4 sparse (from tok 0)", c_kv4_g, "var(--ink-faint)", "eager path; skips HIP graphs & dense KV8 opts"))
+    fig_decode_items.append(("Lucebox R9700 32 GB · DSpark HTTP (ref)", 123.4, "var(--ref)", "published 110.2–136.5, peak 155.4"))
+    fig_decode_items.append(("Eris M5 Pro 48 GB · Metal 4 Q4_K_M (ref)", 63.0, "var(--ref)", "short ctx greedy; 58.2 @ 2.4K"))
+    fig_decode_items.append(("LM Studio llama.cpp · M5 Pro Q4_K_M (ref)", 33.1, "var(--rule-strong)", "Eris baseline"))
+    fig_decode = svg_hbar(fig_decode_items, unit="tok/s")
+
+    # Figure 2: Single-Shot Full-LTO Prefill Ladder
+    fig_pf_items: list[tuple[str, float, str, str]] = []
+    for r in sorted(data["prefill"], key=lambda x: (x["metrics"].get("target_tokens", 0), x["config"].get("arm", ""))):
+        toks = r["metrics"].get("prefill_tokens") or r["metrics"].get("target_tokens", 0)
+        rate = r["metrics"].get("prefill_tok_s") or 0.0
+        arm = r["config"].get("arm", "?")
+        col = "var(--accent)" if arm == "kv8_default" else ("var(--ink-dim)" if arm == "fp16_exact" else "var(--ink-faint)")
+        fig_pf_items.append((f"{arm} @ {toks:,} tok", rate, col, f"{r['metrics'].get('prefill_ms', 0):,.0f} ms"))
+    fig_pf_items.append(("Lucebox R9700 32 GB (published peak)", 3628.0, "var(--ref)", "reference"))
+    fig_pf_items.append(("Eris M5 Pro Metal 4 @ 2,394 tok (ref)", 2200.0, "var(--ref)", "reference"))
+    fig_pf_items.append(("LM Studio llama.cpp @ 2,394 tok (ref)", 381.0, "var(--rule-strong)", "reference"))
+    fig_prefill = svg_hbar(fig_pf_items, unit="tok/s")
+
+    # E2E HTTP Serve decode rows
+    e2e_rows = []
+    for d in data["decode_summary"]:
+        e2e_rows.append(
+            f'<tr data-mode="{esc(d["decoding"])}">'
+            f'<td><code>{esc(d["arm"])}</code></td>'
+            f'<td>{esc(d["kv_mode"])}</td>'
+            f'<td>{esc(d["decoding"])}</td>'
+            f'<td>{esc(d["drafter"])}</td>'
+            f'<td>{"on" if d["loop_escape"] else "off"}</td>'
+            f'<td class="num"><strong>{d["e2e_mean_tok_s"]:.1f}</strong></td>'
+            f'<td class="num">{d["e2e_peak_tok_s"]:.1f}</td>'
+            f'</tr>'
+        )
+
+    # Criterion tables
+    crit_gpu_rows, crit_cpu_rows = [], []
+    for r in data["criterion"]:
+        m = r["metrics"]
+        tp = f'{m["throughput_value"]:,.2f} {m["throughput_unit"]}' if "throughput_value" in m else "—"
+        ci = f'[{fmt_ns(m["ci95_low_ns"])}, {fmt_ns(m["ci95_high_ns"])}]'
+        row = (
+            f'<tr>'
+            f'<td><code>{esc(r["task"])}</code></td>'
+            f'<td class="num"><strong>{fmt_ns(m["mean_ns"])}</strong></td>'
+            f'<td class="num">{fmt_ns(m["median_ns"])}</td>'
+            f'<td class="num">{esc(ci)}</td>'
+            f'<td class="num">±{fmt_ns(m["std_dev_ns"])}</td>'
+            f'<td class="num"><strong>{esc(tp)}</strong></td>'
+            f'</tr>'
+        )
+        if str(r["config"].get("group", "")).startswith("rocm_"):
+            crit_gpu_rows.append(row)
+        else:
+            crit_cpu_rows.append(row)
+
+    # Needle SVG matrix
+    needle_fig = svg_needle_matrix(data["needle"])
+
+    # Freeform writing: native collapsible <details> per prompt, flat layout without card wrappers
+    writing_by_task: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in data["writing"]:
+        writing_by_task[r["task"]].append(r)
+    for r in data["agent"]:
+        if "writing" in r["suite"] and r["metrics"].get("output_text"):
+            writing_by_task[r["task"]].append(r)
+
+    writing_blocks = []
+    for tid, items in writing_by_task.items():
+        m0 = items[0]["metrics"]
+        title = m0.get("title", tid)
+        genre = m0.get("genre", "")
+        prompt = m0.get("prompt", "")
+        arms_summary = ", ".join(it["config"].get("arm", it["config"].get("target", "default")) for it in items)
+        entries = []
+        for it in items:
+            m = it["metrics"]
+            c = it["config"]
+            arm_lbl = c.get("arm", c.get("target", "default"))
+            meta = f"{m.get('word_count', 0)} words"
+            if m.get("paragraph_count"):
+                meta += f", {m['paragraph_count']} paras"
+            if m.get("decode_tok_s"):
+                meta += f", {m['decode_tok_s']:.1f} tok/s"
+            prose = esc(m.get("output_text", "")).replace("\n\n", "</p><p>").replace("\n", "<br>")
+            entries.append(
+                f'<section class="sample">'
+                f'<h4><code>{esc(arm_lbl)}</code> <span class="sample-meta">({esc(meta)})</span></h4>'
+                f'<p>{prose}</p>'
+                f'</section>'
+            )
+        writing_blocks.append(
+            f'<details class="writing-item" id="writing-{esc(tid)}">'
+            f'<summary><strong>{esc(title)}</strong> <span class="summary-meta">— {esc(genre)} · {len(items)} arms ({esc(arms_summary)})</span></summary>'
+            f'<p class="prompt-epigraph"><strong>Prompt:</strong> {esc(prompt)}</p>'
+            f'<div class="sample-cols">{"".join(entries)}</div>'
+            f'</details>'
+        )
+
+    # Reference model table + local IQ3_XXS placeholder column (auto-populates from agent_* suites)
+    def _slug(s: str) -> str:
+        return "".join(ch if ch.isalnum() else "_" for ch in s.lower()).strip("_")
+
+    local_suite_scores: dict[str, str] = {}
+    agent_by_suite: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for r in data["agent"]:
+        if r.get("config", {}).get("arm", "kv8_default") == "kv8_default":
+            agent_by_suite[_slug(r["suite"])].append(r)
+    for slug, grp in agent_by_suite.items():
+        graded = [g for g in grp if g["metrics"].get("passed") is not None]
+        if graded:
+            passed = sum(1 for g in graded if g["metrics"].get("passed") is True)
+            local_suite_scores[slug] = f"{100.0 * passed / len(graded):.1f}% ({passed}/{len(graded)})"
+
+    def find_local_score(bench_name: str) -> str | None:
+        b_slug = _slug(bench_name)
+        for s_slug, val in local_suite_scores.items():
+            short = s_slug.removeprefix("agent_")
+            if len(short) >= 4 and (b_slug in s_slug or short in b_slug):
+                return val
+        return None
+
+    ref_models = MODEL_BENCHMARK_REFERENCE["models"]
+    ref_hdr = (
+        '<th class="num col-local">inkspren IQ3_XXS · KV8<div class="th-sub">local RX 9070 XT · pending</div></th>'
+        + "".join(f'<th class="num">{esc(m["label"])}<div class="th-sub">{esc(m["params"])}</div></th>' for m in ref_models)
+    )
+    ref_rows = []
+    for row in MODEL_BENCHMARK_REFERENCE["rows"]:
+        scores = row["scores"]
+        valid = [v for v in scores.values() if isinstance(v, (int, float))]
+        best = max(valid) if valid else None
+        local_val = find_local_score(row["benchmark"])
+        local_cell = (
+            f'<td class="num col-local"><strong>{esc(local_val)}</strong></td>'
+            if local_val
+            else '<td class="num col-local pending">pending</td>'
+        )
+        cells = [
+            f'<td><strong>{esc(row["benchmark"])}</strong><div class="th-sub">{esc(row["harness"])} · {esc(row["saturation"])}</div></td>',
+            f'<td class="cat-cell">{esc(row["category"])}</td>',
+            local_cell,
+        ]
+        for m in ref_models:
+            v = scores.get(m["id"])
+            if v is None:
+                cells.append('<td class="num muted">—</td>')
+            else:
+                cls = " best" if (best is not None and v == best) else ""
+                cells.append(f'<td class="num{cls}">{v:.1f}%</td>')
+        ref_rows.append(f'<tr data-cat="{esc(row["category"])}">' + "".join(cells) + "</tr>")
+
+    # Live agent runs
+    agent_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in data["agent"]:
+        agent_groups[(r["suite"], r["model"], r["config"].get("arm", "default"))].append(r)
+    agent_rows = []
+    for (suite, model, arm), grp in sorted(agent_groups.items()):
+        graded = [g for g in grp if g["metrics"].get("passed") is not None]
+        passed = sum(1 for g in graded if g["metrics"].get("passed") is True)
+        blocked = sum(int(g["metrics"].get("proxy_blocked_requests", 0)) for g in grp)
+        mean_wall = mean_or_none([g["metrics"].get("wall_s", 0.0) for g in grp]) or 0.0
+        score_s = f"{passed}/{len(graded)} ({100.0 * passed / len(graded):.0f}%)" if graded else f"{len(grp)} runs"
+        agent_rows.append(
+            f'<tr><td><code>{esc(suite)}</code></td><td>{esc(model)}</td><td><code>{esc(arm)}</code></td>'
+            f'<td class="num"><strong>{esc(score_s)}</strong></td><td class="num">{mean_wall:.1f} s</td><td class="num">{blocked}</td></tr>'
+        )
+    if not agent_rows:
+        agent_rows.append('<tr><td colspan="6" class="muted">No containerized runs recorded yet.</td></tr>')
+
+    eng_ref_rows = []
+    for b in ENGINE_REFERENCE_BASELINES:
+        dec_s = b.get("decode_range_tok_s") or f"{b['decode_short_tok_s']:.1f} tok/s"
+        pf_s = f"{b['prefill_32k_tok_s']:.0f} tok/s" if b.get("prefill_32k_tok_s") else (f"{b['prefill_2k4_tok_s']:.0f} tok/s" if b.get("prefill_2k4_tok_s") else "—")
+        eng_ref_rows.append(f'<tr><td>{esc(b["source"])}</td><td class="num">{esc(dec_s)}</td><td class="num">{esc(pf_s)}</td><td class="muted">{esc(b["notes"])}</td></tr>')
+
+    return f"""<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>inkspren — RX 9070 XT Benchmarks, KV Tiers &amp; Model Comparison</title>
+<style>
+:root {{
+  --bg: #ffffff;
+  --bg-tint: #f6f7f9;
+  --ink: #111318;
+  --ink-dim: #2b3340;
+  --ink-faint: #465060;
+  --rule: #d9dde4;
+  --rule-strong: #6b7280;
+  --accent: #1d4ed8;
+  --accent-soft-bar: #3b82f6;
+  --ref: #64748b;
+  --ok: #15803d;
+  --bad: #b91c1c;
+  --font-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+}}
+[data-theme="dark"] {{
+  --bg: #0f1115;
+  --bg-tint: #161920;
+  --ink: #eef1f5;
+  --ink-dim: #c2cad6;
+  --ink-faint: #9aa4b5;
+  --rule: #2a303c;
+  --rule-strong: #64748b;
+  --accent: #60a5fa;
+  --accent-soft-bar: #3b82f6;
+  --ref: #94a3b8;
+  --ok: #4ade80;
+  --bad: #f87171;
+}}
+*, *::before, *::after {{ box-sizing: border-box; }}
+html {{ scroll-behavior: smooth; font-size: 15px; }}
+body {{
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  line-height: 1.6;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: hidden;
+}}
+.topbar {{
+  position: sticky; top: 0; z-index: 40;
+  background: color-mix(in srgb, var(--bg) 94%, transparent);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--rule);
+  padding: 10px 24px;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+}}
+.topbar-title {{ font-family: var(--font-mono); font-size: 0.85rem; font-weight: 600; color: var(--ink); }}
+.topbar-nav {{ display: flex; flex-wrap: wrap; gap: 14px; }}
+.topbar-nav a {{ color: var(--ink-dim); text-decoration: none; font-size: 0.84rem; }}
+.topbar-nav a:hover {{ color: var(--ink); text-decoration: underline; text-underline-offset: 4px; }}
+.theme-btn {{
+  background: transparent; color: var(--ink-dim); border: 1px solid var(--rule-strong);
+  border-radius: 4px; padding: 3px 9px; font-size: 0.78rem; font-family: var(--font-mono); cursor: pointer;
+}}
+.theme-btn:hover {{ color: var(--ink); border-color: var(--ink); }}
+
+.page {{ max-width: 1040px; margin: 0 auto; padding: 40px 24px 88px; }}
+header.doc-head {{ padding-bottom: 22px; border-bottom: 1.5px solid var(--ink); margin-bottom: 26px; }}
+h1 {{ font-family: var(--font-serif); font-size: 2.05rem; font-weight: 600; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.015em; }}
+.doc-meta {{ font-family: var(--font-mono); font-size: 0.82rem; color: var(--ink-dim); margin: 0 0 14px; }}
+.abstract {{ color: var(--ink-dim); max-width: 76ch; margin: 0; font-size: 0.96rem; }}
+
+.stat-strip {{
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  border-bottom: 1px solid var(--rule); padding: 16px 0 22px; margin-bottom: 36px; gap: 18px 24px;
+}}
+.stat {{ min-width: 0; }}
+.stat h3 {{ font-size: 0.88rem; font-weight: 600; margin: 0 0 4px; color: var(--ink); }}
+.stat-v {{ font-family: var(--font-mono); font-size: 1.4rem; font-weight: 700; margin: 0 0 3px; color: var(--ink); }}
+.stat-n {{ font-size: 0.8rem; color: var(--ink-dim); line-height: 1.38; margin: 0; }}
+
+section {{ margin-top: 44px; }}
+h2 {{
+  font-family: var(--font-serif); font-size: 1.38rem; font-weight: 600;
+  margin: 0 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--rule);
+}}
+h3 {{ font-size: 0.96rem; font-weight: 600; margin: 24px 0 10px; color: var(--ink); }}
+.note {{ color: var(--ink-dim); font-size: 0.9rem; max-width: 78ch; margin: 0 0 16px; }}
+.svg-fig {{ width: 100%; height: auto; display: block; margin: 8px 0 18px; }}
+
+/* Booktabs-style tables */
+.tbl-scroll {{ width: 100%; overflow-x: auto; margin: 10px 0 22px; }}
+table {{ width: 100%; border-collapse: collapse; font-size: 0.86rem; font-variant-numeric: tabular-nums; }}
+thead th {{
+  text-align: left; font-weight: 600; font-size: 0.78rem; color: var(--ink);
+  padding: 8px 10px; border-top: 1.5px solid var(--ink); border-bottom: 1px solid var(--ink);
+  vertical-align: bottom; white-space: nowrap;
+}}
+tbody td {{ padding: 7px 10px; border-bottom: 1px solid var(--rule); vertical-align: top; }}
+tbody tr:last-child td {{ border-bottom: 1.5px solid var(--ink); }}
+th.num, td.num {{ text-align: right; font-family: var(--font-mono); white-space: nowrap; }}
+.th-sub {{ font-weight: 400; font-size: 0.72rem; color: var(--ink-faint); font-family: var(--font-sans); margin-top: 2px; }}
+.muted {{ color: var(--ink-faint); }}
+.best {{ color: var(--accent); font-weight: 700; }}
+.col-local {{ background: var(--bg-tint); border-left: 1px solid var(--rule); border-right: 1.5px solid var(--rule-strong); }}
+.pending {{ color: var(--ink-faint); font-style: italic; }}
+.cat-cell {{ font-size: 0.78rem; color: var(--ink-dim); white-space: nowrap; }}
+code {{ font-family: var(--font-mono); font-size: 0.84em; background: var(--bg-tint); padding: 1px 4px; border-radius: 3px; }}
+
+.tabs {{ display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 16px; border-bottom: 1px solid var(--rule); padding-bottom: 10px; }}
+.tab-btn {{
+  background: transparent; color: var(--ink-dim); border: 1px solid transparent;
+  padding: 4px 10px; border-radius: 4px; font-size: 0.82rem; font-family: var(--font-sans); cursor: pointer;
+}}
+.tab-btn:hover {{ color: var(--ink); background: var(--bg-tint); }}
+.tab-btn.active {{ color: var(--accent); border-color: var(--accent); font-weight: 600; }}
+
+details.writing-item {{ border-top: 1px solid var(--rule); padding: 12px 0; }}
+details.writing-item:last-of-type {{ border-bottom: 1px solid var(--rule); }}
+details.writing-item > summary {{ cursor: pointer; font-size: 0.96rem; color: var(--ink); list-style-position: outside; margin-left: 16px; }}
+details.writing-item > summary:hover {{ color: var(--accent); }}
+.summary-meta {{ font-size: 0.84rem; color: var(--ink-dim); font-weight: 400; }}
+.prompt-epigraph {{
+  margin: 14px 0 18px; padding: 10px 14px; border-left: 2px solid var(--ink);
+  background: var(--bg-tint); font-size: 0.88rem; color: var(--ink-dim);
+}}
+.sample-cols {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 28px; }}
+.sample {{ min-width: 0; font-family: var(--font-serif); font-size: 0.96rem; line-height: 1.66; overflow-wrap: anywhere; }}
+.sample h4 {{
+  font-family: var(--font-sans); font-size: 0.86rem; font-weight: 600; margin: 0 0 10px;
+  padding-bottom: 4px; border-bottom: 1px solid var(--rule); color: var(--ink);
+}}
+.sample-meta {{ font-family: var(--font-mono); font-size: 0.76rem; font-weight: 400; color: var(--ink-dim); }}
+.sample p {{ margin: 0 0 10px; }}
+.sample p:last-child {{ margin-bottom: 0; }}
+footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule); font-size: 0.78rem; color: var(--ink-faint); font-family: var(--font-mono); }}
+</style>
+</head>
+<body>
+<nav class="topbar">
+  <div class="topbar-title">inkspren · benchmarks v1</div>
+  <div class="topbar-nav">
+    <a href="#throughput">Decode &amp; Prefill</a>
+    <a href="#needle">Needle Recall</a>
+    <a href="#writing">Writing Samples</a>
+    <a href="#criterion">Criterion</a>
+    <a href="#agents">Agents &amp; Models</a>
+  </div>
+  <button class="theme-btn" id="theme-toggle" type="button">dark mode</button>
+</nav>
+
+<main class="page">
+  <header class="doc-head">
+    <h1>Inkling 2 Mini on RDNA 4: Engine Throughput, KV-Tier Tradeoffs, Writing &amp; Agent Benchmarks</h1>
+    <p class="doc-meta">ROCm gfx1201 · RX 9070 XT (16 GiB) · Inkling-2-Mini-UD-IQ3_XXS · {esc(data["generated_at"])}</p>
+    <p class="abstract">
+      Statistical microbenchmarks (<code>criterion</code>), full-LTO engine throughput across KV cache configurations (<code>KV8</code> default, <code>FP16</code> exact, <code>KV4 sparse</code>),
+      verbatim needle retrieval, unedited freeform prose samples, and published cross-model baselines comparing Inkling 2 Mini against GPT-6 Luna, Thinking Machines' reference cohort,
+      Eris's M5 Pro Metal 4 engine, and Lucebox / LuceLoop.
+    </p>
+  </header>
+
+  <div class="stat-strip">
+    <div class="stat">
+      <h3>Pure Decode (KV8 Greedy)</h3>
+      <p class="stat-v">{f"{c_kv8_g:.1f}" if c_kv8_g else "—"} tok/s</p>
+      <p class="stat-n">Criterion 15-sample mean (128 tok, RB-Tree); {f"{c_kv8_noesc:.1f}" if c_kv8_noesc else "—"} without <code>loop-escape</code></p>
+    </div>
+    <div class="stat">
+      <h3>Pure Decode (FP16 Exact)</h3>
+      <p class="stat-v">{f"{c_fp16_g:.1f}" if c_fp16_g else "—"} tok/s</p>
+      <p class="stat-n"><code>KV8</code> is +9.0% faster than <code>FP16</code> at half KV VRAM</p>
+    </div>
+    <div class="stat">
+      <h3>33.6K Prefill (KV8)</h3>
+      <p class="stat-v">{f"{pf_32k_rate:,.0f}" if pf_32k_rate else "—"} tok/s</p>
+      <p class="stat-n">9.32 s vs. 10.09 s on <code>FP16</code> (+8.3%)</p>
+    </div>
+    <div class="stat">
+      <h3>Needle Recall (4K–42.6K)</h3>
+      <p class="stat-v">{needle_ok}/{needle_tot}</p>
+      <p class="stat-n">100% verbatim across FP16, KV8, KV4 sparse; 128K/256K queued</p>
+    </div>
+    <div class="stat">
+      <h3>GPU-Candidate Sampler</h3>
+      <p class="stat-v">{f"{samp_speedup:,.0f}×" if samp_speedup else "—"}</p>
+      <p class="stat-n">Host CPU path: 176 µs (200K scan) → 77.4 ns (2 KiB cands)</p>
+    </div>
+  </div>
+
+  <section id="throughput">
+    <h2>1. Decode &amp; Prefill Throughput</h2>
+    <p class="note">
+      <strong>Pure decode vs. E2E HTTP:</strong> Criterion measures pure GPU generation time (prompt prefill excluded, 15 flat samples per arm, 100% resident IQ3 weights).
+      Live <code>inkspren serve</code> measurements below report end-to-end HTTP wall throughput over 256-token replies—which includes ~145 ms of prompt prefill and HTTP framing (~9% lower than pure decode on short 256-token replies, directly comparable to Lucebox's published HTTP rates).
+    </p>
+
+    <h3>Pure GPU Decode vs. Published Reference Runtimes</h3>
+    {fig_decode}
+    <p class="note">
+      <strong>Note on <code>KV4 sparse</code> throughput:</strong> The <code>KV4</code> / WHT2 pager path does not yet take advantage of several of <code>inkspren</code>'s existing ROCm optimizations—most notably captured HIP graphs (whole-step decode, DFlash2 verifier, and tail graphs) and the dense-KV prefill/attention fast paths—and this benchmark arm forces <code>--kv4 sparse</code> active from token 0 rather than only spilling under VRAM pressure. Today it is a VRAM-capacity tier for long contexts on 16 GiB cards, not an optimized short-context decode path.
+    </p>
+
+    <h3>Prefill Ladder (2.4K, 12.0K, 33.6K Tokens, <code>--drafter off</code>)</h3>
+    {fig_prefill}
+
+    <h3>End-to-End HTTP Serve Matrix (5-Prompt Mean, 256 Tokens, Includes Prefill)</h3>
+    <div class="tabs" id="e2e-tabs">
+      <button class="tab-btn active" data-mode="all" type="button">All</button>
+      <button class="tab-btn" data-mode="greedy" type="button">Greedy</button>
+      <button class="tab-btn" data-mode="sampled" type="button">Sampled (0.7)</button>
+    </div>
+    <div class="tbl-scroll">
+      <table id="e2e-tbl">
+        <thead>
+          <tr>
+            <th>Arm</th><th>KV Tier</th><th>Decoding</th><th>Drafter</th><th>loop-escape</th>
+            <th class="num">E2E Mean tok/s</th><th class="num">E2E Peak tok/s</th>
+          </tr>
+        </thead>
+        <tbody>{"".join(e2e_rows)}</tbody>
+      </table>
+    </div>
+
+    <h3>Published Engine Reference Baselines</h3>
+    <div class="tbl-scroll">
+      <table>
+        <thead><tr><th>Runtime / Hardware</th><th class="num">Decode</th><th class="num">Prefill</th><th>Notes</th></tr></thead>
+        <tbody>{"".join(eng_ref_rows)}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="needle">
+    <h2>2. KV Cache Precision vs. Verbatim Needle Recall</h2>
+    <p class="note">
+      Exact passkey recall across 10%, 50%, and 90% haystack depths. Every tested tier through 42.6K tokens achieved 100% verbatim recall; <code>128K</code> and <code>256K</code> ultra-long context sweeps are queued next to stress sparse paging and spill crossover.
+    </p>
+    {needle_fig}
+  </section>
+
+  <section id="writing">
+    <h2>3. Freeform Writing &amp; Voice Samples</h2>
+    <p class="note">
+      Unedited outputs (<code>temp=0.7, seed=42</code>) across KV configurations on four freeform prompts. Expand any prompt to compare voice, coherence, and constraint adherence side-by-side; future <code>GPT-6 Luna</code> and <code>LuceLoop</code> columns populate automatically.
+    </p>
+    {"".join(writing_blocks)}
+  </section>
+
+  <section id="criterion">
+    <h2>4. Criterion Statistical Benchmarks (GPU &amp; Host)</h2>
+    <p class="note">
+      GPU runs execute one fresh process per arm via <code>benchmarks/engine/run_rocm_criterion.py</code> (15 flat samples) to keep all 11.24 GiB resident without ROCclr cross-arm pool fragmentation. Notice the wider 95% CI on continuous 15-sample <code>long_11.4k</code> prefill (thermal/background-GPU clock variance) compared to single-shot prefill.
+    </p>
+
+    <h3>ROCm GPU Criterion (<code>rocm_prefill</code> &amp; <code>rocm_decode</code>, 15 Flat Samples)</h3>
+    <div class="tbl-scroll">
+      <table>
+        <thead><tr><th>Benchmark</th><th class="num">Mean</th><th class="num">Median</th><th class="num">95% CI</th><th class="num">Std Dev</th><th class="num">Throughput</th></tr></thead>
+        <tbody>{"".join(crit_gpu_rows)}</tbody>
+      </table>
+    </div>
+
+    <h3>CPU Host Microbenchmarks (<code>inkspren-core</code>, 100 Samples)</h3>
+    <div class="tbl-scroll">
+      <table>
+        <thead><tr><th>Benchmark</th><th class="num">Mean</th><th class="num">Median</th><th class="num">95% CI</th><th class="num">Std Dev</th><th class="num">Throughput</th></tr></thead>
+        <tbody>{"".join(crit_cpu_rows)}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="agents">
+    <h2>5. Agent, Math &amp; Long-Context Benchmarks</h2>
+    <p class="note">
+      Containerized <code>polytoken</code> runs execute with <code>spice_level=2</code>, subagents disabled, zero inherited host config, and either a <code>--network none</code> UNIX-socket bridge or a two-tier MITM page-excerpt anti-spoiler proxy (TypeSafe Jev <code>Noul</code> / Codex gatekeeper).
+    </p>
+
+    <h3>Containerized <code>polytoken</code> Live Runs</h3>
+    <div class="tbl-scroll">
+      <table>
+        <thead><tr><th>Suite</th><th>Model</th><th>Arm</th><th class="num">Score</th><th class="num">Mean Wall</th><th class="num">Proxy Blocks</th></tr></thead>
+        <tbody>{"".join(agent_rows)}</tbody>
+      </table>
+    </div>
+
+    <h3>Target Benchmarks &amp; Published Reference Baselines</h3>
+    <p class="note">
+      <strong>Local runs pending:</strong> Only the 3-task containerized smoke suite above has been run locally on <code>Inkling-2-Mini-UD-IQ3_XXS</code> (<code>KV8</code>) so far.
+      The shaded left column holds placeholder slots for this local quantized configuration (auto-populating as sweeps land in <code>benchmarks/results/</code>); columns to the right of the divider are upstream published baselines (Thinking Machines' full-precision <code>NVFP4/MXFP8</code> checkpoint and peer models).
+    </p>
+    <div class="tabs" id="ref-tabs">
+      <button class="tab-btn active" data-cat="all" type="button">All</button>
+      <button class="tab-btn" data-cat="Agentic Coding" type="button">Agentic Coding</button>
+      <button class="tab-btn" data-cat="Agentic CLI" type="button">Agentic CLI</button>
+      <button class="tab-btn" data-cat="Competition Math" type="button">Math</button>
+      <button class="tab-btn" data-cat="Long Context" type="button">Long Context</button>
+      <button class="tab-btn" data-cat="Non-Coding Search" type="button">Search</button>
+      <button class="tab-btn" data-cat="Non-Coding Writing" type="button">Writing</button>
+    </div>
+    <div class="tbl-scroll">
+      <table id="ref-tbl">
+        <thead><tr><th>Benchmark</th><th>Category</th>{ref_hdr}</tr></thead>
+        <tbody>{"".join(ref_rows)}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>Generated by benchmarks/report/build_report.py · self-contained static HTML · sources: local RX 9070 XT runs, docs/metal-upstream.md, thinkingmachines.ai/news/inkling-2-mini, lucebox.com</footer>
+</main>
+
+<script>
+(() => {{
+  const root = document.documentElement;
+  const btn = document.getElementById('theme-toggle');
+  const readTheme = () => {{
+    try {{ return localStorage.getItem('inkspren-report-theme') || 'light'; }}
+    catch (_) {{ return 'light'; }}
+  }};
+  const writeTheme = t => {{
+    try {{ localStorage.setItem('inkspren-report-theme', t); }}
+    catch (_) {{}}
+  }};
+  const apply = t => {{
+    root.setAttribute('data-theme', t);
+    if (btn) btn.textContent = t === 'light' ? 'dark mode' : 'light mode';
+  }};
+  apply(readTheme());
+  btn?.addEventListener('click', () => {{
+    const next = root.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+    writeTheme(next);
+    apply(next);
+  }});
+
+  document.querySelectorAll('#e2e-tabs .tab-btn').forEach(b => {{
+    b.addEventListener('click', () => {{
+      document.querySelectorAll('#e2e-tabs .tab-btn').forEach(x => x.classList.remove('active'));
+      b.classList.add('active');
+      const m = b.dataset.mode;
+      document.querySelectorAll('#e2e-tbl tbody tr').forEach(tr => {{
+        tr.style.display = (m === 'all' || tr.dataset.mode === m) ? '' : 'none';
+      }});
+    }});
+  }});
+
+  document.querySelectorAll('#ref-tabs .tab-btn').forEach(b => {{
+    b.addEventListener('click', () => {{
+      document.querySelectorAll('#ref-tabs .tab-btn').forEach(x => x.classList.remove('active'));
+      b.classList.add('active');
+      const cat = b.dataset.cat;
+      document.querySelectorAll('#ref-tbl tbody tr').forEach(tr => {{
+        tr.style.display = (cat === 'all' || tr.dataset.cat === cat) ? '' : 'none';
+      }});
+    }});
+  }});
+}})();
+</script>
+</body>
+</html>
+"""
+
+
+def main() -> int:
+    rows = read_all_results(RESULTS_DIR)
+    data = build_data(rows)
+    REPORT_OUT.parent.mkdir(parents=True, exist_ok=True)
+    REPORT_OUT.write_text(render_html(data), encoding="utf-8")
+    print(f"built report ({len(rows)} records) -> {REPORT_OUT}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -11,3 +11,6 @@
 .venv/
 __pycache__/
 .ruff_cache/
+.lavish/
+benchmarks/harness/.env
+benchmarks/harness/*.env

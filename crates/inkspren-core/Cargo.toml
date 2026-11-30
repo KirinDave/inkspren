@@ -21,4 +21,9 @@ smol_str = { version = "0.3", features = ["serde"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"
+
+[[bench]]
+name = "core_microbench"
+harness = false
