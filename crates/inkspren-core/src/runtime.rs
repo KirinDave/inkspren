@@ -118,6 +118,7 @@ pub struct MultistreamRun {
 pub struct ForkExactConfig {
     pub model: PathBuf,
     pub plan: PathBuf,
+    pub kv_exact: bool,
 }
 
 #[derive(Clone, Debug)]

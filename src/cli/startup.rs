@@ -51,7 +51,7 @@ pub(crate) enum Command {
         all(target_os = "macos", feature = "metal")
     ))]
     Multistream(#[facet(flatten)] MultistreamArgs),
-    /// Run two local continuations from one shared FP16 prefix (see `inkspren fork-exact --help`).
+    /// Run two local continuations from one shared prefix (see `inkspren fork-exact --help`).
     #[cfg(all(
         feature = "serve",
         all(feature = "rocm", feature = "iq3"),

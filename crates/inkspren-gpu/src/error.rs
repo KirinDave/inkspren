@@ -1101,7 +1101,7 @@ pub enum ServeGpuError {
     /// fork branch is at EOS or its reserved tail limit
     ForkBranchEnded,
 
-    /// fork-exact requires native Fast IQ3 with FP16 history
+    /// fork-exact requires native Fast IQ3
     ForkRequiresFastIq3Fp16,
 
     /// fork-exact exceeds the native row-address limit

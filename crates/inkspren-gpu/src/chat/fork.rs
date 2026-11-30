@@ -130,6 +130,11 @@ pub fn run(args: ForkExactConfig) -> Result<()> {
     }
     let value: Value = serde_json::from_slice(&data)?;
     let config = plan(&value)?;
+    let encoding = if args.kv_exact {
+        Encoding::Fp16
+    } else {
+        Encoding::Kv8
+    };
     let mut engine = Engine::load_encoded(
         model,
         None,
@@ -138,7 +143,7 @@ pub fn run(args: ForkExactConfig) -> Result<()> {
         Guidance::Hidden,
         Profile::Fast,
         reload::Placement::Untracked,
-        Encoding::Fp16,
+        encoding,
     )?;
     let tk = Tokenizer::load(&engine.model.g);
     let prefix = tk.encode(config.prefix, false);

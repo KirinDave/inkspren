@@ -128,14 +128,12 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
         if c.profile.is_some() && !GpuProfile::selectable(command) {
             return Err(UsageError::ProfileCommand);
         }
-        if !matches!(command, "run" | "chat" | "serve") {
-            if c.kv_v8_on_spill {
-                return Err(UsageError::SpillFlagCommand);
-            }
-            #[cfg(feature = "rocm")]
-            if c.kv_exact {
-                return Err(UsageError::ExactFlagCommand);
-            }
+        if !matches!(command, "run" | "chat" | "serve") && c.kv_v8_on_spill {
+            return Err(UsageError::SpillFlagCommand);
+        }
+        #[cfg(feature = "rocm")]
+        if !matches!(command, "run" | "chat" | "serve" | "fork-exact") && c.kv_exact {
+            return Err(UsageError::ExactFlagCommand);
         }
         #[cfg(feature = "rocm")]
         if c.kv_exact && (c.kv8 || c.kv4.is_some() || c.kv_v8_on_spill) {
@@ -612,7 +610,13 @@ pub(crate) fn main() -> Result<()> {
             target_os = "linux"
         ))]
         startup::Command::ForkExact(args) => {
-            return gpu::local_fork::run(args.into()).map_err(enrich_gpu_error);
+            let mut config: inkspren_core::ForkExactConfig = args.into();
+            config.kv_exact = options.kv_exact;
+            if let Some(model_str) = config.model.to_str() {
+                let (resolved, _) = resolve_model_path(model_str)?;
+                config.model = std::path::PathBuf::from(resolved);
+            }
+            return gpu::local_fork::run(config).map_err(enrich_gpu_error);
         }
         #[cfg(all(target_os = "macos", feature = "metal"))]
         startup::Command::Multistream(args) => {

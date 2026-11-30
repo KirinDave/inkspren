@@ -13,7 +13,7 @@
 | `check` | all | Compares logits against a `llama.cpp` reference dump (`--reference PREFIX`). |
 | `policy` | all | Evaluates typed policy JSONL through the CPU reference interpreter (`--reference`) or native Linux GPU inference (`-m MODEL`). |
 | `multistream` | Linux x86_64 (`rocm`), macOS (`metal`) | Runs a tick script (`--tick-script`) or WebUI (`--webui`) on Linux, or the prompt-driven transcript runner on Metal. |
-| `fork-exact` | Linux x86_64 (`serve` + `rocm-iq3`) | Runs two greedy local continuations from a shared FP16 prefix (`-m MODEL`, `--plan FILE`). |
+| `fork-exact` | Linux x86_64 (`serve` + `rocm-iq3`) | Runs two greedy local continuations from a shared prefix (`--model MODEL`, `--plan FILE`; defaults to `KV8`, pass `--kv-exact` for FP16). |
 | `cartridge <action>` | all (each action names its backend in `cartridge --help`) | `inspect`, `pack`, `read`, `verify` (ROCm cartridge), `check`, `task-bench`, `harness`, and `tui` (Metal). |
 | `debug <action>` | macOS (`metal`) | 18 typed Metal diagnostics (`state`, `bw`, `kbench`, through `vcost`). `routes` and `kvdump` require `--reference`. |
 | `batch`, `bench-batch`, `check-batch`, `prof-batch`, `kbatch`, `bench-offload`, `bench-moe-opt`, `bench-256k`, `needle-10m`, `kv-probe`, `kv-share-probe`, `persona-serve`, `persona-check` | macOS (`metal`) | Typed Metal release modes. All require an explicit `--model` and validate arguments before loading anything. |

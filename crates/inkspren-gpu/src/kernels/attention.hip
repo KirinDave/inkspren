@@ -483,7 +483,7 @@ __device__ __forceinline__ const half *history_row(
     if constexpr (Shared) {
         if (pos < master.seam) {
             const uint row = master.ring ? pos % master.cap : pos;
-            return master.words + (value ? master.v_base : master.k_base) + (g * master.cap + row) * HD;
+            return master.words + (value ? master.v_base : master.k_base) + (g * master.cap + row) * a.istr;
         }
     }
     if constexpr (Sliding) {
@@ -843,7 +843,7 @@ struct SharedAttentionArgs {
 };
 static_assert(sizeof(SharedAttentionArgs) == 152);
 
-// W binds a read-only FP16 master bank; KV and CS remain private to this branch.
+// W binds a read-only master KV bank (FP16 or KV8); KV and CS remain private to this branch.
 INK_KERNEL(k_attn_shared) {
     const auto args = arg<SharedAttentionArgs>(packed_args);
     const MasterHistory master{reinterpret_cast<const half *>(W), args.seam,

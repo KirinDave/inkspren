@@ -2,7 +2,6 @@
 use super::concurrent_state::{Live};
 use crate::{Engine, Stats};
 use crate::model::abi::{AttnArgs, SharedAttentionArgs};
-use crate::cache::Encoding;
 use crate::driver::Buffer;
 use crate::schedule::Step;
 use crate::Result;
@@ -170,10 +169,7 @@ impl Engine {
         eos: u32,
         limits: Limits,
     ) -> Result<Fork<'_>> {
-        if self.cache.encoding() != Encoding::Fp16
-            || !self.device.uses_native_iq3_prefill()
-            || !self.prefill.is_fast()
-        {
+        if !self.device.uses_native_iq3_prefill() || !self.prefill.is_fast() {
             return Err(crate::ServeGpuError::ForkRequiresFastIq3Fp16.into());
         }
         let seam = prefix.len();

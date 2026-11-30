@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[cfg(all(target_os = "linux", feature = "serve", feature = "rocm", feature = "iq3"))]
 #[derive(Clone, Debug, Facet)]
 pub(crate) struct ForkExactArgs {
-    /// Path to a native ROCm IQ3 model (runs in Fast/Hidden FP16 mode).
+    /// Native ROCm IQ3 model name (e.g. iq3) or path to a GGUF file (defaults to KV8; pass --kv-exact for FP16).
     #[facet(args::named, args::short = 'm')]
     pub(crate) model: PathBuf,
     /// Path to the branch plan JSON file (up to 512 KiB; see README.md for the schema).
@@ -23,6 +23,7 @@ impl From<ForkExactArgs> for inkspren_core::ForkExactConfig {
         Self {
             model: a.model,
             plan: a.plan,
+            kv_exact: false,
         }
     }
 }
