@@ -401,29 +401,38 @@ __device__ __forceinline__ void tensor_attention(
 
         // 3. Causal + SWA mask + inline relative-position bias (fast-skipped when dist >= EXT)
         const bool tile_has_rel = Sliding || (tile_pos_min < kb + (BN - 1u) + (uint)EXT);
-        float4 r0{}, r1{}, r2{}, r3{};
-        if (tile_has_rel && valid_q) {
-            const float4 *rp = reinterpret_cast<const float4 *>(rel_lds[wave * 16u + r]);
-            r0 = rp[0]; r1 = rp[1]; r2 = rp[2]; r3 = rp[3];
-        }
+        const bool tile_interior = !Sliding && !tile_has_rel && (kb + BN - 1u) <= tile_pos_min;
+        if (!tile_interior) {
+            float4 r0{}, r1{}, r2{}, r3{};
+            if (tile_has_rel && valid_q) {
+                const float4 *rp = reinterpret_cast<const float4 *>(rel_lds[wave * 16u + r]);
+                r0 = rp[0]; r1 = rp[1]; r2 = rp[2]; r3 = rp[3];
+            }
 #pragma unroll
-        for (uint t = 0; t < NT; ++t) {
+            for (uint t = 0; t < NT; ++t) {
 #pragma unroll
-            for (uint e = 0; e < 8u; ++e) {
-                const uint kp = kb + t * 16u + hi * 8u + e;
-                if (!valid_q || kp > q_pos || (Sliding && (q_pos - kp) >= (uint)EXT)) {
-                    S[t][e] = -INFINITY;
-                } else if (tile_has_rel) {
-                    const uint dist = q_pos - kp;
-                    if (dist < (uint)EXT) {
-                        const float4 *bp = reinterpret_cast<const float4 *>(bias + dist * NREL);
-                        const float4 b0 = bp[0], b1 = bp[1], b2 = bp[2], b3 = bp[3];
-                        S[t][e] += (r0.x * b0.x + r0.y * b0.y + r0.z * b0.z + r0.w * b0.w)
-                                 + (r1.x * b1.x + r1.y * b1.y + r1.z * b1.z + r1.w * b1.w)
-                                 + (r2.x * b2.x + r2.y * b2.y + r2.z * b2.z + r2.w * b2.w)
-                                 + (r3.x * b3.x + r3.y * b3.y + r3.z * b3.z + r3.w * b3.w);
+                for (uint e = 0; e < 8u; ++e) {
+                    const uint kp = kb + t * 16u + hi * 8u + e;
+                    if (!valid_q || kp > q_pos || (Sliding && (q_pos - kp) >= (uint)EXT)) {
+                        S[t][e] = -INFINITY;
+                    } else if (tile_has_rel) {
+                        const uint dist = q_pos - kp;
+                        if (dist < (uint)EXT) {
+                            const float4 *bp = reinterpret_cast<const float4 *>(bias + dist * NREL);
+                            const float4 b0 = bp[0], b1 = bp[1], b2 = bp[2], b3 = bp[3];
+                            S[t][e] += (r0.x * b0.x + r0.y * b0.y + r0.z * b0.z + r0.w * b0.w)
+                                     + (r1.x * b1.x + r1.y * b1.y + r1.z * b1.z + r1.w * b1.w)
+                                     + (r2.x * b2.x + r2.y * b2.y + r2.z * b2.z + r2.w * b2.w)
+                                     + (r3.x * b3.x + r3.y * b3.y + r3.z * b3.z + r3.w * b3.w);
+                        }
                     }
                 }
+            }
+        } else if (!valid_q) {
+#pragma unroll
+            for (uint t = 0; t < NT; ++t) {
+#pragma unroll
+                for (uint e = 0; e < 8u; ++e) S[t][e] = -INFINITY;
             }
         }
 
@@ -444,19 +453,36 @@ __device__ __forceinline__ void tensor_attention(
 
         F16x8 P[NT];
         float p_sum = 0.0f;
+        if (tile_interior && valid_q) {
 #pragma unroll
-        for (uint t = 0; t < NT; ++t) {
-            float pv[8];
+            for (uint t = 0; t < NT; ++t) {
+                float pv[8];
 #pragma unroll
-            for (uint e = 0; e < 8u; ++e) {
-                const float w = isfinite(S[t][e]) ? exp2f(S[t][e] - m_max) : 0.0f;
-                p_sum += w;
-                pv[e] = w * PScale;
+                for (uint e = 0; e < 8u; ++e) {
+                    const float w = exp2f(S[t][e] - m_max);
+                    p_sum += w;
+                    pv[e] = w * PScale;
+                }
+                const uint4 pu = make_uint4(
+                    pack_f16x2(pv[0], pv[1]), pack_f16x2(pv[2], pv[3]),
+                    pack_f16x2(pv[4], pv[5]), pack_f16x2(pv[6], pv[7]));
+                P[t] = __builtin_bit_cast(F16x8, pu);
             }
-            const uint4 pu = make_uint4(
-                pack_f16x2(pv[0], pv[1]), pack_f16x2(pv[2], pv[3]),
-                pack_f16x2(pv[4], pv[5]), pack_f16x2(pv[6], pv[7]));
-            P[t] = __builtin_bit_cast(F16x8, pu);
+        } else {
+#pragma unroll
+            for (uint t = 0; t < NT; ++t) {
+                float pv[8];
+#pragma unroll
+                for (uint e = 0; e < 8u; ++e) {
+                    const float w = isfinite(S[t][e]) ? exp2f(S[t][e] - m_max) : 0.0f;
+                    p_sum += w;
+                    pv[e] = w * PScale;
+                }
+                const uint4 pu = make_uint4(
+                    pack_f16x2(pv[0], pv[1]), pack_f16x2(pv[2], pv[3]),
+                    pack_f16x2(pv[4], pv[5]), pack_f16x2(pv[6], pv[7]));
+                P[t] = __builtin_bit_cast(F16x8, pu);
+            }
         }
         p_sum += ink_shfl_xor32(p_sum, 16);
         l_sum += p_sum;

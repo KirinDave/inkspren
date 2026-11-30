@@ -17,13 +17,17 @@ INK_DOWN_LAYOUT uint32_t q2_signed_word(uint32_t packed) {
     return ((lanes | 0x80808080) - 0x01010101) ^ 0x80808080;
 }
 
-template <Down F>
-INK_DOWN_LAYOUT uint32_t down_q8_word(const uint8_t *block, uint32_t word) {
+template <Down F, class Ptr>
+INK_DOWN_LAYOUT uint32_t down_q8_word(Ptr block, uint32_t word) {
     if constexpr (F == Down::nvfp4) {
         const uint32_t sub = word >> 2;
         const uint32_t hi = (word & 2u) ? 4u : 0u;
         uint32_t raw;
+#if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_memcpy(&raw, block + 4u + sub * 8u + (word & 1u) * 4u, 4);
+#else
         memcpy(&raw, block + 4u + sub * 8u + (word & 1u) * 4u, 4);
+#endif
         raw >>= hi;
         const uint32_t b0 = uint32_t(uint8_t(nvfp4_level(raw & 15u)));
         const uint32_t b1 = uint32_t(uint8_t(nvfp4_level((raw >> 8) & 15u)));

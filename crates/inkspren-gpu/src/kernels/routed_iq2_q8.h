@@ -19,8 +19,8 @@ using I32x2 = std::array<int32_t, 2>;
 template <Format F>
 constexpr uint32_t iq2_q8_scale_cols = (F == Format::iq2_xxs || F == Format::iq1_s) ? 32 : 16;
 
-template <Format F>
-INK_IQ2_Q8 I32x2 decode_iq2_octet(const uint8_t *block, uint32_t octet) {
+template <Format F, class Ptr>
+INK_IQ2_Q8 I32x2 decode_iq2_octet(Ptr block, uint32_t octet) {
     static_assert(F == Format::iq2_xxs || F == Format::iq2_xs || F == Format::iq2_s);
     const auto code = unpack<F>(block, octet);
     const uint64_t grid = [&] {

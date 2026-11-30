@@ -21,7 +21,8 @@ struct Iq1Octet {
     float scale;
 };
 
-INK_LOWBIT uint32_t iq1_s_meta(const uint8_t *b, uint32_t octet) {
+template <class Ptr>
+INK_LOWBIT uint32_t iq1_s_meta(Ptr b, uint32_t octet) {
     return le16(b + 34 + 2 * (octet / 4));
 }
 
@@ -29,7 +30,8 @@ INK_LOWBIT float iq1_s_scale(uint32_t meta, float d) {
     return d * float(1 + 2 * ((meta >> 12) & 7)) * 0.125f;
 }
 
-INK_LOWBIT Iq1Octet iq1_s_octet(const uint8_t *b, uint32_t octet, float d) {
+template <class Ptr>
+INK_LOWBIT Iq1Octet iq1_s_octet(Ptr b, uint32_t octet, float d) {
     const uint32_t meta = iq1_s_meta(b, octet);
     const uint32_t code = b[2 + octet] | (((meta >> (3 * (octet % 4))) & 7) << 8);
     return {ink_routed_gu::grid_iq1_s[code], (meta & 0x8000) ? -1 : 1,

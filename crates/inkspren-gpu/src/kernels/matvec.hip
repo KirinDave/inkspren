@@ -335,10 +335,35 @@ INK_KERNEL(k_mv_ffn_ctrl) {
 
 namespace {
 
+template <int RHS>
+__device__ __forceinline__ void mv_post_epilogue(const Seg &s, uint row, uint stride,
+                                                 const float (&ys)[RHS], float *A, float *CS,
+                                                 const uchar *PB, const VerifierPrefix &prefix) {
+    float *h = CS + s.cs_off + row * 3u;
+    const float *w = reinterpret_cast<const float *>(PB + s.convw_off) + row * 4u;
+    float h0 = h[0], h1 = h[1], h2 = h[2];
+    const float w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+    #pragma unroll
+    for (int k = 0; k < RHS; ++k) {
+        const int t = RHS - 1 - k;
+        float *arena = A + t * stride;
+        const float y = ys[t];
+        const float conv = w0 * h0 + w1 * h1 + w2 * h2 + w3 * y;
+        h0 = h1; h1 = h2; h2 = y;
+        if (prefix && uint(k) + 3u < uint(RHS)) prefix.record(s.cs_off / 3u + row, uint(k), y);
+        if (uint(k) + 1u == prefix.keep) { h[0] = h0; h[1] = h1; h[2] = h2; }
+        float o = (y + conv) * 0.4472135954999579f;
+        if (s.res_off >= 0) o += arena[s.res_off + row];
+        arena[s.out_off + row] = o;
+    }
+    if (!prefix.keep) { h[0] = h0; h[1] = h1; h[2] = h2; }
+}
+
 // Each lane decodes its 8-element Q8_0 slice once into registers for all RHS arenas.
-template <int RHS, int NR = MV_NR>
+template <int RHS, int NR = MV_NR, bool FusePost = true>
 __device__ __forceinline__ void mv_q8_tile(const Seg &s, uint row0, uint stride, const uchar *base,
-                                          const uchar *PB, float *A, float *CS, uint lane) {
+                                          const uchar *PB, float *A, float *CS, uint lane,
+                                          const ArgPack &packed_args) {
     const uchar *w[NR];
     #pragma unroll
     for (int r = 0; r < NR; ++r) {
@@ -348,30 +373,42 @@ __device__ __forceinline__ void mv_q8_tile(const Seg &s, uint row0, uint stride,
     const int nb = int(s.K / QK8_0);
     float sum[RHS][NR] = {};
     for (int ib = int(lane >> 2); ib < nb; ib += 8) {
-        float d[NR];
-        float4 q0[NR], q1[NR];
+        const float *x = A + s.in_off + ib * QK8_0 + grp * 8u;
+        float4 v0[RHS], v1[RHS];
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) {
+            v0[t] = *reinterpret_cast<const float4 *>(x + t * stride);
+            v1[t] = *reinterpret_cast<const float4 *>(x + t * stride + 4);
+        }
         #pragma unroll
         for (int r = 0; r < NR; ++r) {
             const auto &b = reinterpret_cast<const block_q8_0 *>(w[r])[ib];
-            d[r] = __half2float(b.d);
+            const float d = __half2float(b.d);
             int8_t qs[8];
             ink_memcpy(qs, b.qs + grp * 8u, 8);
-            q0[r] = make_float4(float(qs[0]), float(qs[1]), float(qs[2]), float(qs[3]));
-            q1[r] = make_float4(float(qs[4]), float(qs[5]), float(qs[6]), float(qs[7]));
+            const float q0 = float(qs[0]), q1 = float(qs[1]), q2 = float(qs[2]), q3 = float(qs[3]);
+            const float q4 = float(qs[4]), q5 = float(qs[5]), q6 = float(qs[6]), q7 = float(qs[7]);
+            #pragma unroll
+            for (int t = 0; t < RHS; ++t) {
+                const float p = fmaf(v0[t].x, q0, fmaf(v0[t].y, q1, fmaf(v0[t].z, q2, v0[t].w * q3)))
+                              + fmaf(v1[t].x, q4, fmaf(v1[t].y, q5, fmaf(v1[t].z, q6, v1[t].w * q7)));
+                sum[t][r] = fmaf(d, p, sum[t][r]);
+            }
         }
-        const float *x = A + s.in_off + ib * QK8_0 + grp * 8u;
-        #pragma unroll
-        for (int t = 0; t < RHS; ++t) {
-            const float4 v0 = *reinterpret_cast<const float4 *>(x + t * stride);
-            const float4 v1 = *reinterpret_cast<const float4 *>(x + t * stride + 4);
+    }
+    if constexpr (FusePost) {
+        if (s.epi != 0) {
+            const VerifierPrefix prefix = VerifierPrefix::read(packed_args);
             #pragma unroll
             for (int r = 0; r < NR; ++r) {
-                const float p = fmaf(v0.x, q0[r].x, fmaf(v0.y, q0[r].y,
-                                     fmaf(v0.z, q0[r].z, v0.w * q0[r].w)))
-                              + fmaf(v1.x, q1[r].x, fmaf(v1.y, q1[r].y,
-                                     fmaf(v1.z, q1[r].z, v1.w * q1[r].w)));
-                sum[t][r] = fmaf(d[r], p, sum[t][r]);
+                float ys[RHS];
+                #pragma unroll
+                for (int t = 0; t < RHS; ++t) ys[t] = simd_sum(sum[t][r]);
+                if (lane == 0 && row0 + r < s.nrows) {
+                    mv_post_epilogue<RHS>(s, row0 + r, stride, ys, A, CS, PB, prefix);
+                }
             }
+            return;
         }
     }
     #pragma unroll
@@ -379,55 +416,7 @@ __device__ __forceinline__ void mv_q8_tile(const Seg &s, uint row0, uint stride,
         #pragma unroll
         for (int r = 0; r < NR; ++r) {
             const float y = simd_sum(sum[t][r]);
-            if (lane == 0 && row0 + r < s.nrows) mv_epilogue(s, row0 + r, y, A + t * stride, CS, PB);
-        }
-    }
-}
-
-template <int NR = MV_NR>
-__device__ __forceinline__ void mv_q8_tile_dyn(const Seg &s, uint row0, uint stride, const uchar *base,
-                                               const uchar *PB, float *A, float *CS, uint lane, uint n) {
-    const uchar *w[NR];
-    #pragma unroll
-    for (int r = 0; r < NR; ++r) {
-        w[r] = base + ulong(min(row0 + r, s.nrows - 1)) * s.row_bytes;
-    }
-    const uint grp = lane & 3u;
-    const int nb = int(s.K / QK8_0);
-    float sum[8][NR] = {};
-    for (int ib = int(lane >> 2); ib < nb; ib += 8) {
-        float d[NR];
-        float4 q0[NR], q1[NR];
-        #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            const auto &b = reinterpret_cast<const block_q8_0 *>(w[r])[ib];
-            d[r] = __half2float(b.d);
-            int8_t qs[8];
-            ink_memcpy(qs, b.qs + grp * 8u, 8);
-            q0[r] = make_float4(float(qs[0]), float(qs[1]), float(qs[2]), float(qs[3]));
-            q1[r] = make_float4(float(qs[4]), float(qs[5]), float(qs[6]), float(qs[7]));
-        }
-        const float *x = A + s.in_off + ib * QK8_0 + grp * 8u;
-        #pragma unroll 1
-        for (uint t = 0; t < n; ++t) {
-            const float4 v0 = *reinterpret_cast<const float4 *>(x + t * stride);
-            const float4 v1 = *reinterpret_cast<const float4 *>(x + t * stride + 4);
-            #pragma unroll
-            for (int r = 0; r < NR; ++r) {
-                const float p = fmaf(v0.x, q0[r].x, fmaf(v0.y, q0[r].y,
-                                     fmaf(v0.z, q0[r].z, v0.w * q0[r].w)))
-                              + fmaf(v1.x, q1[r].x, fmaf(v1.y, q1[r].y,
-                                     fmaf(v1.z, q1[r].z, v1.w * q1[r].w)));
-                sum[t][r] = fmaf(d[r], p, sum[t][r]);
-            }
-        }
-    }
-    #pragma unroll 1
-    for (uint t = 0; t < n; ++t) {
-        #pragma unroll
-        for (int r = 0; r < NR; ++r) {
-            const float y = simd_sum(sum[t][r]);
-            if (lane == 0 && row0 + r < s.nrows) mv_epilogue(s, row0 + r, y, A + t * stride, CS, PB);
+            if (lane == 0 && row0 + r < s.nrows) A[t * stride + s.out_off + row0 + r] = y;
         }
     }
 }
@@ -440,34 +429,41 @@ INK_KERNEL(k_mv_q8_proj) {
     uint si = 0;
     while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tg_start) ++si;
     const Seg &s = args.seg[si];
-    const bool single_row = (blockDim.x == 32);
-    const uint row0 = single_row
-        ? (blockIdx.x - s.tg_start)
-        : ((blockIdx.x - s.tg_start) * MV_ROWS + (threadIdx.x >> 5) * MV_NR);
+    const uint row0 = (blockIdx.x - s.tg_start) * MV_ROWS + (threadIdx.x >> 5) * MV_NR;
     if (row0 >= s.nrows) return;
-    constexpr uint tile_width = 8;
+    constexpr uint tile_width = 4;
     const uint token = blockIdx.y * tile_width;
     const uint lane = threadIdx.x & 31;
     const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
-    // As in k_mv_ffn_ctrl, physical rows are addressed from the lowest arena.
     float *arena = A + token * args.tstride;
     const uint n = min(tile_width, batch.tokens - token);
-    if (single_row) {
-        switch (n) {
-            case 1: mv_q8_tile<1, 1>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
-            case 2: mv_q8_tile<2, 1>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
-            case 3: mv_q8_tile<3, 1>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
-            case 4: mv_q8_tile<4, 1>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
-            default: mv_q8_tile_dyn<1>(s, row0, args.tstride, base, PB, arena, CS, lane, n); break;
-        }
-        return;
-    }
     switch (n) {
-        case 1: mv_q8_tile<1>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
-        case 2: mv_q8_tile<2>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
-        case 3: mv_q8_tile<3>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
-        case 4: mv_q8_tile<4>(s, row0, args.tstride, base, PB, arena, CS, lane); break;
-        default: mv_q8_tile_dyn<MV_NR>(s, row0, args.tstride, base, PB, arena, CS, lane, n); break;
+        case 1: mv_q8_tile<1, MV_NR, true>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+        case 2: mv_q8_tile<2, MV_NR, true>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+        case 3: mv_q8_tile<3, MV_NR, true>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+        default: mv_q8_tile<4, MV_NR, true>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+    }
+}
+
+INK_KERNEL(k_mv_q8_proj_1r) {
+    const auto batch = arg<MvQ8Args>(packed_args);
+    const auto &args = batch.mv;
+    uint si = 0;
+    while (si + 1 < args.nseg && blockIdx.x >= args.seg[si + 1].tg_start) ++si;
+    const Seg &s = args.seg[si];
+    const uint row0 = blockIdx.x - s.tg_start;
+    if (row0 >= s.nrows) return;
+    constexpr uint tile_width = 4;
+    const uint token = blockIdx.y * tile_width;
+    const uint lane = threadIdx.x & 31;
+    const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
+    float *arena = A + token * args.tstride;
+    const uint n = min(tile_width, batch.tokens - token);
+    switch (n) {
+        case 1: mv_q8_tile<1, 1, false>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+        case 2: mv_q8_tile<2, 1, false>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+        case 3: mv_q8_tile<3, 1, false>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+        default: mv_q8_tile<4, 1, false>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
     }
 }
 
@@ -486,7 +482,7 @@ __device__ __forceinline__ void q6k_rhs(const uchar *w, int nb, const float *x, 
         const uchar *qh = b.qh + 32 * ip + l0;
         const int8_t *sc = b.scales + is;
         float sums[RHS][4] = {};
-        #pragma unroll
+        #pragma unroll 1
         for (int l = 0; l < 4; ++l) {
             const float q0 = ((q1[l] & 0xF) | ((qh[l] & 0x03) << 4)) - 32;
             const float q1h = ((q2[l] & 0xF) | ((qh[l] & 0x0C) << 2)) - 32;
@@ -509,54 +505,29 @@ __device__ __forceinline__ void q6k_rhs(const uchar *w, int nb, const float *x, 
     }
 }
 
-__device__ __forceinline__ void q6k_rhs_dyn(const uchar *w, int nb, const float *x, uint stride,
-                                            uint lane, uint n, float (&acc)[8]) {
-    const int tid = lane >> 1, ip = tid >> 3, l0 = 4 * (tid & 7), is = 8 * ip + (l0 >> 4);
-    for (int ib = int(lane & 1u); ib < nb; ib += 2) {
-        const auto &b = reinterpret_cast<const block_q6_K *>(w)[ib];
-        const uchar *q1 = b.ql + 64 * ip + l0;
-        const uchar *q2 = q1 + 32;
-        const uchar *qh = b.qh + 32 * ip + l0;
-        const int8_t *sc = b.scales + is;
-        float sums[8][4] = {};
-        #pragma unroll
-        for (int l = 0; l < 4; ++l) {
-            const float q0 = ((q1[l] & 0xF) | ((qh[l] & 0x03) << 4)) - 32;
-            const float q1h = ((q2[l] & 0xF) | ((qh[l] & 0x0C) << 2)) - 32;
-            const float q2h = ((q1[l] >> 4) | (qh[l] & 0x30)) - 32;
-            const float q3 = ((q2[l] >> 4) | ((qh[l] & 0xC0) >> 2)) - 32;
-            #pragma unroll 1
-            for (uint t = 0; t < n; ++t) {
-                const float *v = x + ib * QK_K + 128 * ip + l0 + l + t * stride;
-                sums[t][0] += v[0] * q0;
-                sums[t][1] += v[32] * q1h;
-                sums[t][2] += v[64] * q2h;
-                sums[t][3] += v[96] * q3;
-            }
-        }
-        const float d = __half2float(b.d);
-        #pragma unroll 1
-        for (uint t = 0; t < n; ++t) {
-            acc[t] += d * (sums[t][0] * sc[0] + sums[t][1] * sc[2] + sums[t][2] * sc[4] + sums[t][3] * sc[6]);
-        }
-    }
-}
-
 #ifdef INK_ROCM_IQ3
 template <int RHS>
-__device__ __forceinline__ void q5k_rhs(const uchar *w, int nb, const float *x, uint stride,
-                                       uint lane, [[maybe_unused]] float *tile, float (&acc)[RHS]) {
+__device__ __forceinline__ void q5k_rhs2(const uchar *w0, const uchar *w1, int nb, const float *x,
+                                         uint stride, uint lane, float (&acc)[MV_NR][RHS]) {
+    const auto *b0 = reinterpret_cast<const block_q5_K *>(w0);
+    const auto *b1 = reinterpret_cast<const block_q5_K *>(w1);
     const uint i = 64u * (lane >> 3) + 4u * (lane & 7u);
     for (int ib = 0; ib < nb; ++ib) {
-        float4 lo, hi;
-        ink_quant::load_q5k_lane_reg(reinterpret_cast<const block_q5_K *>(w)[ib], lane, lo, hi);
+        const float *xbase = x + ib * QK_K + i;
+        float4 v0[RHS], v1[RHS];
         #pragma unroll
         for (int t = 0; t < RHS; ++t) {
-            const float *v = x + ib * QK_K + i + t * stride;
-            const float4 v0 = *reinterpret_cast<const float4 *>(v);
-            const float4 v1 = *reinterpret_cast<const float4 *>(v + 32);
-            acc[t] += dot(v0, lo) + dot(v1, hi);
+            const float *v = xbase + t * stride;
+            v0[t] = *reinterpret_cast<const float4 *>(v);
+            v1[t] = *reinterpret_cast<const float4 *>(v + 32);
         }
+        float4 lo, hi;
+        ink_quant::load_q5k_lane_reg(b0[ib], lane, lo, hi);
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) acc[0][t] += dot(v0[t], lo) + dot(v1[t], hi);
+        ink_quant::load_q5k_lane_reg(b1[ib], lane, lo, hi);
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) acc[1][t] += dot(v0[t], lo) + dot(v1[t], hi);
     }
 }
 
@@ -578,128 +549,105 @@ __device__ __forceinline__ void q5k_rhs_dyn(const uchar *w, int nb, const float 
 #endif
 
 template <int RHS>
-__device__ __forceinline__ void q4k_rhs(const uchar *w, int nb, const float *x, uint stride,
-                                       uint lane, float (&acc)[RHS]) {
+__device__ __forceinline__ void q4k_rhs2(const uchar *w0, const uchar *w1, int nb, const float *x,
+                                         uint stride, uint lane, float (&acc)[MV_NR][RHS]) {
+    const auto *b0 = reinterpret_cast<const block_q4_K *>(w0);
+    const auto *b1 = reinterpret_cast<const block_q4_K *>(w1);
     const uint i = 64u * (lane >> 3) + 4u * (lane & 7u);
     for (int ib = 0; ib < nb; ++ib) {
-        float4 lo, hi;
-        ink_quant::load_q4k_lane_reg(reinterpret_cast<const block_q4_K *>(w)[ib], lane, lo, hi);
+        const float *xbase = x + ib * QK_K + i;
+        float4 v0[RHS], v1[RHS];
         #pragma unroll
         for (int t = 0; t < RHS; ++t) {
-            const float *v = x + ib * QK_K + i + t * stride;
-            const float4 v0 = *reinterpret_cast<const float4 *>(v);
-            const float4 v1 = *reinterpret_cast<const float4 *>(v + 32);
-            acc[t] += dot(v0, lo) + dot(v1, hi);
+            const float *v = xbase + t * stride;
+            v0[t] = *reinterpret_cast<const float4 *>(v);
+            v1[t] = *reinterpret_cast<const float4 *>(v + 32);
         }
-    }
-}
-
-__device__ __forceinline__ void q4k_rhs_dyn(const uchar *w, int nb, const float *x, uint stride,
-                                            uint lane, uint n, float (&acc)[8]) {
-    const uint i = 64u * (lane >> 3) + 4u * (lane & 7u);
-    for (int ib = 0; ib < nb; ++ib) {
         float4 lo, hi;
-        ink_quant::load_q4k_lane_reg(reinterpret_cast<const block_q4_K *>(w)[ib], lane, lo, hi);
-        const float *base_v = x + ib * QK_K + i;
-        #pragma unroll 1
-        for (uint t = 0; t < n; ++t) {
-            const float *v = base_v + t * stride;
-            acc[t] += dot(*reinterpret_cast<const float4 *>(v), lo)
-                    + dot(*reinterpret_cast<const float4 *>(v + 32), hi);
-        }
-    }
-}
-
-template <class Block>
-__device__ __forceinline__ void lowbit_rhs_dyn(const uchar *row, int nb, const float *x, uint stride,
-                                               uint lane, uint n, float (&acc)[8]) {
-    const auto *blocks = reinterpret_cast<const Block *>(row);
-    for (int b = 0; b < nb; ++b) {
-        float w[8];
-        ink_quant::lowbit_weights(blocks[b], lane * 8u, __half2float(blocks[b].d), w);
-        const float *base_v = x + b * QK_K + lane * 8u;
-        #pragma unroll 1
-        for (uint t = 0; t < n; ++t) {
-            const float *v = base_v + t * stride;
-            #pragma unroll
-            for (uint i = 0; i < 8u; ++i) acc[t] = fmaf(w[i], v[i], acc[t]);
-        }
+        ink_quant::load_q4k_lane_reg(b0[ib], lane, lo, hi);
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) acc[0][t] += dot(v0[t], lo) + dot(v1[t], hi);
+        ink_quant::load_q4k_lane_reg(b1[ib], lane, lo, hi);
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) acc[1][t] += dot(v0[t], lo) + dot(v1[t], hi);
     }
 }
 
 template <int RHS>
-__device__ __forceinline__ void bf16_rhs(const uchar *w, int K, const float *x, uint stride,
-                                        uint lane, float (&acc)[RHS]) {
+__device__ __forceinline__ void bf16_rhs2(const uchar *w0, const uchar *w1, int K, const float *x,
+                                          uint stride, uint lane, float (&acc)[MV_NR][RHS]) {
     for (int i = int(lane) * 8; i < K; i += 256) {
-        const ushort4 a = *reinterpret_cast<const ushort4 *>(w + 2 * i);
-        const ushort4 b = *reinterpret_cast<const ushort4 *>(w + 2 * i + 8);
-        const float4 wa = make_float4(bf16f(a.x), bf16f(a.y), bf16f(a.z), bf16f(a.w));
-        const float4 wb = make_float4(bf16f(b.x), bf16f(b.y), bf16f(b.z), bf16f(b.w));
+        float4 v0[RHS], v1[RHS];
         #pragma unroll
         for (int t = 0; t < RHS; ++t) {
             const float *v = x + i + t * stride;
-            acc[t] += dot(*reinterpret_cast<const float4 *>(v), wa)
-                    + dot(*reinterpret_cast<const float4 *>(v + 4), wb);
+            v0[t] = *reinterpret_cast<const float4 *>(v);
+            v1[t] = *reinterpret_cast<const float4 *>(v + 4);
         }
-    }
-}
-
-__device__ __forceinline__ void bf16_rhs_dyn(const uchar *w, int K, const float *x, uint stride,
-                                             uint lane, uint n, float (&acc)[8]) {
-    for (int i = int(lane) * 8; i < K; i += 256) {
-        const ushort4 a = *reinterpret_cast<const ushort4 *>(w + 2 * i);
-        const ushort4 b = *reinterpret_cast<const ushort4 *>(w + 2 * i + 8);
-        const float4 wa = make_float4(bf16f(a.x), bf16f(a.y), bf16f(a.z), bf16f(a.w));
-        const float4 wb = make_float4(bf16f(b.x), bf16f(b.y), bf16f(b.z), bf16f(b.w));
-        #pragma unroll 1
-        for (uint t = 0; t < n; ++t) {
-            const float *v = x + i + t * stride;
-            acc[t] += dot(*reinterpret_cast<const float4 *>(v), wa)
-                    + dot(*reinterpret_cast<const float4 *>(v + 4), wb);
-        }
+        const ushort4 a0 = *reinterpret_cast<const ushort4 *>(w0 + 2 * i);
+        const ushort4 b0 = *reinterpret_cast<const ushort4 *>(w0 + 2 * i + 8);
+        const float4 wa0 = make_float4(bf16f(a0.x), bf16f(a0.y), bf16f(a0.z), bf16f(a0.w));
+        const float4 wb0 = make_float4(bf16f(b0.x), bf16f(b0.y), bf16f(b0.z), bf16f(b0.w));
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) acc[0][t] += dot(v0[t], wa0) + dot(v1[t], wb0);
+        const ushort4 a1 = *reinterpret_cast<const ushort4 *>(w1 + 2 * i);
+        const ushort4 b1 = *reinterpret_cast<const ushort4 *>(w1 + 2 * i + 8);
+        const float4 wa1 = make_float4(bf16f(a1.x), bf16f(a1.y), bf16f(a1.z), bf16f(a1.w));
+        const float4 wb1 = make_float4(bf16f(b1.x), bf16f(b1.y), bf16f(b1.z), bf16f(b1.w));
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) acc[1][t] += dot(v0[t], wa1) + dot(v1[t], wb1);
     }
 }
 
 template <int RHS>
 __device__ __forceinline__ void mv_qk_tile(const Seg &s, uint row0, uint stride, const uchar *base,
-                                          float *arena, uint lane) {
-    for (uint row = row0; row < min(row0 + MV_NR, s.nrows); ++row) {
-        const uchar *w = base + ulong(row) * s.row_bytes;
-        const float *x = arena + s.in_off;
-        float acc[RHS] = {};
-        if (s.wtype == 12) q4k_rhs(w, s.K / QK_K, x, stride, lane, acc);
-        #ifdef INK_ROCM_IQ3
-        else if (s.wtype == 13) q5k_rhs(w, s.K / QK_K, x, stride, lane, nullptr, acc);
-        #endif
-        else if (s.wtype == 18) lowbit_rhs<block_iq3_xxs>(w, s.K / QK_K, x, stride, lane, acc);
-        else if (s.wtype == 23) lowbit_rhs<block_iq4_xs>(w, s.K / QK_K, x, stride, lane, acc);
-        else if (s.wtype == 30) bf16_rhs(w, s.K, x, stride, lane, acc);
-        else q6k_rhs(w, s.K / QK_K, x, stride, lane, acc);
-        #pragma unroll
-        for (int t = 0; t < RHS; ++t) {
-            const float y = simd_sum(acc[t]);
-            if (lane == 0) arena[t * stride + s.out_off + row] = y;
+                                          const uchar *PB, float *arena, float *CS, uint lane,
+                                          const ArgPack &packed_args) {
+    const float *x = arena + s.in_off;
+    float acc[MV_NR][RHS] = {};
+    const uint r1 = min(row0 + 1u, s.nrows - 1u);
+    const uchar *w0 = base + ulong(row0) * s.row_bytes;
+    const uchar *w1 = base + ulong(r1) * s.row_bytes;
+    if (s.wtype == 12) {
+        q4k_rhs2(w0, w1, s.K / QK_K, x, stride, lane, acc);
+    }
+    #ifdef INK_ROCM_IQ3
+    else if (s.wtype == 13) {
+        q5k_rhs2(w0, w1, s.K / QK_K, x, stride, lane, acc);
+    }
+    #endif
+    else if (s.wtype == 30) {
+        bf16_rhs2(w0, w1, s.K, x, stride, lane, acc);
+    } else {
+        for (uint rr = 0; rr < MV_NR; ++rr) {
+            const uint row = row0 + rr;
+            if (row >= s.nrows) break;
+            const uchar *w = base + ulong(row) * s.row_bytes;
+            if (s.wtype == 18) lowbit_rhs<block_iq3_xxs>(w, s.K / QK_K, x, stride, lane, acc[rr]);
+            else if (s.wtype == 23) lowbit_rhs<block_iq4_xs>(w, s.K / QK_K, x, stride, lane, acc[rr]);
+            else q6k_rhs(w, s.K / QK_K, x, stride, lane, acc[rr]);
         }
     }
-}
-
-__device__ __forceinline__ void mv_qk_tile_dyn(const Seg &s, uint row0, uint stride, const uchar *base,
-                                               float *arena, uint lane, uint n) {
-    for (uint row = row0; row < min(row0 + MV_NR, s.nrows); ++row) {
-        const uchar *w = base + ulong(row) * s.row_bytes;
-        const float *x = arena + s.in_off;
-        float acc[8] = {};
-        if (s.wtype == 12) q4k_rhs_dyn(w, s.K / QK_K, x, stride, lane, n, acc);
-        #ifdef INK_ROCM_IQ3
-        else if (s.wtype == 13) q5k_rhs_dyn(w, s.K / QK_K, x, stride, lane, n, acc);
-        #endif
-        else if (s.wtype == 18) lowbit_rhs_dyn<block_iq3_xxs>(w, s.K / QK_K, x, stride, lane, n, acc);
-        else if (s.wtype == 23) lowbit_rhs_dyn<block_iq4_xs>(w, s.K / QK_K, x, stride, lane, n, acc);
-        else if (s.wtype == 30) bf16_rhs_dyn(w, s.K, x, stride, lane, n, acc);
-        else q6k_rhs_dyn(w, s.K / QK_K, x, stride, lane, n, acc);
-        #pragma unroll 1
-        for (uint t = 0; t < n; ++t) {
-            const float y = simd_sum(acc[t]);
+    if (s.epi != 0) {
+        const VerifierPrefix prefix = VerifierPrefix::read(packed_args);
+        #pragma unroll
+        for (uint rr = 0; rr < MV_NR; ++rr) {
+            const uint row = row0 + rr;
+            if (row >= s.nrows) break;
+            float ys[RHS];
+            #pragma unroll
+            for (int t = 0; t < RHS; ++t) ys[t] = simd_sum(acc[rr][t]);
+            if (lane == 0) mv_post_epilogue<RHS>(s, row, stride, ys, arena, CS, PB, prefix);
+        }
+        return;
+    }
+    #pragma unroll
+    for (uint rr = 0; rr < MV_NR; ++rr) {
+        const uint row = row0 + rr;
+        if (row >= s.nrows) break;
+        #pragma unroll
+        for (int t = 0; t < RHS; ++t) {
+            const float y = simd_sum(acc[rr][t]);
             if (lane == 0) arena[t * stride + s.out_off + row] = y;
         }
     }
@@ -727,10 +675,14 @@ __device__ __forceinline__ void verify_q5_head(VerifyQ5Head a, const uchar *W, f
     const uint nb = a.k / QK_K;
     const uint i = 64u * (lane >> 3) + 4u * (lane & 7u);
     float sums[MV_NR][RHS] = {};
+    #pragma unroll 1
     for (uint ib = 0; ib < nb; ++ib) {
         float4 lo0, hi0, lo1, hi1;
         ink_quant::load_q5k_lane_reg(b0[ib], lane, lo0, hi0);
         ink_quant::load_q5k_lane_reg(b1[ib], lane, lo1, hi1);
+        #if defined(__HIP_DEVICE_COMPILE__)
+        __builtin_amdgcn_sched_barrier(0);
+        #endif
         const float *xbase = A + a.input + ib * QK_K + i;
         #pragma unroll
         for (int t = 0; t < RHS; ++t) {
@@ -739,6 +691,9 @@ __device__ __forceinline__ void verify_q5_head(VerifyQ5Head a, const uchar *W, f
             const float4 v1 = *reinterpret_cast<const float4 *>(v + 32);
             sums[0][t] += dot(v0, lo0) + dot(v1, hi0);
             sums[1][t] += dot(v0, lo1) + dot(v1, hi1);
+            #if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_amdgcn_sched_barrier(0);
+            #endif
         }
     }
     #pragma unroll
@@ -787,9 +742,13 @@ INK_KERNEL(k_verify_q5_head) {
         case 1: verify_q5_head<1>(a, W, A, tiles); break;
         case 2: verify_q5_head<2>(a, W, A, tiles); break;
         case 3: verify_q5_head<3>(a, W, A, tiles); break;
-        case 4: verify_q5_head<4>(a, W, A, tiles); break;
-        default: verify_q5_head_dyn(a, W, A); break;
+        default: verify_q5_head<4>(a, W, A, tiles); break;
     }
+}
+
+INK_KERNEL(k_verify_q5_head_wide) {
+    const auto a = arg<VerifyQ5Head>(packed_args);
+    verify_q5_head_dyn(a, W, A);
 }
 #endif
 
@@ -802,16 +761,16 @@ INK_KERNEL(k_mv_qk_proj) {
     const uint sg = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const uint row0 = (blockIdx.x - s.tg_start) * MV_ROWS + sg * MV_NR;
     if (row0 >= s.nrows) return;
-    const uint token = blockIdx.y * 8u;
+    constexpr uint tile_width = 4u;
+    const uint token = blockIdx.y * tile_width;
     const uchar *base = (s.weight_src == 1 ? PB : W) + ((ulong(s.w_hi) << 32) | s.w_lo);
     float *arena = A + token * args.tstride;
-    const uint n = min(8u, batch.tokens - token);
+    const uint n = min(tile_width, batch.tokens - token);
     switch (n) {
-        case 1: mv_qk_tile<1>(s, row0, args.tstride, base, arena, lane); break;
-        case 2: mv_qk_tile<2>(s, row0, args.tstride, base, arena, lane); break;
-        case 3: mv_qk_tile<3>(s, row0, args.tstride, base, arena, lane); break;
-        case 4: mv_qk_tile<4>(s, row0, args.tstride, base, arena, lane); break;
-        default: mv_qk_tile_dyn(s, row0, args.tstride, base, arena, lane, n); break;
+        case 1: mv_qk_tile<1>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+        case 2: mv_qk_tile<2>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+        case 3: mv_qk_tile<3>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
+        default: mv_qk_tile<4>(s, row0, args.tstride, base, PB, arena, CS, lane, packed_args); break;
     }
 }
 

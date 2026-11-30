@@ -36,9 +36,9 @@ int ink_draft_seek_empty(InkDraft *, int32_t pos, char *error, size_t error_len)
 int ink_draft_supports_seek_empty(const InkDraft *);
 int ink_draft_commit(InkDraft *, const uint16_t *features, const int32_t *ids,
                      int32_t pos, int32_t n, char *error, size_t error_len);
-/* Borrowed device [7]; consume on stream before another draft, reset, or close. */
+/* Borrowed device [7] tokens + optional [7] conf; consume on stream before another draft, reset, or close. */
 int ink_draft_propose(InkDraft *, int32_t root, int32_t pos, const int32_t **tokens,
-                      char *error, size_t error_len);
+                      const float **conf, char *error, size_t error_len);
 void ink_draft_bytes(const InkDraft *, size_t bytes[2]);
 /* RAM-only drafter image, compatible only with its creating producer. */
 size_t ink_draft_checkpoint_bytes(const InkDraft *, int32_t pos);

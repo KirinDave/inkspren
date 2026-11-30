@@ -55,8 +55,10 @@ kernels! {
     FfnNormRouter => "k_ffn_norm_router",
     MvFfnCtrl => "k_mv_ffn_ctrl",
     MvQ8Proj => "k_mv_q8_proj",
+    MvQ8Proj1r => "k_mv_q8_proj_1r",
     MvQkProj => "k_mv_qk_proj",
     VerifyQ5Head => "k_verify_q5_head",
+    VerifyQ5HeadWide => "k_verify_q5_head_wide",
     MoePostChunk => "k_moe_post_chunk",
     MoePostPar => "k_moe_post_par",
     MoePostCs => "k_moe_post_cs",
@@ -146,6 +148,7 @@ kernels! {
     // Dense W4 verifier prefix modules
     AttnPostChunkPrefix => "k_attn_post_chunk_prefix",
     CommitConvPrefix => "k_commit_conv_prefix",
+    Copy2dU16 => "k_copy_2d_u16",
     SwaKvPreparePrefix => "k_swa_kv_prepare_prefix",
     FullKvPreparePrefix => "k_full_kv_prepare_prefix",
     VerifyFullKvPrepare => "k_verify_full_kv_prepare",

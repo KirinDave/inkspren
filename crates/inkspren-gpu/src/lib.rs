@@ -1377,6 +1377,22 @@ impl InferenceSession for Session<'_> {
         let before_draft = self.engine.draft_counts();
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         let before_pos = self.pos;
+        // Pre-reserve dense KV + token tape once for the decode turn (capped at +512 rows)
+        // so captured HIP decode/verify graphs are not repeatedly wiped every 64 tokens.
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if self.engine.pager.is_none()
+            && self.engine.pager_policy.kv4.is_none()
+            && self.engine.device.can_capture_whole_decode()
+        {
+            let target = self
+                .pos
+                .saturating_add(max.min(512).saturating_add(schedule::verify_graph::WIDTH))
+                .min(self.engine.position_limit());
+            if target > self.pos {
+                let _ = self.engine.reserve(target);
+                let _ = self.engine.reserve_token_tape(target);
+            }
+        }
         self.engine.device.begin_hot_turn();
         let result = self.generate_turn(first, max, sampler, on_token);
         self.engine

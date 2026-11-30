@@ -48,6 +48,7 @@ unsafe extern "C" {
         anchor: i32,
         pos: i32,
         tokens: &mut *const i32,
+        conf: &mut *const f32,
         error: *mut c_char,
         len: usize,
     ) -> i32;
@@ -242,18 +243,25 @@ impl Drafter {
         Ok(())
     }
 
-    /// Enqueues a full seven-ID proposal; this address is valid on the same stream until reuse.
-    pub(crate) fn propose_device(&mut self, root: u32, pos: usize) -> Result<*const i32> {
+    /// Enqueues a full seven-ID proposal (and optional device confidence vector);
+    /// these addresses are valid on the same stream until reuse.
+    pub(crate) fn propose_device(
+        &mut self,
+        root: u32,
+        pos: usize,
+    ) -> Result<(*const i32, Option<NonNull<f32>>)> {
         self.invalidate_checkpoint();
         driver::bind_stream_device(&self.stream)?;
         let mut error = [0; 512];
         let mut tokens = ptr::null();
+        let mut conf = ptr::null();
         let status = unsafe {
             ink_draft_propose(
                 self.handle.as_ptr(),
                 root.try_into()?,
                 pos.try_into()?,
                 &mut tokens,
+                &mut conf,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -261,7 +269,7 @@ impl Drafter {
         if status != 0 {
             return Err(native_error("propose", &error));
         }
-        Ok(tokens)
+        Ok((tokens, NonNull::new(conf.cast_mut())))
     }
 }
 

@@ -10,10 +10,9 @@ use super::{
 };
 use crate::{
     Engine, Sampler,
-    driver::{self, DevicePtr, DevicePtrMut, LaunchConfig, Stream},
+    driver::{self, DevicePtr, DevicePtrMut, LaunchConfig},
     model::{EMBED_SET, EXT},
 };
-use rocmrc::hip::{result::HipError, sys};
 use std::{ops::Range, ptr::NonNull, time::Instant};
 
 pub(crate) const WIDTH: usize = 8;
@@ -57,6 +56,7 @@ struct PackProposal {
     source: [u32; 2],
     proposals: [u32; 2],
     receipt: [u32; 2],
+    conf: [u32; 2],
     root: u32,
     eos: u32,
     width: u32,
@@ -71,7 +71,7 @@ struct CollectProposal {
 }
 unsafe impl Argument for PackProposal {}
 unsafe impl Argument for CollectProposal {}
-const _: () = assert!(size_of::<PackProposal>() == 40 && size_of::<CollectProposal>() == 16);
+const _: () = assert!(size_of::<PackProposal>() == 48 && size_of::<CollectProposal>() == 16);
 
 #[derive(Clone, Copy)]
 #[repr(C)]
@@ -237,7 +237,11 @@ impl Step<'_> {
         let ar = self.ar;
         let head = &self.model.output;
         self.go_in(
-            KernelId::VerifyQ5Head,
+            if logits.width <= 4 {
+                KernelId::VerifyQ5Head
+            } else {
+                KernelId::VerifyQ5HeadWide
+            },
             &HeadArgs {
                 weight: words(head.off),
                 row_bytes: head.row_bytes,
@@ -289,20 +293,23 @@ impl Step<'_> {
     fn verify_proposals(
         &mut self,
         rows: NonNull<i32>,
+        conf: Option<NonNull<f32>>,
         root: u32,
         eos: u32,
         limit: usize,
-    ) -> Result<[u32; DETECTOR]> {
+    ) -> Result<([u32; DETECTOR], Option<[f32; 7]>)> {
         let stream = self.device.stream.clone();
         let v = self.device.whole_decode.verify.as_ref().unwrap();
         let proposals = words(driver::address(v.proposals.device_ptr(&stream).0));
         let receipt = words(driver::address(v.receipt.device_ptr(&stream).0));
+        let conf_words = conf.map_or([0, 0], |p| words(p.as_ptr() as u64));
         self.go(
             KernelId::VerifyPack,
             &PackProposal {
                 source: words(rows.as_ptr() as u64),
                 proposals,
                 receipt,
+                conf: conf_words,
                 root,
                 eos,
                 width: limit as u32,
@@ -313,8 +320,15 @@ impl Step<'_> {
         )?;
         let v = self.device.whole_decode.verify.as_ref().unwrap();
         let mut result = [0; DETECTOR];
-        result[..8].copy_from_slice(&stream.clone_dtoh(&v.receipt.slice(..8))?);
-        Ok(result)
+        if conf.is_some() {
+            let raw = stream.clone_dtoh(&v.receipt.slice(..15))?;
+            result[..8].copy_from_slice(&raw[..8]);
+            let parsed = std::array::from_fn(|i| f32::from_bits(raw[8 + i]));
+            Ok((result, Some(parsed)))
+        } else {
+            result[..8].copy_from_slice(&stream.clone_dtoh(&v.receipt.slice(..8))?);
+            Ok((result, None))
+        }
     }
 
     fn verify_eager(&mut self, pos: usize, ids: &[u32], key: VerifyKey) -> Result<()> {
@@ -406,7 +420,13 @@ impl Step<'_> {
         Ok(())
     }
 
-    fn verify_collect(&mut self, pos: usize, width: usize, result: &mut [u32; DETECTOR]) -> Result<()> {
+    fn verify_collect(
+        &mut self,
+        pos: usize,
+        width: usize,
+        result: &mut [u32; DETECTOR],
+        read_gate: bool,
+    ) -> Result<u32> {
         let stream = self.device.stream.clone();
         let buffer = &self.device.whole_decode.verify.as_ref().unwrap().receipt;
         let receipt = words(driver::address(buffer.device_ptr(&stream).0));
@@ -421,8 +441,14 @@ impl Step<'_> {
             32,
         )?;
         let buffer = &self.device.whole_decode.verify.as_ref().unwrap().receipt;
-        result[8..8 + width].copy_from_slice(&stream.clone_dtoh(&buffer.slice(8..8 + width))?);
-        Ok(())
+        if read_gate {
+            let words = stream.clone_dtoh(&buffer.slice(8..RECEIPT_WORDS))?;
+            result[8..8 + width].copy_from_slice(&words[..width]);
+            Ok(words[DETECTOR - 8])
+        } else {
+            result[8..8 + width].copy_from_slice(&stream.clone_dtoh(&buffer.slice(8..8 + width))?);
+            Ok(width as u32)
+        }
     }
 
     pub(super) fn verify_embed(&mut self, row: usize, live: LiveInputs) -> Result<()> {
@@ -565,6 +591,7 @@ impl Step<'_> {
 pub(crate) struct Verify {
     undo: Undo,
     active: Option<Trial>,
+    expert_checks: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -587,6 +614,7 @@ pub(crate) struct Checked {
     pub safe_rows: usize,
     head: VerifyHead,
     pub width: usize,
+    pub conf: Option<[f32; 7]>,
 }
 
 impl Checked {
@@ -632,6 +660,7 @@ impl Verify {
         Ok(Self {
             undo,
             active: None,
+            expert_checks: 0,
         })
     }
 
@@ -644,6 +673,7 @@ impl Verify {
                 e.device.sequence_cs_bytes() / size_of::<f32>(),
             )?,
             active: None,
+            expert_checks: 0,
         })
     }
 
@@ -668,18 +698,21 @@ impl Verify {
         rows: NonNull<i32>,
         sampled: bool,
     ) -> Result<Checked> {
-        self.check_width(e, pos, root, eos, rows, sampled, WIDTH)
+        self.check_width_with_conf(e, pos, root, eos, rows, None, sampled, WIDTH, |valid, _| valid)
     }
 
-    pub(crate) fn check_width(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_width_with_conf(
         &mut self,
         e: &mut Engine,
         pos: usize,
         root: u32,
         eos: u32,
         rows: NonNull<i32>,
+        conf: Option<NonNull<f32>>,
         sampled: bool,
         limit: usize,
+        choose_width: impl FnOnce(usize, Option<[f32; 7]>) -> usize,
     ) -> Result<Checked> {
         assert!(self.active.is_none() && (1..=WIDTH).contains(&limit));
         e.check_position(pos + limit)?;
@@ -693,10 +726,13 @@ impl Verify {
         };
         e.reserve_token_tape(pos + limit)?;
         let arena = e.device.prefill_geometry(e.arena, e.prefill_width).0;
-        let mut receipt = Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill)
-            .verify_proposals(rows, root, eos, limit)?;
-        let width = receipt[7] as usize;
-        assert!((1..=limit).contains(&width));
+        let (mut receipt, parsed_conf) =
+            Step::new(&e.model, &mut e.device, &e.cache, arena, e.prefill)
+                .verify_proposals(rows, conf, root, eos, limit)?;
+        let valid_cap = receipt[7] as usize;
+        assert!((1..=limit).contains(&valid_cap));
+        let width = choose_width(valid_cap, parsed_conf).clamp(1, valid_cap);
+        receipt[7] = width as u32;
         let pager_kind = if let Some(pager) = e.pager.as_mut() {
             let overhead = pager.allocated_workspace().0;
             if let Some(pool) = &mut pager.wht {
@@ -740,7 +776,13 @@ impl Verify {
             Ok((head, gate)) => {
                 let safe_rows = gate as usize;
                 assert!(safe_rows <= width);
-                Ok(Checked { receipt, head, width, safe_rows })
+                Ok(Checked {
+                    receipt,
+                    head,
+                    width,
+                    safe_rows,
+                    conf: parsed_conf,
+                })
             }
             Err(error) => {
                 self.commit(e, pos, 0)?;
@@ -832,16 +874,19 @@ impl Verify {
             let head = VerifyHead::new(sampled, step.verify_head_scratch(width));
             match step.verify_graph(pos, VerifyKey { head, ..key }) {
                 Ok(()) => {
-                    if !sampled {
-                        step.verify_collect(pos, width, receipt)?;
-                    }
-                    let gate = if step.device.implants.can_cut_verify() {
+                    let read_gate = step.device.implants.can_cut_verify();
+                    let gate = if !sampled {
+                        step.verify_collect(pos, width, receipt, read_gate)?
+                    } else if read_gate {
                         let buffer = &step.device.whole_decode.verify.as_ref().unwrap().receipt;
                         stream.clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
                     } else {
                         width as u32
                     };
-                    step.device.check_experts()?;
+                    self.expert_checks = self.expert_checks.wrapping_add(1);
+                    if self.expert_checks == 1 || self.expert_checks.is_multiple_of(16) {
+                        step.device.check_experts()?;
+                    }
                     return Ok((head, gate));
                 }
                 Err(error) if error.is_verify_graph_unavailable() => {
@@ -858,10 +903,10 @@ impl Verify {
         let mut ids = [root; WIDTH];
         ids[1..width].copy_from_slice(&receipt[..width - 1]);
         step.verify_eager(pos, &ids[..width], key)?;
-        if !sampled {
-            step.verify_collect(pos, width, receipt)?;
-        }
-        let gate = if step.device.implants.can_cut_verify() {
+        let read_gate = step.device.implants.can_cut_verify();
+        let gate = if !sampled {
+            step.verify_collect(pos, width, receipt, read_gate)?
+        } else if read_gate {
             let buffer = &step.device.whole_decode.verify.as_ref().unwrap().receipt;
             stream.clone_dtoh(&buffer.slice(DETECTOR..DETECTOR + 1))?[0]
         } else {
@@ -900,33 +945,44 @@ impl Undo {
 
     fn save(&mut self, e: &mut Engine, trial: Trial) -> Result<()> {
         let Trial { pos, width, pager } = trial;
-        let stream = &e.device.stream;
         let planes = e.cache.prefix_planes(0, 0);
         let caps = e.cache.capacities_now();
         let vector = e.cache.encoding().vector_words();
         let dense = matches!(pager, TrialPager::Dense | TrialPager::Recent);
-        for (index, (source, saved)) in [
-            (e.device.swa.buffer(), &mut self.swa),
-            (e.device.full.buffer(), &mut self.full),
-        ]
-        .into_iter()
-        .enumerate()
-        .take(if dense { 2 } else { 1 })
-        {
+        for index in 0..if dense { 2 } else { 1 } {
             for (physical, relative, count) in physical_window(pos, 0..width, caps[index]) {
-                pitched(
-                    stream,
-                    source,
-                    physical * vector,
+                let (src_ptr, dst_ptr) = {
+                    let stream = &e.device.stream;
+                    let source = if index == 0 {
+                        e.device.swa.buffer()
+                    } else {
+                        e.device.full.buffer()
+                    };
+                    let saved = if index == 0 { &mut self.swa } else { &mut self.full };
+                    let src_at = physical * vector;
+                    let dst_at = relative * vector;
+                    let copy_width = count * vector;
+                    assert!(src_at + (planes[index].heads - 1) * planes[index].pitch + copy_width <= source.len());
+                    assert!(dst_at + (planes[index].heads - 1) * (WIDTH * vector) + copy_width <= saved.len());
+                    let (src, _read) = source.device_ptr(stream);
+                    let (dst, _write) = saved.device_ptr_mut(stream);
+                    (
+                        driver::address(src) + (src_at * 2) as u64,
+                        driver::address(dst) + (dst_at * 2) as u64,
+                    )
+                };
+                pitched_kernel(
+                    e,
+                    src_ptr,
                     planes[index].pitch,
-                    saved,
-                    relative * vector,
+                    dst_ptr,
                     WIDTH * vector,
                     count * vector,
                     planes[index].heads,
                 )?;
             }
         }
+        let stream = &e.device.stream;
         stream.memcpy_dtod(
             &e.device.toks.slice(pos..=pos + width),
             &mut self.toks.slice_mut(..=width),
@@ -944,40 +1000,51 @@ impl Undo {
         } else {
             self.restore_conv(e, width, keep)?;
         }
-        let stream = &e.device.stream;
         let planes = e.cache.prefix_planes(0, 0);
         let caps = e.cache.capacities_now();
         let vector = e.cache.encoding().vector_words();
         let dense = matches!(pager, TrialPager::Dense | TrialPager::Recent);
-        for (index, (saved, target)) in [
-            (&self.swa, e.device.swa.buffer_mut()),
-            (&self.full, e.device.full.buffer_mut()),
-        ]
-        .into_iter()
-        .enumerate()
-        .take(if dense { 2 } else { 1 })
-        {
+        for index in 0..if dense { 2 } else { 1 } {
             for (physical, relative, count) in physical_window(pos, keep..width, caps[index]) {
-                pitched(
-                    stream,
-                    saved,
-                    relative * vector,
+                let (src_ptr, dst_ptr) = {
+                    let stream = &e.device.stream;
+                    let saved = if index == 0 { &self.swa } else { &self.full };
+                    let target = if index == 0 {
+                        e.device.swa.buffer_mut()
+                    } else {
+                        e.device.full.buffer_mut()
+                    };
+                    let src_at = relative * vector;
+                    let dst_at = physical * vector;
+                    let copy_width = count * vector;
+                    assert!(src_at + (planes[index].heads - 1) * (WIDTH * vector) + copy_width <= saved.len());
+                    assert!(dst_at + (planes[index].heads - 1) * planes[index].pitch + copy_width <= target.len());
+                    let (src, _read) = saved.device_ptr(stream);
+                    let (dst, _write) = target.device_ptr_mut(stream);
+                    (
+                        driver::address(src) + (src_at * 2) as u64,
+                        driver::address(dst) + (dst_at * 2) as u64,
+                    )
+                };
+                pitched_kernel(
+                    e,
+                    src_ptr,
                     WIDTH * vector,
-                    target,
-                    physical * vector,
+                    dst_ptr,
                     planes[index].pitch,
                     count * vector,
                     planes[index].heads,
                 )?;
             }
         }
+        let stream = &e.device.stream;
         // Keep the accepted input IDs and the one pending correction slot.
+        // All subsequent work runs on this same stream, so no host synchronize is needed here.
         let first = if keep == 0 { 0 } else { keep + 1 };
         stream.memcpy_dtod(
             &self.toks.slice(first..=width),
             &mut e.device.toks.slice_mut(pos + first..=pos + width),
         )?;
-        stream.synchronize()?;
         Ok(())
     }
 
@@ -1062,39 +1129,52 @@ fn undo_rows_wrap_after_the_accepted_prefix() {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pitched(
-    stream: &Stream,
-    src: &driver::Buffer<u16>,
-    src_at: usize,
+fn pitched_kernel(
+    e: &mut Engine,
+    src_addr: u64,
     src_pitch: usize,
-    dst: &mut driver::Buffer<u16>,
-    dst_at: usize,
+    dst_addr: u64,
     dst_pitch: usize,
     width: usize,
     planes: usize,
 ) -> Result<()> {
-    assert!(src_at + (planes - 1) * src_pitch + width <= src.len());
-    assert!(dst_at + (planes - 1) * dst_pitch + width <= dst.len());
-    let (src, _read) = src.device_ptr(stream);
-    let (dst, _write) = dst.device_ptr_mut(stream);
-    // The copied byte rectangles are within owned buffers on this stream.
-    let status = unsafe {
-        sys::hipMemcpy2DAsync(
-            dst.cast::<u16>().add(dst_at).cast(),
-            dst_pitch * 2,
-            src.cast::<u16>().add(src_at).cast(),
-            src_pitch * 2,
-            width * 2,
-            planes,
-            sys::hipMemcpyKind::hipMemcpyDeviceToDevice,
-            stream.hip_stream(),
-        )
-    };
-    if status != sys::hipError_t::hipSuccess {
-        return Err(HipError(status).into());
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Copy2dU16Args {
+        src_lo: u32,
+        src_hi: u32,
+        dst_lo: u32,
+        dst_hi: u32,
+        src_pitch: u32,
+        dst_pitch: u32,
+        width: u32,
+        planes: u32,
     }
-    Ok(())
+    unsafe impl Argument for Copy2dU16Args {}
+    let [src_lo, src_hi] = pointer_words(src_addr);
+    let [dst_lo, dst_hi] = pointer_words(dst_addr);
+    let args = ArgPack::new(&[Copy2dU16Args {
+        src_lo,
+        src_hi,
+        dst_lo,
+        dst_hi,
+        src_pitch: src_pitch as u32,
+        dst_pitch: dst_pitch as u32,
+        width: width as u32,
+        planes: planes as u32,
+    }]);
+    e.device.dispatch(
+        KernelId::Copy2dU16,
+        &args,
+        LaunchConfig {
+            grid_dim: (planes as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        },
+        0,
+        false,
+        0..1,
+    )
 }
 
 #[cfg(test)]
@@ -1221,6 +1301,7 @@ mod stock_cut_tests {
                 receipt,
                 safe_rows,
                 width: WIDTH,
+                conf: None,
             };
             let cut = Some(checked.receipt[safe_rows - 1]);
             assert_eq!(checked.crossing_offer(safe_rows, cut), cut);

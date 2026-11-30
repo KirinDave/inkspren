@@ -20,6 +20,34 @@ __device__ __forceinline__ float q8_d(const Q8_1 &q) {
 
 __device__ __forceinline__ float invalid() { return __int_as_float(0x7fc00000); }
 
+#if defined(__HIP_DEVICE_COMPILE__)
+#define INK_GLOBAL_ADDR(T) const T __attribute__((address_space(1))) *
+template <typename T>
+__device__ __forceinline__ INK_GLOBAL_ADDR(T) as_global_ptr(uint64_t addr) {
+    return reinterpret_cast<INK_GLOBAL_ADDR(T)>(addr);
+}
+template <typename T>
+__device__ __forceinline__ INK_GLOBAL_ADDR(T) as_global_ptr(const T *ptr) {
+    return reinterpret_cast<INK_GLOBAL_ADDR(T)>(reinterpret_cast<uintptr_t>(ptr));
+}
+#else
+#define INK_GLOBAL_ADDR(T) const T *
+template <typename T>
+__device__ __forceinline__ const T *as_global_ptr(uint64_t addr) {
+    return reinterpret_cast<const T *>(addr);
+}
+template <typename T>
+__device__ __forceinline__ const T *as_global_ptr(const T *ptr) {
+    return ptr;
+}
+#endif
+
+__device__ __forceinline__ uint2 load_q8_pair(const Q8_1 *__restrict__ qx, uint32_t idx, uint32_t part) {
+    uint2 v;
+    ink_memcpy(&v, &qx[idx].q[2 * part], sizeof(v));
+    return v;
+}
+
 #if defined(__CUDACC__)
 // GU owns an octet per lane; down owns a K32 group per lane. Down's
 // nine word planes let adjacent CUDA lanes load adjacent dp4a operands.
@@ -132,71 +160,96 @@ struct CodebookLds<Format::iq2_s> {
 };
 
 template <Format F>
-__device__ __forceinline__ float contribution(
-    const uint8_t *block, const Q8_1 &q, uint32_t lane, const CodebookLds<F> &cb
-) {
-    if constexpr (F == Format::iq1_s) {
-        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
-        const auto code = ink_quant::iq1_s_octet(block, lane, d);
-        const uint32_t part = lane & 3u;
-        int sum = dot4(ink_quant::iq1_s_word(code, 1), q.q[2 * part + 1],
-            dot4(ink_quant::iq1_s_word(code, 0), q.q[2 * part]));
-        sum += ink_subwarp_xor<4>(sum, 1);
-        const int other = ink_subwarp_xor<4>(sum, 2);
-        return part == 0 ? (code.scale * q8_d(q)) * float(sum + other) : 0.0f;
-    } else {
-        const auto code = unpack<F>(block, lane);
-        const uint64_t packed = cb.lookup(code.grid);
-        const auto w0 = signed_codebook_word(uint32_t(packed), code.signs);
-        const auto w1 = signed_codebook_word(uint32_t(packed >> 32), code.signs >> 4);
-        const uint32_t part = lane & 3u;
-        int sum = dot4(w1, q.q[2 * part + 1], dot4(w0, q.q[2 * part]));
-        sum += ink_subwarp_xor<4>(sum, 1);
-        const int other = ink_subwarp_xor<4>(sum, 2);
-        const int ls = int(code.twice_scale >> 1);
-        int ls1 = 0;
-        if constexpr (F != Format::iq2_xxs && F != Format::iq3_xxs) {
-            ls1 = ink_subwarp_xor<4>(ls, 2);
-        }
-        if (part != 0) return 0.0f;
-        int adjusted;
-        if constexpr (F == Format::iq2_xxs) {
-            adjusted = (sum + other) * (2 * ls + 1) / 8;
-        } else if constexpr (F == Format::iq3_xxs) {
-            const int combined = sum + other;
-            adjusted = (ls * combined + combined / 2) / 2;
-        } else {
-            adjusted = (sum * ls + other * ls1 + (sum + other) / 2) / 4;
-        }
-        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
-        return (d * q8_d(q)) * float(adjusted);
-    }
-}
-
-template <Format F>
-__device__ __forceinline__ void gate_up(const uint8_t *stack, const ExpertAddress *addresses,
-    const float *scales, const float *routes, const Q8_1 *q, float *act,
+__device__ __forceinline__ void gate_up(
+    const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
+    const float *__restrict__ scales, const float *__restrict__ routes,
+    const Q8_1 *__restrict__ q, float *__restrict__ act,
     float beta, float lbeta, float inv_beta, float inv_lbeta) {
     __shared__ CodebookLds<F> cb;
     cb.load(threadIdx.x);
     const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t part = lane & 3u;
     const uint32_t row = blockIdx.x * waves + (threadIdx.x >> 5);
     const uint32_t slot = blockIdx.y;
     const float id = routes[slot];
     float value = invalid();
     if (valid_route(id)) {
         const auto expert = uint32_t(id);
-        const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[expert].gu)
-                                     : stack + expert * expert_bytes<F>;
+        const auto base = addresses
+            ? as_global_ptr<uint8_t>(addresses[expert].gu)
+            : as_global_ptr<uint8_t>(stack + expert * expert_bytes<F>);
         if (base) {
-            const auto *gate = base + row * row_bytes<F>;
-            const auto *up = gate + hidden * row_bytes<F>;
+            const auto gate = base + row * row_bytes<F>;
+            const auto up = gate + hidden * row_bytes<F>;
             float g = 0.0f, u = 0.0f;
-            #pragma unroll
+            #pragma unroll 1
             for (uint32_t b = 0; b < width / block_cols; ++b) {
-                const auto &x = q[b * 8 + (lane >> 2)];
-                g += contribution<F>(gate + b * block_bytes<F>, x, lane, cb);
-                u += contribution<F>(up + b * block_bytes<F>, x, lane, cb);
+                const uint32_t g_idx = b * 8 + (lane >> 2);
+                const uint2 q01 = load_q8_pair(q, g_idx, part);
+                const float dq = q8_d(q[g_idx]);
+                if constexpr (F == Format::iq1_s) {
+                    const auto gb = gate + b * block_bytes<F>;
+                    const auto ub = up + b * block_bytes<F>;
+                    const float gd = __half2float(__ushort_as_half(uint16_t(le16(gb))));
+                    const float ud = __half2float(__ushort_as_half(uint16_t(le16(ub))));
+                    const auto gc = ink_quant::iq1_s_octet(gb, lane, gd);
+                    const auto uc = ink_quant::iq1_s_octet(ub, lane, ud);
+                    int gs = dot4(ink_quant::iq1_s_word(gc, 1), q01.y,
+                                  dot4(ink_quant::iq1_s_word(gc, 0), q01.x));
+                    int us = dot4(ink_quant::iq1_s_word(uc, 1), q01.y,
+                                  dot4(ink_quant::iq1_s_word(uc, 0), q01.x));
+                    gs += ink_subwarp_xor<4>(gs, 1);
+                    us += ink_subwarp_xor<4>(us, 1);
+                    const int go = ink_subwarp_xor<4>(gs, 2);
+                    const int uo = ink_subwarp_xor<4>(us, 2);
+                    if (part == 0) {
+                        g += (gc.scale * dq) * float(gs + go);
+                        u += (uc.scale * dq) * float(us + uo);
+                    }
+                } else {
+                    const auto gb = gate + b * block_bytes<F>;
+                    const auto ub = up + b * block_bytes<F>;
+                    const auto gc = unpack<F>(gb, lane);
+                    const auto uc = unpack<F>(ub, lane);
+                    const float gd = __half2float(__ushort_as_half(uint16_t(le16(gb))));
+                    const float ud = __half2float(__ushort_as_half(uint16_t(le16(ub))));
+                    const uint64_t gp = cb.lookup(gc.grid);
+                    const uint64_t upk = cb.lookup(uc.grid);
+                    const uint32_t gw0 = signed_codebook_word(uint32_t(gp), gc.signs);
+                    const uint32_t gw1 = signed_codebook_word(uint32_t(gp >> 32), gc.signs >> 4);
+                    const uint32_t uw0 = signed_codebook_word(uint32_t(upk), uc.signs);
+                    const uint32_t uw1 = signed_codebook_word(uint32_t(upk >> 32), uc.signs >> 4);
+                    const int gls = int(gc.twice_scale >> 1);
+                    const int uls = int(uc.twice_scale >> 1);
+                    int gls1 = 0, uls1 = 0;
+                    if constexpr (F != Format::iq2_xxs && F != Format::iq3_xxs) {
+                        gls1 = ink_subwarp_xor<4>(gls, 2);
+                        uls1 = ink_subwarp_xor<4>(uls, 2);
+                    }
+                    int gs = dot4(gw1, q01.y, dot4(gw0, q01.x));
+                    int us = dot4(uw1, q01.y, dot4(uw0, q01.x));
+                    gs += ink_subwarp_xor<4>(gs, 1);
+                    us += ink_subwarp_xor<4>(us, 1);
+                    const int go = ink_subwarp_xor<4>(gs, 2);
+                    const int uo = ink_subwarp_xor<4>(us, 2);
+                    if (part == 0) {
+                        int ga, ua;
+                        if constexpr (F == Format::iq2_xxs) {
+                            ga = (gs + go) * (2 * gls + 1) / 8;
+                            ua = (us + uo) * (2 * uls + 1) / 8;
+                        } else if constexpr (F == Format::iq3_xxs) {
+                            const int gcomb = gs + go;
+                            const int ucomb = us + uo;
+                            ga = (gls * gcomb + gcomb / 2) / 2;
+                            ua = (uls * ucomb + ucomb / 2) / 2;
+                        } else {
+                            ga = (gs * gls + go * gls1 + (gs + go) / 2) / 4;
+                            ua = (us * uls + uo * uls1 + (us + uo) / 2) / 4;
+                        }
+                        g += (gd * dq) * float(ga);
+                        u += (ud * dq) * float(ua);
+                    }
+                }
             }
             g = simd_sum(g);
             u = simd_sum(u);
@@ -236,54 +289,137 @@ GU(iq1_s)
 
 namespace {
 template <Format F, uint32_t TileW>
-__device__ __forceinline__ void contribution_multi(
-    const uint8_t *block, const Q8_1 *const (&xs)[TileW], uint32_t group_idx,
-    uint32_t count, uint32_t lane, const CodebookLds<F> &cb, float (&acc)[TileW]
+__device__ __forceinline__ void gate_up_block_multi(
+    INK_GLOBAL_ADDR(uint8_t) gb, INK_GLOBAL_ADDR(uint8_t) ub,
+    const Q8_1 *__restrict__ qx, const uint32_t (&tok_base)[TileW], uint32_t g_idx,
+    uint32_t count, uint32_t lane, const CodebookLds<F> &cb,
+    float (&g_acc)[TileW], float (&u_acc)[TileW]
 ) {
     const uint32_t part = lane & 3u;
+    // Load Q8 inputs ONCE for both gate and up projections.
+    uint2 q01[TileW];
+    float dq[TileW];
+    #pragma unroll
+    for (uint32_t i = 0; i < TileW; ++i) {
+        if constexpr (TileW == 1) {
+            q01[0] = load_q8_pair(qx, tok_base[0] + g_idx, part);
+            dq[0] = q8_d(qx[tok_base[0] + g_idx]);
+        } else if (i < count) {
+            const uint32_t idx = tok_base[i] + g_idx;
+            q01[i] = load_q8_pair(qx, idx, part);
+            dq[i] = q8_d(qx[idx]);
+        } else {
+            q01[i] = {0u, 0u};
+            dq[i] = 0.0f;
+        }
+    }
     if constexpr (F == Format::iq1_s) {
-        const float d = __half2float(__ushort_as_half(uint16_t(le16(block))));
-        const auto code = ink_quant::iq1_s_octet(block, lane, d);
-        const uint32_t w0 = ink_quant::iq1_s_word(code, 0);
-        const uint32_t w1 = ink_quant::iq1_s_word(code, 1);
+        const float gd = __half2float(__ushort_as_half(uint16_t(le16(gb))));
+        const float ud = __half2float(__ushort_as_half(uint16_t(le16(ub))));
+        const auto gc = ink_quant::iq1_s_octet(gb, lane, gd);
+        const auto uc = ink_quant::iq1_s_octet(ub, lane, ud);
+        const uint32_t gw0 = ink_quant::iq1_s_word(gc, 0);
+        const uint32_t gw1 = ink_quant::iq1_s_word(gc, 1);
+        const uint32_t uw0 = ink_quant::iq1_s_word(uc, 0);
+        const uint32_t uw1 = ink_quant::iq1_s_word(uc, 1);
+        int gs[TileW], us[TileW];
         #pragma unroll
         for (uint32_t i = 0; i < TileW; ++i) {
-            if (i >= count) break;
-            const Q8_1 &q = xs[i][group_idx];
-            int sum = dot4(w1, q.q[2 * part + 1], dot4(w0, q.q[2 * part]));
-            sum += ink_subwarp_xor<4>(sum, 1);
-            const int other = ink_subwarp_xor<4>(sum, 2);
-            if (part == 0) acc[i] += (code.scale * q8_d(q)) * float(sum + other);
+            gs[i] = dot4(gw1, q01[i].y, dot4(gw0, q01[i].x));
+            us[i] = dot4(uw1, q01[i].y, dot4(uw0, q01[i].x));
+        }
+        int gs_x1[TileW], us_x1[TileW];
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            gs_x1[i] = ink_subwarp_xor<4>(gs[i], 1);
+            us_x1[i] = ink_subwarp_xor<4>(us[i], 1);
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            gs[i] += gs_x1[i];
+            us[i] += us_x1[i];
+        }
+        int go[TileW], uo[TileW];
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            go[i] = ink_subwarp_xor<4>(gs[i], 2);
+            uo[i] = ink_subwarp_xor<4>(us[i], 2);
+        }
+        if (part == 0) {
+            #pragma unroll
+            for (uint32_t i = 0; i < TileW; ++i) {
+                if constexpr (TileW == 1) {
+                    g_acc[0] += (gc.scale * dq[0]) * float(gs[0] + go[0]);
+                    u_acc[0] += (uc.scale * dq[0]) * float(us[0] + uo[0]);
+                } else if (i < count) {
+                    g_acc[i] += (gc.scale * dq[i]) * float(gs[i] + go[i]);
+                    u_acc[i] += (uc.scale * dq[i]) * float(us[i] + uo[i]);
+                }
+            }
         }
     } else {
-        const auto code = unpack<F>(block, lane);
-        const uint64_t packed = cb.lookup(code.grid);
-        const auto w0 = signed_codebook_word(uint32_t(packed), code.signs);
-        const auto w1 = signed_codebook_word(uint32_t(packed >> 32), code.signs >> 4);
-        const int ls = int(code.twice_scale >> 1);
-        int ls1 = 0;
+        // Issue all global weight loads for gate & up together before LDS codebook reads.
+        const auto gc = unpack<F>(gb, lane);
+        const auto uc = unpack<F>(ub, lane);
+        const float gd = __half2float(__ushort_as_half(uint16_t(le16(gb))));
+        const float ud = __half2float(__ushort_as_half(uint16_t(le16(ub))));
+        const uint64_t gp = cb.lookup(gc.grid);
+        const uint64_t upk = cb.lookup(uc.grid);
+        const uint32_t gw0 = signed_codebook_word(uint32_t(gp), gc.signs);
+        const uint32_t gw1 = signed_codebook_word(uint32_t(gp >> 32), gc.signs >> 4);
+        const uint32_t uw0 = signed_codebook_word(uint32_t(upk), uc.signs);
+        const uint32_t uw1 = signed_codebook_word(uint32_t(upk >> 32), uc.signs >> 4);
+        const int gls = int(gc.twice_scale >> 1);
+        const int uls = int(uc.twice_scale >> 1);
+        int gls1 = 0, uls1 = 0;
         if constexpr (F != Format::iq2_xxs && F != Format::iq3_xxs) {
-            ls1 = ink_subwarp_xor<4>(ls, 2);
+            gls1 = ink_subwarp_xor<4>(gls, 2);
+            uls1 = ink_subwarp_xor<4>(uls, 2);
         }
-        const float d = part == 0 ? __half2float(__ushort_as_half(uint16_t(le16(block)))) : 0.0f;
+        int gs[TileW], us[TileW];
         #pragma unroll
         for (uint32_t i = 0; i < TileW; ++i) {
-            if (i >= count) break;
-            const Q8_1 &q = xs[i][group_idx];
-            int sum = dot4(w1, q.q[2 * part + 1], dot4(w0, q.q[2 * part]));
-            sum += ink_subwarp_xor<4>(sum, 1);
-            const int other = ink_subwarp_xor<4>(sum, 2);
-            if (part == 0) {
-                int adjusted;
-                if constexpr (F == Format::iq2_xxs) {
-                    adjusted = (sum + other) * (2 * ls + 1) / 8;
-                } else if constexpr (F == Format::iq3_xxs) {
-                    const int combined = sum + other;
-                    adjusted = (ls * combined + combined / 2) / 2;
-                } else {
-                    adjusted = (sum * ls + other * ls1 + (sum + other) / 2) / 4;
+            gs[i] = dot4(gw1, q01[i].y, dot4(gw0, q01[i].x));
+            us[i] = dot4(uw1, q01[i].y, dot4(uw0, q01[i].x));
+        }
+        int gs_x1[TileW], us_x1[TileW];
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            gs_x1[i] = ink_subwarp_xor<4>(gs[i], 1);
+            us_x1[i] = ink_subwarp_xor<4>(us[i], 1);
+        }
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            gs[i] += gs_x1[i];
+            us[i] += us_x1[i];
+        }
+        int go[TileW], uo[TileW];
+        #pragma unroll
+        for (uint32_t i = 0; i < TileW; ++i) {
+            go[i] = ink_subwarp_xor<4>(gs[i], 2);
+            uo[i] = ink_subwarp_xor<4>(us[i], 2);
+        }
+        if (part == 0) {
+            #pragma unroll
+            for (uint32_t i = 0; i < TileW; ++i) {
+                if constexpr (TileW > 1) {
+                    if (i >= count) break;
                 }
-                acc[i] += (d * q8_d(q)) * float(adjusted);
+                int ga, ua;
+                if constexpr (F == Format::iq2_xxs) {
+                    ga = (gs[i] + go[i]) * (2 * gls + 1) / 8;
+                    ua = (us[i] + uo[i]) * (2 * uls + 1) / 8;
+                } else if constexpr (F == Format::iq3_xxs) {
+                    const int gcomb = gs[i] + go[i];
+                    const int ucomb = us[i] + uo[i];
+                    ga = (gls * gcomb + gcomb / 2) / 2;
+                    ua = (uls * ucomb + ucomb / 2) / 2;
+                } else {
+                    ga = (gs[i] * gls + go[i] * gls1 + (gs[i] + go[i]) / 2) / 4;
+                    ua = (us[i] * uls + uo[i] * uls1 + (us[i] + uo[i]) / 2) / 4;
+                }
+                g_acc[i] += (gd * dq[i]) * float(ga);
+                u_acc[i] += (ud * dq[i]) * float(ua);
             }
         }
     }
@@ -291,8 +427,10 @@ __device__ __forceinline__ void contribution_multi(
 
 template <Format F>
 __device__ __forceinline__ void grouped_gate_up(
-    const uint8_t *stack, const ExpertAddress *addresses, const float *scales,
-    const Q8_1 *qx, float *act, const uint32_t *perm, const Tile *tiles, const uint32_t *tile_count,
+    const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
+    const float *__restrict__ scales, const Q8_1 *__restrict__ qx, float *__restrict__ act,
+    const uint32_t *__restrict__ perm, const Tile *__restrict__ tiles,
+    const uint32_t *__restrict__ tile_count,
     float beta, float lbeta, float inv_beta, float inv_lbeta
 ) {
     const uint32_t ti = blockIdx.y;
@@ -302,32 +440,48 @@ __device__ __forceinline__ void grouped_gate_up(
     const Tile tile = tiles[ti];
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * waves + (threadIdx.x >> 5);
-    const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[tile.expert].gu)
-                                 : stack + tile.expert * expert_bytes<F>;
+    const auto base = addresses
+        ? as_global_ptr<uint8_t>(addresses[tile.expert].gu)
+        : as_global_ptr<uint8_t>(stack + tile.expert * expert_bytes<F>);
     uint32_t asgn[4]{};
-    const Q8_1 *xs[4]{};
+    uint32_t tok_base[4]{};
     #pragma unroll
     for (uint32_t i = 0; i < 4; ++i) {
         if (i < tile.count) {
             asgn[i] = perm[tile.first + i];
-            xs[i] = qx + (asgn[i] / slots) * (width / 32);
+            tok_base[i] = (asgn[i] / slots) * (width / 32);
         }
     }
     float g[4]{}, u[4]{};
     if (base) {
-        const auto *gate = base + row * row_bytes<F>;
-        const auto *up = gate + hidden * row_bytes<F>;
-        #pragma unroll
-        for (uint32_t b = 0; b < width / block_cols; ++b) {
-            const uint32_t g_idx = b * 8 + (lane >> 2);
-            contribution_multi<F, 4>(gate + b * block_bytes<F>, xs, g_idx, tile.count, lane, cb, g);
-            contribution_multi<F, 4>(up + b * block_bytes<F>, xs, g_idx, tile.count, lane, cb, u);
-        }
-        #pragma unroll
-        for (uint32_t i = 0; i < 4; ++i) {
-            if (i >= tile.count) break;
-            g[i] = simd_sum(g[i]);
-            u[i] = simd_sum(u[i]);
+        const auto gate = base + row * row_bytes<F>;
+        const auto up = gate + hidden * row_bytes<F>;
+        if (tile.count == 1) {
+            const uint32_t tb1[1] = {tok_base[0]};
+            float g1[1] = {0.0f}, u1[1] = {0.0f};
+            #pragma unroll 1
+            for (uint32_t b = 0; b < width / block_cols; ++b) {
+                const uint32_t g_idx = b * 8 + (lane >> 2);
+                gate_up_block_multi<F, 1>(
+                    gate + b * block_bytes<F>, up + b * block_bytes<F>,
+                    qx, tb1, g_idx, 1, lane, cb, g1, u1);
+            }
+            g[0] = simd_sum(g1[0]);
+            u[0] = simd_sum(u1[0]);
+        } else {
+            #pragma unroll 1
+            for (uint32_t b = 0; b < width / block_cols; ++b) {
+                const uint32_t g_idx = b * 8 + (lane >> 2);
+                gate_up_block_multi<F, 4>(
+                    gate + b * block_bytes<F>, up + b * block_bytes<F>,
+                    qx, tok_base, g_idx, tile.count, lane, cb, g, u);
+            }
+            #pragma unroll
+            for (uint32_t i = 0; i < 4; ++i) {
+                if (i >= tile.count) break;
+                g[i] = simd_sum(g[i]);
+                u[i] = simd_sum(u[i]);
+            }
         }
     }
     if (lane == 0) {
@@ -411,14 +565,16 @@ __device__ __forceinline__ float down_group(const uint8_t *w, const Q8_1 &q, uin
 }
 
 template <Down F>
-__device__ __forceinline__ float down_wave(const uint8_t *stack, const ExpertAddress *addresses,
-    float id, const Q8_1 *x, uint32_t row, uint32_t lane) {
+__device__ __forceinline__ float down_wave(
+    const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
+    float id, const Q8_1 *__restrict__ x, uint32_t row, uint32_t lane) {
     if (valid_route(id)) {
         const auto expert = uint32_t(id);
-        const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[expert].down)
-                                     : stack + expert * width * down_row_bytes<F>;
+        const auto base = addresses
+            ? as_global_ptr<uint8_t>(addresses[expert].down)
+            : as_global_ptr<uint8_t>(stack + expert * width * down_row_bytes<F>);
         if (base) {
-            const uint8_t *w = base + row * down_row_bytes<F>;
+            const auto w = base + row * down_row_bytes<F>;
 #if defined(__CUDACC__)
             const auto &planes = *reinterpret_cast<const DownQ8Planes *>(x);
             float sum = down_group<F>(w, load_down_group(planes, lane), lane);
@@ -510,12 +666,12 @@ DOWN_POST(q2_0)
 namespace {
 template <Down F, uint32_t TileW>
 __device__ __forceinline__ void down_group_multi(
-    const uint8_t *w, const Q8_1 *const (&xs)[TileW], uint32_t group,
-    uint32_t count, float (&acc)[TileW]
+    INK_GLOBAL_ADDR(uint8_t) w, const Q8_1 *__restrict__ qx, const uint32_t (&tok_base)[TileW],
+    uint32_t group, uint32_t count, float (&acc)[TileW]
 ) {
 #if defined(__gfx1201__)
     if constexpr (F == Down::q2_0) {
-        const uint8_t *block = w + (group / 2) * down_block_bytes<F>;
+        const auto block = w + (group / 2) * down_block_bytes<F>;
         uint32_t packed[2];
         ink_memcpy(packed, block + 2 + (group % 2) * 8, sizeof(packed));
         uint32_t wl[4], wh[4];
@@ -528,7 +684,7 @@ __device__ __forceinline__ void down_group_multi(
         #pragma unroll
         for (uint32_t t = 0; t < TileW; ++t) {
             if (t >= count) break;
-            const Q8_1 &q = xs[t][group];
+            const Q8_1 &q = qx[tok_base[t] + group];
             int low = 0, high = 0;
             #pragma unroll
             for (uint32_t i = 0; i < 4; ++i) {
@@ -540,7 +696,7 @@ __device__ __forceinline__ void down_group_multi(
         return;
     }
 #endif
-    const uint8_t *block = w + (group * 32 / down_block_cols<F>) * down_block_bytes<F>;
+    const auto block = w + (group * 32 / down_block_cols<F>) * down_block_bytes<F>;
     const uint32_t first = group * 32 % down_block_cols<F>;
     uint32_t wp[8];
     #pragma unroll
@@ -558,9 +714,9 @@ __device__ __forceinline__ void down_group_multi(
     for (uint32_t t = 0; t < TileW; ++t) {
         if (t >= count) break;
 #if defined(__CUDACC__)
-        const Q8_1 q = load_down_group(*reinterpret_cast<const DownQ8Planes *>(xs[t]), group);
+        const Q8_1 q = load_down_group(*reinterpret_cast<const DownQ8Planes *>(qx + tok_base[t]), group);
 #else
-        const Q8_1 &q = xs[t][group];
+        const Q8_1 &q = qx[tok_base[t] + group];
 #endif
         int low = 0, high = 0;
         #pragma unroll
@@ -579,31 +735,34 @@ __device__ __forceinline__ void down_group_multi(
 
 template <Down F>
 __device__ __forceinline__ void grouped_down(
-    const uint8_t *stack, const ExpertAddress *addresses, const Q8_1 *q, float *out,
-    const uint32_t *perm, const Tile *tiles, const uint32_t *tile_count
+    const uint8_t *__restrict__ stack, const ExpertAddress *__restrict__ addresses,
+    const Q8_1 *__restrict__ q, float *__restrict__ out,
+    const uint32_t *__restrict__ perm, const Tile *__restrict__ tiles,
+    const uint32_t *__restrict__ tile_count
 ) {
     const uint32_t ti = blockIdx.y;
     if (ti >= *tile_count) return;
     const Tile tile = tiles[ti];
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t row = blockIdx.x * waves + threadIdx.x / 32;
-    const auto *base = addresses ? reinterpret_cast<const uint8_t *>(addresses[tile.expert].down)
-                                 : stack + tile.expert * width * down_row_bytes<F>;
+    const auto base = addresses
+        ? as_global_ptr<uint8_t>(addresses[tile.expert].down)
+        : as_global_ptr<uint8_t>(stack + tile.expert * width * down_row_bytes<F>);
     uint32_t asgn[4]{};
-    const Q8_1 *xs[4]{};
+    uint32_t tok_base[4]{};
     #pragma unroll
     for (uint32_t i = 0; i < 4; ++i) {
         if (i < tile.count) {
             asgn[i] = perm[tile.first + i];
-            xs[i] = q + asgn[i] * (hidden / 32);
+            tok_base[i] = asgn[i] * (hidden / 32);
         }
     }
     float sum[4]{};
     if (base) {
-        const uint8_t *w = base + row * down_row_bytes<F>;
-        down_group_multi<F, 4>(w, xs, lane, tile.count, sum);
+        const auto w = base + row * down_row_bytes<F>;
+        down_group_multi<F, 4>(w, q, tok_base, lane, tile.count, sum);
         if (lane < hidden / 32 - 32) {
-            down_group_multi<F, 4>(w, xs, lane + 32, tile.count, sum);
+            down_group_multi<F, 4>(w, q, tok_base, lane + 32, tile.count, sum);
         }
         #pragma unroll
         for (uint32_t i = 0; i < 4; ++i) {

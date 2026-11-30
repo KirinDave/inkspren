@@ -429,18 +429,34 @@ INK_KERNEL(k_swa_kv_prepare_prefix) {
                            a.chunk.tokens, a.kv_stage_off, PB, A, KV, CS,
                            VerifierPrefix::read(packed_args));
 }
-// Grouped dynamic sliding prepare: the full plane's row-table walk, staging each live row's KV
-// in that row's arena until every query has finished reading the old ring.
+// Grouped dynamic sliding prepare: on KV8, all `live` rows run in parallel (no race on raw A[k/v])
+// and k_verify_swa_kv_commit updates CS after queries finish; on FP16, keep the sequential walk
+// because attn_partial reads FP32 A[k/v] for self-attention.
 INK_KERNEL(k_verify_swa_kv_prepare) {
     const auto args = arg<VerifySlidingArgs>(packed_args);
-    if (blockIdx.x != 0 || blockIdx.y != 0) return;
+    if (blockIdx.y != 0) return;
     const VerifyRows meta = VerifyRows::read(packed_args);
+    const uint live = verify_live(meta);
     AttnArgs a = args.chunk.attn;
     a.pos = meta.rows[0].pos;
     a.ring = meta.ring;
+    const VerifierPrefix prefix = VerifierPrefix::read(packed_args);
+#ifdef INK_KV8
+    const uint row = blockIdx.x;
+    if (row >= live) return;
+    kv_prepare_par<true>(a, row, blockIdx.z, args.chunk.arena_base, args.chunk.arena_stride,
+                         args.kv_stage_off, PB, A, KV, CS);
+    if (prefix && row + 3u < live) {
+        const uint c = blockIdx.z * HD + threadIdx.x;
+        const float *arena = A + (args.chunk.arena_base - row * args.chunk.arena_stride);
+        prefix.record(a.cs_off / 3u + c, row, arena[a.k_off + c]);
+        prefix.record(a.cs_off / 3u + NKV * HD + c, row, arena[a.v_off + c]);
+    }
+#else
+    if (blockIdx.x != 0) return;
     kv_prepare<true, true>(a, blockIdx.z, args.chunk.arena_base, args.chunk.arena_stride,
-                           verify_live(meta), args.kv_stage_off, PB, A, KV, CS,
-                           VerifierPrefix::read(packed_args));
+                           live, args.kv_stage_off, PB, A, KV, CS, prefix);
+#endif
 }
 #endif
 #endif
@@ -547,8 +563,21 @@ __device__ __forceinline__ void attn_partial(
     if (tid < 48) rs[tid / 16][tid % 16] = r * clamp(REL_CLIP / (sqrtf(rn) + 1e-6f), 0.0f, 1.0f) * a.tau;
     if (owns) {
         if constexpr (Prepared) {
+#ifdef INK_KV8
+            if constexpr (Sliding) {
+                const half *stage = history.row(a.pos);
+                const auto *kp = ink_kv8::row(stage + g * a.istr);
+                const auto *vp = ink_kv8::row(stage + (NKV + g) * a.istr);
+                kc[tid] = kp[tid] * ink_kv8::scale(ink_kv8::stored_code(kp));
+                vc[tid] = vp[tid] * ink_kv8::scale(ink_kv8::stored_code(vp));
+            } else {
+                kc[tid] = A[a.k_off + g * HD + tid];
+                vc[tid] = A[a.v_off + g * HD + tid];
+            }
+#else
             kc[tid] = A[a.k_off + g * HD + tid];
             vc[tid] = A[a.v_off + g * HD + tid];
+#endif
         } else if constexpr (Multistream) {
             for (int h = 0; h < 3; h++) {
                 float &gate = A[a.gate_off + (g * 3 + h) * HD + tid];
@@ -764,6 +793,12 @@ INK_KERNEL(k_verify_swa_kv_commit) {
         KV[a.k_base + KVROW(g, idx) + tid] = stage[g * a.istr + tid];
         KV[a.v_base + KVROW(g, idx) + tid] = stage[(NKV + g) * a.istr + tid];
     }
+#ifdef INK_KV8
+    if (row == 0u) {
+        const uint keep_rows = prefix.keep ? prefix.keep : verify_live(meta);
+        kv_cs_update(a, g, args.chunk.arena_base, args.chunk.arena_stride, keep_rows, A, CS);
+    }
+#endif
 }
 #else
 INK_KERNEL(k_attn) {

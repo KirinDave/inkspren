@@ -75,9 +75,12 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             KernelId::FfnNormRouter,
             KernelId::MvFfnCtrl,
             KernelId::MvQ8Proj,
+            KernelId::MvQ8Proj1r,
             KernelId::MvQkProj,
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             KernelId::VerifyQ5Head,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            KernelId::VerifyQ5HeadWide,
             KernelId::MoePostChunk,
             KernelId::MoePostPar,
             KernelId::MoePostCs,
@@ -1627,7 +1630,7 @@ impl Device {
     }
 
 
-    pub(super) fn check_experts(&self) -> Result<()> {
+    pub(crate) fn check_experts(&self) -> Result<()> {
         #[cfg(feature = "iq3")]
         if let WeightStorage::Iq3 { backend, .. } = &self.weights {
             match backend.as_ref() {
@@ -1988,6 +1991,14 @@ impl Device {
     }
 
     #[cfg(feature = "iq3")]
+    pub(super) fn uses_native_experts(&self, generation: bool, tokens: usize) -> bool {
+        matches!(
+            &self.weights,
+            WeightStorage::Iq3 { backend, .. } if backend.mode().uses_native(generation, tokens)
+        )
+    }
+
+    #[cfg(feature = "iq3")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn iq3_experts(
         &mut self,
@@ -1996,7 +2007,7 @@ impl Device {
         slot: usize,
         experts: &Iq3Experts,
         rows: ExpertRows,
-        post: Option<PostOffsets>,
+        post: Option<(PostOffsets, [u32; 3])>,
         generation: bool,
         trial: bool,
         post_rows: usize,
@@ -2053,7 +2064,7 @@ impl Device {
                     rows,
                     model.situ,
                     addresses,
-                    post.map(|offsets| (&mut self.cs, offsets)),
+                    post.map(|(offsets, prefix)| (&mut self.cs, offsets, prefix)),
                     post_rows,
                     generation,
                     trial,
@@ -2081,7 +2092,7 @@ impl Device {
                     rows,
                     model.situ.beta,
                     model.situ.linear_beta,
-                    post.map(|offsets| (&mut self.cs, offsets)),
+                    post.map(|(offsets, _)| (&mut self.cs, offsets)),
                 )
             }
         }
@@ -2152,8 +2163,8 @@ impl Device {
         for (bytes, names) in [
             (swa, &[KernelId::SwaKvPreparePrefix][..]),
             (full, &[KernelId::FullKvPreparePrefix][..]),
-            (include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.module")).as_slice(), &[KernelId::AttnPostChunkPrefix, KernelId::CommitConvPrefix][..]),
-            (include_bytes!(concat!(env!("OUT_DIR"), "/matvec.module")).as_slice(), &[KernelId::MoePostChunkPrefix, KernelId::VerifyQ5Head][..]),
+            (include_bytes!(concat!(env!("OUT_DIR"), "/attn_output.module")).as_slice(), &[KernelId::AttnPostChunkPrefix, KernelId::CommitConvPrefix, KernelId::Copy2dU16][..]),
+            (include_bytes!(concat!(env!("OUT_DIR"), "/matvec.module")).as_slice(), &[KernelId::MoePostChunkPrefix, KernelId::VerifyQ5Head, KernelId::VerifyQ5HeadWide][..]),
         ] {
             let module = crate::driver::load_module(&self.ctx, bytes)?;
             for &name in names {

@@ -11,8 +11,8 @@ constexpr uint32_t matrix_width = 16;
 constexpr uint32_t waves = 4;
 static_assert(hidden % 128 == 0 && width % (matrix_width * waves) == 0);
 
-template <Down F>
-__device__ __forceinline__ I32x2 down_fragment(const uint8_t *block, uint32_t start) {
+template <Down F, class Ptr>
+__device__ __forceinline__ I32x2 down_fragment(Ptr block, uint32_t start) {
     return {int(down_q8_word<F>(block, start)), int(down_q8_word<F>(block, start + 1))};
 }
 
@@ -117,19 +117,19 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
     const uint32_t first_row = (blockIdx.x * waves + threadIdx.x / 32) * matrix_width;
     const bool live = column < tile.count;
     const uint32_t assignment = live ? perm[tile.first + column] : 0;
-    const auto *base = Indirect
-        ? reinterpret_cast<const uint8_t *>(addresses[tile.expert].down)
-        : stack + tile.expert * width * down_row_bytes<F>;
+    const auto base = Indirect
+        ? as_global_ptr<uint8_t>(addresses[tile.expert].down)
+        : as_global_ptr<uint8_t>(stack + tile.expert * width * down_row_bytes<F>);
     float values[8]{};
     if (base) {
-        const auto *w = base + (first_row + column) * down_row_bytes<F>;
+        const auto w = base + (first_row + column) * down_row_bytes<F>;
         const auto *x = q8 + assignment * q8_groups;
         for (uint32_t k = 0; k < q8_groups; ++k) {
             constexpr uint32_t bytes = down_block_bytes<F>;
             constexpr uint32_t groups_per_block = down_block_cols<F> / q8_group_width;
             const float d = live ? x[k].d : 0.0f;
             if constexpr (F != Down::nvfp4) {
-                const auto *block = w + (k / groups_per_block) * bytes;
+                const auto block = w + (k / groups_per_block) * bytes;
                 const uint32_t word = (k % groups_per_block) * 8 + plane * 2;
                 const auto a0 = down_fragment<F>(block, word);
                 const auto a1 = down_fragment<F>(block, word + 4);
@@ -143,7 +143,7 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
                     values[i] += (float(dots[i]) * dw) * d;
                 }
             } else {
-                const auto *block = w + (k / 2) * bytes;
+                const auto block = w + (k / 2) * bytes;
                 #pragma unroll
                 for (uint32_t half = 0; half < 2; ++half) {
                     const uint32_t sub = (k % 2) * 2 + half;
@@ -197,9 +197,9 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
     const uint32_t column = lane & 15u;
     const uint32_t plane = lane >> 4;
     const uint32_t first_row = (blockIdx.x * waves + (tid >> 5)) * matrix_width;
-    const auto *base = Indirect
-        ? reinterpret_cast<const uint8_t *>(addresses[first_tile.expert].down)
-        : stack + first_tile.expert * width * down_row_bytes<F>;
+    const auto base = Indirect
+        ? as_global_ptr<uint8_t>(addresses[first_tile.expert].down)
+        : as_global_ptr<uint8_t>(stack + first_tile.expert * width * down_row_bytes<F>);
 
     uint32_t assignments[NT];
     #pragma unroll
@@ -209,7 +209,7 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
 
     float values[NT][8]{};
     if (base) {
-        const auto *w = base + (first_row + column) * down_row_bytes<F>;
+        const auto w = base + (first_row + column) * down_row_bytes<F>;
         const uint32_t load_tok = tid & 15u;
         const uint32_t load_slot = tid >> 4; // 0..7
         const uint32_t load_kg = load_slot & 3u;
@@ -236,7 +236,7 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
                 const uint32_t k = k_base + kg;
                 if constexpr (F != Down::nvfp4) {
                     constexpr uint32_t groups_per_block = down_block_cols<F> / q8_group_width;
-                    const auto *block = w + (k / groups_per_block) * bytes;
+                    const auto block = w + (k / groups_per_block) * bytes;
                     const uint32_t word = (k % groups_per_block) * 8 + plane * 2;
                     const auto a0 = down_fragment<F>(block, word);
                     const auto a1 = down_fragment<F>(block, word + 4);
@@ -256,7 +256,7 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
                         __builtin_amdgcn_sched_barrier(0);
                     }
                 } else {
-                    const auto *block = w + (k / 2) * bytes;
+                    const auto block = w + (k / 2) * bytes;
                     #pragma unroll 1
                     for (uint32_t half = 0; half < 2; ++half) {
                         const uint32_t sub = (k % 2) * 2 + half;

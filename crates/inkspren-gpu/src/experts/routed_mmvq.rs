@@ -669,7 +669,7 @@ mod tests {
                     &mut out,
                 )?;
             }
-            assert_eq!(stream.clone_dtoh(&op.scratch)?, words);
+            assert_eq!(stream.clone_dtoh(&op.scratch.slice(..words.len()))?, words);
             let observed = stream.clone_dtoh(&out)?;
             for (slot, id) in ROUTES.into_iter().enumerate() {
                 for i in [0, 1, 17, E / 2, E - 1] {
@@ -712,7 +712,7 @@ mod tests {
                     },
                 )?;
             }
-            assert_eq!(stream.clone_dtoh(&op.scratch)?, words);
+            assert_eq!(stream.clone_dtoh(&op.scratch.slice(..words.len()))?, words);
             assert_eq!(stream.clone_dtoh(&failed)?, [0]);
             let fused_out = stream.clone_dtoh(&fused)?;
             let cs_out = stream.clone_dtoh(&cs)?;

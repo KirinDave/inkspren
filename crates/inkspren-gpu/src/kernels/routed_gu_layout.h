@@ -9,7 +9,23 @@
 #define INK_LAYOUT inline
 #endif
 
+#ifndef INK_GLOBAL_ADDR
+#if defined(__HIP_DEVICE_COMPILE__)
+#define INK_GLOBAL_ADDR(T) const T __attribute__((address_space(1))) *
+#else
+#define INK_GLOBAL_ADDR(T) const T *
+#endif
+#endif
+
 namespace ink_routed_gu {
+template <class T>
+INK_LAYOUT INK_GLOBAL_ADDR(T) as_global_ptr(uint64_t addr) {
+    return (INK_GLOBAL_ADDR(T))(uintptr_t)(addr);
+}
+template <class T>
+INK_LAYOUT INK_GLOBAL_ADDR(T) as_global_ptr(const T *p) {
+    return (INK_GLOBAL_ADDR(T))(uintptr_t)(p);
+}
 constexpr uint32_t block_cols = 256;
 constexpr uint32_t width = 2304;
 constexpr uint32_t experts = 128;
@@ -32,7 +48,8 @@ INK_LAYOUT uint32_t row_offset(uint32_t expert, uint32_t row) {
     return expert * expert_bytes<F> + row * row_bytes<F>;
 }
 
-INK_LAYOUT uint32_t le16(const uint8_t *p) {
+template <class Ptr>
+INK_LAYOUT uint32_t le16(Ptr p) {
 #if defined(__HIP_DEVICE_COMPILE__)
     uint16_t v;
     __builtin_memcpy(&v, p, sizeof(v));
@@ -42,7 +59,8 @@ INK_LAYOUT uint32_t le16(const uint8_t *p) {
 #endif
 }
 
-INK_LAYOUT uint32_t le32(const uint8_t *p) {
+template <class Ptr>
+INK_LAYOUT uint32_t le32(Ptr p) {
 #if defined(__HIP_DEVICE_COMPILE__)
     uint32_t v;
     __builtin_memcpy(&v, p, sizeof(v));
@@ -68,12 +86,12 @@ struct Octet {
     uint32_t twice_scale;
 };
 
-template <Format F>
-INK_LAYOUT Octet unpack(const uint8_t *block, uint32_t octet) {
+template <Format F, class Ptr>
+INK_LAYOUT Octet unpack(Ptr block, uint32_t octet) {
     const auto group = octet / 4;
     const auto within = octet % 4;
     if constexpr (F == Format::iq2_xxs || F == Format::iq3_xxs) {
-        const auto *meta_ptr = F == Format::iq2_xxs ? block + 6 + group * 8 : block + 66 + group * 4;
+        const auto meta_ptr = F == Format::iq2_xxs ? block + 6 + group * 8 : block + 66 + group * 4;
         const uint32_t meta = le32(meta_ptr);
         const auto index = F == Format::iq2_xxs ? block[2 + group * 8 + within] : le16(block + 2 + 2 * octet);
         return {index, signed_octet_mask((meta >> (7 * within)) & 127), 1 + 2 * (meta >> 28)};
@@ -111,7 +129,8 @@ constexpr uint32_t down_block_bytes = F == Down::nvfp4 ? 36 : 18;
 template <Down F>
 constexpr uint32_t down_row_bytes = hidden / down_block_cols<F> * down_block_bytes<F>;
 
-INK_LAYOUT uint32_t nvfp4_code(const uint8_t *b, uint32_t col) {
+template <class Ptr>
+INK_LAYOUT uint32_t nvfp4_code(Ptr b, uint32_t col) {
     const uint8_t packed = b[4 + (col / 16) * 8 + col % 8];
     return (packed >> ((col % 16) / 8 * 4)) & 15;
 }
@@ -142,11 +161,13 @@ INK_LAYOUT int nvfp4_level(uint32_t code) {
     return table[code & 15u];
 }
 
-INK_LAYOUT int q2_0_level(const uint8_t *b, uint32_t i) {
+template <class Ptr>
+INK_LAYOUT int q2_0_level(Ptr b, uint32_t i) {
     return int((b[2 + i / 4] >> (2 * (i % 4))) & 3) - 1;
 }
 
-INK_LAYOUT uint32_t iq4_nl_code(const uint8_t *b, uint32_t col) {
+template <class Ptr>
+INK_LAYOUT uint32_t iq4_nl_code(Ptr b, uint32_t col) {
     return (b[2 + col % 16] >> (col / 16 * 4)) & 15;
 }
 

@@ -109,3 +109,30 @@ INK_KERNEL(k_commit_conv_prefix) {
                   : src < a.w ? row0[c * VERIFY_JOURNAL_SLOTS + (src - 3u)] : tail[src - a.w];
     }
 }
+
+struct Copy2dU16Args {
+    uint src_lo, src_hi;
+    uint dst_lo, dst_hi;
+    uint src_pitch, dst_pitch, width, planes;
+};
+static_assert(sizeof(Copy2dU16Args) == 32);
+
+// Single-launch 2D pitched u16 copy across all `planes` (replaces per-row ROCclr copyBuffer loops).
+// Grid: (planes, 1, 1), block: 128.
+INK_KERNEL(k_copy_2d_u16) {
+    const auto a = arg<Copy2dU16Args>(packed_args);
+    const uint p = blockIdx.x;
+    if (p >= a.planes) return;
+    const auto *src = reinterpret_cast<const uint16_t *>(uint64_t(a.src_lo) | (uint64_t(a.src_hi) << 32))
+                    + size_t(p) * a.src_pitch;
+    auto *dst = reinterpret_cast<uint16_t *>(uint64_t(a.dst_lo) | (uint64_t(a.dst_hi) << 32))
+              + size_t(p) * a.dst_pitch;
+    if ((a.width & 3u) == 0u && ((uintptr_t(src) | uintptr_t(dst)) & 7u) == 0u) {
+        const uint n = a.width >> 2;
+        const auto *s4 = reinterpret_cast<const uint2 *>(src);
+        auto *d4 = reinterpret_cast<uint2 *>(dst);
+        for (uint i = threadIdx.x; i < n; i += blockDim.x) d4[i] = s4[i];
+    } else {
+        for (uint i = threadIdx.x; i < a.width; i += blockDim.x) dst[i] = src[i];
+    }
+}

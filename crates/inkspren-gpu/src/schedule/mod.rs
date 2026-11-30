@@ -1427,7 +1427,7 @@ impl<'a> Step<'a> {
                 KernelId::CtrlPostNorm,
                 &Self::ctrl_args(&post_jobs, tstride),
                 (tokens, post_jobs.len(), 1),
-                256,
+                192,
                 arenas,
                 0,
             );
@@ -1758,7 +1758,7 @@ impl<'a> Step<'a> {
             0
         };
         if covered == 0 {
-            return self.mv_projection_tile::<8>(KernelId::MvQ8Proj, segs, tokens, 0);
+            return self.mv_projection_tile::<4>(KernelId::MvQ8Proj, segs, tokens, 0);
         }
         let eligible = |s: &Seg| {
             s.wtype == T_Q8_0
@@ -1773,7 +1773,7 @@ impl<'a> Step<'a> {
             segs
         } else {
             let (matrix, vector): (Vec<_>, Vec<_>) = segs.iter().copied().partition(eligible);
-            self.mv_projection_tile::<8>(KernelId::MvQ8Proj, &vector, tokens, 0)?;
+            self.mv_projection_tile::<4>(KernelId::MvQ8Proj, &vector, tokens, 0)?;
             if matrix.is_empty() {
                 return Ok(());
             }
@@ -1851,7 +1851,7 @@ impl<'a> Step<'a> {
             self.go_in(
                 KernelId::MvQ8Proj,
                 &args,
-                (blocks, tail.div_ceil(8), 1),
+                (blocks, tail.div_ceil(4), 1),
                 128,
                 split..arenas.end,
                 0,
@@ -1914,13 +1914,17 @@ impl<'a> Step<'a> {
         let single_row = matches!(kernel, KernelId::MvQ8Proj)
             && grid_y == 1
             && segs.iter().map(|s| s.nrows).sum::<u32>() <= 256;
-        let (row_tile, threads) = if single_row { (1, 32) } else { (8, 128) };
+        let (launch_kernel, row_tile, threads) = if single_row {
+            (KernelId::MvQ8Proj1r, 1, 32)
+        } else {
+            (kernel, 8, 128)
+        };
         let (mv, blocks) = self.mv_args(segs, stride, row_tile);
         let args = MvQ8Args {
             mv,
             tokens: tokens as u32,
         };
-        self.go_in(kernel, &args, (blocks, grid_y, 1), threads, arenas, shared)
+        self.go_in(launch_kernel, &args, (blocks, grid_y, 1), threads, arenas, shared)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2153,6 +2157,39 @@ impl<'a> Step<'a> {
         #[cfg(not(all(feature = "rocm", feature = "iq3")))]
         let no_prefix = true;
         let par_post = self.prefill.is_fast() && tokens >= 16 && no_prefix;
+        let fused_post = self.prefill.is_fast()
+            && !par_post
+            && (2..=4).contains(&tokens)
+            && !self.device.has_persona_wo(visit.layer)
+            && {
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
+                {
+                    !self.device.prefill_graph_active()
+                }
+                #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+                {
+                    true
+                }
+            }
+            && matches!(
+                so.wtype,
+                T_Q8_0 | T_Q4_K | T_Q5_K | T_Q6_K | T_IQ3_XXS | T_IQ4_XS | T_BF16
+            );
+        if fused_post {
+            let kernel = if so.wtype == T_Q8_0 {
+                KernelId::MvQ8Proj
+            } else {
+                KernelId::MvQkProj
+            };
+            let (arenas, stride) = self.act_rows(tokens);
+            let (mv, blocks) = self.mv_args(&[so], stride, 8);
+            let args = MvQ8Args {
+                mv,
+                tokens: tokens as u32,
+            };
+            self.go_history([kernel, kernel], &args, (blocks, 1, 1), 128, arenas)?;
+            return Ok(mid);
+        }
         let raw = Seg {
             epi: 0,
             out_off: if par_post { self.ar.fout } else { so.out_off },
@@ -2829,14 +2866,46 @@ impl<'a> Step<'a> {
         } else {
             wsp_active
         };
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        let verifier_prefix = self.verifier_prefix;
+        #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+        let verifier_prefix = [0u32; 3];
+        let bundle_multi = count >= 2
+            && count <= 8
+            && count == post_rows
+            && self.prefill.is_fast()
+            && self.device.uses_native_experts(self.generation, count)
+            && {
+                #[cfg(all(feature = "rocm", feature = "iq3"))]
+                {
+                    !self.device.prefill_graph_active()
+                }
+                #[cfg(not(all(feature = "rocm", feature = "iq3")))]
+                {
+                    true
+                }
+            }
+            && {
+                #[cfg(any(feature = "rocm", all(test, all(feature = "cuda", feature = "iq3"))))]
+                {
+                    self.ms_rows.is_none()
+                }
+                #[cfg(not(any(feature = "rocm", all(test, all(feature = "cuda", feature = "iq3")))))]
+                {
+                    true
+                }
+            };
         let post = (!wsp_active
-            && controller::iq3_bundle(self.prefill, self.generation, count, true))
-        .then_some(PostOffsets {
-            history: first.cs_off,
-            convw: first.convw_off,
-            residual: oldest as u32 + first.res_off as u32,
-            out: oldest as u32 + first.out_off,
-        });
+            && (controller::iq3_bundle(self.prefill, self.generation, count, true) || bundle_multi))
+        .then_some((
+            PostOffsets {
+                history: first.cs_off,
+                convw: first.convw_off,
+                residual: oldest as u32 + first.res_off as u32,
+                out: oldest as u32 + first.out_off,
+            },
+            verifier_prefix,
+        ));
         // A group ends in arena zero; a singleton stays on its active row.
         debug_assert!((0..count)
             .all(|i| routed.at(i).x_off == first.x_off && routed.at(i).sel_off == first.sel_off));

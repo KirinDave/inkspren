@@ -60,31 +60,50 @@ INK_KERNEL(k_ctrl_norm_row) {
 }
 
 // Prefill controller post + RMSNorm after MvQ8Wmma has already projected dg/df into arena scratch:
-// J.gain_off holds dg_off in A, J.forget_off holds df_off in A. Grid: (tokens, jobs, 1), block: 256.
+// J.gain_off holds dg_off in A, J.forget_off holds df_off in A. Grid: (tokens, jobs, 1), block: 192.
+// 192 threads (6 waves), 3 float4s (12 channels) per thread -> 192 * 12 = 2304 = E.
 INK_KERNEL(k_ctrl_post_norm) {
     const CtrlArgs a = arg<CtrlArgs>(packed_args);
     const uint tok = blockIdx.x, toff = tok * a.tstride;
     const CtrlJob J = a.job[blockIdx.y];
-    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31;
-    __shared__ float sh[32];
-    float o[9];
+    const uint tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u;
+    __shared__ float sh[6];
+    const float4 *__restrict__ up  = reinterpret_cast<const float4 *>(A + J.u_off + toff);
+    const float4 *__restrict__ mp  = reinterpret_cast<const float4 *>(A + J.m_off + toff);
+    const float4 *__restrict__ dgp = reinterpret_cast<const float4 *>(A + J.gain_off + toff);
+    const float4 *__restrict__ dfp = reinterpret_cast<const float4 *>(A + J.forget_off + toff);
     float ss = 0.0f;
-#pragma unroll
-    for (uint k = 0; k < 9; ++k) {
-        const uint ch = tid + k * 256u;
-        const float u = A[J.u_off + toff + ch];
-        const float m = A[J.m_off + toff + ch];
-        const float dg = A[J.gain_off + toff + ch];
-        const float df = A[J.forget_off + toff + ch];
-        const float v = u - tanhf(df) * u + tanhf(dg) * m;
-        o[k] = v;
-        ss += v * v;
-    }
-    const float r = rsqrtf(tg_sum(ss, sh, sg, lane, 8) / E + 1e-6f);
-    const float *w = reinterpret_cast<const float *>(PB + J.norm_w);
-#pragma unroll
-    for (uint k = 0; k < 9; ++k) {
-        const uint ch = tid + k * 256u;
-        A[J.res_out + toff + ch] = rms_weighted(o[k], r, w[ch]);
-    }
+    auto eval = [&](uint idx) -> float4 {
+        const float4 u  = up[idx];
+        const float4 m  = mp[idx];
+        const float4 dg = dgp[idx];
+        const float4 df = dfp[idx];
+        const float vx = u.x - tanhf(df.x) * u.x + tanhf(dg.x) * m.x;
+        const float vy = u.y - tanhf(df.y) * u.y + tanhf(dg.y) * m.y;
+        const float vz = u.z - tanhf(df.z) * u.z + tanhf(dg.z) * m.z;
+        const float vw = u.w - tanhf(df.w) * u.w + tanhf(dg.w) * m.w;
+        ss += vx * vx + vy * vy + vz * vz + vw * vw;
+        return make_float4(vx, vy, vz, vw);
+    };
+    const float4 o0 = eval(tid);
+    const float4 o1 = eval(tid + 192u);
+    const float4 o2 = eval(tid + 384u);
+    ss = simd_sum(ss);
+    if (lane == 0) sh[sg] = ss;
+    __syncthreads();
+    const float total = sh[0] + sh[1] + sh[2] + sh[3] + sh[4] + sh[5];
+    const float r = rsqrtf(total / E + 1e-6f);
+    const float4 *__restrict__ wp = reinterpret_cast<const float4 *>(PB + J.norm_w);
+    float4 *__restrict__ outp = reinterpret_cast<float4 *>(A + J.res_out + toff);
+    auto store = [&](uint idx, float4 o) {
+        const float4 w = wp[idx];
+        outp[idx] = make_float4(
+            rms_weighted(o.x, r, w.x),
+            rms_weighted(o.y, r, w.y),
+            rms_weighted(o.z, r, w.z),
+            rms_weighted(o.w, r, w.w));
+    };
+    store(tid, o0);
+    store(tid + 192u, o1);
+    store(tid + 384u, o2);
 }

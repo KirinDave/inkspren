@@ -82,7 +82,7 @@ impl Step<'_> {
     ) -> Result<()> {
         let _ = kind;
         if tokens >= 2 {
-            self.mv_projection_tile_in::<8>(
+            self.mv_projection_tile_in::<4>(
                 KernelId::MvQkProj,
                 segs,
                 tokens,

@@ -232,6 +232,7 @@ pub(super) struct NativeExperts {
     down: [Projection; 3],
     reduce: Function,
     reduce_post: Function,
+    reduce_post_prefix: Function,
     route_group: Function,
     pub(super) spill_mask: Function,
     matrix: Option<Matrix>,
@@ -370,6 +371,7 @@ impl NativeExperts {
             })?,
             reduce: module.load_function("k_routed_reduce")?,
             reduce_post: module.load_function("k_routed_reduce_post")?,
+            reduce_post_prefix: module.load_function("k_routed_reduce_post_prefix")?,
             route_group: module.load_function("k_routed_group")?,
             spill_mask: module.load_function("k_routed_spill_mask")?,
             assignments: stream.alloc_zeros(slots)?,
@@ -469,7 +471,7 @@ impl NativeExperts {
         rows: ExpertRows,
         situ: Situ,
         addresses: Option<&Buffer<ExpertAddress>>,
-        post: Option<(&mut Buffer<f32>, PostOffsets)>,
+        post: Option<(&mut Buffer<f32>, PostOffsets, [u32; 3])>,
         post_rows: usize,
         generation: bool,
         trial: bool,
@@ -774,7 +776,7 @@ impl NativeExperts {
                         &*tiles_buf,
                         &*count_buf,
                     )?;
-                } else if let Some((cs, offsets)) = post {
+                } else if let Some((cs, offsets, _)) = post {
                     return mmvq.down_post(
                         di,
                         MmvqWeights {
@@ -868,39 +870,67 @@ impl NativeExperts {
                 }
             }
             let had_post = post.is_some();
-            let kernel = if had_post {
-                &self.reduce_post
-            } else {
-                &self.reduce
-            };
-            let mut call = stream.launch_builder(kernel);
-            call.arg(&dscale);
-            if first == 0 {
-                call.arg(&*projected_buf)
-                    .arg(&mut *arena)
-                    .arg(&mut self.failed)
-                    .arg(&row);
-                if let Some((cs, ref offsets)) = post {
-                    debug_assert_eq!(tokens, 1);
-                    call.arg(pb).arg(cs).arg(offsets);
+            if let Some((cs, ref offsets, prefix)) = post {
+                debug_assert_eq!(first, 0);
+                if tokens == 1 {
+                    stream
+                        .launch_builder(&self.reduce_post)
+                        .arg(&dscale)
+                        .arg(&*projected_buf)
+                        .arg(&mut *arena)
+                        .arg(&mut self.failed)
+                        .arg(&row)
+                        .arg(pb)
+                        .arg(cs)
+                        .arg(offsets)
+                        .launch(grid((E / 128) as u32, 1, 1))?;
+                } else {
+                    stream
+                        .launch_builder(&self.reduce_post_prefix)
+                        .arg(&dscale)
+                        .arg(&*projected_buf)
+                        .arg(&mut *arena)
+                        .arg(&mut self.failed)
+                        .arg(&row)
+                        .arg(pb)
+                        .arg(cs)
+                        .arg(offsets)
+                        .arg(&tokens)
+                        .arg(&prefix[0])
+                        .arg(&prefix[1])
+                        .arg(&prefix[2])
+                        .launch(LaunchConfig {
+                            grid_dim: ((E / 32) as u32, 1, 1),
+                            block_dim: (32, 1, 1),
+                            shared_mem_bytes: 0,
+                        })?;
                 }
-                call.launch(grid((E / 128) as u32, tokens, 1))?;
             } else {
-                debug_assert!(!had_post);
-                // Keep original flat GU/down slots; rebase only the reduction view.
-                let delta = first as i64 * i64::from(row.stride);
-                let live = Rows {
-                    x: (i64::from(row.x) + delta) as u32,
-                    routes: (i64::from(row.routes) + delta) as u32,
-                    y: (i64::from(row.y) + delta) as u32,
-                    stride: row.stride,
-                };
-                let projected = projected_buf.slice(first * TOPK * E..rows.tokens * TOPK * E);
-                call.arg(&projected)
-                    .arg(&mut *arena)
-                    .arg(&mut self.failed)
-                    .arg(&live)
-                    .launch(grid((E / 128) as u32, post_rows as u32, 1))?;
+                let mut call = stream.launch_builder(&self.reduce);
+                call.arg(&dscale);
+                if first == 0 {
+                    call.arg(&*projected_buf)
+                        .arg(&mut *arena)
+                        .arg(&mut self.failed)
+                        .arg(&row)
+                        .launch(grid((E / 128) as u32, tokens, 1))?;
+                } else {
+                    debug_assert!(!had_post);
+                    // Keep original flat GU/down slots; rebase only the reduction view.
+                    let delta = first as i64 * i64::from(row.stride);
+                    let live = Rows {
+                        x: (i64::from(row.x) + delta) as u32,
+                        routes: (i64::from(row.routes) + delta) as u32,
+                        y: (i64::from(row.y) + delta) as u32,
+                        stride: row.stride,
+                    };
+                    let projected = projected_buf.slice(first * TOPK * E..rows.tokens * TOPK * E);
+                    call.arg(&projected)
+                        .arg(&mut *arena)
+                        .arg(&mut self.failed)
+                        .arg(&live)
+                        .launch(grid((E / 128) as u32, post_rows as u32, 1))?;
+                }
             }
             if generation && tokens == 1 {
                 implants

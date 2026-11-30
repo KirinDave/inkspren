@@ -508,7 +508,12 @@ impl Session<'_> {
             runtime.detector = Detector::Ready;
             self.engine.device.check_draft_frontier(pos)?;
             let paged = self.engine.pager.is_some();
-            let limit = runtime.spec_width.choose(pos, paged, max_allowed);
+            let conf_gate = runtime.spec_width.conf_gate_enabled();
+            let pack_limit = if conf_gate {
+                max_allowed
+            } else {
+                runtime.spec_width.choose(pos, paged, max_allowed)
+            };
             let builds_before = self
                 .engine
                 .device
@@ -517,17 +522,32 @@ impl Session<'_> {
                 .as_ref()
                 .map_or(0, |v| v.builds);
             let step_started = Instant::now();
-            let rows = NonNull::new(
-                runtime
-                    .producer
-                    .lock()
-                    .unwrap()
-                    .propose_device(root, pos)?
-                    .cast_mut(),
-            )
-            .ok_or(crate::DraftError::NullProposal)?;
+            let (rows_ptr, conf_ptr) = runtime
+                .producer
+                .lock()
+                .unwrap()
+                .propose_device(root, pos)?;
+            let rows = NonNull::new(rows_ptr.cast_mut()).ok_or(crate::DraftError::NullProposal)?;
             let sampled = !sampler.greedy();
-            let checked = runtime.verify.check_width(self.engine, pos, root, self.eos, rows, sampled, limit)?;
+            let checked = runtime.verify.check_width_with_conf(
+                self.engine,
+                pos,
+                root,
+                self.eos,
+                rows,
+                conf_gate.then_some(conf_ptr).flatten(),
+                sampled,
+                pack_limit,
+                |valid_cap, parsed_conf| {
+                    if conf_gate {
+                        runtime
+                            .spec_width
+                            .choose_with_conf(pos, paged, valid_cap, parsed_conf)
+                    } else {
+                        valid_cap
+                    }
+                },
+            )?;
             let receipt = &checked.receipt;
             let offered = receipt[7] as usize;
             assert!((1..=WIDTH).contains(&offered));
@@ -536,6 +556,7 @@ impl Session<'_> {
             runtime.windows += u64::from(grouped);
             if valid == 0 {
                 runtime.verify.commit(self.engine, pos, 0)?;
+                self.engine.device.check_experts()?;
                 runtime.detector = Detector::CheckLive;
                 return Ok(Group::Scalar);
             }
@@ -555,6 +576,9 @@ impl Session<'_> {
                 }
             };
             runtime.verify.commit_selected(self.engine, pos, keep, sampled.then_some(next).flatten())?;
+            if keep == 0 || next.is_none() {
+                self.engine.device.check_experts()?;
+            }
             if let Some(id) = checked.crossing_offer(keep, next) {
                 runtime.detector = Detector::Scalar { pos: pos + keep, id };
             }
@@ -581,6 +605,7 @@ impl Session<'_> {
                     keep,
                     step_ms,
                     builds_after > builds_before,
+                    checked.conf,
                 );
             }
             Ok(match next {

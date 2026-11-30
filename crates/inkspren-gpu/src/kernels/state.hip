@@ -89,8 +89,8 @@ INK_KERNEL(k_verify_embed) {
     __shared__ float sh[32];
     embed_q4(args.embed, reinterpret_cast<const uchar *>(table), PB, A, 0, id, sh);
 }
-struct VerifyProposalArgs { uint source[2], proposals[2], receipt[2], root, eos, width, vocab; };
-static_assert(sizeof(VerifyProposalArgs) == 40);
+struct VerifyProposalArgs { uint source[2], proposals[2], receipt[2], conf[2], root, eos, width, vocab; };
+static_assert(sizeof(VerifyProposalArgs) == 48);
 
 template<class T> __device__ inline T *verify_ptr(const uint (&address)[2]) {
     return reinterpret_cast<T *>((uint64_t(address[1]) << 32) | address[0]);
@@ -101,11 +101,13 @@ INK_KERNEL(k_verify_pack) {
     const auto *source = verify_ptr<const uint>(args.source);
     auto *out = verify_ptr<uint>(args.proposals);
     auto *receipt = verify_ptr<uint>(args.receipt);
+    const auto *conf = (args.conf[0] | args.conf[1]) ? verify_ptr<const uint>(args.conf) : nullptr;
     out[0] = args.root;
     uint valid = args.width;
     for (uint i = 0; i < 7; ++i) {
         const uint id = source[i];
         receipt[i] = id;
+        receipt[8 + i] = conf ? conf[i] : 0u;
         if (i + 1 < args.width) {
             if ((id == args.eos || id >= args.vocab) && valid == args.width) valid = i + 1;
             out[i + 1] = i + 1 < valid ? id : args.root;

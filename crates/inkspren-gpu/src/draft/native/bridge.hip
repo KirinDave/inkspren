@@ -98,7 +98,7 @@ struct InkDraft {
         });
     }
 
-    const int32_t *propose(int32_t root, int32_t pos) {
+    DSparkDraft propose(int32_t root, int32_t pos) {
         if (root < 0 || root >= VOCAB_UNPADDED) throw std::runtime_error("invalid draft root ID");
         return ds_or_df([&](auto &d) {
             if (d.length() != pos) throw std::runtime_error("draft root does not match the committed frontier");
@@ -109,7 +109,7 @@ struct InkDraft {
             const auto draft = d.draft(root, pos);
             check(hipGetLastError());
             if (!draft.tokens) throw std::runtime_error("draft did not return device proposals");
-            return draft.tokens;
+            return draft;
         });
     }
 
@@ -202,9 +202,15 @@ extern "C" int ink_draft_commit(InkDraft *draft, const uint16_t *features,
 }
 
 extern "C" int ink_draft_propose(InkDraft *draft, int32_t root, int32_t pos,
-                                 const int32_t **tokens, char *error, size_t len) {
+                                 const int32_t **tokens, const float **conf,
+                                 char *error, size_t len) {
     *tokens = nullptr;
-    return guard(error, len, [&] { *tokens = draft->propose(root, pos); });
+    if (conf) *conf = nullptr;
+    return guard(error, len, [&] {
+        const auto result = draft->propose(root, pos);
+        *tokens = result.tokens;
+        if (conf) *conf = result.conf;
+    });
 }
 
 extern "C" void ink_draft_bytes(const InkDraft *draft, size_t bytes[2]) {
