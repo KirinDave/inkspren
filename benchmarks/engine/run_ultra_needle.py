@@ -95,7 +95,7 @@ def main() -> int:
     ap.add_argument("--contexts", nargs="+", type=int, default=[1_000_000])
     ap.add_argument("--depths", nargs="+", default=["10pct", "50pct", "90pct"], choices=list(DEPTH_MAP.keys()))
     ap.add_argument("--out", type=Path, default=RESULTS_DIR / "rocm_matrix_needle.jsonl")
-    ap.add_argument("--timeout-s", type=int, default=14400)
+    ap.add_argument("--timeout-s", type=int, default=0, help="Subprocess timeout in seconds (0 = no timeout)")
     ap.add_argument("--rebuild-report", action="store_true")
     args = ap.parse_args()
 
@@ -142,7 +142,7 @@ def main() -> int:
                             cwd=REPO_ROOT,
                             capture_output=True,
                             text=True,
-                            timeout=args.timeout_s,
+                            timeout=(args.timeout_s if args.timeout_s > 0 else None),
                         )
                         wall_s = round(time.monotonic() - t0, 3)
                         rc = proc.returncode

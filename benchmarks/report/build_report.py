@@ -476,7 +476,14 @@ def render_html(data: dict[str, Any]) -> str:
                 cells.append(f'<td class="num{cls}">{v:.1f}%</td>')
         ref_rows.append(f'<tr data-cat="{esc(row["category"])}">' + "".join(cells) + "</tr>")
 
-    # Live agent runs
+    # Live agent & eval runs (including output token usage stats)
+    def _fmt_tok(n: float) -> str:
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.2f}M"
+        if n >= 1000:
+            return f"{n / 1000:.1f}K"
+        return f"{int(round(n))}"
+
     agent_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in data["agent"]:
         agent_groups[(r["suite"], r["model"], r["config"].get("arm", "default"))].append(r)
@@ -486,13 +493,20 @@ def render_html(data: dict[str, Any]) -> str:
         passed = sum(1 for g in graded if g["metrics"].get("passed") is True)
         blocked = sum(int(g["metrics"].get("proxy_blocked_requests", 0)) for g in grp)
         mean_wall = mean_or_none([g["metrics"].get("wall_s", 0.0) for g in grp]) or 0.0
-        score_s = f"{passed}/{len(graded)} ({100.0 * passed / len(graded):.0f}%)" if graded else f"{len(grp)} runs"
+        out_toks = [int(g["metrics"].get("output_tokens", 0)) for g in grp if g["metrics"].get("output_tokens", 0) > 0]
+        if out_toks:
+            tok_s = f"{_fmt_tok(statistics.mean(out_toks))} / {_fmt_tok(max(out_toks))} ({_fmt_tok(sum(out_toks))} tot)"
+        else:
+            tok_s = "—"
+        score_s = f"{passed}/{len(graded)} ({100.0 * passed / len(graded):.1f}%)" if graded else f"{len(grp)} runs"
         agent_rows.append(
             f'<tr><td><code>{esc(suite)}</code></td><td>{esc(model)}</td><td><code>{esc(arm)}</code></td>'
-            f'<td class="num"><strong>{esc(score_s)}</strong></td><td class="num">{mean_wall:.1f} s</td><td class="num">{blocked}</td></tr>'
+            f'<td class="num"><strong>{esc(score_s)}</strong></td>'
+            f'<td class="num">{esc(tok_s)}</td>'
+            f'<td class="num">{mean_wall:.1f} s</td><td class="num">{blocked}</td></tr>'
         )
     if not agent_rows:
-        agent_rows.append('<tr><td colspan="6" class="muted">No containerized runs recorded yet.</td></tr>')
+        agent_rows.append('<tr><td colspan="7" class="muted">No containerized runs recorded yet.</td></tr>')
 
     eng_ref_rows = []
     for b in ENGINE_REFERENCE_BASELINES:
@@ -783,7 +797,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
     <h3>Live Local Eval &amp; Containerized Agent Runs</h3>
     <div class="tbl-scroll">
       <table>
-        <thead><tr><th>Suite</th><th>Model</th><th>Arm</th><th class="num">Score</th><th class="num">Mean Wall</th><th class="num">Proxy Blocks</th></tr></thead>
+        <thead><tr><th>Suite</th><th>Model</th><th>Arm</th><th class="num">Score</th><th class="num">Out Tok (Mean / Max / Tot)</th><th class="num">Mean Wall</th><th class="num">Proxy Blocks</th></tr></thead>
         <tbody>{"".join(agent_rows)}</tbody>
       </table>
     </div>
@@ -843,12 +857,12 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
           </tr>
           <tr>
             <td><strong>Math &amp; Long-Context Evals</strong></td>
-            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code> (<code>--effort medium</code> / <code>0.7</code>): <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) at <code>temp=0.7, seed=42, max_tokens=65536</code> with balanced-brace <code>\\boxed&#123;...&#125;</code> + fraction/integer normalization; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code> at <code>temp=0.0, max_tokens=8192</code>.</td>
-            <td>Single-seed pass@1 has inherent sampling variance on small math sets (n=12–30). Datasets are cached under <code>~/.cache/inkspren-bench/</code> outside git.</td>
+            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code> (<code>--effort medium</code> / <code>0.7</code>, uncapped up to <code>1M+</code> / <code>1,048,576</code> output tokens so thinking is never prematurely clipped): <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) at <code>temp=0.7, seed=42</code> with balanced-brace <code>\\boxed&#123;...&#125;</code> + closed-form numeric equivalence; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code> at <code>temp=0.0</code>.</td>
+            <td>Single-seed pass@1 has inherent sampling variance on small math sets (n=12–30). Output token usage (mean, max, total) is reported per suite. Datasets are cached under <code>~/.cache/inkspren-bench/</code> outside git.</td>
           </tr>
           <tr>
             <td><strong>Containerized Agent Harness</strong></td>
-            <td><code>benchmarks/harness/run_agent_bench.py</code> runs <code>polytoken</code> inside a clean Debian Docker image (<code>spice_level=2</code>, subagents disabled, zero inherited host config). Offline suites use <code>--network none</code> + host UNIX-socket bridge; web suites route through a two-tier MITM page-excerpt anti-spoiler proxy.</td>
+            <td><code>benchmarks/harness/run_agent_bench.py</code> runs <code>polytoken</code> inside a clean Debian Docker image (<code>spice_level=2</code>, subagents disabled, zero inherited host config, <code>500K</code> context window with local compaction at <code>400K</code> / <code>0.8</code> threshold). Offline suites use <code>--network none</code> + host UNIX-socket bridge; web suites route through a two-tier MITM page-excerpt anti-spoiler proxy.</td>
             <td>Prevents accidental answer/PR/dataset leakage during web-enabled runs while preserving full tool-use fidelity.</td>
           </tr>
         </tbody>

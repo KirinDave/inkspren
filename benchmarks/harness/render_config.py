@@ -25,11 +25,12 @@ def env(name: str, default: str = "") -> str:
 
 def build_config() -> dict:
     ink_url = env("BENCH_INKSPREN_URL", "http://127.0.0.1:8899")
-    ink_ctx = int(env("BENCH_INKSPREN_CTX", "131072"))
-    ink_max_out = int(env("BENCH_INKSPREN_MAX_OUT", "16384"))
+    ink_ctx = int(env("BENCH_INKSPREN_CTX", "500000"))
+    ink_compact_threshold = float(env("BENCH_INKSPREN_COMPACT_THRESHOLD", "0.8"))
+    ink_max_out = int(env("BENCH_INKSPREN_MAX_OUT", "131072"))
     proxy_url = env("BENCH_PROXY_URL", "")
     max_turns = int(env("BENCH_MAX_TOOL_TURNS", "40"))
-    wall_secs = int(env("BENCH_MAX_TURN_WALL_SECS", "900"))
+    wall_secs = int(env("BENCH_MAX_TURN_WALL_SECS", "1800"))
     spice_level = int(env("BENCH_SPICE_LEVEL", "2"))
     allow_subagents = env("BENCH_ALLOW_SUBAGENTS", "0") == "1"
 
@@ -52,6 +53,8 @@ def build_config() -> dict:
             "variant": "claude",
             "class": "full",
             "context_window": ink_ctx,
+            "compaction_threshold": ink_compact_threshold,
+            "compaction_strategy": "local",
             "max_tokens": ink_max_out,
             "max_output_tokens_per_turn": ink_max_out,
             "tool_loading": "eager",

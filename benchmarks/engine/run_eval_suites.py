@@ -259,7 +259,7 @@ def post_message(
     prompt: str,
     max_tokens: int,
     temperature: float,
-    timeout_s: float = 900.0,
+    timeout_s: float | None = None,
 ) -> dict[str, Any]:
     body = json.dumps(
         {
@@ -276,7 +276,8 @@ def post_message(
         method="POST",
     )
     t0 = time.monotonic()
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    urlopen_kwargs = {"timeout": timeout_s} if timeout_s is not None else {}
+    with urllib.request.urlopen(req, **urlopen_kwargs) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     wall_s = time.monotonic() - t0
     usage = data.get("usage", {})
@@ -295,21 +296,28 @@ def post_message(
     }
 
 
-def load_completed_tasks(out_path: Path) -> set[str]:
+def load_completed_tasks(out_path: Path, *, retry_truncated: bool = False) -> set[str]:
     done: set[str] = set()
     if not out_path.exists():
         return done
+    kept: list[str] = []
     with out_path.open("r", encoding="utf-8") as f:
         for line in f:
-            line = line.strip()
-            if not line:
+            raw = line.strip()
+            if not raw:
                 continue
             try:
-                rec = json.loads(line)
+                rec = json.loads(raw)
+                is_trunc = rec.get("metrics", {}).get("stop_reason") == "max_tokens"
+                if retry_truncated and is_trunc:
+                    continue
+                kept.append(raw)
                 if rec.get("status") == "ok":
                     done.add(str(rec["task"]))
             except Exception:
-                pass
+                kept.append(raw)
+    if retry_truncated:
+        out_path.write_text(("\n".join(kept) + "\n") if kept else "", encoding="utf-8")
     return done
 
 
@@ -332,9 +340,9 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "meta": {"source": r.get("source", "")},
                 "kind": "math",
                 "integer_only": False,
-                "max_tokens": 65536,
+                "max_tokens": 10000000,
                 "temp": 0.7,
-                "timeout_s": 1200.0,
+                "timeout_s": None,
             }
             for r in rows
         ]
@@ -355,9 +363,9 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "meta": {"problem_type": r.get("problem_type", [])},
                 "kind": "math",
                 "integer_only": True,
-                "max_tokens": 65536,
+                "max_tokens": 10000000,
                 "temp": 0.7,
-                "timeout_s": 1200.0,
+                "timeout_s": None,
             }
             for r in rows
         ]
@@ -388,9 +396,9 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 },
                 "kind": "mcq",
                 "integer_only": False,
-                "max_tokens": 8192,
+                "max_tokens": 10000000,
                 "temp": 0.0,
-                "timeout_s": 1200.0,
+                "timeout_s": None,
             }
             for r in rows
         ]
@@ -409,6 +417,7 @@ def run_arm_suites(
     limit: int,
     longbench_max_chars: int,
     rebuild_report: bool,
+    retry_truncated: bool = False,
 ) -> None:
     arm = ARMS[arm_name]
     port = find_free_port()
@@ -436,7 +445,7 @@ def run_arm_suites(
 
         for suite in suites:
             out_path = RESULTS_DIR / f"eval_{suite}_{arm_name}.jsonl"
-            done = load_completed_tasks(out_path)
+            done = load_completed_tasks(out_path, retry_truncated=retry_truncated)
             tasks = build_suite_tasks(suite, limit=limit, longbench_max_chars=longbench_max_chars)
             pending = [t for t in tasks if t["id"] not in done]
             print(
@@ -545,6 +554,7 @@ def main() -> int:
         help="Cap raw context chars for LongBench-v2 (~250K tok default so short/medium/long buckets all fit cleanly)",
     )
     ap.add_argument("--rebuild-report", action="store_true")
+    ap.add_argument("--retry-truncated", action="store_true", help="Drop prior stop_reason=max_tokens rows and re-run them")
     args = ap.parse_args()
 
     if not args.bin.exists():
@@ -561,6 +571,7 @@ def main() -> int:
             limit=args.limit,
             longbench_max_chars=args.longbench_max_chars,
             rebuild_report=args.rebuild_report,
+            retry_truncated=args.retry_truncated,
         )
     return 0
 
