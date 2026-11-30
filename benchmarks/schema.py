@@ -98,13 +98,23 @@ def read_all_results(results_dir: Path = RESULTS_DIR) -> list[dict[str, Any]]:
 
 ENGINE_REFERENCE_BASELINES: list[dict[str, Any]] = [
     {
-        "source": "Eris upstream (Metal 4, Apple M5 Pro 48 GB, Q4_K_M)",
+        "source": "Eris upstream (Metal 4, Apple M5 Pro 48 GB — WIP speculative, unpublished)",
+        "url": "https://bsky.app/profile/eriskii.net",
+        "decode_short_tok_s": 131.4,
+        "decode_range_tok_s": "~112.6–131.4 (WIP, informal)",
+        "decode_2k4_tok_s": None,
+        "prefill_2k4_tok_s": None,
+        "prefill_32k_tok_s": None,
+        "notes": "Shared informally (@eriskii.net, not yet formally published): 131.4 tok/s on Rust coding + math with 100% exact rejection sampling, and 112.6 tok/s across 87K stitched tokens.",
+    },
+    {
+        "source": "Eris upstream (Metal 4, Apple M5 Pro 48 GB, Q4_K_M — earlier scalar baseline)",
         "url": "docs/metal-upstream.md",
         "decode_short_tok_s": 63.0,
         "decode_2k4_tok_s": 58.2,
         "prefill_2k4_tok_s": 2200.0,
         "prefill_32k_tok_s": None,
-        "notes": "Greedy dense Metal 4 vs LM Studio llama.cpp 33.1 tok/s decode / 381 tok/s prefill.",
+        "notes": "Earlier published dense scalar Metal 4 baseline (pre-speculative) vs LM Studio llama.cpp 33.1 tok/s decode / 381 tok/s prefill.",
     },
     {
         "source": "LM Studio / llama.cpp 2.80.1 (Apple M5 Pro 48 GB, Q4_K_M)",

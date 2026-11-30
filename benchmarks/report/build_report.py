@@ -51,7 +51,7 @@ def svg_hbar(
     items: list[tuple[str, float, str, str]],
     *,
     unit: str,
-    width: int = 760,
+    width: int = 860,
     max_val: float | None = None,
 ) -> str:
     """Minimal Tufte-style inline SVG horizontal bar chart."""
@@ -59,8 +59,12 @@ def svg_hbar(
         return '<p class="muted">No measurements recorded yet.</p>'
     hi = (max_val or max(v for _, v, _, _ in items) or 1.0) * 1.15
     row_h = 34
-    pad_t, pad_b, label_w, right_w = 8, 12, 268, 108
-    bar_w = width - label_w - right_w
+    max_label_px = max((len(lbl) * 6.8 for lbl, _, _, _ in items), default=180.0)
+    max_note_px = max((len(note) * 6.5 for _, _, _, note in items if note), default=0.0)
+    label_w = int(max(240.0, max_label_px, max_note_px) + 20)
+    pad_t, pad_b, right_w = 8, 12, 112
+    bar_w = max(240, width - label_w - right_w)
+    width = label_w + bar_w + right_w
     height = pad_t + pad_b + len(items) * row_h
 
     lines = [
@@ -284,8 +288,9 @@ def render_html(data: dict[str, Any]) -> str:
         fig_decode_items.append(("inkspren RX 9070 XT · KV8 scalar B1 (no drafter)", c_nodraft_g, "var(--ink-faint)", "ablation: whole-step HIP graph"))
     if c_kv4_g:
         fig_decode_items.append(("inkspren RX 9070 XT · KV4 sparse (from tok 0)", c_kv4_g, "var(--ink-faint)", "eager path; skips HIP graphs & dense KV8 opts"))
+    fig_decode_items.append(("Eris M5 Pro · Metal 4 WIP speculative (informal)", 131.4, "var(--ref)", "unpublished @eriskii.net: Rust/math exact rej.; 112.6 @ 87K"))
     fig_decode_items.append(("Lucebox R9700 32 GB · DSpark HTTP (ref)", 123.4, "var(--ref)", "published 110.2–136.5, peak 155.4"))
-    fig_decode_items.append(("Eris M5 Pro 48 GB · Metal 4 Q4_K_M (ref)", 63.0, "var(--ref)", "short ctx greedy; 58.2 @ 2.4K"))
+    fig_decode_items.append(("Eris M5 Pro · Metal 4 Q4_K_M scalar (earlier ref)", 63.0, "var(--ref)", "docs/metal-upstream.md, pre-speculative"))
     fig_decode_items.append(("LM Studio llama.cpp · M5 Pro Q4_K_M (ref)", 33.1, "var(--rule-strong)", "Eris baseline"))
     fig_decode = svg_hbar(fig_decode_items, unit="tok/s")
 
