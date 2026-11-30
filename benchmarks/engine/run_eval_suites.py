@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""Resumable overnight evaluation runner for Inkling 2 Mini on local inkspren serve.
+
+Supports public, verifiable benchmark suites cached under ~/.cache/inkspren-bench/:
+  - apex_2025     (MathArena/apex_2025, 12 olympiad problems, exact boxed match)
+  - aime_2025     (MathArena/aime_2025, 30 problems, exact 0..999 integer match)
+  - aime_2026     (MathArena/aime_2026, 30 problems, exact 0..999 integer match)
+  - longbench_v2  (zai-org/LongBench-v2, 503 long-context MCQs, A/B/C/D match)
+
+Results are appended incrementally in inkspren.bench.v1 JSONL format to
+benchmarks/results/eval_<suite>_<arm>.jsonl and resume cleanly across restarts.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from schema import REPO_ROOT, RESULTS_DIR, append_jsonl, make_record
+
+CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "inkspren-bench"
+
+ARMS: dict[str, dict[str, Any]] = {
+    "kv8_default": {
+        "label": "KV8 default (DFlash2 + loop-escape)",
+        "kv_mode": "kv8_auto_sparse",
+        "flags": [],
+    },
+    "fp16_exact": {
+        "label": "FP16 exact (--kv-exact)",
+        "kv_mode": "fp16_exact",
+        "flags": ["--kv-exact"],
+    },
+    "kv4_sparse": {
+        "label": "KV4 sparse (--kv4 sparse)",
+        "kv_mode": "kv4_sparse",
+        "flags": ["--kv4", "sparse"],
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Dataset fetchers (cached under ~/.cache/inkspren-bench/, never committed)
+# ---------------------------------------------------------------------------
+
+def fetch_hf_rows(dataset: str, config: str = "default", split: str = "train") -> list[dict[str, Any]]:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    slug = dataset.replace("/", "__")
+    cache_path = CACHE_DIR / f"{slug}_{config}_{split}.json"
+    if cache_path.exists():
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+
+    rows: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        url = (
+            f"https://datasets-server.huggingface.co/rows"
+            f"?dataset={dataset}&config={config}&split={split}&offset={offset}&length=100"
+        )
+        with urllib.request.urlopen(url, timeout=30) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        batch = [item["row"] for item in payload.get("rows", [])]
+        if not batch:
+            break
+        rows.extend(batch)
+        offset += len(batch)
+        if len(batch) < 100:
+            break
+
+    cache_path.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+    return rows
+
+
+def fetch_longbench_v2() -> list[dict[str, Any]]:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = CACHE_DIR / "longbench_v2_data.json"
+    if not cache_path.exists():
+        url = "https://huggingface.co/datasets/zai-org/LongBench-v2/resolve/main/data.json"
+        print(f"[download] fetching LongBench-v2 (~465 MB) -> {cache_path} ...", flush=True)
+        tmp = cache_path.with_suffix(".tmp")
+        subprocess.run(["curl", "-fL", "--retry", "3", "-o", str(tmp), url], check=True)
+        tmp.rename(cache_path)
+    return json.loads(cache_path.read_text(encoding="utf-8"))
+
+
+def stratified_longbench(rows: list[dict[str, Any]], limit: int, max_chars: int) -> list[dict[str, Any]]:
+    """Select a deterministic stratified slice across (length, difficulty) buckets."""
+    eligible = [r for r in rows if max_chars <= 0 or len(r.get("context", "")) <= max_chars]
+    if limit <= 0 or limit >= len(eligible):
+        return eligible
+    buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for r in eligible:
+        buckets[(str(r.get("length", "?")), str(r.get("difficulty", "?")))].append(r)
+    keys = sorted(buckets.keys())
+    selected: list[dict[str, Any]] = []
+    idx = 0
+    while len(selected) < limit:
+        added = False
+        for k in keys:
+            if idx < len(buckets[k]) and len(selected) < limit:
+                selected.append(buckets[k][idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+    return selected
+
+
+# ---------------------------------------------------------------------------
+# Answer extraction & grading
+# ---------------------------------------------------------------------------
+
+def extract_boxed(text: str) -> str | None:
+    """Return the last \\boxed{...} expression handling balanced braces."""
+    matches = []
+    i = 0
+    marker = "\\boxed{"
+    while True:
+        pos = text.find(marker, i)
+        if pos == -1:
+            break
+        depth = 1
+        j = pos + len(marker)
+        while j < len(text) and depth > 0:
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+            j += 1
+        if depth == 0:
+            matches.append(text[pos + len(marker) : j - 1].strip())
+        i = j
+    return matches[-1] if matches else None
+
+
+def normalize_math_answer(ans: str | None) -> str:
+    if ans is None:
+        return ""
+    s = str(ans).strip()
+    s = s.replace("\\$", "").replace("$", "").replace(",", "").replace(" ", "")
+    s = re.sub(r"^\\text\{(.+)\}$", r"\1", s)
+    s = re.sub(r"^\\mathrm\{(.+)\}$", r"\1", s)
+    s = re.sub(r"\\(?:d|t)?frac\{([^{}]+)\}\{([^{}]+)\}", r"\1/\2", s)
+    s = s.rstrip(".")
+    # Canonicalize pure integers (e.g., "070" -> "70")
+    if re.fullmatch(r"-?\d+", s):
+        return str(int(s))
+    return s
+
+
+def grade_math(response_text: str, expected: Any, *, integer_only: bool = False) -> tuple[bool, str]:
+    extracted = extract_boxed(response_text)
+    if extracted is None:
+        # Fallback: look for "Final Answer: X" or last standalone number/token on final line
+        m = re.search(r"(?:final answer|answer)\s*(?:is|:)\s*([^\n.;]+)", response_text, re.I)
+        if m:
+            extracted = m.group(1).strip()
+        elif integer_only:
+            nums = re.findall(r"\b\d{1,4}\b", response_text[-300:])
+            extracted = nums[-1] if nums else ""
+    norm_got = normalize_math_answer(extracted)
+    norm_exp = normalize_math_answer(str(expected))
+    if integer_only and re.fullmatch(r"\d+", norm_got) and re.fullmatch(r"\d+", norm_exp):
+        return int(norm_got) == int(norm_exp), norm_got
+    return (norm_got != "" and norm_got == norm_exp), norm_got
+
+
+def grade_mcq(response_text: str, expected: str) -> tuple[bool, str]:
+    exp = expected.strip().upper()
+    # Prefer explicit patterns first
+    patterns = [
+        r"(?:correct answer|final answer|answer)\s*(?:is|:)\s*\(?([A-D])\)?",
+        r"\\boxed\{\s*\(?([A-D])\)?\s*\}",
+        r"^\s*\(?([A-D])\)?(?:\s*[\.\)]|$)",
+    ]
+    for pat in patterns:
+        matches = re.findall(pat, response_text, re.I | re.M)
+        if matches:
+            got = matches[-1].upper()
+            return got == exp, got
+    tail = re.findall(r"\b([A-D])\b", response_text[-160:])
+    got = tail[-1].upper() if tail else ""
+    return got == exp, got
+
+
+# ---------------------------------------------------------------------------
+# inkspren serve HTTP client
+# ---------------------------------------------------------------------------
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def wait_for_server(port: int, proc: subprocess.Popen[str], timeout_s: float = 180.0) -> float:
+    t0 = time.monotonic()
+    url = f"http://127.0.0.1:{port}/v1/messages"
+    while time.monotonic() - t0 < timeout_s:
+        if proc.poll() is not None:
+            raise RuntimeError(f"inkspren serve exited early (rc={proc.returncode})")
+        try:
+            req = urllib.request.Request(url, data=b"{}", headers={"content-type": "application/json"}, method="POST")
+            urllib.request.urlopen(req, timeout=2.0)
+            return time.monotonic() - t0
+        except urllib.error.HTTPError:
+            return time.monotonic() - t0
+        except Exception:
+            time.sleep(0.25)
+    raise TimeoutError(f"inkspren serve did not become ready within {timeout_s}s")
+
+
+def post_message(
+    port: int,
+    *,
+    prompt: str,
+    max_tokens: int,
+    temperature: float,
+    timeout_s: float = 900.0,
+) -> dict[str, Any]:
+    body = json.dumps(
+        {
+            "model": "inkling-2-mini",
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/v1/messages",
+        data=body,
+        headers={"content-type": "application/json"},
+        method="POST",
+    )
+    t0 = time.monotonic()
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    wall_s = time.monotonic() - t0
+    usage = data.get("usage", {})
+    text = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+    in_tok = int(usage.get("input_tokens", 0))
+    out_tok = int(usage.get("output_tokens", 0))
+    return {
+        "wall_s": round(wall_s, 3),
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "http_tok_s": round(out_tok / wall_s, 2) if wall_s > 0 and out_tok > 0 else 0.0,
+        "text": text,
+        "stop_reason": data.get("stop_reason"),
+    }
+
+
+def load_completed_tasks(out_path: Path) -> set[str]:
+    done: set[str] = set()
+    if not out_path.exists():
+        return done
+    with out_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                if rec.get("status") == "ok":
+                    done.add(str(rec["task"]))
+            except Exception:
+                pass
+    return done
+
+
+# ---------------------------------------------------------------------------
+# Suite executors
+# ---------------------------------------------------------------------------
+
+def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[dict[str, Any]]:
+    if suite == "apex_2025":
+        rows = fetch_hf_rows("MathArena/apex_2025")
+        tasks = [
+            {
+                "id": f"apex2025_{r['problem_idx']:02d}",
+                "prompt": (
+                    "Solve the following olympiad mathematics problem carefully. "
+                    "Put your final answer inside \\boxed{...}.\n\n"
+                    f"{r['problem']}"
+                ),
+                "expected": str(r["answer"]),
+                "meta": {"source": r.get("source", "")},
+                "kind": "math",
+                "integer_only": False,
+                "max_tokens": 16384,
+                "temp": 0.7,
+                "timeout_s": 600.0,
+            }
+            for r in rows
+        ]
+        return tasks[:limit] if limit > 0 else tasks
+
+    if suite in ("aime_2025", "aime_2026"):
+        ds = f"MathArena/{suite}"
+        rows = fetch_hf_rows(ds)
+        tasks = [
+            {
+                "id": f"{suite}_{r['problem_idx']:02d}",
+                "prompt": (
+                    "Solve the following AIME mathematics problem. The final answer is an integer from 0 to 999. "
+                    "Put your final integer answer inside \\boxed{...}.\n\n"
+                    f"{r['problem']}"
+                ),
+                "expected": str(r["answer"]),
+                "meta": {"problem_type": r.get("problem_type", [])},
+                "kind": "math",
+                "integer_only": True,
+                "max_tokens": 16384,
+                "temp": 0.7,
+                "timeout_s": 480.0,
+            }
+            for r in rows
+        ]
+        return tasks[:limit] if limit > 0 else tasks
+
+    if suite == "longbench_v2":
+        rows = stratified_longbench(fetch_longbench_v2(), limit=limit, max_chars=longbench_max_chars)
+        tasks = [
+            {
+                "id": f"lbv2_{r['_id']}",
+                "prompt": (
+                    "Read the following document carefully and answer the multiple-choice question below.\n\n"
+                    f"{r['context']}\n\n"
+                    f"Question: {r['question']}\n"
+                    f"(A) {r['choice_A']}\n"
+                    f"(B) {r['choice_B']}\n"
+                    f"(C) {r['choice_C']}\n"
+                    f"(D) {r['choice_D']}\n\n"
+                    "End your response with exactly: The correct answer is (X)"
+                ),
+                "expected": str(r["answer"]).strip().upper(),
+                "meta": {
+                    "domain": r.get("domain", ""),
+                    "sub_domain": r.get("sub_domain", ""),
+                    "difficulty": r.get("difficulty", ""),
+                    "length": r.get("length", ""),
+                    "context_chars": len(r.get("context", "")),
+                },
+                "kind": "mcq",
+                "integer_only": False,
+                "max_tokens": 2048,
+                "temp": 0.0,
+                "timeout_s": 900.0,
+            }
+            for r in rows
+        ]
+        return tasks
+
+    raise ValueError(f"Unknown suite: {suite}")
+
+
+def run_arm_suites(
+    bin_path: Path,
+    model: str,
+    arm_name: str,
+    suites: list[str],
+    *,
+    limit: int,
+    longbench_max_chars: int,
+    rebuild_report: bool,
+) -> None:
+    arm = ARMS[arm_name]
+    port = find_free_port()
+    cmd = [
+        str(bin_path),
+        "serve",
+        "--model",
+        model,
+        "--port",
+        str(port),
+        "--seed",
+        "42",
+        *arm["flags"],
+    ]
+    print(f"[eval] starting inkspren serve arm={arm_name} on :{port} ...", flush=True)
+    stderr_log = tempfile.NamedTemporaryFile(mode="w+", prefix=f"inkspren-eval-{arm_name}-", suffix=".log", delete=False)
+    stderr_path = Path(stderr_log.name)
+    proc = subprocess.Popen(cmd, cwd=REPO_ROOT, stdout=subprocess.DEVNULL, stderr=stderr_log, text=True)
+    try:
+        load_s = wait_for_server(port, proc)
+        print(f"[eval] arm={arm_name} ready in {load_s:.2f}s", flush=True)
+        _ = post_message(port, prompt="Reply OK.", max_tokens=16, temperature=0.0, timeout_s=60.0)
+
+        for suite in suites:
+            out_path = RESULTS_DIR / f"eval_{suite}_{arm_name}.jsonl"
+            done = load_completed_tasks(out_path)
+            tasks = build_suite_tasks(suite, limit=limit, longbench_max_chars=longbench_max_chars)
+            pending = [t for t in tasks if t["id"] not in done]
+            print(
+                f"\n[suite] {suite} arm={arm_name}: total={len(tasks)} already_done={len(done)} pending={len(pending)}",
+                flush=True,
+            )
+            passed_so_far = 0
+            ran_so_far = 0
+            for idx, task in enumerate(pending, 1):
+                print(
+                    f"  [{idx}/{len(pending)}] {suite}/{task['id']} (prompt_chars={len(task['prompt']):,}) ...",
+                    flush=True,
+                )
+                try:
+                    res = post_message(
+                        port,
+                        prompt=task["prompt"],
+                        max_tokens=task["max_tokens"],
+                        temperature=task["temp"],
+                        timeout_s=task["timeout_s"],
+                    )
+                    status, notes = "ok", ""
+                except Exception as exc:
+                    res = {"wall_s": 0.0, "input_tokens": 0, "output_tokens": 0, "http_tok_s": 0.0, "text": "", "stop_reason": "error"}
+                    status, notes = "error", str(exc)[:300]
+
+                if status == "ok":
+                    if task["kind"] == "math":
+                        passed, extracted = grade_math(res["text"], task["expected"], integer_only=task["integer_only"])
+                    else:
+                        passed, extracted = grade_mcq(res["text"], task["expected"])
+                else:
+                    passed, extracted = False, ""
+
+                ran_so_far += 1
+                if passed:
+                    passed_so_far += 1
+
+                rec = make_record(
+                    suite=f"eval_{suite}",
+                    task=task["id"],
+                    model=f"inkling-2-mini-{model}",
+                    config={
+                        "arm": arm_name,
+                        "label": arm["label"],
+                        "kv_mode": arm["kv_mode"],
+                        "temp": task["temp"],
+                        "max_tokens": task["max_tokens"],
+                        **task["meta"],
+                    },
+                    metrics={
+                        "passed": passed,
+                        "expected": task["expected"],
+                        "extracted": extracted,
+                        "input_tokens": res["input_tokens"],
+                        "output_tokens": res["output_tokens"],
+                        "wall_s": res["wall_s"],
+                        "http_tok_s": res["http_tok_s"],
+                        "stop_reason": res["stop_reason"],
+                        "response_tail": res["text"][-400:],
+                    },
+                    status=status,
+                    notes=notes,
+                )
+                append_jsonl(out_path, rec)
+                print(
+                    f"     -> {'PASS' if passed else 'FAIL'} (got={extracted!r} exp={task['expected']!r}) "
+                    f"in={res['input_tokens']} out={res['output_tokens']} wall={res['wall_s']:.1f}s "
+                    f"[{passed_so_far}/{ran_so_far}]",
+                    flush=True,
+                )
+
+            if rebuild_report:
+                subprocess.run([sys.executable, str(REPO_ROOT / "benchmarks" / "report" / "build_report.py")], check=True)
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        stderr_log.close()
+        stderr_path.unlink(missing_ok=True)
+        time.sleep(0.5)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--bin", type=Path, default=REPO_ROOT / "target" / "release" / "inkspren")
+    ap.add_argument("--model", default="iq3")
+    ap.add_argument("--arms", nargs="+", default=["kv8_default"], choices=list(ARMS.keys()))
+    ap.add_argument(
+        "--suites",
+        nargs="+",
+        default=["apex_2025", "aime_2025", "aime_2026", "longbench_v2"],
+        choices=["apex_2025", "aime_2025", "aime_2026", "longbench_v2"],
+    )
+    ap.add_argument("--limit", type=int, default=0, help="Max tasks per suite (0 = all; stratified for longbench_v2)")
+    ap.add_argument(
+        "--longbench-max-chars",
+        type=int,
+        default=1100000,
+        help="Cap raw context chars for LongBench-v2 (~250K tok default so short/medium/long buckets all fit cleanly)",
+    )
+    ap.add_argument("--rebuild-report", action="store_true")
+    args = ap.parse_args()
+
+    if not args.bin.exists():
+        sys.exit(f"binary not found: {args.bin}")
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+
+    for arm in args.arms:
+        run_arm_suites(
+            args.bin,
+            args.model,
+            arm,
+            args.suites,
+            limit=args.limit,
+            longbench_max_chars=args.longbench_max_chars,
+            rebuild_report=args.rebuild_report,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

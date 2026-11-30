@@ -146,6 +146,7 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
     <a href="#writing">Writing Samples</a>
     <a href="#criterion">Criterion</a>
     <a href="#agents">Agents &amp; Models</a>
+    <a href="#methodology">Methodology</a>
   </div>
   <button class="theme-btn" id="theme-toggle" type="button">dark mode</button>
 </nav>
@@ -153,7 +154,7 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
 <main class="page">
   <header class="doc-head">
     <h1>Inkling 2 Mini on RDNA 4: Engine Throughput, KV-Tier Tradeoffs, Writing &amp; Agent Benchmarks</h1>
-    <p class="doc-meta">ROCm gfx1201 · RX 9070 XT (16 GiB) · Inkling-2-Mini-UD-IQ3_XXS · 2026-11-30 05:52 UTC</p>
+    <p class="doc-meta">ROCm gfx1201 · RX 9070 XT (16 GiB) · Inkling-2-Mini-UD-IQ3_XXS · 2026-11-30 07:19 UTC</p>
     <p class="abstract">
       Statistical microbenchmarks (<code>criterion</code>), full-LTO engine throughput across KV cache configurations (<code>KV8</code> default, <code>FP16</code> exact, <code>KV4 sparse</code>),
       verbatim needle retrieval, unedited freeform prose samples, and published cross-model baselines comparing Inkling 2 Mini against GPT-6 Luna, Thinking Machines' reference cohort,
@@ -178,9 +179,9 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
       <p class="stat-n">9.32 s vs. 10.09 s on <code>FP16</code> (+8.3%)</p>
     </div>
     <div class="stat">
-      <h3>Needle Recall (4K–42.6K)</h3>
-      <p class="stat-v">24/24</p>
-      <p class="stat-n">100% verbatim across FP16, KV8, KV4 sparse; 128K/256K queued</p>
+      <h3>Needle Recall (up to 256.6K)</h3>
+      <p class="stat-v">39/39</p>
+      <p class="stat-n">100.0% exact verbatim across FP16, KV8, and KV4 sparse</p>
     </div>
     <div class="stat">
       <h3>GPU-Candidate Sampler</h3>
@@ -335,9 +336,9 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
   <section id="needle">
     <h2>2. KV Cache Precision vs. Verbatim Needle Recall</h2>
     <p class="note">
-      Exact passkey recall across 10%, 50%, and 90% haystack depths. Every tested tier through 42.6K tokens achieved 100% verbatim recall; <code>128K</code> and <code>256K</code> ultra-long context sweeps are queued next to stress sparse paging and spill crossover.
+      Exact passkey recall across 10%, 50%, and 90% haystack depths up to 256.6K actual input tokens (39/39 = 100.0% exact match). Wall times next to each marker reflect full prompt prefill plus generation.
     </p>
-    <svg class="svg-fig" viewBox="0 0 722 242" role="img" aria-label="Needle recall matrix across context lengths and KV tiers">
+    <svg class="svg-fig" viewBox="0 0 722 310" role="img" aria-label="Needle recall matrix across context lengths and KV tiers">
 <line x1="0" y1="46" x2="722" y2="46" stroke="var(--ink)" stroke-width="1.2"/>
 <line x1="0" y1="2" x2="722" y2="2" stroke="var(--ink)" stroke-width="1.2"/>
 <text x="4" y="34" fill="var(--ink-dim)" font-size="11" font-weight="600" font-family="var(--font-sans)">Context Window</text>
@@ -356,91 +357,130 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
 <text x="547.7" y="39" text-anchor="middle" fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">10%</text>
 <text x="611.0" y="39" text-anchor="middle" fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">50%</text>
 <text x="674.3" y="39" text-anchor="middle" fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">90%</text>
-<text x="4" y="62.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">4K nominal</text>
-<text x="4" y="74.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(2,647 tok)</text>
+<text x="4" y="62.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">4.3K tok</text>
+<text x="4" y="74.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(4,253 exact)</text>
 <circle cx="153.7" cy="63.0" r="4.5" fill="var(--ok)"/>
-<text x="162.7" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">2.9s</text>
+<text x="162.7" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">3.9s</text>
 <circle cx="217.0" cy="63.0" r="4.5" fill="var(--ok)"/>
-<text x="226.0" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">4.0s</text>
+<text x="226.0" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">5.4s</text>
 <circle cx="280.3" cy="63.0" r="4.5" fill="var(--ok)"/>
-<text x="289.3" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">2.5s</text>
+<text x="289.3" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">4.2s</text>
 <circle cx="343.7" cy="63.0" r="4.5" fill="var(--ok)"/>
-<text x="352.7" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">2.6s</text>
+<text x="352.7" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">3.2s</text>
 <circle cx="407.0" cy="63.0" r="4.5" fill="var(--ok)"/>
-<text x="416.0" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">2.3s</text>
+<text x="416.0" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">3.5s</text>
 <circle cx="470.3" cy="63.0" r="4.5" fill="var(--ok)"/>
-<text x="479.3" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">5.2s</text>
+<text x="479.3" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">3.9s</text>
 <circle cx="533.7" cy="63.0" r="4.5" fill="var(--ok)"/>
-<text x="542.7" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">39.5s</text>
+<text x="542.7" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">8.2s</text>
 <circle cx="597.0" cy="63.0" r="4.5" fill="var(--ok)"/>
-<text x="606.0" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">38.8s</text>
+<text x="606.0" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">8.3s</text>
 <circle cx="660.3" cy="63.0" r="4.5" fill="var(--ok)"/>
-<text x="669.3" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">32.6s</text>
+<text x="669.3" y="66.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">12.2s</text>
 <line x1="0" y1="80" x2="722" y2="80" stroke="var(--rule)" stroke-width="1"/>
-<text x="4" y="96.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">16K nominal</text>
-<text x="4" y="108.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(10,677 tok)</text>
+<text x="4" y="96.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">16.7K tok</text>
+<text x="4" y="108.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(16,697 exact)</text>
 <circle cx="153.7" cy="97.0" r="4.5" fill="var(--ok)"/>
-<text x="162.7" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">5.1s</text>
+<text x="162.7" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">14.1s</text>
 <circle cx="217.0" cy="97.0" r="4.5" fill="var(--ok)"/>
-<text x="226.0" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">7.9s</text>
+<text x="226.0" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">15.9s</text>
 <circle cx="280.3" cy="97.0" r="4.5" fill="var(--ok)"/>
-<text x="289.3" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">5.8s</text>
+<text x="289.3" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">11.6s</text>
 <circle cx="343.7" cy="97.0" r="4.5" fill="var(--ok)"/>
-<text x="352.7" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">6.7s</text>
+<text x="352.7" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">8.9s</text>
 <circle cx="407.0" cy="97.0" r="4.5" fill="var(--ok)"/>
-<text x="416.0" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">5.9s</text>
+<text x="416.0" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">8.0s</text>
 <circle cx="470.3" cy="97.0" r="4.5" fill="var(--ok)"/>
-<text x="479.3" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">5.7s</text>
+<text x="479.3" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">7.9s</text>
 <circle cx="533.7" cy="97.0" r="4.5" fill="var(--ok)"/>
-<text x="542.7" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">38.7s</text>
+<text x="542.7" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">16.7s</text>
 <circle cx="597.0" cy="97.0" r="4.5" fill="var(--ok)"/>
-<text x="606.0" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">42.6s</text>
+<text x="606.0" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">20.9s</text>
 <circle cx="660.3" cy="97.0" r="4.5" fill="var(--ok)"/>
-<text x="669.3" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">35.8s</text>
+<text x="669.3" y="100.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">18.2s</text>
 <line x1="0" y1="114" x2="722" y2="114" stroke="var(--rule)" stroke-width="1"/>
-<text x="4" y="130.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">64K nominal</text>
-<text x="4" y="142.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(42,619 tok)</text>
-<text x="167.7" y="135.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="231.0" y="135.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="294.3" y="135.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="4" y="130.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">33.3K tok</text>
+<text x="4" y="142.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(33,327 exact)</text>
+<circle cx="153.7" cy="131.0" r="4.5" fill="var(--ok)"/>
+<text x="162.7" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">15.0s</text>
+<circle cx="217.0" cy="131.0" r="4.5" fill="var(--ok)"/>
+<text x="226.0" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">31.0s</text>
+<circle cx="280.3" cy="131.0" r="4.5" fill="var(--ok)"/>
+<text x="289.3" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">16.4s</text>
 <circle cx="343.7" cy="131.0" r="4.5" fill="var(--ok)"/>
-<text x="352.7" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">20.1s</text>
+<text x="352.7" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">16.6s</text>
 <circle cx="407.0" cy="131.0" r="4.5" fill="var(--ok)"/>
-<text x="416.0" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">19.4s</text>
+<text x="416.0" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">13.6s</text>
 <circle cx="470.3" cy="131.0" r="4.5" fill="var(--ok)"/>
-<text x="479.3" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">18.3s</text>
+<text x="479.3" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">15.1s</text>
 <circle cx="533.7" cy="131.0" r="4.5" fill="var(--ok)"/>
-<text x="542.7" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">47.9s</text>
+<text x="542.7" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">38.6s</text>
 <circle cx="597.0" cy="131.0" r="4.5" fill="var(--ok)"/>
-<text x="606.0" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">48.2s</text>
+<text x="606.0" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">38.9s</text>
 <circle cx="660.3" cy="131.0" r="4.5" fill="var(--ok)"/>
-<text x="669.3" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">48.9s</text>
+<text x="669.3" y="134.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">36.4s</text>
 <line x1="0" y1="148" x2="722" y2="148" stroke="var(--rule)" stroke-width="1"/>
-<text x="4" y="164.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">128K nominal</text>
-<text x="4" y="176.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(queued)</text>
+<text x="4" y="164.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">128.1K tok</text>
+<text x="4" y="176.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(128,097 exact)</text>
 <text x="167.7" y="169.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
 <text x="231.0" y="169.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
 <text x="294.3" y="169.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="357.7" y="169.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="421.0" y="169.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="484.3" y="169.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="547.7" y="169.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="611.0" y="169.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="674.3" y="169.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<circle cx="343.7" cy="165.0" r="4.5" fill="var(--ok)"/>
+<text x="352.7" y="168.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">182.0s</text>
+<circle cx="407.0" cy="165.0" r="4.5" fill="var(--ok)"/>
+<text x="416.0" y="168.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">181.1s</text>
+<circle cx="470.3" cy="165.0" r="4.5" fill="var(--ok)"/>
+<text x="479.3" y="168.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">177.5s</text>
+<circle cx="533.7" cy="165.0" r="4.5" fill="var(--ok)"/>
+<text x="542.7" y="168.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">175.5s</text>
+<circle cx="597.0" cy="165.0" r="4.5" fill="var(--ok)"/>
+<text x="606.0" y="168.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">165.0s</text>
+<circle cx="660.3" cy="165.0" r="4.5" fill="var(--ok)"/>
+<text x="669.3" y="168.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">164.6s</text>
 <line x1="0" y1="182" x2="722" y2="182" stroke="var(--rule)" stroke-width="1"/>
-<text x="4" y="198.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">256K nominal</text>
-<text x="4" y="210.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(queued)</text>
+<text x="4" y="198.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">256.3K tok</text>
+<text x="4" y="210.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(256,283 exact)</text>
 <text x="167.7" y="203.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
 <text x="231.0" y="203.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
 <text x="294.3" y="203.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="357.7" y="203.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="421.0" y="203.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="484.3" y="203.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="547.7" y="203.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="611.0" y="203.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<text x="674.3" y="203.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
-<line x1="0" y1="216" x2="722" y2="216" stroke="var(--ink)" stroke-width="1.2"/>
-<circle cx="8" cy="231" r="4" fill="var(--ok)"/><text x="17" y="234" fill="var(--ink-dim)" font-size="10" font-family="var(--font-sans)">Exact verbatim passkey recall (with wall time)</text><circle cx="246" cy="231" r="4" fill="none" stroke="var(--bad)" stroke-width="1.6"/><text x="255" y="234" fill="var(--ink-dim)" font-size="10" font-family="var(--font-sans)">Miss</text><text x="304" y="234" fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">· Queued ultra-long tier</text>
+<circle cx="343.7" cy="199.0" r="4.5" fill="var(--ok)"/>
+<text x="352.7" y="202.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">398.0s</text>
+<circle cx="407.0" cy="199.0" r="4.5" fill="var(--ok)"/>
+<text x="416.0" y="202.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">412.1s</text>
+<circle cx="470.3" cy="199.0" r="4.5" fill="var(--ok)"/>
+<text x="479.3" y="202.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">424.9s</text>
+<circle cx="533.7" cy="199.0" r="4.5" fill="var(--ok)"/>
+<text x="542.7" y="202.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">380.9s</text>
+<circle cx="597.0" cy="199.0" r="4.5" fill="var(--ok)"/>
+<text x="606.0" y="202.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">369.5s</text>
+<circle cx="660.3" cy="199.0" r="4.5" fill="var(--ok)"/>
+<text x="669.3" y="202.5" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">367.4s</text>
+<line x1="0" y1="216" x2="722" y2="216" stroke="var(--rule)" stroke-width="1"/>
+<text x="4" y="232.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">1M target</text>
+<text x="4" y="244.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(queued)</text>
+<text x="167.7" y="237.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="231.0" y="237.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="294.3" y="237.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="357.7" y="237.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="421.0" y="237.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="484.3" y="237.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="547.7" y="237.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="611.0" y="237.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="674.3" y="237.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<line x1="0" y1="250" x2="722" y2="250" stroke="var(--rule)" stroke-width="1"/>
+<text x="4" y="266.0" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">10M target</text>
+<text x="4" y="278.0" fill="var(--ink-dim)" font-size="9.5" font-family="var(--font-mono)">(queued)</text>
+<text x="167.7" y="271.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="231.0" y="271.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="294.3" y="271.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="357.7" y="271.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="421.0" y="271.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="484.3" y="271.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="547.7" y="271.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="611.0" y="271.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<text x="674.3" y="271.0" text-anchor="middle" fill="var(--ink-faint)" font-size="11" font-family="var(--font-mono)">·</text>
+<line x1="0" y1="284" x2="722" y2="284" stroke="var(--ink)" stroke-width="1.2"/>
+<circle cx="8" cy="299" r="4" fill="var(--ok)"/><text x="17" y="302" fill="var(--ink-dim)" font-size="10" font-family="var(--font-sans)">Exact verbatim passkey recall (with wall time)</text><circle cx="246" cy="299" r="4" fill="none" stroke="var(--bad)" stroke-width="1.6"/><text x="255" y="302" fill="var(--ink-dim)" font-size="10" font-family="var(--font-sans)">Miss</text><text x="304" y="302" fill="var(--ink-dim)" font-size="10" font-family="var(--font-mono)">· Queued ultra-long tier</text>
 </svg>
   </section>
 
@@ -481,7 +521,7 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
       Containerized <code>polytoken</code> runs execute with <code>spice_level=2</code>, subagents disabled, zero inherited host config, and either a <code>--network none</code> UNIX-socket bridge or a two-tier MITM page-excerpt anti-spoiler proxy (TypeSafe Jev <code>Noul</code> / Codex gatekeeper).
     </p>
 
-    <h3>Containerized <code>polytoken</code> Live Runs</h3>
+    <h3>Live Local Eval &amp; Containerized Agent Runs</h3>
     <div class="tbl-scroll">
       <table>
         <thead><tr><th>Suite</th><th>Model</th><th>Arm</th><th class="num">Score</th><th class="num">Mean Wall</th><th class="num">Proxy Blocks</th></tr></thead>
@@ -490,10 +530,7 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
     </div>
 
     <h3>Target Benchmarks &amp; Published Reference Baselines</h3>
-    <p class="note">
-      <strong>Local runs pending:</strong> Only the 3-task containerized smoke suite above has been run locally on <code>Inkling-2-Mini-UD-IQ3_XXS</code> (<code>KV8</code>) so far.
-      The shaded left column holds placeholder slots for this local quantized configuration (auto-populating as sweeps land in <code>benchmarks/results/</code>); columns to the right of the divider are upstream published baselines (Thinking Machines' full-precision <code>NVFP4/MXFP8</code> checkpoint and peer models).
-    </p>
+    <p class="note"><strong>Local runs pending:</strong> Only the 3-task containerized smoke suite above has been run locally on <code>Inkling-2-Mini-UD-IQ3_XXS</code> (<code>KV8</code>) so far. The shaded left column holds placeholder slots for this local quantized configuration (auto-populating as sweeps land in <code>benchmarks/results/</code>); columns to the right of the divider are upstream published baselines (Thinking Machines' full-precision <code>NVFP4/MXFP8</code> checkpoint and peer models).</p>
     <div class="tabs" id="ref-tabs">
       <button class="tab-btn active" data-cat="all" type="button">All</button>
       <button class="tab-btn" data-cat="Agentic Coding" type="button">Agentic Coding</button>
@@ -506,7 +543,56 @@ footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule);
     <div class="tbl-scroll">
       <table id="ref-tbl">
         <thead><tr><th>Benchmark</th><th>Category</th><th class="num col-local">inkspren IQ3_XXS · KV8<div class="th-sub">local RX 9070 XT · pending</div></th><th class="num">Inkling 2 Mini (TML NVFP4/MXFP8)<div class="th-sub">5.4B / 26.4B</div></th><th class="num">GPT-6 Luna (Published)<div class="th-sub">API ($0.10/$0.50 per 1M)</div></th><th class="num">Qwen3.8-27B<div class="th-sub">27.0B dense</div></th><th class="num">Nemotron 3.5 Super VL<div class="th-sub">12.0B / 124.5B</div></th><th class="num">Muse Glimmer<div class="th-sub">30.0B dense</div></th><th class="num">Gemma 4 31B<div class="th-sub">30.7B dense</div></th></tr></thead>
-        <tbody><tr data-cat="Agentic Coding"><td><strong>DeepSWE v1.1</strong><div class="th-sub">mini-swe-agent v2.4.6 · Unsaturated (sweet spot)</div></td><td class="cat-cell">Agentic Coding</td><td class="num col-local pending">pending</td><td class="num">48.2%</td><td class="num best">66.6%</td><td class="num">42.2%</td><td class="num">24.7%</td><td class="num">4.4%</td><td class="num">0.3%</td></tr><tr data-cat="Agentic CLI"><td><strong>Terminal-Bench v2.1</strong><div class="th-sub">pi v0.83.0 / Docker · Moderate (89 tasks)</div></td><td class="cat-cell">Agentic CLI</td><td class="num col-local pending">pending</td><td class="num">71.6%</td><td class="num muted">—</td><td class="num best">73.0%</td><td class="num">60.7%</td><td class="num">51.7%</td><td class="num">43.4%</td></tr><tr data-cat="Agentic CLI"><td><strong>Terminal-Bench v4.0</strong><div class="th-sub">mini-swe-agent v2.4.6 · Very unsaturated</div></td><td class="cat-cell">Agentic CLI</td><td class="num col-local pending">pending</td><td class="num">5.6%</td><td class="num best">15.2%</td><td class="num">5.6%</td><td class="num">0.0%</td><td class="num">0.5%</td><td class="num">0.0%</td></tr><tr data-cat="Agentic Coding"><td><strong>SWE-bench Pro v2 (Hard)</strong><div class="th-sub">mini-swe-agent v2.4.6 (51 tasks) · Compact, high signal</div></td><td class="cat-cell">Agentic Coding</td><td class="num col-local pending">pending</td><td class="num best">77.9%</td><td class="num muted">—</td><td class="num">73.8%</td><td class="num">44.1%</td><td class="num">44.3%</td><td class="num">14.2%</td></tr><tr data-cat="Agentic Coding"><td><strong>SWE-bench Verified</strong><div class="th-sub">bash-only / agent · Near-saturated at top</div></td><td class="cat-cell">Agentic Coding</td><td class="num col-local pending">pending</td><td class="num">79.2%</td><td class="num best">93.0%</td><td class="num">77.8%</td><td class="num">71.1%</td><td class="num">76.0%</td><td class="num">46.1%</td></tr><tr data-cat="Competition Math"><td><strong>Apex 2025</strong><div class="th-sub">exact match · Very unsaturated</div></td><td class="cat-cell">Competition Math</td><td class="num col-local pending">pending</td><td class="num best">34.4%</td><td class="num muted">—</td><td class="num">18.8%</td><td class="num">22.9%</td><td class="num">4.2%</td><td class="num">5.2%</td></tr><tr data-cat="Expert Reasoning"><td><strong>HLE-Diamond</strong><div class="th-sub">exact / judge · Very unsaturated</div></td><td class="cat-cell">Expert Reasoning</td><td class="num col-local pending">pending</td><td class="num">15.2%</td><td class="num muted">—</td><td class="num best">15.3%</td><td class="num">8.8%</td><td class="num">9.1%</td><td class="num">7.2%</td></tr><tr data-cat="Long Context"><td><strong>LongBench v2</strong><div class="th-sub">multiple-choice · Good KV-tier discriminator</div></td><td class="cat-cell">Long Context</td><td class="num col-local pending">pending</td><td class="num best">66.9%</td><td class="num muted">—</td><td class="num">52.3%</td><td class="num">62.1%</td><td class="num">33.1%</td><td class="num">52.9%</td></tr><tr data-cat="Long Context"><td><strong>MRCR v2 (8-needle 256K–512K)</strong><div class="th-sub">needle recall · Very unsaturated</div></td><td class="cat-cell">Long Context</td><td class="num col-local pending">pending</td><td class="num best">46.4%</td><td class="num muted">—</td><td class="num">38.0%</td><td class="num">5.7%</td><td class="num muted">—</td><td class="num muted">—</td></tr><tr data-cat="Non-Coding Search"><td><strong>DeepSearchQA</strong><div class="th-sub">web search + compaction · Moderate</div></td><td class="cat-cell">Non-Coding Search</td><td class="num col-local pending">pending</td><td class="num best">85.3%</td><td class="num muted">—</td><td class="num">79.7%</td><td class="num">77.7%</td><td class="num">74.6%</td><td class="num">61.7%</td></tr><tr data-cat="Non-Coding Search"><td><strong>BrowseComp</strong><div class="th-sub">web browsing + compaction · Moderate</div></td><td class="cat-cell">Non-Coding Search</td><td class="num col-local pending">pending</td><td class="num best">79.0%</td><td class="num muted">—</td><td class="num">61.6%</td><td class="num">78.9%</td><td class="num">63.9%</td><td class="num">37.0%</td></tr><tr data-cat="Non-Coding Writing"><td><strong>ComplexConstraints v1.1</strong><div class="th-sub">openhands / constraint checker · Very unsaturated</div></td><td class="cat-cell">Non-Coding Writing</td><td class="num col-local pending">pending</td><td class="num">33.4%</td><td class="num muted">—</td><td class="num">30.1%</td><td class="num">30.1%</td><td class="num best">35.6%</td><td class="num">31.6%</td></tr><tr data-cat="Tool Use"><td><strong>MCP Atlas (Public)</strong><div class="th-sub">MCP servers · Moderate</div></td><td class="cat-cell">Tool Use</td><td class="num col-local pending">pending</td><td class="num best">82.7%</td><td class="num muted">—</td><td class="num">77.3%</td><td class="num">67.7%</td><td class="num">75.5%</td><td class="num">54.2%</td></tr></tbody>
+        <tbody><tr data-cat="Agentic Coding"><td><strong>DeepSWE v1.1</strong><div class="th-sub">mini-swe-agent v2.4.6 · Unsaturated (sweet spot)</div></td><td class="cat-cell">Agentic Coding</td><td class="num col-local pending">pending</td><td class="num">48.2%</td><td class="num best">66.6%</td><td class="num">42.2%</td><td class="num">24.7%</td><td class="num">4.4%</td><td class="num">0.3%</td></tr><tr data-cat="Agentic CLI"><td><strong>Terminal-Bench v2.1</strong><div class="th-sub">pi v0.83.0 / Docker · Moderate (89 tasks)</div></td><td class="cat-cell">Agentic CLI</td><td class="num col-local pending">pending</td><td class="num">71.6%</td><td class="num muted">—</td><td class="num best">73.0%</td><td class="num">60.7%</td><td class="num">51.7%</td><td class="num">43.4%</td></tr><tr data-cat="Agentic CLI"><td><strong>Terminal-Bench v4.0</strong><div class="th-sub">mini-swe-agent v2.4.6 · Very unsaturated</div></td><td class="cat-cell">Agentic CLI</td><td class="num col-local pending">pending</td><td class="num">5.6%</td><td class="num best">15.2%</td><td class="num">5.6%</td><td class="num">0.0%</td><td class="num">0.5%</td><td class="num">0.0%</td></tr><tr data-cat="Agentic Coding"><td><strong>SWE-bench Pro v2 (Hard)</strong><div class="th-sub">mini-swe-agent v2.4.6 (51 tasks) · Compact, high signal</div></td><td class="cat-cell">Agentic Coding</td><td class="num col-local pending">pending</td><td class="num best">77.9%</td><td class="num muted">—</td><td class="num">73.8%</td><td class="num">44.1%</td><td class="num">44.3%</td><td class="num">14.2%</td></tr><tr data-cat="Agentic Coding"><td><strong>SWE-bench Verified</strong><div class="th-sub">bash-only / agent · Near-saturated at top</div></td><td class="cat-cell">Agentic Coding</td><td class="num col-local pending">pending</td><td class="num">79.2%</td><td class="num best">93.0%</td><td class="num">77.8%</td><td class="num">71.1%</td><td class="num">76.0%</td><td class="num">46.1%</td></tr><tr data-cat="Competition Math"><td><strong>Apex 2025</strong><div class="th-sub">exact match (12 olympiad problems) · Very unsaturated</div></td><td class="cat-cell">Competition Math</td><td class="num col-local pending">pending</td><td class="num best">34.4%</td><td class="num muted">—</td><td class="num">18.8%</td><td class="num">22.9%</td><td class="num">4.2%</td><td class="num">5.2%</td></tr><tr data-cat="Competition Math"><td><strong>AIME 2025</strong><div class="th-sub">MathArena exact integer (30 problems) · Moderate</div></td><td class="cat-cell">Competition Math</td><td class="num col-local pending">pending</td><td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td></tr><tr data-cat="Competition Math"><td><strong>AIME 2026</strong><div class="th-sub">MathArena exact integer (30 problems) · Unsaturated (2026)</div></td><td class="cat-cell">Competition Math</td><td class="num col-local pending">pending</td><td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td><td class="num muted">—</td></tr><tr data-cat="Expert Reasoning"><td><strong>HLE-Diamond</strong><div class="th-sub">exact / judge · Very unsaturated</div></td><td class="cat-cell">Expert Reasoning</td><td class="num col-local pending">pending</td><td class="num">15.2%</td><td class="num muted">—</td><td class="num best">15.3%</td><td class="num">8.8%</td><td class="num">9.1%</td><td class="num">7.2%</td></tr><tr data-cat="Long Context"><td><strong>LongBench v2</strong><div class="th-sub">multiple-choice · Good KV-tier discriminator</div></td><td class="cat-cell">Long Context</td><td class="num col-local pending">pending</td><td class="num best">66.9%</td><td class="num muted">—</td><td class="num">52.3%</td><td class="num">62.1%</td><td class="num">33.1%</td><td class="num">52.9%</td></tr><tr data-cat="Long Context"><td><strong>MRCR v2 (8-needle 256K–512K)</strong><div class="th-sub">needle recall · Very unsaturated</div></td><td class="cat-cell">Long Context</td><td class="num col-local pending">pending</td><td class="num best">46.4%</td><td class="num muted">—</td><td class="num">38.0%</td><td class="num">5.7%</td><td class="num muted">—</td><td class="num muted">—</td></tr><tr data-cat="Non-Coding Search"><td><strong>DeepSearchQA</strong><div class="th-sub">web search + compaction · Moderate</div></td><td class="cat-cell">Non-Coding Search</td><td class="num col-local pending">pending</td><td class="num best">85.3%</td><td class="num muted">—</td><td class="num">79.7%</td><td class="num">77.7%</td><td class="num">74.6%</td><td class="num">61.7%</td></tr><tr data-cat="Non-Coding Search"><td><strong>BrowseComp</strong><div class="th-sub">web browsing + compaction · Moderate</div></td><td class="cat-cell">Non-Coding Search</td><td class="num col-local pending">pending</td><td class="num best">79.0%</td><td class="num muted">—</td><td class="num">61.6%</td><td class="num">78.9%</td><td class="num">63.9%</td><td class="num">37.0%</td></tr><tr data-cat="Non-Coding Writing"><td><strong>ComplexConstraints v1.1</strong><div class="th-sub">openhands / constraint checker · Very unsaturated</div></td><td class="cat-cell">Non-Coding Writing</td><td class="num col-local pending">pending</td><td class="num">33.4%</td><td class="num muted">—</td><td class="num">30.1%</td><td class="num">30.1%</td><td class="num best">35.6%</td><td class="num">31.6%</td></tr><tr data-cat="Tool Use"><td><strong>MCP Atlas (Public)</strong><div class="th-sub">MCP servers · Moderate</div></td><td class="cat-cell">Tool Use</td><td class="num col-local pending">pending</td><td class="num best">82.7%</td><td class="num muted">—</td><td class="num">77.3%</td><td class="num">67.7%</td><td class="num">75.5%</td><td class="num">54.2%</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="methodology">
+    <h2>6. Methodology &amp; Reproducibility</h2>
+    <p class="note">
+      Every local number in this report is generated from normalized <code>inkspren.bench.v1</code> JSONL logs in <code>benchmarks/results/</code> and compiled statically by <code>benchmarks/report/build_report.py</code>. All GPU workloads execute strictly sequentially on a single GPU to eliminate VRAM contention and clock throttling from concurrent processes.
+    </p>
+    <div class="tbl-scroll">
+      <table>
+        <thead><tr><th>Dimension</th><th>Configuration / Protocol</th><th>Caveats &amp; Scope</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>Hardware &amp; Build</strong></td>
+            <td>1× AMD Radeon RX 9070 XT (<code>gfx1201</code>, 16 GiB GDDR6, 64 CUs, 640 GB/s), Linux ROCm Nix toolchain, full-LTO release binary (<code>cargo build --release --locked</code>).</td>
+            <td>Single consumer GPU; weights (~11.24 GiB for <code>IQ3_XXS</code>) remain 100% resident during standard runs.</td>
+          </tr>
+          <tr>
+            <td><strong>Model Checkpoint</strong></td>
+            <td><code>Inkling-2-Mini-UD-IQ3_XXS</code> (Unsloth 3-bit dynamic quant of Thinking Machines' 26.4B / 5.4B active MoE) with paired DFlash2 drafter unless <code>--drafter off</code>.</td>
+            <td>Upstream Thinking Machines reference scores use full-precision <code>NVFP4/MXFP8</code>; local <code>IQ3_XXS</code> scores reflect 3-bit quantization tradeoffs.</td>
+          </tr>
+          <tr>
+            <td><strong>Criterion Suites</strong></td>
+            <td><code>inkspren-core</code>: 100 samples/bench on CPU host stack. <code>inkspren-gpu</code>: 15 flat samples/arm via <code>run_rocm_criterion.py</code> (one fresh process per arm to prevent ROCclr pool fragmentation).</td>
+            <td>Pure decode excludes prompt prefill; continuous 15-sample <code>11.4K</code> prefill exhibits wider thermal CI than single-shot prefill.</td>
+          </tr>
+          <tr>
+            <td><strong>HTTP Serve Matrix</strong></td>
+            <td><code>benchmarks/engine/run_rocm_matrix.py</code> drives live <code>inkspren serve</code> over loopback HTTP (1 warmup turn before timed prompts). Reports end-to-end HTTP wall tok/s (including ~145 ms prompt prefill).</td>
+            <td><code>KV4 sparse</code> forces WHT2 paging from token 0 and currently bypasses captured HIP decode/verifier/tail graphs and dense-KV fast paths.</td>
+          </tr>
+          <tr>
+            <td><strong>Needle Recall</strong></td>
+            <td>Deterministic synthetic telemetry haystacks with unique passkey inserted at 10%, 50%, and 90% depth; greedy decoding (<code>temp=0</code>, <code>max_tokens=1024</code>), exact verbatim substring match.</td>
+            <td>Actual tokenizer input counts are reported directly on every measured row; wall time covers full prefill + generation.</td>
+          </tr>
+          <tr>
+            <td><strong>Math &amp; Long-Context Evals</strong></td>
+            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code>: <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) at <code>temp=0.7, seed=42, max_tokens=16384</code> with balanced-brace <code>\boxed&#123;...&#125;</code> + fraction/integer normalization; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code> at <code>temp=0.0, max_tokens=2048</code>.</td>
+            <td>Single-seed pass@1 has inherent sampling variance on small math sets (n=12–30). Datasets are cached under <code>~/.cache/inkspren-bench/</code> outside git.</td>
+          </tr>
+          <tr>
+            <td><strong>Containerized Agent Harness</strong></td>
+            <td><code>benchmarks/harness/run_agent_bench.py</code> runs <code>polytoken</code> inside a clean Debian Docker image (<code>spice_level=2</code>, subagents disabled, zero inherited host config). Offline suites use <code>--network none</code> + host UNIX-socket bridge; web suites route through a two-tier MITM page-excerpt anti-spoiler proxy.</td>
+            <td>Prevents accidental answer/PR/dataset leakage during web-enabled runs while preserving full tool-use fidelity.</td>
+          </tr>
+        </tbody>
       </table>
     </div>
   </section>

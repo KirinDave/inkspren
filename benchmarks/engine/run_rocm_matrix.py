@@ -236,7 +236,9 @@ def build_prefill_prompt(target_approx_tokens: int) -> str:
 
 
 def build_needle_prompt(target_tokens: int, depth_frac: float, code: str) -> str:
-    n_blocks = max(6, target_tokens // 140)
+    # Empirically ~93.1 tokens per telemetry block under Inkling 2 Mini's GGUF tokenizer;
+    # dividing by 92 guarantees actual tokens >= target_tokens (within ~1-2% above).
+    n_blocks = max(6, (target_tokens + 91) // 92)
     needle_idx = min(n_blocks - 1, max(0, int(round(depth_frac * (n_blocks - 1)))))
     lines = [
         "You are reading a long systems engineering operations log. "

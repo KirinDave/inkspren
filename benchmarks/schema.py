@@ -222,7 +222,7 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
         {
             "benchmark": "Apex 2025",
             "category": "Competition Math",
-            "harness": "exact match",
+            "harness": "exact match (12 olympiad problems)",
             "saturation": "Very unsaturated",
             "scores": {
                 "inkling_2_mini_ref": 34.4,
@@ -231,6 +231,34 @@ MODEL_BENCHMARK_REFERENCE: dict[str, Any] = {
                 "nemotron_3_5_super": 22.9,
                 "muse_glimmer": 4.2,
                 "gemma_4_31b": 5.2,
+            },
+        },
+        {
+            "benchmark": "AIME 2025",
+            "category": "Competition Math",
+            "harness": "MathArena exact integer (30 problems)",
+            "saturation": "Moderate",
+            "scores": {
+                "inkling_2_mini_ref": None,
+                "gpt_6_luna_ref": None,
+                "qwen3_8_27b": None,
+                "nemotron_3_5_super": None,
+                "muse_glimmer": None,
+                "gemma_4_31b": None,
+            },
+        },
+        {
+            "benchmark": "AIME 2026",
+            "category": "Competition Math",
+            "harness": "MathArena exact integer (30 problems)",
+            "saturation": "Unsaturated (2026)",
+            "scores": {
+                "inkling_2_mini_ref": None,
+                "gpt_6_luna_ref": None,
+                "qwen3_8_27b": None,
+                "nemotron_3_5_super": None,
+                "muse_glimmer": None,
+                "gemma_4_31b": None,
             },
         },
         {

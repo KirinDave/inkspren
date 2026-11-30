@@ -116,7 +116,7 @@ def svg_needle_matrix(needle_rows: list[dict[str, Any]]) -> str:
         lookup[(ctx, arm, depth)] = r
 
     # Include planned ultra-long tiers so the matrix shows both completed and upcoming sweeps.
-    planned_ctxs = sorted(ctx_set | {128000, 256000})
+    planned_ctxs = sorted(ctx_set | {128000, 256000, 1000000, 10000000})
     arms = [("fp16_exact", "FP16 (--kv-exact)"), ("kv8_default", "KV8 (default)"), ("kv4_sparse", "KV4 sparse")]
     depths = [("10pct", "10%"), ("50pct", "50%"), ("90pct", "90%")]
 
@@ -157,15 +157,25 @@ def svg_needle_matrix(needle_rows: list[dict[str, Any]]) -> str:
         if ri > 0:
             lines.append(f'<line x1="0" y1="{y}" x2="{width}" y2="{y}" stroke="var(--rule)" stroke-width="1"/>')
 
-        # Find actual input token count if measured
+        # Find actual input token count if measured; display actual tokens directly (no "nominal" spin).
         actual_toks = [
             lookup[(ctx, a, d)]["metrics"].get("input_tokens", 0)
             for a, _ in arms
             for d, _ in depths
             if (ctx, a, d) in lookup and lookup[(ctx, a, d)]["metrics"].get("input_tokens", 0) > 0
         ]
-        ctx_lbl = f"{ctx // 1000}K nominal"
-        sub_lbl = f"({actual_toks[0]:,} tok)" if actual_toks else "(queued)"
+        if actual_toks:
+            tok_med = int(round(statistics.median(actual_toks)))
+            if tok_med >= 1_000_000:
+                ctx_lbl = f"{tok_med / 1_000_000:.2f}M tok"
+            elif tok_med >= 1000:
+                ctx_lbl = f"{tok_med / 1000:.1f}K tok"
+            else:
+                ctx_lbl = f"{tok_med} tok"
+            sub_lbl = f"({tok_med:,} exact)"
+        else:
+            ctx_lbl = f"{ctx // 1_000_000}M target" if ctx >= 1_000_000 and ctx % 1_000_000 == 0 else f"{ctx // 1000}K target"
+            sub_lbl = "(queued)"
         lines.append(
             f'<text x="4" y="{cy - 1:.1f}" fill="var(--ink)" font-size="11.5" font-family="var(--font-mono)">{esc(ctx_lbl)}</text>'
         )
@@ -216,7 +226,10 @@ def build_data(rows: list[dict[str, Any]]) -> dict[str, Any]:
     prefill = [r for r in rows if r.get("suite") == "engine_prefill" and r.get("status") == "ok"]
     needle = [r for r in rows if r.get("suite") == "kv_needle"]
     writing = [r for r in rows if r.get("suite") == "writing_freeform" and r.get("status") == "ok"]
-    agent = [r for r in rows if str(r.get("suite", "")).startswith("agent_")]
+    agent = [
+        r for r in rows
+        if str(r.get("suite", "")).startswith("agent_") or str(r.get("suite", "")).startswith("eval_")
+    ]
 
     decode_groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for r in decode:
@@ -269,6 +282,14 @@ def render_html(data: dict[str, Any]) -> str:
     pf_32k_rate = pf_32k[-1]["metrics"].get("prefill_tok_s") if pf_32k else None
     needle_ok = sum(1 for r in data["needle"] if r["metrics"].get("exact_match"))
     needle_tot = len(data["needle"])
+    needle_max_tok = max((int(r["metrics"].get("input_tokens", 0)) for r in data["needle"]), default=0)
+    if needle_max_tok >= 1_000_000:
+        needle_max_lbl = f"{needle_max_tok / 1_000_000:.2f}M"
+    elif needle_max_tok >= 1000:
+        needle_max_lbl = f"{needle_max_tok / 1000:.1f}K"
+    else:
+        needle_max_lbl = str(needle_max_tok)
+    needle_pct = (100.0 * needle_ok / needle_tot) if needle_tot else 0.0
 
     samp_full = crit_by_task.get("sampler/sample_full_200k_topk64", {}).get("metrics", {}).get("mean_ns")
     samp_gpu = crit_by_task.get("sampler/sample_gpu_candidates_2k", {}).get("metrics", {}).get("mean_ns")
@@ -404,15 +425,31 @@ def render_html(data: dict[str, Any]) -> str:
     def find_local_score(bench_name: str) -> str | None:
         b_slug = _slug(bench_name)
         for s_slug, val in local_suite_scores.items():
-            short = s_slug.removeprefix("agent_")
+            short = s_slug.removeprefix("agent_").removeprefix("eval_")
             if len(short) >= 4 and (b_slug in s_slug or short in b_slug):
                 return val
         return None
 
+    matched_local = sum(1 for row in MODEL_BENCHMARK_REFERENCE["rows"] if find_local_score(row["benchmark"]))
+    local_status = (
+        f"local RX 9070 XT · {matched_local}/{len(MODEL_BENCHMARK_REFERENCE['rows'])} measured"
+        if matched_local > 0
+        else "local RX 9070 XT · pending"
+    )
     ref_models = MODEL_BENCHMARK_REFERENCE["models"]
     ref_hdr = (
-        '<th class="num col-local">inkspren IQ3_XXS · KV8<div class="th-sub">local RX 9070 XT · pending</div></th>'
+        f'<th class="num col-local">inkspren IQ3_XXS · KV8<div class="th-sub">{esc(local_status)}</div></th>'
         + "".join(f'<th class="num">{esc(m["label"])}<div class="th-sub">{esc(m["params"])}</div></th>' for m in ref_models)
+    )
+    local_note_html = (
+        f'<strong>Local coverage ({matched_local}/{len(MODEL_BENCHMARK_REFERENCE["rows"])} target suites measured):</strong> '
+        'The shaded left column reports local RX 9070 XT <code>Inkling-2-Mini-UD-IQ3_XXS</code> (<code>KV8</code>) results recorded in '
+        '<code>benchmarks/results/</code> (<code>pending</code> marks suites not yet run locally). '
+        'Columns to the right of the divider are upstream published baselines (Thinking Machines\' full-precision <code>NVFP4/MXFP8</code> checkpoint and peer models).'
+        if matched_local > 0
+        else '<strong>Local runs pending:</strong> Only the 3-task containerized smoke suite above has been run locally on <code>Inkling-2-Mini-UD-IQ3_XXS</code> (<code>KV8</code>) so far. '
+        'The shaded left column holds placeholder slots for this local quantized configuration (auto-populating as sweeps land in <code>benchmarks/results/</code>); '
+        'columns to the right of the divider are upstream published baselines (Thinking Machines\' full-precision <code>NVFP4/MXFP8</code> checkpoint and peer models).'
     )
     ref_rows = []
     for row in MODEL_BENCHMARK_REFERENCE["rows"]:
@@ -611,6 +648,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
     <a href="#writing">Writing Samples</a>
     <a href="#criterion">Criterion</a>
     <a href="#agents">Agents &amp; Models</a>
+    <a href="#methodology">Methodology</a>
   </div>
   <button class="theme-btn" id="theme-toggle" type="button">dark mode</button>
 </nav>
@@ -643,9 +681,9 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
       <p class="stat-n">9.32 s vs. 10.09 s on <code>FP16</code> (+8.3%)</p>
     </div>
     <div class="stat">
-      <h3>Needle Recall (4K–42.6K)</h3>
+      <h3>Needle Recall (up to {esc(needle_max_lbl)})</h3>
       <p class="stat-v">{needle_ok}/{needle_tot}</p>
-      <p class="stat-n">100% verbatim across FP16, KV8, KV4 sparse; 128K/256K queued</p>
+      <p class="stat-n">{needle_pct:.1f}% exact verbatim across FP16, KV8, and KV4 sparse</p>
     </div>
     <div class="stat">
       <h3>GPU-Candidate Sampler</h3>
@@ -700,7 +738,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
   <section id="needle">
     <h2>2. KV Cache Precision vs. Verbatim Needle Recall</h2>
     <p class="note">
-      Exact passkey recall across 10%, 50%, and 90% haystack depths. Every tested tier through 42.6K tokens achieved 100% verbatim recall; <code>128K</code> and <code>256K</code> ultra-long context sweeps are queued next to stress sparse paging and spill crossover.
+      Exact passkey recall across 10%, 50%, and 90% haystack depths up to {esc(needle_max_lbl)} actual input tokens ({needle_ok}/{needle_tot} = {needle_pct:.1f}% exact match). Wall times next to each marker reflect full prompt prefill plus generation.
     </p>
     {needle_fig}
   </section>
@@ -742,7 +780,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
       Containerized <code>polytoken</code> runs execute with <code>spice_level=2</code>, subagents disabled, zero inherited host config, and either a <code>--network none</code> UNIX-socket bridge or a two-tier MITM page-excerpt anti-spoiler proxy (TypeSafe Jev <code>Noul</code> / Codex gatekeeper).
     </p>
 
-    <h3>Containerized <code>polytoken</code> Live Runs</h3>
+    <h3>Live Local Eval &amp; Containerized Agent Runs</h3>
     <div class="tbl-scroll">
       <table>
         <thead><tr><th>Suite</th><th>Model</th><th>Arm</th><th class="num">Score</th><th class="num">Mean Wall</th><th class="num">Proxy Blocks</th></tr></thead>
@@ -751,10 +789,7 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
     </div>
 
     <h3>Target Benchmarks &amp; Published Reference Baselines</h3>
-    <p class="note">
-      <strong>Local runs pending:</strong> Only the 3-task containerized smoke suite above has been run locally on <code>Inkling-2-Mini-UD-IQ3_XXS</code> (<code>KV8</code>) so far.
-      The shaded left column holds placeholder slots for this local quantized configuration (auto-populating as sweeps land in <code>benchmarks/results/</code>); columns to the right of the divider are upstream published baselines (Thinking Machines' full-precision <code>NVFP4/MXFP8</code> checkpoint and peer models).
-    </p>
+    <p class="note">{local_note_html}</p>
     <div class="tabs" id="ref-tabs">
       <button class="tab-btn active" data-cat="all" type="button">All</button>
       <button class="tab-btn" data-cat="Agentic Coding" type="button">Agentic Coding</button>
@@ -768,6 +803,55 @@ footer {{ margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--rule)
       <table id="ref-tbl">
         <thead><tr><th>Benchmark</th><th>Category</th>{ref_hdr}</tr></thead>
         <tbody>{"".join(ref_rows)}</tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="methodology">
+    <h2>6. Methodology &amp; Reproducibility</h2>
+    <p class="note">
+      Every local number in this report is generated from normalized <code>inkspren.bench.v1</code> JSONL logs in <code>benchmarks/results/</code> and compiled statically by <code>benchmarks/report/build_report.py</code>. All GPU workloads execute strictly sequentially on a single GPU to eliminate VRAM contention and clock throttling from concurrent processes.
+    </p>
+    <div class="tbl-scroll">
+      <table>
+        <thead><tr><th>Dimension</th><th>Configuration / Protocol</th><th>Caveats &amp; Scope</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><strong>Hardware &amp; Build</strong></td>
+            <td>1× AMD Radeon RX 9070 XT (<code>gfx1201</code>, 16 GiB GDDR6, 64 CUs, 640 GB/s), Linux ROCm Nix toolchain, full-LTO release binary (<code>cargo build --release --locked</code>).</td>
+            <td>Single consumer GPU; weights (~11.24 GiB for <code>IQ3_XXS</code>) remain 100% resident during standard runs.</td>
+          </tr>
+          <tr>
+            <td><strong>Model Checkpoint</strong></td>
+            <td><code>Inkling-2-Mini-UD-IQ3_XXS</code> (Unsloth 3-bit dynamic quant of Thinking Machines' 26.4B / 5.4B active MoE) with paired DFlash2 drafter unless <code>--drafter off</code>.</td>
+            <td>Upstream Thinking Machines reference scores use full-precision <code>NVFP4/MXFP8</code>; local <code>IQ3_XXS</code> scores reflect 3-bit quantization tradeoffs.</td>
+          </tr>
+          <tr>
+            <td><strong>Criterion Suites</strong></td>
+            <td><code>inkspren-core</code>: 100 samples/bench on CPU host stack. <code>inkspren-gpu</code>: 15 flat samples/arm via <code>run_rocm_criterion.py</code> (one fresh process per arm to prevent ROCclr pool fragmentation).</td>
+            <td>Pure decode excludes prompt prefill; continuous 15-sample <code>11.4K</code> prefill exhibits wider thermal CI than single-shot prefill.</td>
+          </tr>
+          <tr>
+            <td><strong>HTTP Serve Matrix</strong></td>
+            <td><code>benchmarks/engine/run_rocm_matrix.py</code> drives live <code>inkspren serve</code> over loopback HTTP (1 warmup turn before timed prompts). Reports end-to-end HTTP wall tok/s (including ~145 ms prompt prefill).</td>
+            <td><code>KV4 sparse</code> forces WHT2 paging from token 0 and currently bypasses captured HIP decode/verifier/tail graphs and dense-KV fast paths.</td>
+          </tr>
+          <tr>
+            <td><strong>Needle Recall</strong></td>
+            <td>Deterministic synthetic telemetry haystacks with unique passkey inserted at 10%, 50%, and 90% depth; greedy decoding (<code>temp=0</code>, <code>max_tokens=1024</code>), exact verbatim substring match.</td>
+            <td>Actual tokenizer input counts are reported directly on every measured row; wall time covers full prefill + generation.</td>
+          </tr>
+          <tr>
+            <td><strong>Math &amp; Long-Context Evals</strong></td>
+            <td><code>benchmarks/engine/run_eval_suites.py</code> runs resumable pass@1 evals against local <code>inkspren serve</code>: <code>Apex 2025</code> (12), <code>AIME 2025</code> (30), <code>AIME 2026</code> (30) at <code>temp=0.7, seed=42, max_tokens=16384</code> with balanced-brace <code>\\boxed&#123;...&#125;</code> + fraction/integer normalization; <code>LongBench v2</code> stratified across <code>(length, difficulty)</code> at <code>temp=0.0, max_tokens=2048</code>.</td>
+            <td>Single-seed pass@1 has inherent sampling variance on small math sets (n=12–30). Datasets are cached under <code>~/.cache/inkspren-bench/</code> outside git.</td>
+          </tr>
+          <tr>
+            <td><strong>Containerized Agent Harness</strong></td>
+            <td><code>benchmarks/harness/run_agent_bench.py</code> runs <code>polytoken</code> inside a clean Debian Docker image (<code>spice_level=2</code>, subagents disabled, zero inherited host config). Offline suites use <code>--network none</code> + host UNIX-socket bridge; web suites route through a two-tier MITM page-excerpt anti-spoiler proxy.</td>
+            <td>Prevents accidental answer/PR/dataset leakage during web-enabled runs while preserving full tool-use fidelity.</td>
+          </tr>
+        </tbody>
       </table>
     </div>
   </section>
