@@ -336,10 +336,14 @@ fn repair_json_strings(src: &[u8]) -> Option<Vec<u8>> {
             b'\\' => {
                 if i + 1 < src.len() {
                     let next = src[i + 1];
-                    let valid = matches!(
-                        next,
-                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u'
-                    );
+                    let valid = match next {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => true,
+                        b'u' => {
+                            i + 5 < src.len()
+                                && src[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+                        }
+                        _ => false,
+                    };
                     if valid {
                         out.push(b'\\');
                         out.push(next);
@@ -704,6 +708,24 @@ mod tests {
         assert_eq!(
             calls[0].input["cmd"].as_str().unwrap(),
             "cat << 'EOF'\necho \\'hi\\' \\$HOME\nEOF"
+        );
+    }
+
+    #[test]
+    fn repairs_truncated_unicode_escape_in_tool_json() {
+        let malformed =
+            br#"{"name":"lookup","args":{"command":"grep foo bar 2\u002\u003e/dev/null"}}"#;
+        let mut streamed = String::new();
+        let (text, calls) = generated(
+            &[Id(INVOKE), Bytes(malformed), Id(END), Id(EOS)],
+            &mut streamed,
+        )
+        .expect("truncated \\u escape should repair cleanly");
+        assert!(text.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].input["command"].as_str().unwrap(),
+            r"grep foo bar 2\u002>/dev/null"
         );
     }
 

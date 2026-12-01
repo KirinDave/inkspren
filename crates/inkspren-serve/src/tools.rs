@@ -396,15 +396,18 @@ fn decode_results(
         ApiError::invalid(format!("{field} must be an array of tool_result blocks"))
     })?;
     // Once wire IDs are dropped, call order preserves pairing even for same-name calls.
+    // Anthropic Messages allows trailing user text/image blocks in the same user turn
+    // after tool_result blocks (e.g. Claude Code reminders, LiteLLM merged user turns).
     let mut results = vec![None; pending.len()];
+    let mut trailing = Vec::new();
     let mut reordered = false;
+    let mut result_index = 0usize;
     for (index, value) in blocks.iter().enumerate() {
         let field = format!("{field}[{index}]");
         let block = object(value, &field)?;
         if string(block, "type", &field)? != "tool_result" {
-            return Err(ApiError::invalid(format!(
-                "{field}: tool results cannot be mixed with other content"
-            )));
+            trailing.push(value.clone());
+            continue;
         }
         check_fields(
             block,
@@ -429,7 +432,8 @@ fn decode_results(
                 "{field}: unmatched or duplicate tool result ID {id:?}"
             ))
         })?;
-        reordered |= call_index != index;
+        reordered |= call_index != result_index;
+        result_index += 1;
         results[call_index] = Some((block, field, name, is_error));
     }
     if !pending.is_empty() {
@@ -472,6 +476,10 @@ fn decode_results(
         return Err(ApiError::invalid(
             "cache_control on parallel tool results requires call order",
         ));
+    }
+    if !trailing.is_empty() {
+        let user_turn = decode_user(&Value::Array(trailing), field, turns.len(), marks)?;
+        turns.push(user_turn);
     }
     Ok(())
 }
@@ -784,6 +792,10 @@ mod tests {
                 assistant(json!([call(&a), text_block])),
                 user(json!([result(&a)]))
             ]),
+        ] {
+            invalid(history(messages));
+        }
+        for messages in [
             json!([
                 assistant(json!([call(&a)])),
                 user(json!([result(&a), text_block]))
@@ -793,7 +805,10 @@ mod tests {
                 user(json!([text_block, result(&a)]))
             ]),
         ] {
-            invalid(history(messages));
+            let (_, turns) = parse(history(messages)).expect("mixed tool_result + text user turn should succeed");
+            assert_eq!(turns.len(), 3);
+            assert!(matches!(&turns[1], Turn::Result { name, .. } if name == "lookup"));
+            assert!(matches!(&turns[2], Turn::User(t) if t == "extra"));
         }
         for block in [
             json!({"type":"tool_use", "name":"lookup", "input":{}}),
