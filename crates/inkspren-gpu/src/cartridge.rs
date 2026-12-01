@@ -363,3 +363,309 @@ fn splits_a_wrapped_ring_in_chronological_order() {
     .unwrap();
     assert_eq!(got, [(1021..1024, 0..3), (0..8, 3..11)]);
 }
+
+/// Exact Rust port of `crates/inkspren-gpu/src/kernels/kv8.h` (`ink_kv8::scale`).
+#[inline]
+fn kv8_scale(code: u32) -> f32 {
+    let bits = (((code >> 3) + 110) << 23) | ((code & 7) << 20);
+    f32::from_bits(bits)
+}
+
+/// Exact Rust port of `crates/inkspren-gpu/src/kernels/kv8.h` (`ink_kv8::scale_code`).
+#[inline]
+fn kv8_scale_code(maximum: f32) -> u32 {
+    if !(maximum > 0.0) {
+        return 0;
+    }
+    let need = maximum * (1.0f32 / 126.0f32);
+    let u = need.to_bits();
+    let mut code = ((u >> 20) & 0x7FF) as i32 - (110 << 3);
+    if (u & 0xF_FFFF) != 0 {
+        code += 1;
+    }
+    code = code.clamp(0, 255);
+    if code > 0 && !(kv8_scale((code - 1) as u32) * 126.0 < maximum) {
+        code -= 1;
+    } else if code < 255 && kv8_scale(code as u32) * 126.0 < maximum {
+        code += 1;
+    }
+    code as u32
+}
+
+/// Exact Rust port of `crates/inkspren-gpu/src/kernels/kv8.h` (`ink_kv8::quant`).
+#[inline]
+fn kv8_quant(value: f32, s: f32, code: u32, lane: usize) -> i8 {
+    let bit = if lane < 8 {
+        ((code >> (7 - lane)) & 1) as i32
+    } else {
+        0
+    };
+    let limit = if lane < 8 && bit == 0 {
+        126.0f32
+    } else {
+        127.0f32
+    };
+    let y = (value / s).clamp(-limit, limit);
+    let q = if lane < 8 {
+        2.0 * ((y - bit as f32) * 0.5).round_ties_even() + bit as f32
+    } else {
+        y.round_ties_even()
+    };
+    q.clamp(-limit, limit) as i8
+}
+
+/// Encode `rows` FP16 vectors (`[row][HD]`) into `KV8` packed `u16` words (`[row][HD/2]`).
+pub(crate) fn encode_fp16_rows_to_kv8(src: &[u16], dst: &mut [u16]) {
+    debug_assert_eq!(src.len() % HD, 0);
+    debug_assert_eq!(dst.len(), src.len() / 2);
+    let lut = inkspren_core::ikv::h2f_lut();
+    let mut vals = [0.0f32; HD];
+    let mut qbytes = [0u8; HD];
+    for (s_row, d_row) in src.chunks_exact(HD).zip(dst.chunks_exact_mut(HD / 2)) {
+        let mut max_abs = 0.0f32;
+        for (i, &h) in s_row.iter().enumerate() {
+            let v = lut[h as usize];
+            vals[i] = v;
+            let a = v.abs();
+            if a > max_abs {
+                max_abs = a;
+            }
+        }
+        let code = kv8_scale_code(max_abs);
+        let s = kv8_scale(code);
+        for i in 0..HD {
+            qbytes[i] = kv8_quant(vals[i], s, code, i) as u8;
+        }
+        for j in 0..(HD / 2) {
+            d_row[j] = u16::from_le_bytes([qbytes[2 * j], qbytes[2 * j + 1]]);
+        }
+    }
+}
+
+#[cfg(all(feature = "serve", feature = "cartridge"))]
+impl Engine {
+    fn write_encoded_planes(
+        &mut self,
+        family: Family,
+        rows: Range<usize>,
+        values: &Planes,
+    ) -> Result<()> {
+        let encoding = self.cache.encoding();
+        let vw = encoding.vector_words();
+        let heads: Vec<[usize; 3]> = (0..N_SLOT)
+            .filter(|&s| self.cache.is_full(s) == (family == Family::Full))
+            .flat_map(|s| {
+                let (k, v, cap) = self.cache.slot(s);
+                (0..NKV).map(move |g| {
+                    let cap = cap as usize;
+                    [k as usize + g * cap * vw, v as usize + g * cap * vw, cap]
+                })
+            })
+            .collect();
+        let fp16_head_words = rows.len() * HD;
+        if values.keys.len() != heads.len() * fp16_head_words
+            || values.values.len() != values.keys.len()
+        {
+            return Err(CartridgeGpuError::InvalidKvGeometry.into());
+        }
+        let (k_encoded, v_encoded);
+        let (k_src, v_src): (&[u16], &[u16]) = if encoding.is_kv8() {
+            let total = values.keys.len() / 2;
+            let mut ke = vec![0u16; total];
+            let mut ve = vec![0u16; total];
+            encode_fp16_rows_to_kv8(&values.keys, &mut ke);
+            encode_fp16_rows_to_kv8(&values.values, &mut ve);
+            k_encoded = ke;
+            v_encoded = ve;
+            (&k_encoded, &v_encoded)
+        } else {
+            (&values.keys, &values.values)
+        };
+        let row_words = rows.len() * vw;
+        let dev = &mut self.device;
+        let dst = match family {
+            Family::Full => dev.full.buffer_mut(),
+            Family::Sliding => dev.swa.buffer_mut(),
+        };
+        for (i, [kb, vb, cap]) in heads.into_iter().enumerate() {
+            transfer_ranges(rows.clone(), cap, |physical, logical| {
+                let local = i * row_words + logical.start * vw..i * row_words + logical.end * vw;
+                let words = physical.start * vw..physical.end * vw;
+                dev.stream.memcpy_htod(
+                    &k_src[local.clone()],
+                    &mut dst.slice_mut(kb + words.start..kb + words.end),
+                )?;
+                dev.stream.memcpy_htod(
+                    &v_src[local],
+                    &mut dst.slice_mut(vb + words.start..vb + words.end),
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Splice `cart[src]` directly into the live KV cache at `dst_start..dst_start + src.len()`,
+    /// supporting dense FP16, dense KV8, and hybrid WHT sparse KV4 (including automatic
+    /// dense -> sparse KV4 migration on VRAM headroom pressure).
+    /// Returns `Ok(Some(mode_label))` on success, or `Ok(None)` if the active pager mode
+    /// does not use a recent ring (caller falls back to normal prefill).
+    pub(crate) fn splice_cartridge_range(
+        &mut self,
+        cart: &inkspren_core::ikv::MountedIkv,
+        ids: &[u32],
+        src: Range<usize>,
+        dst_start: usize,
+        is_eof: bool,
+    ) -> Result<Option<&'static str>> {
+        if ids.is_empty() || ids.len() != src.len() {
+            return Err(CartridgeGpuError::InvalidMountedIds.into());
+        }
+        // Only dense or hybrid WHT sparse KV4 (recent ring) is supported for direct splice.
+        if self
+            .pager
+            .as_ref()
+            .is_some_and(|p| p.wht.as_ref().is_none_or(|w| w.recent.is_none()))
+        {
+            return Ok(None);
+        }
+        if self.pager.is_none()
+            && self.pager_policy.kv4.is_some()
+            && !self.pager_policy.auto_sparse
+        {
+            return Ok(None);
+        }
+
+        const CHUNK_ROWS: usize = super::cache::pager::wht::PAGE_ROWS;
+        let len = ids.len();
+        let dst_end = dst_start
+            .checked_add(len)
+            .ok_or(CartridgeGpuError::PositionOverflow)?;
+        let encoding = self.cache.encoding();
+        let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| self.cache.is_full(s)).collect();
+
+        let mut off = 0usize;
+        while off < len {
+            let chunk = (len - off).min(CHUNK_ROWS);
+            let cur = dst_start + off;
+            let cur_end = cur + chunk;
+            self.prepare_range(cur, cur_end)?;
+            if self
+                .pager
+                .as_ref()
+                .is_some_and(|p| p.wht.as_ref().is_none_or(|w| w.recent.is_none()))
+            {
+                return Ok(None);
+            }
+            self.reserve_token_tape(cur_end)?;
+            let (keys, values, _, _) =
+                cart.decode_full_kv_range(src.start + off, src.start + off + chunk)?;
+            self.write_encoded_planes(Family::Full, cur..cur_end, &Planes { keys, values })?;
+
+            if let Some(pager) = &mut self.pager {
+                let overhead = pager.allocated_workspace().0;
+                if let Some(pool) = &mut pager.wht {
+                    if pool.recent.is_some() {
+                        for &slot in &full_slots {
+                            let (k, v, cap) = self.cache.slot(slot);
+                            pool.import_until(
+                                &self.device,
+                                overhead,
+                                slot,
+                                [k as usize, v as usize, cap as usize],
+                                cur_end,
+                                encoding,
+                                false,
+                            )?;
+                        }
+                    }
+                }
+            }
+            self.set_tokens(cur, &ids[off..off + chunk])?;
+            off += chunk;
+        }
+
+        // Write SWA tail & short-conv state.
+        let tail_len = len.min(EXT);
+        let use_eof_tail = is_eof
+            && cart.swa_tail_len() >= tail_len
+            && (src.start == 0 || len >= EXT);
+        if use_eof_tail {
+            let (keys, values, _) = cart.decode_sliding_range(src.end - tail_len..src.end)?;
+            let (conv, _) = cart.decode_convolution_tail()?;
+            self.write_encoded_planes(
+                Family::Sliding,
+                dst_end - tail_len..dst_end,
+                &Planes { keys, values },
+            )?;
+            self.device.cartridge_set_conv(&conv)?;
+        } else {
+            let swa_heads = (0..N_SLOT).filter(|&s| !self.cache.is_full(s)).count() * NKV;
+            let words = swa_heads * tail_len * HD;
+            self.write_encoded_planes(
+                Family::Sliding,
+                dst_end - tail_len..dst_end,
+                &Planes {
+                    keys: vec![0u16; words],
+                    values: vec![0u16; words],
+                },
+            )?;
+            self.device.cartridge_set_conv(&vec![0.0f32; CONV_WORDS])?;
+        }
+
+        self.device.stream.synchronize()?;
+
+        #[cfg(all(feature = "rocm", feature = "iq3"))]
+        if self.draft.is_some() && !self.seek_draft_empty(dst_end)? {
+            self.bypass_drafting("spliced cartridge without paired drafter history", false)?;
+        }
+
+        let mode = if self.pager.is_some() {
+            "sparse-kv4"
+        } else if encoding.is_kv8() {
+            "dense-kv8"
+        } else {
+            "dense-fp16"
+        };
+        Ok(Some(mode))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn kv8_encoder_round_trips_scale_and_values() {
+    let lut = inkspren_core::ikv::h2f_lut();
+    // Build a 128-element FP16 row with known values.
+    let mut src = [0u16; HD];
+    let mut expected = [0.0f32; HD];
+    for i in 0..HD {
+        // Use small exact half values in [-4.0, 4.0]
+        let sign: u16 = if i % 2 == 0 { 0 } else { 0x8000 };
+        let exp: u16 = 15; // 1.0..2.0
+        let mant: u16 = ((i as u16) & 15) << 6;
+        src[i] = sign | (exp << 10) | mant;
+        expected[i] = lut[src[i] as usize];
+    }
+    let mut dst = [0u16; HD / 2];
+    encode_fp16_rows_to_kv8(&src, &mut dst);
+    let mut bytes = [0i8; HD];
+    for j in 0..(HD / 2) {
+        let [b0, b1] = dst[j].to_le_bytes();
+        bytes[2 * j] = b0 as i8;
+        bytes[2 * j + 1] = b1 as i8;
+    }
+    // Recover stored 8-bit scale code from LSBs of bytes[0..8].
+    let mut code = 0u32;
+    for lane in 0..8 {
+        code |= (((bytes[lane] as u8) & 1) as u32) << (7 - lane);
+    }
+    let s = kv8_scale(code);
+    for i in 0..HD {
+        let deq = bytes[i] as f32 * s;
+        assert!(
+            (deq - expected[i]).abs() <= 2.5 * s,
+            "lane {i}: deq={deq} expected={} scale={s}",
+            expected[i]
+        );
+    }
+}

@@ -55,7 +55,14 @@ pub(super) fn decode_tools(
                 "only automatic tool choice (type: auto) is supported",
             ));
         }
-        check_fields(choice, &["type"], "tool_choice")?;
+        check_fields(choice, &["type", "disable_parallel_tool_use"], "tool_choice")?;
+        if let Some(disable) = choice.get("disable_parallel_tool_use") {
+            if !disable.is_boolean() {
+                return Err(ApiError::invalid(
+                    "tool_choice.disable_parallel_tool_use must be a boolean",
+                ));
+            }
+        }
     }
     let tools = match obj.get("tools") {
         Some(value) => value
@@ -708,7 +715,7 @@ mod tests {
             json!({"type":"tool", "name":"lookup"}),
             json!({"type":"any"}),
             json!({"type":"none"}),
-            json!({"type":"auto", "disable_parallel_tool_use":true}),
+            json!({"type":"auto", "disable_parallel_tool_use":"yes"}),
         ] {
             invalid(json!({"tool_choice": choice, "messages":[user(json!("hi"))]}));
         }

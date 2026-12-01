@@ -95,7 +95,7 @@ impl GpuError {
             GpuErrorKind::Driver(err) => {
                 format!("{} driver status {:?}", driver::BACKEND_NAME, err.0)
             }
-            other => other.to_string(),
+            _ => self.to_string(),
         }
     }
 }

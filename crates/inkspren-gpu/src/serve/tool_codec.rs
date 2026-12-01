@@ -228,7 +228,25 @@ impl<'a> Decoder<'a> {
     }
 
     fn parse_call(&self, header: &[u8], json: &[u8]) -> Result<Call, Failure> {
-        let Ok(Value::Object(mut object)) = serde_json::from_slice(json) else {
+        let strict = std::env::var("INKSPREN_STRICT_TOOL_JSON")
+            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
+        let parsed = serde_json::from_slice::<Value>(json).or_else(|_| {
+            if strict {
+                return Err(());
+            }
+            repair_json_strings(json)
+                .ok_or(())
+                .and_then(|repaired| {
+                    let v = serde_json::from_slice::<Value>(&repaired).map_err(|_| ())?;
+                    eprintln!(
+                        "[tool-codec] repaired malformed tool JSON ({} -> {} bytes; set INKSPREN_STRICT_TOOL_JSON=1 to disable)",
+                        json.len(),
+                        repaired.len()
+                    );
+                    Ok(v)
+                })
+        });
+        let Ok(Value::Object(mut object)) = parsed else {
             return Err(invalid_call("invalid JSON object"));
         };
         let (Some(Value::String(name)), Some(input @ Value::Object(_))) =
@@ -276,6 +294,82 @@ impl<'a> Decoder<'a> {
 
 fn invalid_call(reason: &str) -> Failure {
     Failure::Internal(format!("invalid Inkling tool framing: {reason}"))
+}
+
+/// Lenient fallback repair for common LLM JSON-in-tool-call slips:
+/// - raw unescaped control characters (`\n`, `\r`, `\t`, `< 0x20`) inside string literals
+/// - invalid backslash escapes (e.g. bash `\'`, `\$`, `\.`) inside string literals
+fn repair_json_strings(src: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(src.len() + 32);
+    let mut in_string = false;
+    let mut changed = false;
+    let mut i = 0;
+    while i < src.len() {
+        let b = src[i];
+        if !in_string {
+            if b == b'"' {
+                in_string = true;
+            }
+            out.push(b);
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_string = false;
+                out.push(b'"');
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 < src.len() {
+                    let next = src[i + 1];
+                    let valid = matches!(
+                        next,
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' | b'u'
+                    );
+                    if valid {
+                        out.push(b'\\');
+                        out.push(next);
+                    } else {
+                        out.extend_from_slice(b"\\\\");
+                        out.push(next);
+                        changed = true;
+                    }
+                    i += 2;
+                } else {
+                    out.extend_from_slice(b"\\\\");
+                    changed = true;
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                out.extend_from_slice(b"\\n");
+                changed = true;
+                i += 1;
+            }
+            b'\r' => {
+                out.extend_from_slice(b"\\r");
+                changed = true;
+                i += 1;
+            }
+            b'\t' => {
+                out.extend_from_slice(b"\\t");
+                changed = true;
+                i += 1;
+            }
+            0x00..=0x1f => {
+                let hex = format!("\\u{:04x}", b);
+                out.extend_from_slice(hex.as_bytes());
+                changed = true;
+                i += 1;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    changed.then_some(out)
 }
 
 #[cfg(test)]
@@ -558,5 +652,24 @@ mod tests {
             Err(Failure::Internal(_))
         ));
         assert_eq!(streamed, "lookup");
+    }
+
+    #[test]
+    fn repairs_raw_newlines_and_bash_escapes_in_tool_json() {
+        let malformed =
+            b"{\"name\":\"lookup\",\"args\":{\"cmd\":\"cat << 'EOF'\necho \\'hi\\' \\$HOME\nEOF\"}}";
+        let mut streamed = String::new();
+        let (text, calls) = generated(
+            &[Id(INVOKE), Bytes(malformed), Id(END), Id(EOS)],
+            &mut streamed,
+        )
+        .expect("recoverable raw newlines and bash escapes should repair cleanly");
+        assert!(text.is_empty());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "lookup");
+        assert_eq!(
+            calls[0].input["cmd"].as_str().unwrap(),
+            "cat << 'EOF'\necho \\'hi\\' \\$HOME\nEOF"
+        );
     }
 }

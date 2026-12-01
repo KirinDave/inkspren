@@ -57,3 +57,35 @@ Doing 1-ofs first caught **9 distinct infrastructure, wire-protocol, and upstrea
 
 ## Grading Auditability
 For free-form / multi-entity suites (`HLE-Diamond`, `DeepSearchQA`, `BrowseComp`, `MCP-Atlas`), naive substring matching causes false negatives (e.g., `BrowseComp[0]` answered `1988–1996` vs. reference `1988-96`). We added `benchmarks/harness/llm_judge.py` backed by local `albedo` (`codex/gpt-6.2-sol`), writing full per-task (and per-claim) verdicts, scores, extracted answers, and verbatim judge reasoning to `benchmarks/results/judge_audit_<suite>.jsonl` for postmortem review.
+
+---
+
+### 10. SWE-bench Verified (`mini-swe-agent==2.4.6` + `swebench==4.0.4`) & Sampling Default
+- **Default sampling temperature:** Bumped `inkspren` default `temp` from `0.8` to `1.0` (Thinking Machines' recommended default for Inkling 2 Mini) across `inkspren-serve`, CLI, and benchmark runners.
+- **Permissive `tool_choice.disable_parallel_tool_use`:** `mini-swe-agent` / LiteLLM sends `"disable_parallel_tool_use": false` (and other clients may send `true`). Relaxed `crates/inkspren-serve/src/tools.rs` to accept any boolean rather than rejecting on strict equality.
+- **Zero-cost local model tracking:** `mini-swe-agent` rejected `$0.00` custom pricing with `Cost must be > 0.0, got 0.0`; fixed via `MSWEA_COST_TRACKING=ignore_errors` and `agent.step_limit=0` in `benchmarks/harness/run_swebench_suite.py`.
+- **Docker image corruption from host hard reset:** On the first `astropy__astropy-12907` run, Inkling applied the exact 1-line fix on turn 19 and passed `test_separable.py`, then burned ~220 turns hitting the 250-step limit because `/usr/bin/git` inside the locally cached container image had been truncated to 0 bytes during an earlier host hard reset (every `git` command silently exited `0` with empty stdout). Removing and re-pulling the image restored `/usr/bin/git` (`3.71 MB`, `git version 2.34.1`), and the re-run submitted cleanly in 38 turns (5m 59s).
+- **Upstream `swebench` grader pin:** Unpinned `uvx --from swebench` threw `KeyError: 'image'` in `make_test_spec` on `princeton-nlp/SWE-bench_Verified`; pinning `swebench==4.0.4` graded `astropy__astropy-12907` cleanly as **1/1 resolved** in 51s.
+
+---
+
+### 11. Cartridge Runtime Relaxation (`--cartridge-dir` + `pack-dir`)
+- **Problem:** Previously on ROCm Linux, `.ikv` cartridges were locked to CLI-only dense `FP16` (`Guidance::Hidden`, hardcoded `effort=0.2` prefix, single-file `pack` reloading the model every call), while `serve --tool-prefix-file` was capped at `8` files / `256 KiB` / `4096` rows, disabled under `KV4`, and required exact prefix equality.
+- **Fix (exploiting Inkling's NoPE architecture):**
+  - Added `inkspren cartridge pack-dir --input <dir> --output <dir> [--kv-bits 4]` (`src/cli/cartridge/native.rs`) to batch-pack an entire repo or document directory in a single model load (defaulting to raw file text so token spans match `cat`/`sed`/`head`/`tail` verbatim).
+  - Added `inkspren serve --cartridge-dir <dir>` (`crates/inkspren-gpu/src/serve/cartridge_store.rs` + `crates/inkspren-gpu/src/cartridge.rs` + `concurrent.rs`), indexing `.ikv` files with 32-token stride-16 anchors and splicing matched spans directly into `serve`'s live KV cache in 128-row (`PAGE_ROWS`) chunks — supporting **dense `FP16`**, **dense `KV8`** (exact `kv8.h` row encoder), and **hybrid WHT sparse `KV4`** (including automatic dense → sparse `KV4` migration via `prepare_range` + `pool.import_until` and keeping `DFlash2` live via `seek_draft_empty`).
+  - Handles both mid-turn tool-result splicing (coding suites) and prefix-mounted documents/codebases (`LongBench v2`, `MRCR v2`, preloaded-repo A/Bs) through one unified mechanism, with `--cartridge-min-tokens` and `--cartridge-warm-tail` knobs for speed/quality ablations.
+
+---
+
+### 12. Sparse `KV4` Multi-Turn Prefix Parking & Hybrid `reserve_prefill` Bug
+- **95s/turn cliff past ~46K tokens:** `crates/inkspren-gpu/src/cache/paged_prefix.rs::can_capture_checkpoint()` previously returned `false` whenever `pager.wht.is_some()`. Once a multi-turn coding session (`SWE-bench Pro`, `NodeBB`) crossed ~46K tokens and migrated to hybrid WHT sparse `KV4`, every subsequent turn restored the last dense `KV8` checkpoint, re-migrated, cold-prefilled 70K+ tokens (`92–95s/turn`), and logged `event=cache-skip`.
+- **Fix:** Wired `WhtSnapshot` capture/restore (which already existed in `wht.rs` for concurrent `Live` swapping) into `Checkpoint` (`paged_prefix.rs`), dropping 150K–187K multi-turn coding turns from **~95s/turn → ~2.25s/turn** (42× speedup).
+- **Unsealed-page panic at 183K (`hot.start > a.far`):** Stress-testing 160+ turns on `SWE-bench Pro` caught a real upstream WHT bug: `prepare_wht_prefill()` (`crates/inkspren-gpu/src/lib.rs:916`) called `pool.reserve_prefill()` even in hybrid recent-ring mode (`pool.recent.is_some()`), pre-pushing unsealed `Page::Device` entries onto `visit.pages` beyond `visit.rows / 128` (`visit_pages=1483` vs `visit_rows/128=1428`). Fixed by gating `reserve_prefill()` behind `pool.recent.is_none()`, bounding `snapshot_bytes()`/`capture_snapshot()` via `live_page_count()`, and capping `restore_snapshot()` `spill_count` to `max_spill`.
+- **Resilient tool-call JSON repair & error surfacing:** Added `repair_json_strings()` fallback in `tool_codec.rs` (escaping raw `\n`/`\r`/`\t` and invalid bash backslash escapes inside JSON strings, toggleable via `INKSPREN_STRICT_TOOL_JSON=1`) and fixed `GpuError::safe_diagnostic()` to print the exact inner error instead of the outer category name.
+
+---
+
+### Meta-Observation: Over-Cautious RLHF/RLVR Defensive Guards
+A striking share of the runtime friction uncovered during this shakeout — rejecting benign Anthropic SDK fields (`anthropic-beta`, `thinking`, `output_config`, `metadata`, `eager_input_streaming`, `tool_choice.disable_parallel_tool_use`), treating standalone `X-Session-ID` as an orphaned OpenCode alias, hard-failing HTTP 500 on hallucinated tool names instead of returning `tool_use` for the harness to reject, capping `tool_prefix` at 8 files / 256 KiB / 4096 rows, and locking ROCm cartridges to CLI-only `FP16` — was **not** caused by underlying engine or hardware limits. They were overly defensive, allowlist-only refusal guards typical of over-cautious RLHF/RLVR coding habits in upstream GPT-authored runtime code, which passed synthetic unit tests cleanly and only surfaced once real external agent harnesses and long-context benchmarks hit the server.
+

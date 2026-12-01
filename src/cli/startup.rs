@@ -278,7 +278,7 @@ pub(crate) struct Settings {
     /// System prompt text.
     #[facet(default)]
     pub(crate) system: String,
-    /// Sampling temperature (omitted defaults to 0.7; 0 selects greedy decoding).
+    /// Sampling temperature (omitted defaults to 1.0; 0 selects greedy decoding).
     #[facet(default)]
     pub(crate) temp: Option<f32>,
     /// Use greedy decoding (equivalent to --temp 0).
@@ -406,6 +406,15 @@ pub(crate) struct Settings {
     /// repeat replaces them (Linux serve; config file array or `INKSPREN__TOOL_PREFIX_FILES`).
     #[facet(default)]
     pub(crate) tool_prefix_files: Vec<PathBuf>,
+    /// Pre-indexed `.ikv` cartridge directories or files to mount/splice during serve prefill.
+    #[facet(default)]
+    pub(crate) cartridge_dirs: Vec<PathBuf>,
+    /// Minimum contiguous token span length to splice from a pre-indexed cartridge (default 128).
+    #[facet(default = 128)]
+    pub(crate) cartridge_min_tokens: usize,
+    /// Trailing tokens of each spliced span to prefill normally for SWA/conv warmup (default 0).
+    #[facet(default)]
+    pub(crate) cartridge_warm_tail: usize,
 }
 
 /// Native inference engine for Thinking Machines' Inkling 2 Mini.
@@ -425,6 +434,9 @@ pub(crate) struct Cli {
     /// Register a file snapshot for idle tool-prefix checkpoint preparation (Linux serve, repeatable).
     #[facet(args::named, default)]
     pub(crate) tool_prefix_file: Vec<PathBuf>,
+    /// Register a directory or `.ikv` file of pre-indexed cartridges for serve splicing (Linux serve, repeatable).
+    #[facet(args::named, default)]
+    pub(crate) cartridge_dir: Vec<PathBuf>,
     #[facet(args::config, args::env_prefix = "INKSPREN")]
     #[facet(flatten)]
     pub(crate) cfg: Settings,
@@ -455,6 +467,7 @@ pub(crate) struct Parsed {
     pub(crate) patch: Vec<String>,
     pub(crate) no_patch: bool,
     pub(crate) tool_prefix_file: Vec<PathBuf>,
+    pub(crate) cartridge_dir: Vec<PathBuf>,
     pub(crate) startup: Settings,
     /// The setting layers that were read, lowest priority first: file, environment, command line.
     layers: [Option<figue::ConfigValue>; 3],
@@ -580,7 +593,7 @@ pub(crate) const SETTING_FIELDS: &[&str] = &[
     "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "active_requests",
     "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
     "serve_progress_secs", "serve_log_tokens", "serve_trace", "loop_break", "patches",
-    "tool_prefix_files",
+    "tool_prefix_files", "cartridge_dirs", "cartridge_min_tokens", "cartridge_warm_tail",
 ];
 
 /// The fallback that applies when a backend ignores a setting.
@@ -644,7 +657,8 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
         (Backend::Metal, "host" | "parking_ram_mib" | "parking_sessions" | "parking_device_after" | "parking_disk"
             | "parking_disk_mib" | "parking_disk_after" | "active_requests" | "active_kv_mib"
             | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
-            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "tool_prefix_files", "serve") => Some(Fallback::WebuiNoScheduler),
+            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "tool_prefix_files"
+            | "cartridge_dirs" | "cartridge_min_tokens" | "cartridge_warm_tail", "serve") => Some(Fallback::WebuiNoScheduler),
         (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
         (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),
         (Backend::Metal, "device", "multistream") => Some(Fallback::MetalDevice),
@@ -917,6 +931,7 @@ pub(crate) fn parse(
                 patch: output.value.patch,
                 no_patch: output.value.no_patch,
                 tool_prefix_file: output.value.tool_prefix_file,
+                cartridge_dir: output.value.cartridge_dir,
                 startup: output.value.cfg,
                 layers: [layers.file.value, layers.env.value, layers.cli.value],
             })

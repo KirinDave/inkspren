@@ -52,7 +52,7 @@ fn run_defaults_keep_every_omission_meaningful() {
     assert!(!o.raw && !o.quiet && !o.hide_thinking);
     assert_eq!(o.effort, "high");
     assert!(o.system.is_empty() && o.reference.is_empty());
-    assert_eq!((o.temp, o.top_p, o.top_k), (0.7, 0.95, 64));
+    assert_eq!((o.temp, o.top_p, o.top_k), (1.0, 0.95, 64));
     assert_ne!(o.seed, 0, "an omitted seed is drawn from the clock");
     assert!(!o.kv8 && !o.kv_disk && !o.local_slots);
     assert_eq!((o.adapter.as_ref(), o.max_kv, o.max_ticks, o.silence_penalty), (None, 4096, None, 0.0));

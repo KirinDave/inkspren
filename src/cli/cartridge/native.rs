@@ -37,7 +37,7 @@ impl Export<'_> {
     }
 }
 
-use super::{CartridgeSettings, PackArgs, ReadArgs, VerifyArgs};
+use super::{CartridgeSettings, PackArgs, PackDirArgs, ReadArgs, VerifyArgs};
 
 pub(super) fn parse_lines(value: &str) -> CliResult<SliceSpec> {
     let (start, end) = value
@@ -88,6 +88,12 @@ fn with_engine(
 pub(super) fn pack_command(args: PackArgs, settings: CartridgeSettings) -> CliResult<()> {
     with_engine(&settings, DrafterChoice::Off, |engine, tk| {
         pack(engine, tk, &args)
+    })
+}
+
+pub(super) fn pack_dir_command(args: PackDirArgs, settings: CartridgeSettings) -> CliResult<()> {
+    with_engine(&settings, DrafterChoice::Off, |engine, tk| {
+        pack_dir(engine, tk, &args)
     })
 }
 
@@ -156,6 +162,157 @@ fn pack(engine: &mut Native, tk: &Tokenizer, o: &PackArgs) -> CliResult<()> {
         json!({"operation":"pack","source":h.source_name,"content_hash":format!("{hash:016x}"),"source_bytes":doc.len(),"source_files":files,"framed_tokens":ids.len(),"conditioning_tokens":origin,
         "artifact_bytes":std::fs::metadata(output)?.len(),"prefill_ms":prefill_ms,"write_ms":ms(write),"compile_ms":ms(started),"wire_format":h.kv_format,"guidance":"hidden","profile":"fast"}),
     );
+    Ok(())
+}
+
+const PACK_DIR_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    "venv",
+    ".venv",
+    ".tox",
+    ".shadow-ikv",
+];
+
+fn walk_text_files(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) -> CliResult<()> {
+    if dir.is_file() {
+        out.push(dir.to_path_buf());
+        return Ok(());
+    }
+    let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .wrap_err_with(|| format!("failed to read directory `{}`", dir.display()))?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if PACK_DIR_SKIP_DIRS.contains(&name) {
+                continue;
+            }
+            walk_text_files(root, &path, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn pack_dir(engine: &mut Native, tk: &Tokenizer, o: &PackDirArgs) -> CliResult<()> {
+    let in_root = Path::new(&o.input);
+    let out_dir = Path::new(&o.output);
+    std::fs::create_dir_all(out_dir)
+        .wrap_err_with(|| format!("failed to create output directory `{}`", out_dir.display()))?;
+    let bits = o.kv_bits.unwrap_or(4);
+    let wire_fmt = ikv::kv_bits_to_format(bits);
+    let sink_prefix = ikv::canonical_file_prefix(tk);
+    let mut files = Vec::new();
+    walk_text_files(in_root, in_root, &mut files)?;
+
+    let started = Instant::now();
+    let mut packed = 0usize;
+    let mut skipped_existing = 0usize;
+    let mut skipped_filter = 0usize;
+    let mut total_tokens = 0usize;
+    let mut total_bytes = 0u64;
+
+    for path in &files {
+        let Ok(meta) = std::fs::metadata(path) else {
+            skipped_filter += 1;
+            continue;
+        };
+        if (meta.len() as usize) < o.min_bytes {
+            skipped_filter += 1;
+            continue;
+        }
+        let Ok(raw_bytes) = std::fs::read(path) else {
+            skipped_filter += 1;
+            continue;
+        };
+        if raw_bytes.contains(&0) {
+            skipped_filter += 1;
+            continue;
+        }
+        let Ok(text) = String::from_utf8(raw_bytes) else {
+            skipped_filter += 1;
+            continue;
+        };
+        let rel = path
+            .strip_prefix(in_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let doc = if o.framed {
+            ikv::format_file_document(&rel, &text)
+        } else {
+            text
+        };
+        let ids = tk.encode(&doc, false);
+        if ids.is_empty() || ids.len() > o.max_file_tokens {
+            skipped_filter += 1;
+            continue;
+        }
+        let hash = ikv::fnv1a_bytes(doc.as_bytes());
+        let out_path = out_dir.join(format!("{hash:016x}.ikv"));
+        if out_path.exists() {
+            skipped_existing += 1;
+            continue;
+        }
+
+        engine.reset().map_err(crate::cli::enrich_gpu_error)?;
+        engine
+            .prefill(&sink_prefix)
+            .map_err(crate::cli::enrich_gpu_error)?;
+        let origin = engine.position();
+        engine.prefill(&ids).map_err(crate::cli::enrich_gpu_error)?;
+        let src = Export { engine, origin };
+        let _h = ikv::write_cartridge_checked(
+            &out_path,
+            &rel,
+            hash,
+            engine.vocab() as u32,
+            &ids,
+            wire_fmt,
+            true,
+            &src,
+            || Ok(()),
+        )
+        .map_err(crate::cli::enrich_core_error)?;
+        let sz = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        packed += 1;
+        total_tokens += ids.len();
+        total_bytes += sz;
+        if packed % 25 == 0 {
+            eprintln!(
+                "[ikv-pack-dir] packed={packed} skipped_existing={skipped_existing} skipped_filter={skipped_filter} total_tokens={total_tokens} elapsed_s={:.1}",
+                started.elapsed().as_secs_f64()
+            );
+        }
+    }
+    receipt(json!({
+        "operation": "pack-dir",
+        "input": o.input,
+        "output": o.output,
+        "kv_bits": bits,
+        "framed": o.framed,
+        "scanned": files.len(),
+        "packed": packed,
+        "skipped_existing": skipped_existing,
+        "skipped_filter": skipped_filter,
+        "total_tokens": total_tokens,
+        "artifact_bytes": total_bytes,
+        "elapsed_ms": ms(started),
+    }));
     Ok(())
 }
 

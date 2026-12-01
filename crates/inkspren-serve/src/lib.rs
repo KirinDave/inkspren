@@ -72,7 +72,7 @@ impl Sampling {
 
 impl Default for Sampling {
     fn default() -> Self {
-        Self { temp: 0.7, top_k: 64, top_p: 0.95 }
+        Self { temp: 1.0, top_k: 64, top_p: 0.95 }
     }
 }
 
@@ -1639,7 +1639,7 @@ mod tests {
              Sampling { temp: 0.0, top_k: 1, top_p: 0.0 }),
             (json!({"temperature": 0.7, "top_k": 12, "top_p": 0.3}),
              Sampling { temp: 0.7, top_k: 12, top_p: 0.3 }),
-            (json!({}), Sampling { temp: 0.7, top_k: 64, top_p: 0.95 }),
+            (json!({}), Sampling { temp: 1.0, top_k: 64, top_p: 0.95 }),
         ] {
             let mut body = valid_body();
             body.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());

@@ -1,3 +1,5 @@
+#[cfg(feature = "cartridge")]
+use super::cartridge_store;
 use super::{
     check_budget, prefix, quantum, tool_codec, tool_prefix, vision, Failure, Opts, Protocol,
     Result, Sampler, Tokenizer,
@@ -131,6 +133,8 @@ impl Waiting {
             progress_gen: 0,
             progress_pos: 0,
             log_section: 0,
+            #[cfg(feature = "cartridge")]
+            splices: VecDeque::new(),
         })
     }
 }
@@ -171,6 +175,8 @@ struct Active {
     progress_gen: usize,
     progress_pos: usize,
     log_section: u8,
+    #[cfg(feature = "cartridge")]
+    splices: VecDeque<cartridge_store::Splice>,
 }
 
 impl Active {
@@ -187,6 +193,7 @@ impl Active {
         active: usize,
         solo: bool,
         log_tokens: bool,
+        #[cfg(feature = "cartridge")] cartridges: &cartridge_store::CartridgeStore,
     ) -> std::result::Result<bool, Failure> {
         let tool_request = self.waiting.pack.is_some();
         let Waiting {
@@ -226,12 +233,100 @@ impl Active {
                     eprintln!("[concurrency] event=cache-read request={} active={active} revision={} claim_revision={} reused={} restored_bytes={} tool_reused={}",
                         completion.request_id(), claim.source_revision().unwrap_or(0), claim.revision(), plan.reused, plan.restored_bytes, plan.tool_reused);
                 }
+                #[cfg(feature = "cartridge")]
+                if images.is_empty() && !cartridges.is_empty() && self.live.pos < tokens.len() {
+                    let splice_end = tokens.len().saturating_sub(1);
+                    self.splices = cartridges
+                        .plan_splices(tokens, self.live.pos, splice_end)
+                        .into();
+                }
                 self.phase = Phase::Prefill {
                     capture: plan.capture,
                 };
             }
             Phase::Prefill { capture } => {
                 let capture_at = capture.map(|plan| plan.at);
+                #[cfg(feature = "cartridge")]
+                {
+                    while self
+                        .splices
+                        .front()
+                        .is_some_and(|s| s.dst.start < self.live.pos)
+                    {
+                        self.splices.pop_front();
+                    }
+                    if self
+                        .splices
+                        .front()
+                        .is_some_and(|s| s.dst.start == self.live.pos)
+                    {
+                        let mut splice = self.splices.pop_front().unwrap();
+                        if let Some(cap_pos) = capture_at {
+                            if cap_pos > splice.dst.start && cap_pos < splice.dst.end {
+                                let delta = cap_pos - splice.dst.start;
+                                let rem = cartridge_store::Splice {
+                                    dst: cap_pos..splice.dst.end,
+                                    cart_idx: splice.cart_idx,
+                                    src: (splice.src.start + delta)..splice.src.end,
+                                    is_eof: splice.is_eof,
+                                };
+                                splice.dst.end = cap_pos;
+                                splice.src.end = splice.src.start + delta;
+                                splice.is_eof = false;
+                                self.splices.push_front(rem);
+                            }
+                        }
+                        let entry = cartridges.entry(splice.cart_idx);
+                        let started = Instant::now();
+                        let spliced = engine
+                            .with_live(&mut self.live, tk.eos, |session| {
+                                session.engine.splice_cartridge_range(
+                                    &entry.cart,
+                                    &tokens[splice.dst.clone()],
+                                    splice.src.clone(),
+                                    splice.dst.start,
+                                    splice.is_eof,
+                                )
+                            })
+                            .map_err(quantum::internal)?;
+                        if let Some(mode) = spliced {
+                            let elapsed = started.elapsed();
+                            self.live.pos = splice.dst.end;
+                            self.live.stats.prompt_time += elapsed;
+                            self.width = splice.dst.len();
+                            self.solo_prefill_planned = false;
+                            eprintln!(
+                                "[cartridge-serve] event=splice request={} cart={} src={}..{} dst={}..{} rows={} eof={} mode={} elapsed_ms={:.3}",
+                                completion.request_id(),
+                                entry.name,
+                                splice.src.start,
+                                splice.src.end,
+                                splice.dst.start,
+                                splice.dst.end,
+                                splice.dst.len(),
+                                usize::from(splice.is_eof),
+                                mode,
+                                elapsed.as_secs_f64() * 1000.0
+                            );
+                            if let Some(plan) = capture.filter(|plan| plan.at == self.live.pos) {
+                                self.phase = Phase::Capture(plan);
+                            }
+                            return Ok(false);
+                        } else {
+                            self.splices.clear();
+                        }
+                    }
+                }
+                #[cfg(feature = "cartridge")]
+                let stop_at = match (
+                    capture_at,
+                    self.splices.front().map(|s| s.dst.start),
+                ) {
+                    (Some(c), Some(s)) => Some(c.min(s)),
+                    (a, b) => a.or(b),
+                };
+                #[cfg(not(feature = "cartridge"))]
+                let stop_at = capture_at;
                 let plan_wide =
                     solo && !self.solo_prefill_planned && (!tool_request || self.used_tool_cut);
                 self.solo_prefill_planned = solo;
@@ -240,7 +335,7 @@ impl Active {
                         session,
                         tokens,
                         images,
-                        capture_at,
+                        stop_at,
                         plan_wide,
                         &mut self.sampler,
                         cancel,
@@ -439,6 +534,8 @@ struct Scheduler<'a> {
     requests: VecDeque<Active>,
     waiting: Option<Waiting>,
     approved: tool_prefix::ApprovedFiles,
+    #[cfg(feature = "cartridge")]
+    cartridges: cartridge_store::CartridgeStore,
     packs: VecDeque<tool_prefix::Plan>,
     packing: Option<tool_prefix::Pack>,
     /// Per-quantum telemetry is opt-in (`--serve-trace` / `INKSPREN__SERVE_TRACE`): it costs a formatted
@@ -614,6 +711,8 @@ impl Scheduler<'_> {
                             self.budget.active,
                             solo,
                             self.log_tokens,
+                            #[cfg(feature = "cartridge")]
+                            &self.cartridges,
                         )
                     });
                     self.engine.device.set_live_device_capacity(None, 0);
@@ -892,6 +991,13 @@ pub(super) fn run(
     if !approved.is_empty() && !tool_prefix::supported(engine) {
         return Err(crate::ServeGpuError::ToolPrefixUnsupportedEngine.into());
     }
+    #[cfg(feature = "cartridge")]
+    let cartridges = cartridge_store::CartridgeStore::load(
+        &opts.cartridge_dirs,
+        opts.cartridge_min_tokens,
+        opts.cartridge_warm_tail,
+        engine.model.n_vocab,
+    )?;
     let limits = QueueLimits::new(cfg.admitted_requests, cfg.output_buffer_kib * 1024)?;
     let bytes = cfg.active_kv_mib * 1024 * 1024;
     let device_cap = cfg.active_device_kv_mib.map(|mib| mib * 1024 * 1024);
@@ -912,6 +1018,8 @@ pub(super) fn run(
         requests: VecDeque::new(),
         waiting: None,
         approved,
+        #[cfg(feature = "cartridge")]
+        cartridges,
         packs: VecDeque::new(),
         packing: None,
         trace: cfg.serve_trace,

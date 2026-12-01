@@ -528,7 +528,13 @@ impl<'a> Step<'a> {
             if hot.start != 0 {
                 let cold = &mut pool.cold;
                 let union = if let Some(a) = scored {
-                    assert!(hot.start <= a.far as usize);
+                    assert!(
+                        hot.start <= a.far as usize,
+                        "wht hot.start > a.far: slot={slot} pos={pos} rows={rows} hybrid={hybrid} hot={hot:?} a_far={} visit_rows={} visit_pages={}",
+                        a.far,
+                        visit.rows,
+                        visit.pages.len()
+                    );
                     let words = hot.start.div_ceil(32);
                     let fetch = pool.fetch.as_mut().unwrap();
                     let wait = std::time::Instant::now();

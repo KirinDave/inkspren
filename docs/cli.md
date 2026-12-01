@@ -42,7 +42,7 @@ Two pairs of settings interact by position when both appear in the same layer: `
 Omitted optional settings keep their per-command defaults:
 
 - `--max-tokens` defaults to `16384` for `run`/`chat`, `4096` for `cartridge read`, `128` for `bench`, and the request's own `max_tokens` for `serve`.
-- `--temp` defaults to `0.7` for inference commands and `0.4` for the WebUI.
+- `--temp` defaults to `1.0` for inference commands and `0.4` for the multistream WebUI.
 - `--ctx` has no cap when omitted.
 - `--port` defaults to `8899` for the Messages server and `8765` for a WebUI.
 - Passing an explicit `0` is always preserved.

@@ -691,7 +691,7 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "kind": "math",
                 "integer_only": False,
                 "max_tokens": 10_000_000,
-                "temp": 0.7,
+                "temp": 1.0,
                 "timeout_s": None,
             }
             for r in rows
@@ -714,7 +714,7 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "kind": "math",
                 "integer_only": True,
                 "max_tokens": 10_000_000,
-                "temp": 0.7,
+                "temp": 1.0,
                 "timeout_s": None,
             }
             for r in rows
@@ -747,7 +747,7 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                 "kind": "mcq",
                 "integer_only": False,
                 "max_tokens": 10_000_000,
-                "temp": 0.7,
+                "temp": 1.0,
                 "timeout_s": None,
             }
             for r in rows
@@ -778,7 +778,7 @@ def build_suite_tasks(suite: str, limit: int, longbench_max_chars: int) -> list[
                     "answer_type": atype,
                     "integer_only": False,
                     "max_tokens": 10_000_000,
-                    "temp": 0.7,
+                    "temp": 1.0,
                     "timeout_s": None,
                 }
             )
@@ -833,9 +833,16 @@ def run_arm_suites(
     loop_break: int = 2,
     llm_judge_model: str = "",
     llm_judge_effort: str = "low",
+    cartridge_dirs: list[str] | None = None,
+    cartridge_warm_tail: int = 0,
 ) -> None:
     arm = ARMS[arm_name]
     port = find_free_port()
+    cart_flags: list[str] = []
+    for d in (cartridge_dirs or []):
+        cart_flags.extend(["--cartridge-dir", d])
+    if cartridge_warm_tail > 0:
+        cart_flags.extend(["--cartridge-warm-tail", str(cartridge_warm_tail)])
     cmd = [
         str(bin_path),
         "serve",
@@ -850,6 +857,7 @@ def run_arm_suites(
         "--loop-break",
         str(loop_break),
         *(["--serve-log-tokens"] if log_tokens else []),
+        *cart_flags,
         *arm["flags"],
     ]
     print(f"[eval] starting inkspren serve arm={arm_name} on :{port} ...", flush=True)
@@ -1136,6 +1144,8 @@ def main() -> int:
     ap.add_argument("--loop-break", type=int, default=2, choices=(0, 1, 2, 3), help="Closed-loop loop-break strength passed to inkspren serve (default 2)")
     ap.add_argument("--llm-judge-model", default="", help="Optional local albedo proxy model (e.g. codex/gpt-6.2-sol) for HLE-Diamond grading + audit log")
     ap.add_argument("--llm-judge-effort", default="low", help="Reasoning effort for --llm-judge-model (default: low)")
+    ap.add_argument("--cartridge-dir", action="append", default=[], help="Pre-indexed .ikv cartridge directory or file for serve splicing (repeatable)")
+    ap.add_argument("--cartridge-warm-tail", type=int, default=0, help="Trailing tokens of each spliced span to prefill normally for SWA/conv warmup")
     args = ap.parse_args()
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1172,6 +1182,8 @@ def main() -> int:
             loop_break=args.loop_break,
             llm_judge_model=args.llm_judge_model,
             llm_judge_effort=args.llm_judge_effort,
+            cartridge_dirs=args.cartridge_dir,
+            cartridge_warm_tail=args.cartridge_warm_tail,
         )
     return 0
 

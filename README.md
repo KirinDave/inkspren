@@ -56,7 +56,7 @@ Here's an example config file:
 
 A couple of subtle details about option handling:
 
-- **Optional values stay optional.** If you omit `--max-tokens` or `--temp`, each command uses its own default (`16384` new tokens for `run`/`chat`, `4096` for `cartridge read`, `128` for `bench`, and temperature `0.7` for inference). If you explicitly pass `0`, `inkspren` respects that `0`.
+- **Optional values stay optional.** If you omit `--max-tokens` or `--temp`, each command uses its own default (`16384` new tokens for `run`/`chat`, `4096` for `cartridge read`, `128` for `bench`, and temperature `1.0` for inference). If you explicitly pass `0`, `inkspren` respects that `0`.
 - **List settings and repeatable flags.** Base lists can be set in JSONC (`"patches": [...]`, `"tool_prefix_files": [...]`) or via comma-separated environment variables (`INKSPREN__PATCHES`, `INKSPREN__TOOL_PREFIX_FILES`), and per-invocation repeats can be passed with `--patch` and `--tool-prefix-file`. Configured `patches` apply before `--patch` repeats in order; any `--tool-prefix-file` repeat replaces `tool_prefix_files` completely.
 - **Backend compatibility.** If you set an option that the current backend doesn't use, `inkspren` prints a single warning to stderr explaining the fallback it chose. If an option would silently change numerical exactness on that backend, `inkspren` refuses it with an error instead.
 - **Server sampling defaults.** `serve` uses your configured sampling settings as defaults for requests that omit `temperature`, `top_p`, or `top_k`, while any values in an individual HTTP request override those defaults for that request.
@@ -67,11 +67,11 @@ On Linux, `run`, `chat`, and `serve` enable LoopCD-Hidden guidance by default (I
 
 ### Model formats and execution profiles
 
-For 3-bit `IQ3` weights, build with `--features rocm-iq3` (included in default Linux builds). The default native backend handles everything itself and doesn't require a GGML installation; see [docs/iq3.md](docs/iq3.md) for the native IQ3 fast path, setup, and override flags. That same `rocm-iq3` build also runs the pinned Unsloth `Inkling-2-Mini-UD-IQ2_XXS.gguf` checkpoint for standard Fast/Hidden FP16-cache inference through the native backend. Mixed IQ weights don't support the GGML expert bridge, multistream mode, or 4-bit KV caching (`--kv4`). CUDA can compile this code path, though CUDA execution is dramatically less tested and optimized and lacking in many of the features of the ROCm path.
+For 3-bit `IQ3` weights, build with `--features rocm-iq3` (included in default Linux builds). The default native backend handles everything itself and doesn't require a GGML installation; see [docs/iq3.md](docs/iq3.md) for the native IQ3 fast path, setup, and override flags. That same `rocm-iq3` build also runs the pinned Unsloth `Inkling-2-Mini-UD-IQ2_XXS.gguf` checkpoint for standard Fast/Hidden FP16-cache inference through the native backend. CUDA can compile this code path, though CUDA execution is dramatically less tested and optimized and lacking in many of the features of the ROCm path.
 
 ROCm inference uses the `fast` execution profile for both sampled and greedy generation:
 
-- Pass `--greedy` when you want the highest-scoring token at every step.
+- Pass `--greedy` when you want the highest-scoring token at every step (this is usually bad, we default to temp=1.0 sampled, it's often faster).
 - Pass `--profile reference` when you want to compare execution schedules against the reference path.
 - `bench` always uses greedy decoding, and `check --reference` compares prompt logits against a reference dump.
 - The `fast` profile uses spare VRAM for wider prompt batches. On `Q4` models, you can set `INK_Q4_INTEGER_GU=0` to compare against floating-point gate/up projections without changing the rest of the profile.
@@ -190,13 +190,13 @@ curl http://127.0.0.1:8899/v1/messages -H 'content-type: application/json' \
   - Text and JSON framing (excluding canonical Base64 image data) are limited to 8 MiB.
   - For image requests, the full JSON body plus the decoded compressed image bytes must fit within 32 MiB.
   - Before decoding, each image header is capped at 64 megapixels and 16,384 pixels per edge. The model divides images into a 40×40 pixel grid per image token; the pinned projector pads to that grid and downsamples only when needed to stay within budget, keeping the aspect ratio intact without cropping. A single request can use up to 4,096 image tokens, which count against your normal context limit.
-- **Strict rejection of unsupported features:** `inkspren` supports Inkling's trained text and tool protocol, not forced logits or schema-constrained JSON, and it refuses unsupported fields with a `400` error instead of silently ignoring them. That includes `stop_sequences` (not wired into the worker yet—responses never claim a stop sequence matched), forced tool choices (`any`, `tool`, `none`), forced content or tool modes, server-side or deferred tools, and Anthropic beta flags.
+- **Strict rejection of unsupported features:** `inkspren` supports Inkling's trained text and tool protocol, not forced logits or schema-constrained JSON, and it refuses unsupported fields with a `400` error instead of silently ignoring them. That includes `stop_sequences` (not wired into the worker yet—responses never claim a stop sequence matched), forced tool choices (`any`, `tool`, `none`), forced content or tool modes, server-side or deferred tools.
 
 #### Prefix reuse and `cache_control`
 
-Send the full conversation history on every request. The loopback worker reuses its longest matching checkpoint only when every saved token matches the start of the new request, including tool definitions, system instructions, and message framing. It then prefills only the new suffix and generates the reply. Reported input token usage still reflects the full prompt. Abbreviated or unrelated histories prefill from scratch.
+Send the full conversation history on every request. The loopback worker reuses its longest matching checkpoint only when every saved token matches the start of the new request, including tool definitions, system instructions, and message framing. It then prefills only the new suffix and generates the reply. Reported input token usage still reflects the full prompt. Abbreviated or unrelated histories prefill from scratch (for now, though this is somewhere we want to experiment).
 
-Checkpoints are shared across trusted local clients—don't expose this server to untrusted users. You don't need a session header, though `X-Conversation-ID`, `X-OpenCode-Session-Id`, `X-Claude-Code-Session-Id`, or the `X-Polytoken-Session` / `X-Polytoken-Conversation` pair can break ties between matching checkpoints. Those headers don't isolate clients from each other. Stick to one header scheme with 1–128 ASCII bytes per ID (no spaces, control characters, or commas); malformed or ambiguous IDs bypass checkpoint reuse.
+Checkpoints are shared across trusted local clients—don't expose this server to untrusted users. You don't need a session header, though `X-Conversation-ID`, `X-Session-ID`, `X-OpenCode-Session-Id`, `X-Claude-Code-Session-Id`, or the `X-Polytoken-Session` / `X-Polytoken-Conversation` pair can break ties between matching checkpoints. Those headers don't isolate clients from each other. Stick to one header scheme with 1–128 ASCII bytes per ID (no spaces, control characters, or commas); malformed or ambiguous IDs bypass checkpoint reuse.
 
 You can guide checkpoint placement with `cache_control`:
 

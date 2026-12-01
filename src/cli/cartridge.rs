@@ -28,6 +28,8 @@ enum Action {
     },
     /// Compile source files behind the canonical sink (ROCm cartridge or Metal).
     Pack(PackArgs),
+    /// Batch-compile every eligible text file in a directory into per-file `.ikv` cartridges (ROCm cartridge).
+    PackDir(PackDirArgs),
     /// Answer a question from mounted cartridges or raw sources (ROCm cartridge or Metal).
     Read(ReadArgs),
     /// Verify native dense FP16 cartridge round-trip and continuation (ROCm cartridge).
@@ -54,6 +56,28 @@ struct PackArgs {
     /// On-disk codec: 3, 4, or 16 (ROCm defaults to 16; Metal defaults to 3).
     #[facet(args::named, default)]
     kv_bits: Option<u32>,
+}
+
+#[derive(Debug, Facet)]
+struct PackDirArgs {
+    /// Directory of source files to pre-index.
+    #[facet(args::named)]
+    input: String,
+    /// Output directory for per-file `.ikv` cartridges.
+    #[facet(args::named)]
+    output: String,
+    /// On-disk codec: 3, 4, or 16 (default 4).
+    #[facet(args::named, default)]
+    kv_bits: Option<u32>,
+    /// Minimum file size in bytes to pack (default 512).
+    #[facet(args::named, default = 512)]
+    min_bytes: usize,
+    /// Maximum tokens per single file to pack (default 65536).
+    #[facet(args::named, default = 65536)]
+    max_file_tokens: usize,
+    /// Wrap each file with `=== FILE: ... ===` header instead of packing raw text.
+    #[facet(args::named, default)]
+    framed: bool,
 }
 
 #[derive(Debug, Facet)]
@@ -188,6 +212,7 @@ impl CartridgeArgs {
         match &self.command {
             Action::Inspect { .. } => "inspect",
             Action::Pack(_) => "pack",
+            Action::PackDir(_) => "pack-dir",
             Action::Read(_) => "read",
             Action::Verify(_) => "verify",
             Action::Check => "check",
@@ -205,7 +230,7 @@ impl CartridgeArgs {
             feature = "cartridge"
         ));
         let used = match &self.command {
-            Action::Pack(_) if native => &["model", "ctx", "loopcd"][..],
+            Action::Pack(_) | Action::PackDir(_) if native => &["model", "ctx", "loopcd"][..],
             Action::Read(_) if native => &[
                 "model",
                 "ctx",
@@ -254,7 +279,7 @@ impl CartridgeArgs {
         let needs_native = native
             && matches!(
                 &self.command,
-                Action::Pack(_) | Action::Read(_) | Action::Verify(_)
+                Action::Pack(_) | Action::PackDir(_) | Action::Read(_) | Action::Verify(_)
             );
         if needs_native {
             if settings.model.as_deref() == Some("") {
@@ -387,6 +412,8 @@ pub(crate) fn run(args: CartridgeArgs, settings: CartridgeSettings) -> CliResult
         (Action::Inspect { paths }, _) => inspect(paths),
         #[cfg(all(target_os = "linux", feature = "cartridge"))]
         (Action::Pack(args), settings) => native::pack_command(args, settings),
+        #[cfg(all(target_os = "linux", feature = "cartridge"))]
+        (Action::PackDir(args), settings) => native::pack_dir_command(args, settings),
         #[cfg(all(target_os = "linux", feature = "cartridge"))]
         (Action::Read(args), settings) => native::read_command(args, settings),
         #[cfg(all(target_os = "linux", feature = "cartridge"))]

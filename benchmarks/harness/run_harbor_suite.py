@@ -60,6 +60,14 @@ SUITES: dict[str, dict[str, Any]] = {
         "agent_version": "2.4.6",
         "default_n_tasks": 16,
     },
+    "complex_constraints_v1_1": {
+        "suite_id": "eval_complex_constraints_v1_1",
+        "label": "ComplexConstraints v1.1 (2 public samples)",
+        "repo": "https://huggingface.co/datasets/surgeai/ComplexConstraints-v1.1",
+        "agent": "mini-swe-agent",
+        "agent_version": "2.4.6",
+        "default_n_tasks": 2,
+    },
 }
 
 ARMS: dict[str, dict[str, Any]] = {
@@ -105,6 +113,8 @@ def start_inkspren_server(
     arm: str,
     effort: str,
     log_tokens: bool,
+    cartridge_dirs: list[str] | None = None,
+    cartridge_warm_tail: int = 0,
 ) -> subprocess.Popen[bytes]:
     arm_cfg = ARMS[arm]
     cmd = [
@@ -124,6 +134,10 @@ def start_inkspren_server(
     ]
     if log_tokens:
         cmd.append("--serve-log-tokens")
+    for cdir in (cartridge_dirs or []):
+        cmd.extend(["--cartridge-dir", cdir])
+    if cartridge_warm_tail > 0:
+        cmd.extend(["--cartridge-warm-tail", str(cartridge_warm_tail)])
     print(f"[harbor-runner] starting: {' '.join(cmd)}", flush=True)
     return subprocess.Popen(cmd, cwd=str(REPO_ROOT))
 
@@ -346,6 +360,8 @@ def main() -> int:
     ap.add_argument("--binary", default=str(REPO_ROOT / "target" / "release" / "inkspren"))
     ap.add_argument("--timeout-multiplier", type=float, default=2.0, help="Multiplier for agent/verifier timeouts (single GPU)")
     ap.add_argument("--log-tokens", action="store_true")
+    ap.add_argument("--cartridge-dir", action="append", default=[], help="Pre-indexed .ikv cartridge directory or file for serve splicing (repeatable)")
+    ap.add_argument("--cartridge-warm-tail", type=int, default=0, help="Trailing tokens of each spliced span to prefill normally for SWA/conv warmup")
     ap.add_argument("--dry-run", action="store_true", help="Print resolved Harbor JobConfig without running GPU/Docker")
     ap.add_argument("--ingest-job", default="", help="Only ingest an existing Harbor job directory into results JSONL")
     ap.add_argument("--rebuild-report", action="store_true")
@@ -422,6 +438,8 @@ def main() -> int:
                     arm=args.arm,
                     effort=args.effort,
                     log_tokens=args.log_tokens,
+                    cartridge_dirs=args.cartridge_dir,
+                    cartridge_warm_tail=args.cartridge_warm_tail,
                 )
                 wait_for_server(base_url)
 

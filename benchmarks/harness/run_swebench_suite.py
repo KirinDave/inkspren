@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Run SWE-bench Verified and SWE-bench Pro v2 (Hard) via official mini-swe-agent==2.4.6
+against local `inkspren serve` on a single GPU.
+
+Single-GPU discipline: runs strictly `--workers 1` against local loopback
+`inkspren serve --model iq3 --parking-ram-mib 32768`, with `X-Session-ID` for
+full RAM prefix-cache reuse and `10M` context / `1M` output caps.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(REPO_ROOT / "benchmarks"))
+import schema  # noqa: E402
+
+CACHE_DIR = Path.home() / ".cache" / "inkspren-bench"
+SWEBENCH_RUNS_ROOT = CACHE_DIR / "swebench-runs"
+DEFAULT_MODEL_ID = "inkling-2-mini"
+
+
+def pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def wait_for_server(base_url: str, timeout_s: float = 180.0) -> None:
+    deadline = time.time() + timeout_s
+    url = f"{base_url.rstrip('/')}/v1/models"
+    last_err: Exception | None = None
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=3.0) as r:
+                if r.status == 200:
+                    return
+        except Exception as e:
+            last_err = e
+        time.sleep(0.5)
+    raise RuntimeError(f"inkspren serve not ready at {url}: {last_err}")
+
+
+def litellm_registry_payload(model_id: str) -> dict[str, Any]:
+    entry = {
+        "max_tokens": 1000000,
+        "max_input_tokens": 10000000,
+        "max_output_tokens": 1000000,
+        "input_cost_per_token": 0.0,
+        "output_cost_per_token": 0.0,
+        "litellm_provider": "anthropic",
+        "mode": "chat",
+        "supports_function_calling": True,
+        "supports_parallel_function_calling": True,
+        "supports_prompt_caching": True,
+    }
+    return {model_id: entry, f"anthropic/{model_id}": entry}
+
+
+def ensure_swebench_pro_hard_dataset() -> Path:
+    """Download & cache the 51 ScaleAI/SWE-bench_Pro `hard` rows in a HF-loadable dir for mini-extra swebench."""
+    ds_dir = CACHE_DIR / "swebench_pro_hard_ds"
+    ds_dir.mkdir(parents=True, exist_ok=True)
+    out = ds_dir / "test.json"
+    if out.exists():
+        rows = json.loads(out.read_text(encoding="utf-8"))
+        if len(rows) >= 51:
+            return ds_dir
+    tok_path = Path.home() / ".cache" / "huggingface" / "token"
+    hdr = {"Authorization": f"Bearer {tok_path.read_text().strip()}"} if tok_path.exists() else {}
+    url = "https://datasets-server.huggingface.co/rows?dataset=ScaleAI/SWE-bench_Pro&config=hard&split=test&offset=0&length=100"
+    req = urllib.request.Request(url, headers=hdr)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    rows = [x["row"] for x in data.get("rows", [])]
+    # Normalize docker_image field so mini-extra swebench pulls directly
+    for row in rows:
+        if not row.get("docker_image") and row.get("dockerhub_tag"):
+            row["docker_image"] = f"jefzda/sweap-images:{row['dockerhub_tag']}"
+    out.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+    return ds_dir
+
+
+def grade_verified_preds(preds_path: Path, run_id: str) -> dict[str, bool]:
+    """Grade SWE-bench Verified predictions via official swebench Docker evaluator."""
+    cmd = [
+        "uvx",
+        "--from",
+        "swebench==4.0.4",
+        "python",
+        "-m",
+        "swebench.harness.run_evaluation",
+        "--dataset_name",
+        "princeton-nlp/SWE-bench_Verified",
+        "--predictions_path",
+        str(preds_path),
+        "--max_workers",
+        "2",
+        "--run_id",
+        run_id,
+    ]
+    print(f"[swebench] grading via: {' '.join(cmd)}", flush=True)
+    subprocess.run(cmd, cwd=str(preds_path.parent), check=False)
+    # swebench writes <model_name>.<run_id>.json in cwd
+    results: dict[str, bool] = {}
+    for rep in sorted(preds_path.parent.glob(f"*{run_id}*.json")):
+        try:
+            d = json.loads(rep.read_text(encoding="utf-8"))
+            if "resolved_ids" in d:
+                resolved = set(d.get("resolved_ids") or [])
+                preds = json.loads(preds_path.read_text(encoding="utf-8"))
+                for iid in preds:
+                    results[iid] = iid in resolved
+                return results
+        except Exception:
+            pass
+    return results
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Run SWE-bench Verified or Pro v2 (Hard) on local inkspren serve")
+    ap.add_argument("--suite", required=True, choices=("swebench_verified", "swebench_pro_hard"))
+    ap.add_argument("--slice", default="0:1", help="Instance slice (e.g. 0:1 for smoke, 0:16 for sub-sample)")
+    ap.add_argument("--effort", default="medium")
+    ap.add_argument("--arm", default="kv8_default")
+    ap.add_argument("--step-limit", type=int, default=0, help="Agent step limit (0 = unlimited)")
+    ap.add_argument("--cartridge-dir", action="append", default=[], help="Pre-indexed .ikv cartridge directory or file for serve splicing (repeatable)")
+    ap.add_argument("--cartridge-warm-tail", type=int, default=0, help="Trailing tokens of each spliced span to prefill normally for SWA/conv warmup")
+    ap.add_argument("--binary", default=str(REPO_ROOT / "target" / "release" / "inkspren"))
+    ap.add_argument("--log-tokens", action="store_true")
+    ap.add_argument("--skip-grade", action="store_true", help="Only generate predictions without running Docker test grader")
+    args = ap.parse_args()
+
+    SWEBENCH_RUNS_ROOT.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    run_id = f"{args.suite}_{args.arm}_{args.effort}_{ts}"
+    out_dir = SWEBENCH_RUNS_ROOT / run_id
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    port = pick_free_port()
+    base_url = f"http://127.0.0.1:{port}"
+    ink_cmd = [
+        args.binary,
+        "serve",
+        "--model",
+        "iq3",
+        "--port",
+        str(port),
+        "--effort",
+        args.effort,
+        "--parking-ram-mib",
+        "32768",
+    ]
+    if args.log_tokens:
+        ink_cmd.append("--serve-log-tokens")
+    for cdir in args.cartridge_dir:
+        ink_cmd.extend(["--cartridge-dir", cdir])
+    if args.cartridge_warm_tail > 0:
+        ink_cmd.extend(["--cartridge-warm-tail", str(args.cartridge_warm_tail)])
+
+    subset_arg = "verified"
+    split_arg = "test"
+    if args.suite == "swebench_pro_hard":
+        subset_arg = str(ensure_swebench_pro_hard_dataset())
+
+    with tempfile.TemporaryDirectory(prefix="inkspren_swe_") as tmpdir:
+        reg_path = Path(tmpdir) / "litellm_registry.json"
+        reg_path.write_text(json.dumps(litellm_registry_payload(DEFAULT_MODEL_ID), indent=2), encoding="utf-8")
+
+        mini_cmd = [
+            "uvx",
+            "--from",
+            "mini-swe-agent==2.4.6",
+            "mini-extra",
+            "swebench",
+            "--subset",
+            subset_arg,
+            "--split",
+            split_arg,
+            "--slice",
+            args.slice,
+            "--workers",
+            "1",
+            "--output",
+            str(out_dir),
+            "--model",
+            f"anthropic/{DEFAULT_MODEL_ID}",
+            "-c",
+            "swebench.yaml",
+            "-c",
+            "agent.cost_limit=0",
+            "-c",
+            f"agent.step_limit={args.step_limit}",
+            "-c",
+            f"model.litellm_model_registry={reg_path}",
+            "-c",
+            f"model.model_kwargs.api_base={base_url}",
+            "-c",
+            "model.model_kwargs.api_key=inkspren-local",
+            "-c",
+            "model.model_kwargs.max_tokens=1000000",
+            "-c",
+            f"model.model_kwargs.extra_headers.X-Session-ID={run_id}",
+        ]
+
+        ink_proc: subprocess.Popen[bytes] | None = None
+        try:
+            print(f"[swebench] starting: {' '.join(ink_cmd)}", flush=True)
+            ink_proc = subprocess.Popen(ink_cmd, cwd=str(REPO_ROOT))
+            wait_for_server(base_url)
+
+            env = os.environ.copy()
+            env.setdefault("ANTHROPIC_API_KEY", "inkspren-local")
+            env["ANTHROPIC_API_BASE"] = base_url
+            env["MSWEA_COST_TRACKING"] = "ignore_errors"
+            print(f"[swebench] launching:\n  {' '.join(mini_cmd)}", flush=True)
+            t0 = time.monotonic()
+            rc = subprocess.run(mini_cmd, env=env).returncode
+            wall_s = round(time.monotonic() - t0, 3)
+            print(f"[swebench] mini-extra exited with code {rc} in {wall_s:.1f}s", flush=True)
+
+            preds_path = out_dir / "preds.json"
+            if preds_path.exists():
+                preds = json.loads(preds_path.read_text(encoding="utf-8"))
+                graded: dict[str, bool] = {}
+                if not args.skip_grade and args.suite == "swebench_verified":
+                    graded = grade_verified_preds(preds_path, run_id)
+                out_jsonl = schema.RESULTS_DIR / f"eval_{args.suite}_{args.arm}.jsonl"
+                for iid, pdata in preds.items():
+                    patch_txt = str((pdata or {}).get("model_patch") or "")
+                    passed = graded.get(iid, None)
+                    rec = schema.make_record(
+                        suite=f"eval_{args.suite}",
+                        task=str(iid),
+                        model="inkling-2-mini-iq3",
+                        config={
+                            "arm": args.arm,
+                            "effort": args.effort,
+                            "harness": "mini-swe-agent==2.4.6",
+                        },
+                        metrics={
+                            "passed": passed,
+                            "has_patch": bool(patch_txt.strip()),
+                            "patch_bytes": len(patch_txt.encode("utf-8")),
+                            "wall_s": wall_s,
+                        },
+                        status="ok" if rc == 0 else f"error:{rc}",
+                        notes="",
+                    )
+                    schema.append_jsonl(out_jsonl, rec)
+                print(
+                    f"[swebench] wrote {len(preds)} records (graded={len(graded)}, passed={sum(1 for v in graded.values() if v)}) -> {out_jsonl}",
+                    flush=True,
+                )
+            return rc
+        finally:
+            if ink_proc is not None and ink_proc.poll() is None:
+                ink_proc.send_signal(signal.SIGTERM)
+                try:
+                    ink_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    ink_proc.kill()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

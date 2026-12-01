@@ -179,7 +179,7 @@ def post_inkspren_messages(
     tools: list[dict[str, Any]],
     system: str,
     max_tokens: int = 32768,
-    temperature: float = 0.7,
+    temperature: float = 1.0,
     timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {

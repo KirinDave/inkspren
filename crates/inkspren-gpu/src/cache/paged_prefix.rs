@@ -11,6 +11,7 @@ use std::{io, ops::Range};
 pub(crate) struct CheckpointShape {
     pub(crate) dense: PrefixShape,
     packed_pages: [u32; N_SLOT],
+    has_wht: bool,
 }
 
 /// Host-only checkpoint. Tail offsets follow the sequence encoding. Sealed
@@ -18,14 +19,27 @@ pub(crate) struct CheckpointShape {
 pub(crate) struct Checkpoint {
     dense: PrefixState,
     pages: Box<[u16]>,
+    #[cfg(feature = "rocm")]
+    wht: Option<crate::cache::pager::wht::WhtSnapshot>,
 }
 
 impl Checkpoint {
     pub(crate) fn bytes(&self) -> usize {
-        self.dense.bytes() + size_of_val(&*self.pages)
+        #[cfg(feature = "rocm")]
+        let wht_bytes = self.wht.as_ref().map_or(0, |w| w.bytes());
+        #[cfg(not(feature = "rocm"))]
+        let wht_bytes = 0;
+        self.dense.bytes() + size_of_val(&*self.pages) + wht_bytes
     }
 
     pub(crate) fn write_parked(&self, out: &mut PageBacking) -> io::Result<()> {
+        #[cfg(feature = "rocm")]
+        if self.wht.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "WHT sparse KV4 checkpoints park in RAM only",
+            ));
+        }
         self.dense.write_parked(out)?;
         out.append(&self.pages)?;
         Ok(())
@@ -53,12 +67,26 @@ fn tail_range(visit: usize, rows: usize, encoding: Encoding) -> Range<usize> {
 
 impl Engine {
     pub(crate) fn can_capture_checkpoint(&self) -> bool {
-        // The exact checkpoint format has no representation for WHT summaries or the recent ring.
-        !self.device.implants.prefill_mutates_signal_state()
-            && self.pager.as_ref().is_none_or(|pager| pager.wht.is_none())
+        if self.device.implants.prefill_mutates_signal_state() {
+            return false;
+        }
+        #[cfg(feature = "rocm")]
+        {
+            true
+        }
+        #[cfg(not(feature = "rocm"))]
+        {
+            self.pager.as_ref().is_none_or(|pager| pager.wht.is_none())
+        }
     }
 
     pub(crate) fn checkpoint_size(&self, pos: usize) -> usize {
+        #[cfg(feature = "rocm")]
+        if let Some(pool) = self.pager.as_ref().and_then(|p| p.wht.as_ref()) {
+            let dense_rows = self.snapshot_dense_rows(pos).unwrap_or(0);
+            let shape = self.device.prefix_shape_at(&self.cache, pos, dense_rows);
+            return self.device.prefix_state_bytes_at(&self.cache, shape) + pool.snapshot_bytes();
+        }
         // Every full visit saves the same logical rows regardless of placement.
         self.device.prefix_state_bytes(&self.cache, pos)
     }
@@ -70,6 +98,33 @@ impl Engine {
     ) -> Result<Option<(CheckpointShape, Checkpoint)>> {
         if !self.can_capture_checkpoint() {
             return Ok(None);
+        }
+        #[cfg(feature = "rocm")]
+        if let Some(pool) = self.pager.as_ref().and_then(|p| p.wht.as_ref()) {
+            let Some(dense_rows) = self.snapshot_dense_rows(pos) else {
+                return Ok(None);
+            };
+            let shape = self.device.prefix_shape_at(&self.cache, pos, dense_rows);
+            let wht = pool.capture_snapshot(&self.device)?;
+            if cancelled() {
+                return Ok(None);
+            }
+            let dense = self.device.capture_prefix_at(&self.cache, shape)?;
+            if cancelled() {
+                return Ok(None);
+            }
+            return Ok(Some((
+                CheckpointShape {
+                    dense: shape,
+                    packed_pages: [0; N_SLOT],
+                    has_wht: true,
+                },
+                Checkpoint {
+                    dense,
+                    pages: Box::new([]),
+                    wht: Some(wht),
+                },
+            )));
         }
         let mut shape = self.device.prefix_shape(&self.cache, pos);
         if let Some(pager) = &self.pager {
@@ -106,14 +161,29 @@ impl Engine {
             CheckpointShape {
                 dense: shape,
                 packed_pages,
+                has_wht: false,
             },
-            Checkpoint { dense, pages },
+            Checkpoint {
+                dense,
+                pages,
+                #[cfg(feature = "rocm")]
+                wht: None,
+            },
         )))
     }
 
     pub(crate) fn checkpoint_compatible(&self, checkpoint: &CheckpointShape) -> bool {
         let policy = self.pager_policy;
         let shape = &checkpoint.dense;
+        if checkpoint.has_wht {
+            #[cfg(feature = "rocm")]
+            return !self.device.implants.prefill_mutates_signal_state()
+                && shape.encoding() == self.cache.encoding()
+                && shape.pos <= self.position_limit()
+                && !policy.contiguous_only;
+            #[cfg(not(feature = "rocm"))]
+            return false;
+        }
         !self.device.implants.prefill_mutates_signal_state()
             && shape.encoding() == self.cache.encoding()
             && (!policy.contiguous_only || shape.pos == shape.dense_rows)
@@ -133,6 +203,73 @@ impl Engine {
         let shape = &checkpoint.dense;
         if !self.checkpoint_compatible(checkpoint) {
             return Ok(Restored::Incompatible);
+        }
+        #[cfg(feature = "rocm")]
+        if checkpoint.has_wht {
+            let Restore::Ram(state) = source else {
+                return Ok(Restored::Unreadable);
+            };
+            let Some(wht_snap) = &state.wht else {
+                return Ok(Restored::Incompatible);
+            };
+            if cancelled() {
+                return Ok(Restored::Cancelled);
+            }
+            use crate::cache::pager::wht::{Pool, Selection, RECENT_ROWS};
+            let pos = shape.pos;
+            let encoding = self.cache.encoding();
+            self.device.stream.synchronize()?;
+            self.reserve_token_tape(pos)?;
+            self.cache.reserve_swa(pos, &mut self.device)?;
+            self.device.release_hot_pairs()?;
+            self.device.load_paged(encoding, false)?;
+            self.device.load_wht()?;
+            if wht_snap.has_recent {
+                let [swa, full] = self.cache.capacities_now();
+                if full != RECENT_ROWS {
+                    let target_swa = swa.max(pos.min(crate::model::EXT));
+                    if !self.cache.resize(&mut self.device, [target_swa, RECENT_ROWS])? {
+                        return Ok(Restored::NoRoom);
+                    }
+                }
+            }
+            let full_count = (0..N_SLOT).filter(|&s| self.cache.is_full(s)).count();
+            let mut pager = crate::cache::pager::Pager::new(
+                &self.device,
+                0,
+                self.position_limit(),
+                self.prefill_width,
+                encoding,
+                |slot| self.cache.is_full(slot),
+                self.pager_policy.page_device_cap,
+            )?;
+            let mut pool = Pool::new(
+                wht_snap.mode,
+                self.position_limit(),
+                full_count,
+                self.pager_policy.page_device_cap,
+            )?;
+            if wht_snap.has_selection {
+                let top = (wht_snap.top != 0).then_some(wht_snap.top);
+                pool.selection = Some(Selection::new(
+                    &self.device,
+                    top,
+                    self.position_limit(),
+                    &[],
+                )?);
+            }
+            let overhead = pager.allocated_workspace().0;
+            if wht_snap.has_recent {
+                pool.enable_recent(&self.device, overhead + pool.allocation())?;
+            }
+            if cancelled() {
+                return Ok(Restored::Cancelled);
+            }
+            self.device.restore_prefix_state(&self.cache, &state.dense)?;
+            pool.restore_snapshot(&self.device, overhead, wht_snap)?;
+            pager.wht = Some(pool);
+            self.pager = Some(pager);
+            return Ok(Restored::Ready);
         }
         let encoding = self.cache.encoding();
         let rows = shape.pos - shape.dense_rows;

@@ -1028,13 +1028,22 @@ impl WhtSnapshot {
 }
 
 impl Pool {
+    fn live_page_count(&self, visit: &Visit) -> usize {
+        let want = if self.recent.is_some() {
+            visit.rows / PAGE_ROWS
+        } else {
+            visit.rows.div_ceil(PAGE_ROWS)
+        };
+        want.min(visit.pages.len())
+    }
+
     pub(crate) fn snapshot_bytes(&self) -> usize {
         let page_bytes = self.mode.page_bytes();
         self.visits
             .iter()
             .enumerate()
             .map(|(slot, v)| {
-                let pages = v.pages.len() * page_bytes;
+                let pages = self.live_page_count(v) * page_bytes;
                 let summaries = if self.selection.as_ref().is_some_and(|s| s.summaries[slot].is_some()) {
                     summary_prefix(v.rows).len() * size_of::<u32>()
                 } else {
@@ -1051,8 +1060,9 @@ impl Pool {
             if visit.rows == 0 && visit.pages.is_empty() {
                 continue;
             }
-            let mut pages = Vec::with_capacity(visit.pages.len());
-            for page in &visit.pages {
+            let live_pages = self.live_page_count(visit);
+            let mut pages = Vec::with_capacity(live_pages);
+            for page in &visit.pages[..live_pages] {
                 let words = match page {
                     Page::Device(owner) => device.stream.clone_dtoh(owner.buffer())?,
                     Page::Backed(loc) => self.cold.read_page(*loc)?,
@@ -1138,10 +1148,10 @@ impl Pool {
             }
             // Keep sealed pages resident on device if VRAM permits; otherwise spill
             // oldest prefix pages to cold backing while keeping any live recent suffix resident.
-            let pinned_suffix = if self.recent.is_some() {
-                0
+            let max_spill = if self.recent.is_some() {
+                (vs.rows / PAGE_ROWS).min(count)
             } else {
-                count.saturating_sub(far_pages(vs.rows))
+                far_pages(vs.rows).min(count)
             };
             let free = device
                 .pager_headroom(
@@ -1152,7 +1162,7 @@ impl Pool {
             let can_fit = self.payload_room(free);
             let spill_count = count
                 .saturating_sub(can_fit)
-                .min(count.saturating_sub(pinned_suffix));
+                .min(max_spill);
             for (index, words) in vs.pages.iter().enumerate() {
                 assert_eq!(words.len(), page_words);
                 let charge = overhead + self.allocation();
@@ -1270,5 +1280,25 @@ fn cold_recycling_protects_the_first_query_window_and_uncommitted_rows() -> Resu
     assert_eq!(pool.eviction_slot(), None);
     pool.visits[0].rows += PAGE_ROWS;
     assert_eq!(pool.eviction_slot(), Some(0));
+    Ok(())
+}
+
+#[test]
+fn snapshot_excludes_preallocated_unsealed_pages() -> Result<()> {
+    let mut pool = Pool::new(Mode::Kv4, 262_144, 2, None)?;
+    // Reproduces the exact NodeBB turn-163 state: 1,428 sealed pages (182,784 rows)
+    // with 55 extra preallocated unsealed pages in `visit.pages`.
+    pool.visits[0].rows = 1_428 * PAGE_ROWS;
+    for i in 0..1_483 {
+        pool.visits[0]
+            .pages
+            .push(Page::Backed(cold::Location::Ram(i as u64)));
+    }
+    assert_eq!(pool.live_page_count(&pool.visits[0]), 1_428);
+    assert_eq!(pool.snapshot_bytes(), 1_428 * Mode::Kv4.page_bytes());
+    // Non-hybrid partial tail row keeps the active tail page but still drops unsealed pages beyond it.
+    pool.visits[0].rows = 1_428 * PAGE_ROWS + 17;
+    assert_eq!(pool.live_page_count(&pool.visits[0]), 1_429);
+    assert_eq!(pool.snapshot_bytes(), 1_429 * Mode::Kv4.page_bytes());
     Ok(())
 }

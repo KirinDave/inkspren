@@ -62,6 +62,9 @@ const COMMAND_SETTINGS: &[(&str, &[&str], &str)] = &[
     ("max_ticks", &["serve", "multistream"], "serve and multistream"),
     ("silence_penalty", &["serve", "multistream"], "serve and multistream"),
     ("tool_prefix_files", &["serve"], "serve"),
+    ("cartridge_dirs", &["serve"], "serve"),
+    ("cartridge_min_tokens", &["serve"], "serve"),
+    ("cartridge_warm_tail", &["serve"], "serve"),
     ("reference", &["check"], "check"),
 ];
 
@@ -283,6 +286,12 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
             [] => c.tool_prefix_files.clone(),
             repeated => repeated.to_vec(),
         },
+        cartridge_dirs: match parsed.cartridge_dir.as_slice() {
+            [] => c.cartridge_dirs.clone(),
+            repeated => repeated.to_vec(),
+        },
+        cartridge_min_tokens: c.cartridge_min_tokens,
+        cartridge_warm_tail: c.cartridge_warm_tail,
         concurrency: ConcurrencyOptions {
             active_requests: c.active_requests,
             active_kv_mib: c.active_kv_mib,
@@ -317,7 +326,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         reference: c.reference.clone(),
         quiet: c.quiet,
         system: c.system.clone(),
-        temp: parsed.temperature(if webui && backend_is_metal() { 0.4 } else { 0.7 }),
+        temp: parsed.temperature(if webui && backend_is_metal() { 0.4 } else { 1.0 }),
         top_p: c.top_p,
         top_k: c.top_k,
         seed: c.seed,

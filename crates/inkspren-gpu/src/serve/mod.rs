@@ -7,6 +7,8 @@ use inkspren_serve::{Failure, Outcome, Output, Reply, Request, Serialized};
 use crate::Result;
 use inkspren_core::{effort_str, Opts, Tokenizer};
 
+#[cfg(feature = "cartridge")]
+mod cartridge_store;
 mod concurrent;
 pub(crate) mod concurrent_state;
 mod parking;

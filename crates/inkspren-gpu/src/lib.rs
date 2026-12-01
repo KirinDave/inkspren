@@ -913,7 +913,9 @@ impl Engine {
         let overhead = pager.allocated_workspace().0;
         let pool = pager.wht.as_mut().unwrap();
         let slots = (0..N_SLOT).filter(|&slot| self.cache.is_full(slot));
-        if pool.can_reserve_prefill(&self.device, overhead, slots.clone(), end, next)? {
+        if pool.recent.is_none()
+            && pool.can_reserve_prefill(&self.device, overhead, slots.clone(), end, next)?
+        {
             // Admit pages, tables, summaries and the anticipated decode workspace
             // before optional prefill scratch competes for the remaining VRAM.
             let mut all_reserved = true;
