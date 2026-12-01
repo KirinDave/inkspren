@@ -208,6 +208,8 @@ def main() -> int:
             "-c",
             "environment.pull_timeout=600",
             "-c",
+            'environment.run_args=["--rm", "--network=none"]',
+            "-c",
             f"model.litellm_model_registry={reg_path}",
             "-c",
             f"model.model_kwargs.api_base={base_url}",
