@@ -415,7 +415,7 @@ fn kv8_quant(value: f32, s: f32, code: u32, lane: usize) -> i8 {
 }
 
 /// Encode `rows` FP16 vectors (`[row][HD]`) into `KV8` packed `u16` words (`[row][HD/2]`).
-pub(crate) fn encode_fp16_rows_to_kv8(src: &[u16], dst: &mut [u16]) {
+fn encode_fp16_rows_to_kv8_serial(src: &[u16], dst: &mut [u16]) {
     debug_assert_eq!(src.len() % HD, 0);
     debug_assert_eq!(dst.len(), src.len() / 2);
     let lut = inkspren_core::ikv::h2f_lut();
@@ -442,13 +442,45 @@ pub(crate) fn encode_fp16_rows_to_kv8(src: &[u16], dst: &mut [u16]) {
     }
 }
 
+/// Parallel FP16 -> KV8 row encoder across CPU cores for large cartridge batches.
+pub(crate) fn encode_fp16_rows_to_kv8(src: &[u16], dst: &mut [u16]) {
+    debug_assert_eq!(src.len() % HD, 0);
+    debug_assert_eq!(dst.len(), src.len() / 2);
+    let total_rows = src.len() / HD;
+    if total_rows < 256 {
+        encode_fp16_rows_to_kv8_serial(src, dst);
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .min(16)
+        .min(total_rows / 64)
+        .max(1);
+    if threads <= 1 {
+        encode_fp16_rows_to_kv8_serial(src, dst);
+        return;
+    }
+    let rows_per = total_rows.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for (s_chunk, d_chunk) in src
+            .chunks(rows_per * HD)
+            .zip(dst.chunks_mut(rows_per * (HD / 2)))
+        {
+            sc.spawn(move || encode_fp16_rows_to_kv8_serial(s_chunk, d_chunk));
+        }
+    });
+}
+
 #[cfg(all(feature = "serve", feature = "cartridge"))]
 impl Engine {
-    fn write_encoded_planes(
+    fn write_preencoded_planes_slice(
         &mut self,
         family: Family,
-        rows: Range<usize>,
-        values: &Planes,
+        dst_rows: Range<usize>,
+        k_buf: &[u16],
+        v_buf: &[u16],
+        buf_rows: usize,
+        buf_slice: Range<usize>,
     ) -> Result<()> {
         let encoding = self.cache.encoding();
         let vw = encoding.vector_words();
@@ -462,12 +494,42 @@ impl Engine {
                 })
             })
             .collect();
-        let fp16_head_words = rows.len() * HD;
-        if values.keys.len() != heads.len() * fp16_head_words
-            || values.values.len() != values.keys.len()
-        {
+        debug_assert_eq!(dst_rows.len(), buf_slice.len());
+        let head_stride = buf_rows * vw;
+        if k_buf.len() != heads.len() * head_stride || v_buf.len() != k_buf.len() {
             return Err(CartridgeGpuError::InvalidKvGeometry.into());
         }
+        let dev = &mut self.device;
+        let dst = match family {
+            Family::Full => dev.full.buffer_mut(),
+            Family::Sliding => dev.swa.buffer_mut(),
+        };
+        for (i, [kb, vb, cap]) in heads.into_iter().enumerate() {
+            let base = i * head_stride + buf_slice.start * vw;
+            transfer_ranges(dst_rows.clone(), cap, |physical, logical| {
+                let local = base + logical.start * vw..base + logical.end * vw;
+                let words = physical.start * vw..physical.end * vw;
+                dev.stream.memcpy_htod(
+                    &k_buf[local.clone()],
+                    &mut dst.slice_mut(kb + words.start..kb + words.end),
+                )?;
+                dev.stream.memcpy_htod(
+                    &v_buf[local],
+                    &mut dst.slice_mut(vb + words.start..vb + words.end),
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    fn write_encoded_planes(
+        &mut self,
+        family: Family,
+        rows: Range<usize>,
+        values: &Planes,
+    ) -> Result<()> {
+        let encoding = self.cache.encoding();
         let (k_encoded, v_encoded);
         let (k_src, v_src): (&[u16], &[u16]) = if encoding.is_kv8() {
             let total = values.keys.len() / 2;
@@ -481,28 +543,14 @@ impl Engine {
         } else {
             (&values.keys, &values.values)
         };
-        let row_words = rows.len() * vw;
-        let dev = &mut self.device;
-        let dst = match family {
-            Family::Full => dev.full.buffer_mut(),
-            Family::Sliding => dev.swa.buffer_mut(),
-        };
-        for (i, [kb, vb, cap]) in heads.into_iter().enumerate() {
-            transfer_ranges(rows.clone(), cap, |physical, logical| {
-                let local = i * row_words + logical.start * vw..i * row_words + logical.end * vw;
-                let words = physical.start * vw..physical.end * vw;
-                dev.stream.memcpy_htod(
-                    &k_src[local.clone()],
-                    &mut dst.slice_mut(kb + words.start..kb + words.end),
-                )?;
-                dev.stream.memcpy_htod(
-                    &v_src[local],
-                    &mut dst.slice_mut(vb + words.start..vb + words.end),
-                )?;
-                Ok(())
-            })?;
-        }
-        Ok(())
+        self.write_preencoded_planes_slice(
+            family,
+            rows.clone(),
+            k_src,
+            v_src,
+            rows.len(),
+            0..rows.len(),
+        )
     }
 
     /// Splice `cart[src]` directly into the live KV cache at `dst_start..dst_start + src.len()`,
@@ -536,6 +584,7 @@ impl Engine {
             return Ok(None);
         }
 
+        const BATCH_ROWS: usize = 4096;
         const CHUNK_ROWS: usize = super::cache::pager::wht::PAGE_ROWS;
         let len = ids.len();
         let dst_end = dst_start
@@ -543,46 +592,113 @@ impl Engine {
             .ok_or(CartridgeGpuError::PositionOverflow)?;
         let encoding = self.cache.encoding();
         let full_slots: Vec<usize> = (0..N_SLOT).filter(|&s| self.cache.is_full(s)).collect();
+        let full_heads = full_slots.len() * NKV;
 
-        let mut off = 0usize;
-        while off < len {
-            let chunk = (len - off).min(CHUNK_ROWS);
-            let cur = dst_start + off;
-            let cur_end = cur + chunk;
-            self.prepare_range(cur, cur_end)?;
-            if self
-                .pager
-                .as_ref()
-                .is_some_and(|p| p.wht.as_ref().is_none_or(|w| w.recent.is_none()))
-            {
-                return Ok(None);
+        // Pre-allocate reusable scratch buffers once for the entire splice (zero per-batch page faults).
+        let max_batch = len.min(BATCH_ROWS);
+        let mut k_kv8 = if encoding.is_kv8() {
+            vec![0u16; full_heads * max_batch * (HD / 2)]
+        } else {
+            Vec::new()
+        };
+        let mut v_kv8 = if encoding.is_kv8() {
+            vec![0u16; full_heads * max_batch * (HD / 2)]
+        } else {
+            Vec::new()
+        };
+        let mut io_buf = Vec::new();
+
+        let mut batch_off = 0usize;
+        while batch_off < len {
+            let batch_len = (len - batch_off).min(BATCH_ROWS);
+            let (k_fp16, v_fp16);
+            let (k_buf, v_buf): (&[u16], &[u16]) = if encoding.is_kv8() {
+                let words = full_heads * batch_len * (HD / 2);
+                cart.decode_full_kv_range_kv8_into(
+                    src.start + batch_off,
+                    src.start + batch_off + batch_len,
+                    &mut k_kv8[..words],
+                    &mut v_kv8[..words],
+                    &mut io_buf,
+                )?;
+                (&k_kv8[..words], &v_kv8[..words])
+            } else {
+                let (keys, values, _, _) = cart.decode_full_kv_range(
+                    src.start + batch_off,
+                    src.start + batch_off + batch_len,
+                )?;
+                k_fp16 = keys;
+                v_fp16 = values;
+                (&k_fp16, &v_fp16)
+            };
+
+            // Fast path: if still dense and dense reserve covers the full batch, upload in one pass.
+            let mut sub = 0usize;
+            if self.pager.is_none() {
+                let cur = dst_start + batch_off;
+                let cur_end = cur + batch_len;
+                self.prepare_range(cur, cur_end)?;
+                if self.pager.is_none() {
+                    self.reserve_token_tape(cur_end)?;
+                    self.write_preencoded_planes_slice(
+                        Family::Full,
+                        cur..cur_end,
+                        k_buf,
+                        v_buf,
+                        batch_len,
+                        0..batch_len,
+                    )?;
+                    self.set_tokens(cur, &ids[batch_off..batch_off + batch_len])?;
+                    sub = batch_len;
+                }
             }
-            self.reserve_token_tape(cur_end)?;
-            let (keys, values, _, _) =
-                cart.decode_full_kv_range(src.start + off, src.start + off + chunk)?;
-            self.write_encoded_planes(Family::Full, cur..cur_end, &Planes { keys, values })?;
 
-            if let Some(pager) = &mut self.pager {
-                let overhead = pager.allocated_workspace().0;
-                if let Some(pool) = &mut pager.wht {
-                    if pool.recent.is_some() {
-                        for &slot in &full_slots {
-                            let (k, v, cap) = self.cache.slot(slot);
-                            pool.import_until(
-                                &self.device,
-                                overhead,
-                                slot,
-                                [k as usize, v as usize, cap as usize],
-                                cur_end,
-                                encoding,
-                                false,
-                            )?;
+            // Hybrid WHT sparse KV4 path (or if prepare_range just migrated to sparse KV4):
+            // stream 128-row (PAGE_ROWS) sub-chunks from the already-encoded batch buffer.
+            while sub < batch_len {
+                let chunk = (batch_len - sub).min(CHUNK_ROWS);
+                let cur = dst_start + batch_off + sub;
+                let cur_end = cur + chunk;
+                self.prepare_range(cur, cur_end)?;
+                if self
+                    .pager
+                    .as_ref()
+                    .is_some_and(|p| p.wht.as_ref().is_none_or(|w| w.recent.is_none()))
+                {
+                    return Ok(None);
+                }
+                self.reserve_token_tape(cur_end)?;
+                self.write_preencoded_planes_slice(
+                    Family::Full,
+                    cur..cur_end,
+                    k_buf,
+                    v_buf,
+                    batch_len,
+                    sub..sub + chunk,
+                )?;
+                if let Some(pager) = &mut self.pager {
+                    let overhead = pager.allocated_workspace().0;
+                    if let Some(pool) = &mut pager.wht {
+                        if pool.recent.is_some() {
+                            for &slot in &full_slots {
+                                let (k, v, cap) = self.cache.slot(slot);
+                                pool.import_until(
+                                    &self.device,
+                                    overhead,
+                                    slot,
+                                    [k as usize, v as usize, cap as usize],
+                                    cur_end,
+                                    encoding,
+                                    false,
+                                )?;
+                            }
                         }
                     }
                 }
+                self.set_tokens(cur, &ids[batch_off + sub..batch_off + sub + chunk])?;
+                sub += chunk;
             }
-            self.set_tokens(cur, &ids[off..off + chunk])?;
-            off += chunk;
+            batch_off += batch_len;
         }
 
         // Write SWA tail & short-conv state.

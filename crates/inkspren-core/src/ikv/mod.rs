@@ -1269,6 +1269,258 @@ impl MountedIkv {
             self.decode_full_range_to_heads(t_start, t_end, 0, &k_heads, &v_heads)?;
         Ok((k_buf, v_buf, pages_read, bytes_read))
     }
+
+    /// Fused single-pass CPU Full-KV decoder directly into `KV8` (`[fi * NKV + g][rel_tok][HD/2]`),
+    /// reusing caller-owned `k_out`, `v_out`, and `io_buf` across batches and scaling across all
+    /// available CPU cores. Eliminates the intermediate FP16 round-trip and per-batch page faults.
+    pub fn decode_full_kv_range_kv8_into(
+        &self,
+        t_start: usize,
+        t_end: usize,
+        k_out: &mut [u16],
+        v_out: &mut [u16],
+        io_buf: &mut Vec<u8>,
+    ) -> crate::Result<(usize, u64)> {
+        use crate::{CoreError, IkvError};
+        let n_toks = self.n_tokens();
+        if t_start > t_end || t_end > n_toks {
+            return Err(IkvError::TokenRangeOutOfBounds {
+                path: self.path.as_str().into(),
+                start: t_start,
+                end: t_end,
+                total: n_toks,
+            }
+            .into());
+        }
+        let len = t_end - t_start;
+        if len == 0 {
+            return Ok((0, 0));
+        }
+        let vw = HD / 2;
+        let head_words = len * vw;
+        let total_words = IKV_N_FULL * NKV * head_words;
+        assert!(k_out.len() >= total_words && v_out.len() >= total_words);
+
+        let p_lo = t_start / IKV_PAGE_TOKS;
+        let p_hi = t_end.div_ceil(IKV_PAGE_TOKS);
+        let total_pages = p_hi - p_lo;
+        let kv_fmt = self.header.kv_format;
+        let pair_b = full_pair_bytes(kv_fmt);
+        let page_b = self.full_page_bytes();
+        let head_b = IKV_PAGE_TOKS * pair_b;
+        let slot_b = NKV * head_b;
+        let lut = h2f_lut();
+        let dc_mean = &self.dc_mean;
+
+        let batch_pages = 64usize.min(total_pages).max(1);
+        let need_io = batch_pages * page_b;
+        if io_buf.len() < need_io {
+            io_buf.resize(need_io, 0);
+        }
+        let n_threads = std::thread::available_parallelism()
+            .map_or(N_THREADS, |n| n.get())
+            .max(1);
+        let k_base = k_out.as_mut_ptr() as usize;
+        let v_base = v_out.as_mut_ptr() as usize;
+        let mut bytes_read = 0u64;
+
+        let mut p_cur = p_lo;
+        while p_cur < p_hi {
+            let n_p = (p_hi - p_cur).min(batch_pages);
+            let read_len = n_p * page_b;
+            let file_off = self.header.full_pages_off + (p_cur as u64) * (page_b as u64);
+            self.file
+                .read_exact_at(&mut io_buf[..read_len], file_off)
+                .map_err(|e| CoreError::io_context("read cartridge full pages", &self.path, e))?;
+            bytes_read += read_len as u64;
+
+            let n_tasks = n_p * IKV_N_FULL * NKV;
+            let next = AtomicUsize::new(0);
+            let io_ref = &io_buf[..read_len];
+
+            std::thread::scope(|sc| {
+                for _ in 0..n_threads.min(n_tasks) {
+                    sc.spawn(|| {
+                        let mut yk = [0.0f32; HD];
+                        let mut yv = [0.0f32; HD];
+                        let mut xk_dc = [0.0f32; HD];
+                        loop {
+                            let task = next.fetch_add(1, Ordering::Relaxed);
+                            if task >= n_tasks {
+                                break;
+                            }
+                            let lp = task / (IKV_N_FULL * NKV);
+                            let rem = task % (IKV_N_FULL * NKV);
+                            let fi = rem / NKV;
+                            let g = rem % NKV;
+                            let page_idx = p_cur + lp;
+                            let tok_p0 = page_idx * IKV_PAGE_TOKS;
+                            let tok_p1 = (tok_p0 + IKV_PAGE_TOKS).min(t_end);
+                            let loc_a = tok_p0.max(t_start);
+                            if loc_a >= tok_p1 {
+                                continue;
+                            }
+                            let pt_start = loc_a - tok_p0;
+                            let pt_end = tok_p1 - tok_p0;
+
+                            let head_idx = fi * NKV + g;
+                            let dst_k_head =
+                                (k_base + head_idx * head_words * std::mem::size_of::<u16>())
+                                    as *mut u16;
+                            let dst_v_head =
+                                (v_base + head_idx * head_words * std::mem::size_of::<u16>())
+                                    as *mut u16;
+                            let src_head = &io_ref[lp * page_b + fi * slot_b + g * head_b
+                                ..lp * page_b + fi * slot_b + (g + 1) * head_b];
+
+                            if kv_fmt == KV_FMT_FP16 {
+                                for t in pt_start..pt_end {
+                                    let dst_pos = tok_p0 + t - t_start;
+                                    let p_off = t * 512;
+                                    for c in 0..HD {
+                                        let kh = u16::from_le_bytes([
+                                            src_head[p_off + 2 * c],
+                                            src_head[p_off + 2 * c + 1],
+                                        ]);
+                                        let vh = u16::from_le_bytes([
+                                            src_head[p_off + 256 + 2 * c],
+                                            src_head[p_off + 256 + 2 * c + 1],
+                                        ]);
+                                        yk[c] = lut[kh as usize];
+                                        yv[c] = lut[vh as usize];
+                                    }
+                                    let dk = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            dst_k_head.add(dst_pos * vw),
+                                            vw,
+                                        )
+                                    };
+                                    let dv = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            dst_v_head.add(dst_pos * vw),
+                                            vw,
+                                        )
+                                    };
+                                    encode_f32_row_to_kv8(&yk, dk);
+                                    encode_f32_row_to_kv8(&yv, dv);
+                                }
+                            } else {
+                                let signs_k = rademacher_signs(false, fi, 0, g);
+                                let signs_v = rademacher_signs(false, fi, 1, g);
+                                let dc = &dc_mean[head_idx * HD..(head_idx + 1) * HD];
+                                for t in pt_start..pt_end {
+                                    let dst_pos = tok_p0 + t - t_start;
+                                    let p_off = t * pair_b;
+                                    if kv_fmt == KV_FMT_WHT_KV4 {
+                                        unpack_rot_lm4(&src_head[p_off..p_off + 66], lut, &mut yk);
+                                        unpack_rot_lm4(
+                                            &src_head[p_off + 66..p_off + 132],
+                                            lut,
+                                            &mut yv,
+                                        );
+                                    } else {
+                                        unpack_rot_lm3(&src_head[p_off..p_off + 50], lut, &mut yk);
+                                        unpack_rot_lm2(
+                                            &src_head[p_off + 50..p_off + 84],
+                                            lut,
+                                            &mut yv,
+                                        );
+                                    }
+                                    let xk = rotate_inv(&yk, &signs_k);
+                                    let xv = rotate_inv(&yv, &signs_v);
+                                    for c in 0..HD {
+                                        xk_dc[c] = xk[c] + dc[c];
+                                    }
+                                    let dk = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            dst_k_head.add(dst_pos * vw),
+                                            vw,
+                                        )
+                                    };
+                                    let dv = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            dst_v_head.add(dst_pos * vw),
+                                            vw,
+                                        )
+                                    };
+                                    encode_f32_row_to_kv8(&xk_dc, dk);
+                                    encode_f32_row_to_kv8(&xv, dv);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            p_cur += n_p;
+        }
+        Ok((total_pages, bytes_read))
+    }
+}
+
+#[inline]
+fn kv8_scale(code: u32) -> f32 {
+    let bits = (((code >> 3) + 110) << 23) | ((code & 7) << 20);
+    f32::from_bits(bits)
+}
+
+#[inline]
+fn kv8_scale_code(maximum: f32) -> u32 {
+    if !(maximum > 0.0) {
+        return 0;
+    }
+    let need = maximum * (1.0f32 / 126.0f32);
+    let u = need.to_bits();
+    let mut code = ((u >> 20) & 0x7FF) as i32 - (110 << 3);
+    if (u & 0xF_FFFF) != 0 {
+        code += 1;
+    }
+    code = code.clamp(0, 255);
+    if code > 0 && !(kv8_scale((code - 1) as u32) * 126.0 < maximum) {
+        code -= 1;
+    } else if code < 255 && kv8_scale(code as u32) * 126.0 < maximum {
+        code += 1;
+    }
+    code as u32
+}
+
+#[inline]
+fn kv8_quant(value: f32, inv_s: f32, code: u32, lane: usize) -> i8 {
+    let bit = if lane < 8 {
+        ((code >> (7 - lane)) & 1) as i32
+    } else {
+        0
+    };
+    let limit = if lane < 8 && bit == 0 {
+        126.0f32
+    } else {
+        127.0f32
+    };
+    let y = (value * inv_s).clamp(-limit, limit);
+    let q = if lane < 8 {
+        2.0 * ((y - bit as f32) * 0.5).round_ties_even() + bit as f32
+    } else {
+        y.round_ties_even()
+    };
+    q.clamp(-limit, limit) as i8
+}
+
+#[inline]
+fn encode_f32_row_to_kv8(vals: &[f32; HD], dst: &mut [u16]) {
+    let mut max_abs = 0.0f32;
+    for &v in vals.iter() {
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    let code = kv8_scale_code(max_abs);
+    let inv_s = 1.0f32 / kv8_scale(code);
+    for j in 0..(HD / 2) {
+        let b0 = kv8_quant(vals[2 * j], inv_s, code, 2 * j) as u8;
+        let b1 = kv8_quant(vals[2 * j + 1], inv_s, code, 2 * j + 1) as u8;
+        dst[j] = u16::from_le_bytes([b0, b1]);
+    }
 }
 
 // =============================================================================

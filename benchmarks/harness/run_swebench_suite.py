@@ -137,6 +137,7 @@ def main() -> int:
     ap.add_argument("--step-limit", type=int, default=0, help="Agent step limit (0 = unlimited)")
     ap.add_argument("--cartridge-dir", action="append", default=[], help="Pre-indexed .ikv cartridge directory or file for serve splicing (repeatable)")
     ap.add_argument("--cartridge-warm-tail", type=int, default=0, help="Trailing tokens of each spliced span to prefill normally for SWA/conv warmup")
+    ap.add_argument("--extra-config", action="append", default=[], help="Additional mini-swe-agent -c config file(s)")
     ap.add_argument("--binary", default=str(REPO_ROOT / "target" / "release" / "inkspren"))
     ap.add_argument("--log-tokens", action="store_true")
     ap.add_argument("--skip-grade", action="store_true", help="Only generate predictions without running Docker test grader")
@@ -213,6 +214,8 @@ def main() -> int:
             "-c",
             f"model.model_kwargs.extra_headers.X-Session-ID={run_id}",
         ]
+        for cfg_path in args.extra_config:
+            mini_cmd.extend(["-c", cfg_path])
 
         ink_proc: subprocess.Popen[bytes] | None = None
         try:
