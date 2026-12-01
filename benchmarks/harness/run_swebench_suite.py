@@ -132,9 +132,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run SWE-bench Verified or Pro v2 (Hard) on local inkspren serve")
     ap.add_argument("--suite", required=True, choices=("swebench_verified", "swebench_pro_hard"))
     ap.add_argument("--slice", default="0:1", help="Instance slice (e.g. 0:1 for smoke, 0:16 for sub-sample)")
+    ap.add_argument("--filter", default="", help="Optional regex filter on instance_id (passed to mini-extra swebench --filter)")
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--arm", default="kv8_default")
-    ap.add_argument("--step-limit", type=int, default=0, help="Agent step limit (0 = unlimited)")
+    ap.add_argument("--step-limit", type=int, default=250, help="Agent step limit (0 = unlimited; default 250 matches upstream swebench.yaml)")
     ap.add_argument("--cartridge-dir", action="append", default=[], help="Pre-indexed .ikv cartridge directory or file for serve splicing (repeatable)")
     ap.add_argument("--cartridge-warm-tail", type=int, default=0, help="Trailing tokens of each spliced span to prefill normally for SWA/conv warmup")
     ap.add_argument("--extra-config", action="append", default=[], help="Additional mini-swe-agent -c config file(s)")
@@ -191,6 +192,7 @@ def main() -> int:
             split_arg,
             "--slice",
             args.slice,
+            *(["--filter", args.filter] if args.filter else []),
             "--workers",
             "1",
             "--output",
@@ -203,6 +205,8 @@ def main() -> int:
             "agent.cost_limit=0",
             "-c",
             f"agent.step_limit={args.step_limit}",
+            "-c",
+            "environment.pull_timeout=600",
             "-c",
             f"model.litellm_model_registry={reg_path}",
             "-c",

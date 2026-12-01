@@ -427,6 +427,14 @@ impl VisibleText {
         emit("�")
     }
 
+    fn push_text(&mut self, text: &str, emit: impl FnOnce(&str) -> bool) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        self.text.push_str(text);
+        emit(text)
+    }
+
     fn push<'t>(&mut self, decode: impl FnOnce() -> &'t [u8], emit: impl FnOnce(&str) -> bool) -> bool {
         if !self.active {
             return true;
@@ -501,6 +509,21 @@ fn check_budget(
         )));
     }
     Ok(())
+}
+
+pub(super) fn request_seed(opts: &Opts, request_id: &str) -> u64 {
+    request_seed_from(opts.seed, opts.seed_set, request_id)
+}
+
+fn request_seed_from(seed: u64, seed_set: bool, request_id: &str) -> u64 {
+    if seed_set {
+        return seed;
+    }
+    let mut h = seed ^ 0xcbf29ce484222325;
+    for &b in request_id.as_bytes() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> Result<()> {
@@ -595,7 +618,7 @@ impl<'a> Serial<'a> {
                 request.sampling.top_k,
                 request.sampling.top_p,
                 session.softcap(),
-                self.options.seed,
+                request_seed(self.options, request_id),
             );
             prefix::prefill(
                 session,
@@ -610,7 +633,8 @@ impl<'a> Serial<'a> {
             )
             .map_err(internal)?;
             let first = session.pending.take().ok_or(Failure::Cancelled)?;
-            let mut decoder = tool_codec::Decoder::new(&request.tools);
+            let mut decoder =
+                tool_codec::Decoder::new(&request.tools, self.options.concurrency.strict_tool_json);
             let mut status = Ok(());
             session
                 .generate(Some(first), request.max_tokens, &mut sampler, |token| {
@@ -1036,7 +1060,7 @@ mod tests {
             ..Stats::default()
         };
         let Ok(natural) = PROTOCOL.reply(
-            tool_codec::Decoder::new(&[]),
+            tool_codec::Decoder::new(&[], false),
             at_limit,
             Some(EOS),
             |_, _| true,
@@ -1047,7 +1071,7 @@ mod tests {
         assert_eq!(natural.output_tokens, 1);
         assert!(!natural.capped);
         let Ok(capped) = PROTOCOL.reply(
-            tool_codec::Decoder::new(&[]),
+            tool_codec::Decoder::new(&[], false),
             at_limit,
             Some(END),
             |_, _| true,
@@ -1197,5 +1221,16 @@ mod cache_marker_tests {
         assert_eq!(bounds[0].ttl, Ttl::OneHour);
         assert_eq!(marked[bounds[0].tokens - 1], 1);
         assert_eq!(marked[bounds[0].tokens], 2);
+    }
+
+    #[test]
+    fn request_seed_varies_per_request_unless_pinned() {
+        let a = request_seed_from(12345, false, "req_001");
+        let b = request_seed_from(12345, false, "req_002");
+        assert_ne!(a, b);
+        assert_eq!(a, request_seed_from(12345, false, "req_001"));
+
+        assert_eq!(request_seed_from(12345, true, "req_001"), 12345);
+        assert_eq!(request_seed_from(12345, true, "req_002"), 12345);
     }
 }

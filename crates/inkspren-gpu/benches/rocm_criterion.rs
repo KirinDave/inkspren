@@ -67,6 +67,7 @@ fn base_opts(model: &str, kv_exact: bool, kv4: Option<Kv4Selection>, drafter: Dr
         top_p: 0.95,
         top_k: 64,
         seed: 42,
+        seed_set: true,
         hide_thinking: false,
         n_set: true,
         adapter: None,

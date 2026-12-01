@@ -131,6 +131,7 @@ pub struct ConcurrencyOptions {
     pub serve_progress_secs: u64,
     pub serve_log_tokens: bool,
     pub serve_trace: bool,
+    pub strict_tool_json: bool,
 }
 
 impl Default for ConcurrencyOptions {
@@ -144,6 +145,7 @@ impl Default for ConcurrencyOptions {
             serve_progress_secs: 5,
             serve_log_tokens: false,
             serve_trace: false,
+            strict_tool_json: false,
         }
     }
 }
@@ -274,6 +276,7 @@ pub struct Opts {
     pub top_p: f32,
     pub top_k: usize,
     pub seed: u64,
+    pub seed_set: bool,
     pub hide_thinking: bool,
     pub n_set: bool,
     /// Multi-Stream: adapter, shared KV capacity in keys, tick limit, WebUI silence penalty

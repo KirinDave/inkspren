@@ -82,7 +82,7 @@ impl Waiting {
             completion,
             queued_at,
             access: request.prefix_access,
-            decoder: tool_codec::Decoder::owned(request.tools),
+            decoder: tool_codec::Decoder::owned(request.tools, opts.concurrency.strict_tool_json),
             tokens,
             images,
             bounds,
@@ -114,7 +114,7 @@ impl Waiting {
             self.sampling.top_k,
             self.sampling.top_p,
             engine.model.softcap,
-            opts.seed,
+            super::request_seed(opts, self.completion.request_id()),
         );
         Some(Active {
             waiting: self,

@@ -557,22 +557,15 @@ impl PatchPlan {
             .join(", ")
     }
 
-    /// Resolve CLI `--patch` / `--no-patch` flags + legacy `INK_WSP_SPEC` + default-on
-    /// presets consistently across all backends (ROCm, CUDA, Metal).
+    /// Resolve CLI `--patch` / `--no-patch` flags + default-on presets
+    /// consistently across all backends (ROCm, CUDA, Metal).
     pub fn resolve_for_cli(
         cmd: &str,
         raw_patches: &[String],
         no_patch: bool,
         fp: &ModelFingerprint,
     ) -> Result<Self, String> {
-        let mut requested = raw_patches.to_vec();
-        if let Ok(env_wsp) = std::env::var("INK_WSP_SPEC") {
-            let trimmed = env_wsp.trim();
-            if !trimmed.is_empty() && requested.is_empty() && !no_patch {
-                requested.push(trimmed.to_string());
-            }
-        }
-        let bundles = presets::default_bundles(cmd, &requested, no_patch)?;
+        let bundles = presets::default_bundles(cmd, raw_patches, no_patch)?;
         Self::resolve(bundles, fp)
     }
 

@@ -395,6 +395,9 @@ pub(crate) struct Settings {
     /// Emit per-quantum scheduler telemetry to stderr (Linux serve).
     #[facet(default)]
     pub(crate) serve_trace: bool,
+    /// Fail with HTTP 500 on malformed tool-call JSON instead of repairing or falling back to text (Linux serve).
+    #[facet(default)]
+    pub(crate) strict_tool_json: bool,
     /// Closed-loop loop-break strength: 0=off, 1=L17 sensor only, 2=default (+CycleEscape-512->TOP16), 3=opt-in (+2nd-trigger cycle-token ban).
     #[facet(default = 2)]
     pub(crate) loop_break: u8,
@@ -592,7 +595,7 @@ pub(crate) const SETTING_FIELDS: &[&str] = &[
     "max_ticks", "silence_penalty", "parking_ram_mib", "parking_sessions",
     "parking_device_after", "parking_disk", "parking_disk_mib", "parking_disk_after", "active_requests",
     "active_kv_mib", "active_device_kv_mib", "admitted_requests", "output_buffer_kib",
-    "serve_progress_secs", "serve_log_tokens", "serve_trace", "loop_break", "patches",
+    "serve_progress_secs", "serve_log_tokens", "serve_trace", "strict_tool_json", "loop_break", "patches",
     "tool_prefix_files", "cartridge_dirs", "cartridge_min_tokens", "cartridge_warm_tail",
 ];
 
@@ -657,7 +660,7 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
         (Backend::Metal, "host" | "parking_ram_mib" | "parking_sessions" | "parking_device_after" | "parking_disk"
             | "parking_disk_mib" | "parking_disk_after" | "active_requests" | "active_kv_mib"
             | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
-            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "tool_prefix_files"
+            | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "tool_prefix_files"
             | "cartridge_dirs" | "cartridge_min_tokens" | "cartridge_warm_tail", "serve") => Some(Fallback::WebuiNoScheduler),
         (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
         (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),

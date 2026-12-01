@@ -121,24 +121,26 @@ pub(super) struct Decoder<'a> {
     visible: VisibleText,
     thinking: ThinkingStream,
     calls: Vec<Call>,
+    strict: bool,
 }
 
 impl<'a> Decoder<'a> {
-    pub(super) fn new(tools: &'a [Tool]) -> Self {
-        Self::with_tools(Cow::Borrowed(tools))
+    pub(super) fn new(tools: &'a [Tool], strict: bool) -> Self {
+        Self::with_tools(Cow::Borrowed(tools), strict)
     }
 
-    pub(super) fn owned(tools: Vec<Tool>) -> Decoder<'static> {
-        Decoder::with_tools(Cow::Owned(tools))
+    pub(super) fn owned(tools: Vec<Tool>, strict: bool) -> Decoder<'static> {
+        Decoder::with_tools(Cow::Owned(tools), strict)
     }
 
-    fn with_tools(tools: Cow<'a, [Tool]>) -> Self {
+    fn with_tools(tools: Cow<'a, [Tool]>, strict: bool) -> Self {
         Self {
             tools,
             frame: Frame::default(),
             visible: VisibleText::default(),
             thinking: ThinkingStream::default(),
             calls: Vec::new(),
+            strict,
         }
     }
 
@@ -177,7 +179,20 @@ impl<'a> Decoder<'a> {
                 if token != protocol.end_message {
                     return Err(invalid_call("unexpected control token in arguments"));
                 }
-                self.calls.push(self.parse_call(&header, &json)?);
+                match self.parse_call(&header, &json) {
+                    Ok(call) => self.calls.push(call),
+                    Err(err) if !self.strict => {
+                        eprintln!(
+                            "[tool-codec] recovering unparseable tool call as text ({} bytes; pass --strict-tool-json to fail): {err:?}",
+                            json.len()
+                        );
+                        let fallback = String::from_utf8_lossy(&json);
+                        if !self.visible.push_text(&fallback, |s| emit(EmitKind::Text, s)) {
+                            return Ok(false);
+                        }
+                    }
+                    Err(err) => return Err(err),
+                }
                 Frame::Between
             }
             Frame::Between | Frame::Header { .. } if token == protocol.invoke => {
@@ -228,10 +243,8 @@ impl<'a> Decoder<'a> {
     }
 
     fn parse_call(&self, header: &[u8], json: &[u8]) -> Result<Call, Failure> {
-        let strict = std::env::var("INKSPREN_STRICT_TOOL_JSON")
-            .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes"));
         let parsed = serde_json::from_slice::<Value>(json).or_else(|_| {
-            if strict {
+            if self.strict {
                 return Err(());
             }
             repair_json_strings(json)
@@ -239,7 +252,7 @@ impl<'a> Decoder<'a> {
                 .and_then(|repaired| {
                     let v = serde_json::from_slice::<Value>(&repaired).map_err(|_| ())?;
                     eprintln!(
-                        "[tool-codec] repaired malformed tool JSON ({} -> {} bytes; set INKSPREN_STRICT_TOOL_JSON=1 to disable)",
+                        "[tool-codec] repaired malformed tool JSON ({} -> {} bytes; pass --strict-tool-json to disable)",
                         json.len(),
                         repaired.len()
                     );
@@ -384,17 +397,12 @@ mod tests {
     }
     use Event::{Bytes, Id};
 
-    fn generated_with_thinking(
+    fn generated_with_decoder(
+        mut decoder: Decoder<'_>,
         events: &[Event<'_>],
         streamed: &mut String,
         thinking: &mut String,
     ) -> Result<(String, Vec<Call>), Failure> {
-        let tools = ["lookup", "next"].map(|name| Tool {
-            name: name.into(),
-            description: String::new(),
-            input_schema: json!({}),
-        });
-        let mut decoder = Decoder::new(&tools);
         let mut emit = |kind: EmitKind, text: &str| {
             match kind {
                 EmitKind::Text => streamed.push_str(text),
@@ -423,6 +431,32 @@ mod tests {
             }
         }
         decoder.finish(true, emit)
+    }
+
+    fn generated_with_thinking(
+        events: &[Event<'_>],
+        streamed: &mut String,
+        thinking: &mut String,
+    ) -> Result<(String, Vec<Call>), Failure> {
+        let tools = ["lookup", "next"].map(|name| Tool {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({}),
+        });
+        generated_with_decoder(Decoder::new(&tools, false), events, streamed, thinking)
+    }
+
+    fn generated_strict(
+        events: &[Event<'_>],
+        streamed: &mut String,
+    ) -> Result<(String, Vec<Call>), Failure> {
+        let tools = ["lookup", "next"].map(|name| Tool {
+            name: name.into(),
+            description: String::new(),
+            input_schema: json!({}),
+        });
+        let mut thinking = String::new();
+        generated_with_decoder(Decoder::new(&tools, true), events, streamed, &mut thinking)
     }
 
     fn generated(
@@ -592,7 +626,7 @@ mod tests {
         ] {
             let mut streamed = String::new();
             assert!(matches!(
-                generated(events, &mut streamed),
+                generated_strict(events, &mut streamed),
                 Err(Failure::Internal(_))
             ));
             assert!(streamed.is_empty());
@@ -671,5 +705,19 @@ mod tests {
             calls[0].input["cmd"].as_str().unwrap(),
             "cat << 'EOF'\necho \\'hi\\' \\$HOME\nEOF"
         );
+    }
+
+    #[test]
+    fn recovers_unparseable_tool_json_as_text_when_not_strict() {
+        let unclosed = br#"{"name":"bash","args":{"command":"cd /testbed && python - << 'EOF\"}}"#;
+        let mut streamed = String::new();
+        let (text, calls) = generated(
+            &[Id(INVOKE), Bytes(unclosed), Id(END), Id(EOS)],
+            &mut streamed,
+        )
+        .expect("unparseable tool JSON should fall back to assistant text instead of 500");
+        assert!(calls.is_empty());
+        assert_eq!(text, std::str::from_utf8(unclosed).unwrap());
+        assert_eq!(streamed, text);
     }
 }

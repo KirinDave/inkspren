@@ -670,15 +670,7 @@ impl GpuPatchStack {
     }
 
     fn refresh_cycle_target(&mut self) {
-        let env_disabled = std::env::var("INKSPREN_CYCLE_ESCAPE")
-            .map(|v| v == "0")
-            .unwrap_or(false);
-        let eff = if env_disabled && self.cycle_strength == 2 {
-            1
-        } else {
-            self.cycle_strength
-        };
-        self.cycle_target_slot = if eff >= 2 {
+        self.cycle_target_slot = if self.cycle_strength >= 2 {
             self.attn_actuators
                 .iter()
                 .find_map(|a| a.gate.map(|(slot, _)| slot))

@@ -225,14 +225,14 @@ Running uncapped `IQ3_XXS` evaluations on `AIME 2025` and `AIME 2026` (`--effort
 We A/B tested two candidate fixes against dormancy (`copy-repeated` 3-row JSON + healthy math) and escape:
 
 1. **Dual-rate neural L17 (`fast 15.274 / 0.90` + `slow 5.0 / 0.96, gt = 1.0`):** Stayed dormant on `copy-repeated` and 512-token `AIME 2025 #1`, and escaped `aime_2025_15` cleanly (`94/40,000 = 0.23%` damped tokens), but lowering a neural threshold still carries regression risk on long non-looping trajectories.
-2. **Exact-token-cycle fallback (`CycleEscape` in `crates/inkspren-gpu/src/implant/signal_bus.rs`, default on with `loop-escape`; `INKSPREN_CYCLE_ESCAPE=0` to disable):** Keeps the calibrated `tau = 15.274` L17 neural sensor untouched for soft/semantic loops, and maintains a per-sequence **512-token ring buffer** (`2 KiB`/seq, swapped inside `SignalState` under `serve`) watching committed decode token IDs on the CPU (<150 ns/tok, zero GPU syncs, `0.000e0` logit diff while dormant):
+2. **Exact-token-cycle fallback (`CycleEscape` in `crates/inkspren-gpu/src/implant/signal_bus.rs`, default on with `--loop-break 2`; `--loop-break 1` to disable):** Keeps the calibrated `tau = 15.274` L17 neural sensor untouched for soft/semantic loops, and maintains a per-sequence **512-token ring buffer** (`2 KiB`/seq, swapped inside `SignalState` under `serve`) watching committed decode token IDs on the CPU (<150 ns/tok, zero GPU syncs, `0.000e0` logit diff while dormant):
    - Periods `p = 1..=8`: requires `≥ 6` consecutive repeats and `≥ 18` tokens (leaves 3-row `copy-repeated` JSON untouched).
    - Periods `p = 9..=32`: requires `≥ 4` consecutive repeats and `≥ 36` tokens.
    - Periods `p = 33..=128`: requires `≥ 3` consecutive repeats and `≥ 99` tokens (catching period-55/60 bullet-list loops).
    - On detection, `CycleEscape` sets a 20-token cooldown and performs a single 4-byte H2D pulse (`5.0`) onto the existing `SignalBus("loop.l17_ema")` slot after `publish_verify_trial`, setting `Detector::CheckLive` so the very next step drops cleanly to scalar `B1` and zeroes `TOP16` for ~16 naturally decaying steps (`0.90^k`).
    - **Tiered `--loop-break` strength (`0`..`3`, default `2`):**
      - `0`: disables default `loop-escape` completely.
-     - `1`: Pass-3 L17 sparse MoE sensor → `TOP16=0.0×` only (`CycleEscape-512` dormant; also reachable via `INKSPREN_CYCLE_ESCAPE=0`).
+     - `1`: Pass-3 L17 sparse MoE sensor → `TOP16=0.0×` only (`CycleEscape-512` dormant).
      - `2` (**default**): L17 sensor + `CycleEscape` (`p <= 128`) → `TOP16=0.0×` (conservative, `25/26` bit-exact dormancy on `AIME 2026`).
      - `3` (**opt-in**): Widens `CycleEscape` to `p <= 512` (2048-token ring; `≥ 2` consecutive verbatim repeats for `129..=512`, i.e., `258..1024` identical tokens) plus a 2-step host-sampler ban of the exact predicted cycle-continuation token (`ring[head - p]`) **only** if the exact same verbatim period `p` re-triggers a second consecutive time within `max(4p, 64)` tokens (i.e. when `TOP16=0.0×` alone failed to break a degenerate SWA attractor).
 
@@ -258,7 +258,7 @@ All presets share the same CLI surface (`--patch <spec>`, repeatable, or configu
 
 | Preset / Spec | Hook Sites | Purpose |
 | :--- | :--- | :--- |
-| `loop-escape` *(default on)* | `PostMoeExperts` (L17 slot 47) + host `CycleEscape` (`p=1..=128`) → `SignalBus` → `PreAttnOutProj` (`TOP16`) | Closed-loop repetition escape (`tau = 15.274164`, `decay = 0.90`, `gt = 1.0`, `scale = 0.0`, plus exact-cycle fallback toggleable via `INKSPREN_CYCLE_ESCAPE=0`). |
+| `loop-escape` *(default on)* | `PostMoeExperts` (L17 slot 47) + host `CycleEscape` (`p=1..=128`) → `SignalBus` → `PreAttnOutProj` (`TOP16`) | Closed-loop repetition escape (`tau = 15.274164`, `decay = 0.90`, `gt = 1.0`, `scale = 0.0`, plus exact-cycle fallback controlled by `--loop-break`). |
 | `loop-escape:static` | `PreAttnOutProj` (`TOP16`) | Wave A unconditional `0.25×` head damping (kept for ablations). |
 | `loopcd[:alpha]` | `PreVisit`, `PostVisit` | Built-in `LoopCD-Hidden` pass-boundary residual guidance (default `alpha = 0.30`). |
 | `policy:<path>` | `PreOutputHead` | Compiled 4-matrix ReLU finite-state policy (`inkspren policy`, up to 26 single-token ASCII codes, `16×` RMS injection). |
