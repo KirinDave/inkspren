@@ -242,8 +242,11 @@ impl<'a> Decoder<'a> {
         if !header.is_empty() && name.as_bytes() != header {
             return Err(invalid_call("header and JSON names differ"));
         }
-        if !self.tools.iter().any(|tool| tool.name == name) {
-            return Err(invalid_call("undeclared tool name"));
+        // Allow well-formed calls even if the model hallucinated an undeclared
+        // tool name, so the caller can return `tool_result(is_error=true)` and
+        // let the agent recover instead of failing the turn with HTTP 500.
+        if name.is_empty() {
+            return Err(invalid_call("empty tool name"));
         }
         Ok(Call { name, input })
     }
@@ -466,7 +469,7 @@ mod tests {
             ],
             &[
                 Id(INVOKE),
-                Bytes(br#"{"name":"unknown","args":{}}"#),
+                Bytes(br#"{"name":"","args":{}}"#),
                 Id(END),
                 Id(EOS),
             ],

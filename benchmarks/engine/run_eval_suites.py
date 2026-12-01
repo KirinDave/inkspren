@@ -831,6 +831,8 @@ def run_arm_suites(
     retry_truncated: bool = False,
     log_tokens: bool = False,
     loop_break: int = 2,
+    llm_judge_model: str = "",
+    llm_judge_effort: str = "low",
 ) -> None:
     arm = ARMS[arm_name]
     port = find_free_port()
@@ -897,11 +899,31 @@ def run_arm_suites(
                     status, notes = "error", str(exc)[:300]
 
                 score_val: float | None = None
+                judge_meta: dict[str, Any] = {}
                 if status == "ok":
                     if task["kind"] == "math":
                         passed, extracted = grade_math(res["text"], task["expected"], integer_only=task["integer_only"])
                     elif task["kind"] == "hle":
                         passed, extracted = grade_hle(res["text"], task["expected"], task.get("answer_type", "exactMatch"))
+                        if llm_judge_model:
+                            sys.path.insert(0, str(REPO_ROOT / "benchmarks" / "harness"))
+                            from llm_judge import judge_answer
+
+                            jres = judge_answer(
+                                suite=suite,
+                                task_id=task["id"],
+                                question=task["prompt"],
+                                expected=task["expected"],
+                                output_text=res["text"],
+                                judge_model=llm_judge_model,
+                                judge_effort=llm_judge_effort,
+                            )
+                            judge_meta["heuristic_passed"] = passed
+                            judge_meta.update(jres)
+                            if not jres.get("judge_error"):
+                                passed = bool(jres["judge_passed"])
+                                if jres.get("judge_extracted"):
+                                    extracted = str(jres["judge_extracted"])[:120]
                     elif task["kind"] == "mrcr":
                         passed, extracted, score_val = grade_mrcr(res["text"], task["expected"], task["prefix"])
                     else:
@@ -924,6 +946,7 @@ def run_arm_suites(
                     "http_tok_s": res["http_tok_s"],
                     "stop_reason": res["stop_reason"],
                     "response_tail": res["text"][-400:],
+                    **judge_meta,
                 }
                 if score_val is not None:
                     metrics_dict["score"] = round(score_val, 4)
@@ -1111,6 +1134,8 @@ def main() -> int:
     ap.add_argument("--retry-truncated", action="store_true", help="Drop prior stop_reason=max_tokens rows and re-run them")
     ap.add_argument("--log-tokens", action="store_true", help="Pass --serve-log-tokens and mirror serve stderr live")
     ap.add_argument("--loop-break", type=int, default=2, choices=(0, 1, 2, 3), help="Closed-loop loop-break strength passed to inkspren serve (default 2)")
+    ap.add_argument("--llm-judge-model", default="", help="Optional local albedo proxy model (e.g. codex/gpt-6.2-sol) for HLE-Diamond grading + audit log")
+    ap.add_argument("--llm-judge-effort", default="low", help="Reasoning effort for --llm-judge-model (default: low)")
     args = ap.parse_args()
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -1145,6 +1170,8 @@ def main() -> int:
             retry_truncated=args.retry_truncated,
             log_tokens=args.log_tokens,
             loop_break=args.loop_break,
+            llm_judge_model=args.llm_judge_model,
+            llm_judge_effort=args.llm_judge_effort,
         )
     return 0
 

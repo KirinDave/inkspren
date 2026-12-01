@@ -4,12 +4,13 @@ use axum::http::header::HeaderMap;
 use std::fmt;
 
 pub const CONVERSATION_ID: &str = "x-conversation-id";
+pub const SESSION_ID: &str = "x-session-id";
 pub const OPENCODE_SESSION: &str = "x-opencode-session-id";
 pub const CLAUDE_CODE_SESSION: &str = "x-claude-code-session-id";
 pub const SESSION_HEADER: &str = "x-polytoken-session";
 pub const CONVERSATION_HEADER: &str = "x-polytoken-conversation";
 const MAX_VALUE_LEN: usize = 128;
-const OPENCODE_ALIASES: [&str; 3] = ["x-opencode-session", "x-session-affinity", "x-session-id"];
+const OPENCODE_ALIASES: [&str; 3] = ["x-opencode-session", "x-session-affinity", SESSION_ID];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum PrefixAccess {
@@ -67,6 +68,7 @@ impl PrefixAccess {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub enum PrefixScope {
     Conversation(String),
+    Session(String),
     OpenCode(String),
     ClaudeCode(String),
     Polytoken {
@@ -78,9 +80,10 @@ pub enum PrefixScope {
 impl PrefixScope {
     pub fn bytes(&self) -> u64 {
         match self {
-            Self::Conversation(id) | Self::OpenCode(id) | Self::ClaudeCode(id) => {
-                id.capacity() as u64
-            }
+            Self::Conversation(id)
+            | Self::Session(id)
+            | Self::OpenCode(id)
+            | Self::ClaudeCode(id) => id.capacity() as u64,
             Self::Polytoken {
                 session,
                 conversation,
@@ -115,6 +118,13 @@ impl PrefixScope {
                 session: single_value(headers, SESSION_HEADER)?.to_owned(),
                 conversation: single_value(headers, CONVERSATION_HEADER)?.to_owned(),
             }),
+            (false, false, false, false)
+                if headers.contains_key(SESSION_ID)
+                    && !headers.contains_key("x-opencode-session")
+                    && !headers.contains_key("x-session-affinity") =>
+            {
+                Some(Self::Session(single_value(headers, SESSION_ID)?.to_owned()))
+            }
             _ => None,
         }
     }
@@ -233,6 +243,19 @@ mod tests {
                 "{session:?} / {conversation:?}"
             );
         }
+    }
+
+    #[test]
+    fn standalone_session_id_names_a_scope() {
+        let mut headers = HeaderMap::new();
+        headers.insert(SESSION_ID, HeaderValue::from_static("harbor-trial-123"));
+        assert_eq!(
+            PrefixAccess::from_headers(&headers),
+            PrefixAccess::Scoped(PrefixScope::Session("harbor-trial-123".into()))
+        );
+        // Mixing with an orphaned OpenCode alias stays Cold (ambiguous).
+        headers.insert("x-session-affinity", HeaderValue::from_static("harbor-trial-123"));
+        assert_eq!(PrefixAccess::from_headers(&headers), PrefixAccess::Cold);
     }
 
     #[test]

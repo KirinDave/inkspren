@@ -148,6 +148,11 @@ def grade_task(task: dict[str, Any], output_text: str, work_dir: Path) -> tuple[
     if grader == "contains":
         expected = str(task["expected"])
         return (expected in output_text), {"expected": expected}
+    if grader == "normalized_contains":
+        expected = str(task["expected"]).strip()
+        norm_out = re.sub(r"\s+", " ", output_text.lower())
+        norm_exp = re.sub(r"\s+", " ", expected.lower())
+        return (bool(norm_exp) and norm_exp in norm_out), {"expected": expected}
     if grader == "shell_test":
         cmd = task["test_cmd"]
         res = subprocess.run(cmd, shell=True, cwd=work_dir, capture_output=True, text=True, timeout=120)
@@ -253,6 +258,13 @@ def main() -> int:
     ap.add_argument("--max-tool-turns", type=int, default=30)
     ap.add_argument("--timeout", type=int, default=900)
     ap.add_argument("--limit", type=int, default=0, help="Run only first N tasks (0 = all)")
+    ap.add_argument("--log-tokens", action="store_true", help="Pass --serve-log-tokens to inkspren serve")
+    ap.add_argument(
+        "--llm-judge-model",
+        default="",
+        help="Optional local albedo proxy model (e.g. codex/gpt-6.2-sol) for LLM-as-a-judge grading + reasoning audit log",
+    )
+    ap.add_argument("--llm-judge-effort", default="low", help="Reasoning effort for --llm-judge-model (default: low)")
     ap.add_argument("--rebuild-image", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
@@ -303,10 +315,20 @@ def main() -> int:
                 args.model,
                 "--port",
                 str(port),
+                "--parking-ram-mib",
+                "32768",
                 *KV_ARM_FLAGS[args.arm],
             ]
+            if args.log_tokens:
+                serve_cmd.append("--serve-log-tokens")
             print(f"[harness] launching local server: {' '.join(serve_cmd)}", flush=True)
-            ink_proc = subprocess.Popen(serve_cmd, cwd=REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            ink_proc = subprocess.Popen(
+                serve_cmd,
+                cwd=REPO_ROOT,
+                stdout=None if args.log_tokens else subprocess.PIPE,
+                stderr=None if args.log_tokens else subprocess.PIPE,
+                text=True,
+            )
             wait_for_inkspren(port, ink_proc)
             sock_path = tmp_run / "inkspren.sock"
             bridge_proc = subprocess.Popen(
@@ -349,6 +371,22 @@ def main() -> int:
                 codex_auth_dir=codex_auth,
             )
             passed, grade_meta = grade_task(task, stdout, work_dir)
+            if args.llm_judge_model and task.get("expected") is not None:
+                from llm_judge import judge_answer
+
+                jres = judge_answer(
+                    suite=args.suite,
+                    task_id=tid,
+                    question=task["prompt"],
+                    expected=str(task["expected"]),
+                    output_text=stdout.strip(),
+                    judge_model=args.llm_judge_model,
+                    judge_effort=args.llm_judge_effort,
+                )
+                grade_meta["heuristic_passed"] = passed
+                grade_meta.update(jres)
+                if not jres.get("judge_error"):
+                    passed = bool(jres["judge_passed"])
             proxy_blocked = 0
             proxy_log = out_dir / "proxy.jsonl"
             if proxy_log.exists():

@@ -118,8 +118,8 @@ def start_inkspren_server(
         str(port),
         "--effort",
         effort,
-        "--active-requests",
-        "1",
+        "--parking-ram-mib",
+        "32768",
         *arm_cfg["extra_flags"],
     ]
     if log_tokens:
@@ -130,9 +130,9 @@ def start_inkspren_server(
 
 def litellm_registry_payload(model_id: str) -> dict[str, Any]:
     entry = {
-        "max_tokens": 32768,
-        "max_input_tokens": 500000,
-        "max_output_tokens": 32768,
+        "max_tokens": 1000000,
+        "max_input_tokens": 10000000,
+        "max_output_tokens": 1000000,
         "input_cost_per_token": 0.0,
         "output_cost_per_token": 0.0,
         "litellm_provider": "anthropic",
@@ -160,6 +160,7 @@ def build_harbor_cmd(
     effort: str,
     timeout_mult: float,
     registry_file: Path | None,
+    extra_compose: Path | None,
     dry_run: bool,
 ) -> list[str]:
     spec = SUITES[suite_key]
@@ -196,7 +197,7 @@ def build_harbor_cmd(
         "--yes",
     ]
     if agent == "mini-swe-agent":
-        cmd.extend(["--ak", "cost_limit=0", "--ak", "max_tokens=16384"])
+        cmd.extend(["--ak", "cost_limit=0", "--ak", "max_tokens=1000000"])
         if registry_file is not None:
             cmd.extend(["--ak", f"litellm_model_registry_file={registry_file}"])
     elif agent == "pi":
@@ -205,12 +206,14 @@ def build_harbor_cmd(
                 "--ak",
                 "model_api=anthropic-messages",
                 "--ak",
-                "context_window=500000",
+                "context_window=10000000",
                 "--ak",
-                "max_output_tokens=16384",
+                "max_output_tokens=1000000",
             ]
         )
 
+    if extra_compose is not None:
+        cmd.extend(["--extra-docker-compose", str(extra_compose)])
     for pat in include_tasks:
         cmd.extend(["--include-task-name", pat])
     for pat in exclude_tasks:
@@ -346,6 +349,12 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="Print resolved Harbor JobConfig without running GPU/Docker")
     ap.add_argument("--ingest-job", default="", help="Only ingest an existing Harbor job directory into results JSONL")
     ap.add_argument("--rebuild-report", action="store_true")
+    ap.add_argument(
+        "--network-mode",
+        default="bridge",
+        choices=("bridge", "host", "compose"),
+        help="Docker network mode for Harbor's main container (`bridge` uses docker0 so 172.17.0.1 is reachable through NixOS firewall).",
+    )
     args = ap.parse_args()
 
     if args.ingest_job:
@@ -375,6 +384,14 @@ def main() -> int:
             reg_path = Path(tmpdir) / "litellm_registry.json"
             reg_path.write_text(json.dumps(litellm_registry_payload(DEFAULT_MODEL_ID), indent=2), encoding="utf-8")
 
+        extra_compose: Path | None = None
+        if args.network_mode != "compose":
+            extra_compose = Path(tmpdir) / "docker-compose-net.yaml"
+            extra_compose.write_text(
+                f"services:\n  main:\n    network_mode: {args.network_mode}\n",
+                encoding="utf-8",
+            )
+
         harbor_cmd = build_harbor_cmd(
             suite_key=args.suite,
             base_url=base_url,
@@ -387,6 +404,7 @@ def main() -> int:
             effort=args.effort,
             timeout_mult=args.timeout_multiplier,
             registry_file=reg_path,
+            extra_compose=extra_compose,
             dry_run=args.dry_run,
         )
 
@@ -410,6 +428,16 @@ def main() -> int:
             env = os.environ.copy()
             env.setdefault("ANTHROPIC_API_KEY", "inkspren-local")
             env["ANTHROPIC_API_BASE"] = base_url
+            # Allow Harbor's `git clone` of gated HuggingFace datasets (e.g. datacurve/deep-swe)
+            # to authenticate using the user's existing ~/.cache/huggingface/token without prompting.
+            hf_tok_path = Path.home() / ".cache" / "huggingface" / "token"
+            if hf_tok_path.exists():
+                env.setdefault("GIT_TERMINAL_PROMPT", "0")
+                env["GIT_CONFIG_COUNT"] = "1"
+                env["GIT_CONFIG_KEY_0"] = "credential.https://huggingface.co.helper"
+                env["GIT_CONFIG_VALUE_0"] = (
+                    '!f() { test "$1" = get && printf "username=hf\\npassword=%s\\n" "$(cat ~/.cache/huggingface/token)"; }; f'
+                )
             print("[harbor-runner] launching:\n  " + " ".join(harbor_cmd), flush=True)
             rc = subprocess.run(harbor_cmd, env=env).returncode
             print(f"[harbor-runner] harbor exited with code {rc}", flush=True)

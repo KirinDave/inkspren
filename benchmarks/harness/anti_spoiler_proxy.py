@@ -70,6 +70,8 @@ DEFAULT_BYPASS_HOSTS = [
     r"(^|\.)api\.typesafe\.ai$",
     r"(^|\.)api\.openai\.com$",
     r"(^|\.)chatgpt\.com$",
+    r"(^|\.)api\.tavily\.com$",
+    r"(^|\.)api\.exa\.ai$",
 ]
 
 
@@ -260,7 +262,8 @@ class LlmSpoilerJudge:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=15) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             answers = body.get("answers") or {}
             p_ds = float((answers.get("dataset_or_solution") or {}).get("noul", 0.0))

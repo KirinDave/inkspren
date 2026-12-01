@@ -771,11 +771,9 @@ async fn messages(State(app): State<App>, req: HttpRequest) -> Result<Response, 
     if app.jobs.is_closed() {
         return Err(ApiError::unavailable());
     }
-    if req.headers().contains_key("anthropic-beta") {
-        return Err(ApiError::invalid(
-            "anthropic-beta options are not supported",
-        ));
-    }
+    // Standard Anthropic SDK clients (pi, LiteLLM, Claude Code) routinely send
+    // `anthropic-beta` (e.g. interleaved-thinking, fine-grained-tool-streaming,
+    // prompt-caching); ignore it rather than failing with 400.
     // Borrow the conversation scope before the body; a request without one is cold.
     let prefix_access = PrefixAccess::from_headers(req.headers());
     // Admit before consuming the body so concurrent requests cannot queue or buffer large inputs.
@@ -878,9 +876,19 @@ fn decode_request(
             "temperature",
             "top_k",
             "top_p",
+            "thinking",
+            "output_config",
+            "metadata",
         ],
         "request",
     )?;
+    for opt in ["thinking", "output_config", "metadata"] {
+        if let Some(value) = obj.get(opt) {
+            if !value.is_object() {
+                return Err(ApiError::invalid(format!("{opt} must be a JSON object")));
+            }
+        }
+    }
     let streaming = match obj.get("stream") {
         Some(value) => value
             .as_bool()

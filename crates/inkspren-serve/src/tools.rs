@@ -108,9 +108,17 @@ fn decode_tool(
             "description",
             "input_schema",
             "cache_control",
+            "eager_input_streaming",
         ],
         field,
     )?;
+    if let Some(eager) = tool.get("eager_input_streaming") {
+        if !eager.is_boolean() {
+            return Err(ApiError::invalid(format!(
+                "{field}.eager_input_streaming must be a boolean"
+            )));
+        }
+    }
     if let Some(kind) = tool.get("type") {
         if kind.as_str() != Some("custom") {
             return Err(ApiError::invalid(format!(
@@ -337,10 +345,13 @@ fn decode_assistant<'a>(
                     )));
                 }
                 let name = string(block, "name", &field)?;
-                if !declared.contains(name) {
+                if declared.is_empty() {
                     return Err(ApiError::invalid(format!(
                         "{field}: undeclared tool {name:?}"
                     )));
+                }
+                if name.is_empty() {
+                    return Err(ApiError::invalid(format!("{field}.name must not be empty")));
                 }
                 let input = block
                     .get("input")
@@ -779,7 +790,7 @@ mod tests {
         }
         for block in [
             json!({"type":"tool_use", "name":"lookup", "input":{}}),
-            json!({"type":"tool_use", "id":a, "name":"missing", "input":{}}),
+            json!({"type":"tool_use", "id":a, "name":"", "input":{}}),
             json!({"type":"tool_use", "id":a, "name":"lookup", "input":"{}"}),
             json!({"type":"tool_use", "id":a, "name":"lookup", "input":{}, "caller":{}}),
         ] {
