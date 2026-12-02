@@ -29,6 +29,7 @@ pub struct Planes {
 pub struct Native {
     engine: Engine,
     position: usize,
+    allow_sparse: bool,
 }
 
 impl Native {
@@ -39,6 +40,22 @@ impl Native {
         guidance: Guidance,
         drafter: DrafterChoice,
     ) -> Result<Self> {
+        Self::open_with_mode(path, registered_iq3, cap, guidance, drafter, false)
+    }
+
+    pub fn open_with_mode(
+        path: &str,
+        registered_iq3: bool,
+        cap: Option<usize>,
+        guidance: Guidance,
+        drafter: DrafterChoice,
+        kv8_auto_sparse: bool,
+    ) -> Result<Self> {
+        let encoding = if kv8_auto_sparse {
+            Encoding::Kv8
+        } else {
+            Encoding::Fp16
+        };
         #[allow(unused_mut)]
         let mut engine = Engine::load_encoded(
             path,
@@ -48,13 +65,17 @@ impl Native {
             guidance,
             Profile::Fast,
             reload::Placement::Untracked,
-            Encoding::Fp16,
+            encoding,
         )?;
         if engine.guidance() != guidance || !engine.prefill.is_fast() {
             return Err(CartridgeGpuError::GuidanceOrProfileMismatch.into());
         }
         if engine.model.uses_packed_iq() && !engine.device.uses_native_iq3_prefill() {
             return Err(CartridgeGpuError::RequiresNativeExperts.into());
+        }
+        #[cfg(feature = "rocm")]
+        if kv8_auto_sparse && engine.model.uses_packed_iq() {
+            engine.pager_policy.auto_sparse = true;
         }
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         engine.configure_cartridge_drafter(std::path::Path::new(path), registered_iq3, drafter)?;
@@ -63,7 +84,20 @@ impl Native {
         Ok(Self {
             engine,
             position: 0,
+            allow_sparse: kv8_auto_sparse,
         })
+    }
+
+    pub fn kv_mode_label(&self) -> &'static str {
+        if self.allow_sparse {
+            "kv8+sparse-kv4"
+        } else {
+            "fp16"
+        }
+    }
+
+    pub fn enable_loop_escape(&mut self) -> Result<()> {
+        self.engine.attach_patches("run", &[], false, 2, false, None)
     }
 
     pub fn tokenizer(&self) -> Tokenizer {
@@ -98,6 +132,9 @@ impl Native {
 
     pub fn prepare(&mut self, end: usize) -> Result<()> {
         self.engine.check_position(end)?;
+        if self.allow_sparse {
+            return self.engine.reserve_token_tape(end);
+        }
         if self.engine.pager.is_none() {
             self.engine.cache.reserve_dense(
                 end,
@@ -118,6 +155,26 @@ impl Native {
             .into());
         }
         self.engine.reserve_token_tape(end)
+    }
+
+    pub fn splice_cartridge(
+        &mut self,
+        cart: &inkspren_core::ikv::MountedIkv,
+        ids: &[u32],
+        src: Range<usize>,
+        is_eof: bool,
+    ) -> Result<&'static str> {
+        let end = self
+            .position
+            .checked_add(ids.len())
+            .ok_or(CartridgeGpuError::PositionOverflow)?;
+        self.engine.check_position(end)?;
+        let mode = self
+            .engine
+            .splice_cartridge_range(cart, ids, src, self.position, is_eof)?
+            .ok_or(CartridgeGpuError::InvalidKvGeometry)?;
+        self.position = end;
+        Ok(mode)
     }
 
     pub fn prefill(&mut self, ids: &[u32]) -> Result<u32> {
@@ -144,6 +201,22 @@ impl Native {
         first: u32,
         max: usize,
         eos: u32,
+        on_token: impl FnMut(u32),
+    ) -> Result<bool> {
+        self.generate_sampled(first, max, eos, 0.0, 1, 1.0, 0, on_token)
+    }
+
+    /// Runs sampled (or greedy when `temp <= 0.0`) decoding from `first`, with any attached
+    /// speculative drafter and loop-escape implants active.
+    pub fn generate_sampled(
+        &mut self,
+        first: u32,
+        max: usize,
+        eos: u32,
+        temp: f32,
+        top_k: usize,
+        top_p: f32,
+        seed: u64,
         mut on_token: impl FnMut(u32),
     ) -> Result<bool> {
         if first as usize >= self.vocab() {
@@ -153,7 +226,7 @@ impl Native {
         if cap == 0 {
             return Ok(false);
         }
-        let mut sampler = Sampler::new(0.0, 1, 1.0, self.engine.model.softcap, 0);
+        let mut sampler = Sampler::new(temp, top_k, top_p, self.engine.model.softcap, seed);
         let mut session = Session {
             engine: &mut self.engine,
             eos,
@@ -180,38 +253,154 @@ impl Native {
         {
             return Err(CartridgeGpuError::ReadOutsideLiveRows.into());
         }
-        let heads = self
-            .slot_map()
-            .into_iter()
-            .filter(|&is_full| is_full == (family == Family::Full))
-            .count()
-            * NKV;
+        let slots: Vec<usize> = (0..N_SLOT)
+            .filter(|&s| self.engine.cache.is_full(s) == (family == Family::Full))
+            .collect();
+        let heads = slots.len() * NKV;
         let row_words = rows.len() * HD;
         let mut out = Planes {
             keys: vec![0; heads * row_words],
             values: vec![0; heads * row_words],
         };
+        if rows.is_empty() {
+            return Ok(out);
+        }
         let dev = &self.engine.device;
+        let encoding = self.engine.cache.encoding();
+        let vw = encoding.vector_words();
         let src = match family {
             Family::Full => dev.full.buffer(),
             Family::Sliding => dev.swa.buffer(),
         };
-        for (i, [kb, vb, cap]) in self.heads(family).enumerate() {
-            transfer_ranges(rows.clone(), cap, |physical, logical| {
-                let local = i * row_words + logical.start * HD..i * row_words + logical.end * HD;
-                let words = physical.start * HD..physical.end * HD;
-                dev.stream.memcpy_dtoh(
-                    &src.slice(kb + words.start..kb + words.end),
-                    &mut out.keys[local.clone()],
-                )?;
-                dev.stream.memcpy_dtoh(
-                    &src.slice(vb + words.start..vb + words.end),
-                    &mut out.values[local],
-                )?;
-                Ok(())
-            })?;
+
+        // Read dense or recent-ring rows from `src` into `out` at logical offset `dst_off`.
+        let read_dense_slot = |slot_ord: usize,
+                               slot: usize,
+                               sub_rows: Range<usize>,
+                               dst_off: usize,
+                               out: &mut Planes|
+         -> Result<()> {
+            if sub_rows.is_empty() {
+                return Ok(());
+            }
+            let (k_base, v_base, cap) = self.engine.cache.slot(slot);
+            let cap = cap as usize;
+            let n = sub_rows.len();
+            if !encoding.is_kv8() {
+                for g in 0..NKV {
+                    let head_idx = slot_ord * NKV + g;
+                    let kb = k_base as usize + g * cap * HD;
+                    let vb = v_base as usize + g * cap * HD;
+                    transfer_ranges(sub_rows.clone(), cap, |physical, logical| {
+                        let local = head_idx * row_words + (dst_off + logical.start) * HD
+                            ..head_idx * row_words + (dst_off + logical.end) * HD;
+                        let words = physical.start * HD..physical.end * HD;
+                        dev.stream.memcpy_dtoh(
+                            &src.slice(kb + words.start..kb + words.end),
+                            &mut out.keys[local.clone()],
+                        )?;
+                        dev.stream.memcpy_dtoh(
+                            &src.slice(vb + words.start..vb + words.end),
+                            &mut out.values[local],
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                dev.stream.synchronize()?;
+            } else {
+                let mut k_tmp = vec![0u16; NKV * n * vw];
+                let mut v_tmp = vec![0u16; NKV * n * vw];
+                for g in 0..NKV {
+                    let kb = k_base as usize + g * cap * vw;
+                    let vb = v_base as usize + g * cap * vw;
+                    transfer_ranges(sub_rows.clone(), cap, |physical, logical| {
+                        let local = g * n * vw + logical.start * vw..g * n * vw + logical.end * vw;
+                        let words = physical.start * vw..physical.end * vw;
+                        dev.stream.memcpy_dtoh(
+                            &src.slice(kb + words.start..kb + words.end),
+                            &mut k_tmp[local.clone()],
+                        )?;
+                        dev.stream.memcpy_dtoh(
+                            &src.slice(vb + words.start..vb + words.end),
+                            &mut v_tmp[local],
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                dev.stream.synchronize()?;
+                for g in 0..NKV {
+                    let head_idx = slot_ord * NKV + g;
+                    for r in 0..n {
+                        let src_off = (g * n + r) * vw;
+                        let dst = head_idx * row_words + (dst_off + r) * HD;
+                        decode_kv8_row_to_fp16(
+                            &k_tmp[src_off..src_off + vw],
+                            &mut out.keys[dst..dst + HD],
+                        );
+                        decode_kv8_row_to_fp16(
+                            &v_tmp[src_off..src_off + vw],
+                            &mut out.values[dst..dst + HD],
+                        );
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        if family == Family::Full {
+            if let Some(pool) = self.engine.pager.as_ref().and_then(|p| p.wht.as_ref()) {
+                const PAGE_ROWS: usize = super::cache::pager::wht::PAGE_ROWS;
+                for (slot_ord, &slot) in slots.iter().enumerate() {
+                    let visit = &pool.visits[slot];
+                    let packed_rows = visit.rows;
+                    let packed_start = rows.start;
+                    let packed_end = rows.end.min(packed_rows);
+                    if packed_start < packed_end {
+                        let first_page = packed_start / PAGE_ROWS;
+                        let last_page = (packed_end - 1) / PAGE_ROWS;
+                        for p in first_page..=last_page {
+                            let page_words = match &visit.pages[p] {
+                                super::cache::pager::wht::Page::Device(owner) => {
+                                    let w = dev.stream.clone_dtoh(owner.buffer())?;
+                                    dev.stream.synchronize()?;
+                                    w
+                                }
+                                super::cache::pager::wht::Page::Backed(loc) => {
+                                    pool.cold.read_page(*loc)?
+                                }
+                            };
+                            let r0 = (p * PAGE_ROWS).max(packed_start);
+                            let r1 = ((p + 1) * PAGE_ROWS).min(packed_end);
+                            decode_wht_kv4_page_rows(
+                                &page_words,
+                                slot as u32,
+                                (r0 - p * PAGE_ROWS)..(r1 - p * PAGE_ROWS),
+                                slot_ord,
+                                r0 - rows.start,
+                                row_words,
+                                &mut out,
+                            );
+                        }
+                    }
+                    let recent_start = rows.start.max(packed_rows);
+                    let recent_end = rows.end;
+                    if recent_start < recent_end {
+                        read_dense_slot(
+                            slot_ord,
+                            slot,
+                            recent_start..recent_end,
+                            recent_start - rows.start,
+                            &mut out,
+                        )?;
+                    }
+                }
+                return Ok(out);
+            }
         }
-        dev.stream.synchronize()?;
+
+        for (slot_ord, &slot) in slots.iter().enumerate() {
+            read_dense_slot(slot_ord, slot, rows.clone(), 0, &mut out)?;
+        }
         Ok(out)
     }
 
@@ -471,7 +660,130 @@ pub(crate) fn encode_fp16_rows_to_kv8(src: &[u16], dst: &mut [u16]) {
     });
 }
 
-#[cfg(all(feature = "serve", feature = "cartridge"))]
+#[cfg(feature = "cartridge")]
+fn decode_kv8_row_to_fp16(src: &[u16], dst: &mut [u16]) {
+    debug_assert_eq!(src.len(), HD / 2);
+    debug_assert_eq!(dst.len(), HD);
+    let mut bytes = [0u8; HD];
+    for (i, &w) in src.iter().enumerate() {
+        let le = w.to_le_bytes();
+        bytes[2 * i] = le[0];
+        bytes[2 * i + 1] = le[1];
+    }
+    let code = (u32::from(bytes[0] & 1) << 7)
+        | (u32::from(bytes[1] & 1) << 6)
+        | (u32::from(bytes[2] & 1) << 5)
+        | (u32::from(bytes[3] & 1) << 4)
+        | (u32::from(bytes[4] & 1) << 3)
+        | (u32::from(bytes[5] & 1) << 2)
+        | (u32::from(bytes[6] & 1) << 1)
+        | u32::from(bytes[7] & 1);
+    let scale = kv8_scale(code);
+    for lane in 0..HD {
+        let val = (bytes[lane] as i8 as f32) * scale;
+        dst[lane] = inkspren_core::ikv::f32_to_f16(val);
+    }
+}
+
+#[cfg(feature = "cartridge")]
+#[inline]
+fn wht_pool_sign(visit: u32, head: u32, dim: u32) -> f32 {
+    let mut h = visit
+        .wrapping_mul(2654435761)
+        ^ head.wrapping_mul(2246822519)
+        ^ dim.wrapping_mul(3266489917);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85ebca6b);
+    h ^= h >> 13;
+    if (h & 1) != 0 { -1.0 } else { 1.0 }
+}
+
+#[cfg(feature = "cartridge")]
+#[inline]
+fn wht128_inplace(x: &mut [f32; HD]) {
+    let mut step = 1usize;
+    while step < HD {
+        let mut i = 0usize;
+        while i < HD {
+            for j in 0..step {
+                let a = x[i + j];
+                let b = x[i + j + step];
+                x[i + j] = a + b;
+                x[i + j + step] = a - b;
+            }
+            i += step * 2;
+        }
+        step <<= 1;
+    }
+    const INV_SQRT_128: f32 = 0.088_388_35;
+    for v in x.iter_mut() {
+        *v *= INV_SQRT_128;
+    }
+}
+
+#[cfg(feature = "cartridge")]
+fn decode_wht_kv4_page_rows(
+    page_words: &[u16],
+    visit: u32,
+    local_rows: Range<usize>,
+    slot_ord: usize,
+    dst_row_off: usize,
+    row_words: usize,
+    out: &mut Planes,
+) {
+    const PAGE_ROWS: usize = super::cache::pager::wht::PAGE_ROWS;
+    const VECS_PER_PLANE: usize = NKV * PAGE_ROWS;
+    // Layout matches wht_pool.h (Mode::KV4, pool_pages=1):
+    //   [0 .. 16*VECS_PER_PLANE) u32: K codes (32 u16 per vector)
+    //   [16*VECS_PER_PLANE .. 32*VECS_PER_PLANE) u32: V codes (32 u16 per vector)
+    //   [64*VECS_PER_PLANE .. 65*VECS_PER_PLANE) u16: K f16 scales
+    //   [65*VECS_PER_PLANE .. 66*VECS_PER_PLANE) u16: V f16 scales
+    const WORDS_PER_VEC_U16: usize = 32; // 16 u32 words = 128 4-bit nibbles
+    const V_CODE_OFF_U16: usize = VECS_PER_PLANE * WORDS_PER_VEC_U16;
+    const K_SCALE_OFF_U16: usize = 2 * V_CODE_OFF_U16;
+    const V_SCALE_OFF_U16: usize = K_SCALE_OFF_U16 + VECS_PER_PLANE;
+    debug_assert_eq!(page_words.len(), V_SCALE_OFF_U16 + VECS_PER_PLANE);
+
+    let lut = inkspren_core::ikv::h2f_lut();
+    let mut vec_f32 = [0.0f32; HD];
+
+    for g in 0..NKV {
+        let head_idx = slot_ord * NKV + g;
+        for (rel, row) in local_rows.clone().enumerate() {
+            let at = g * PAGE_ROWS + row;
+            let dst = head_idx * row_words + (dst_row_off + rel) * HD;
+
+            for value in [false, true] {
+                let code_off = (if value { V_CODE_OFF_U16 } else { 0 }) + at * WORDS_PER_VEC_U16;
+                let sc_bits = page_words[(if value { V_SCALE_OFF_U16 } else { K_SCALE_OFF_U16 }) + at];
+                let scale = lut[sc_bits as usize];
+
+                for w_idx in 0..16usize {
+                    let lo = u32::from(page_words[code_off + 2 * w_idx]);
+                    let hi = u32::from(page_words[code_off + 2 * w_idx + 1]);
+                    let word = lo | (hi << 16);
+                    let base_d = w_idx * 8;
+                    for sub in 0..8usize {
+                        let q = ((word >> (sub * 4)) & 0xF) as i32 - 8;
+                        vec_f32[base_d + sub] = (q as f32) * scale;
+                    }
+                }
+                wht128_inplace(&mut vec_f32);
+                let target = if value {
+                    &mut out.values[dst..dst + HD]
+                } else {
+                    &mut out.keys[dst..dst + HD]
+                };
+                for d in 0..HD {
+                    let v = vec_f32[d] * wht_pool_sign(visit, g as u32, d as u32);
+                    target[d] = inkspren_core::ikv::f32_to_f16(v);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "cartridge")]
 impl Engine {
     fn write_preencoded_planes_slice(
         &mut self,
@@ -784,4 +1096,81 @@ fn kv8_encoder_round_trips_scale_and_values() {
             expected[i]
         );
     }
+    // Also verify decode_kv8_row_to_fp16 round-trips cleanly.
+    let mut decoded = [0u16; HD];
+    decode_kv8_row_to_fp16(&dst, &mut decoded);
+    for i in 0..HD {
+        let v = lut[decoded[i] as usize];
+        assert!(
+            (v - expected[i]).abs() <= 2.5 * s + 1e-2,
+            "decoded lane {i}: got={v} expected={} scale={s}",
+            expected[i]
+        );
+    }
+}
+
+#[cfg(all(test, feature = "cartridge"))]
+#[test]
+fn wht_kv4_page_decode_round_trips_rotated_nibbles() {
+    const PAGE_ROWS: usize = super::cache::pager::wht::PAGE_ROWS;
+    const VECS_PER_PLANE: usize = NKV * PAGE_ROWS;
+    const WORDS_PER_VEC_U16: usize = 32;
+    const V_CODE_OFF_U16: usize = VECS_PER_PLANE * WORDS_PER_VEC_U16;
+    const K_SCALE_OFF_U16: usize = 2 * V_CODE_OFF_U16;
+    const V_SCALE_OFF_U16: usize = K_SCALE_OFF_U16 + VECS_PER_PLANE;
+
+    let mut page = vec![0u16; V_SCALE_OFF_U16 + VECS_PER_PLANE];
+    let visit = 5u32;
+    let g = 3usize;
+    let row = 7usize;
+    let at = g * PAGE_ROWS + row;
+
+    // Construct a known K vector and pack it using wht_pool.h's exact forward path.
+    let mut orig = [0.0f32; HD];
+    for d in 0..HD {
+        orig[d] = ((d as f32) - 64.0) * 0.05;
+    }
+    let mut rot = [0.0f32; HD];
+    for d in 0..HD {
+        rot[d] = orig[d] * wht_pool_sign(visit, g as u32, d as u32);
+    }
+    wht128_inplace(&mut rot);
+    let max_abs = rot.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+    let sc = (max_abs / 7.0).max(1e-7);
+    let sc_f16 = inkspren_core::ikv::f32_to_f16(sc);
+    page[K_SCALE_OFF_U16 + at] = sc_f16;
+    let code_off = at * WORDS_PER_VEC_U16;
+    for w_idx in 0..16usize {
+        let mut word = 0u32;
+        for sub in 0..8usize {
+            let q = ((rot[w_idx * 8 + sub] / sc).round_ties_even() as i32).clamp(-7, 7) + 8;
+            word |= (q as u32 & 0xF) << (sub * 4);
+        }
+        page[code_off + 2 * w_idx] = (word & 0xFFFF) as u16;
+        page[code_off + 2 * w_idx + 1] = (word >> 16) as u16;
+    }
+
+    let mut out = Planes {
+        keys: vec![0u16; NKV * 2 * HD],
+        values: vec![0u16; NKV * 2 * HD],
+    };
+    decode_wht_kv4_page_rows(&page, visit, row..row + 1, 0, 1, 2 * HD, &mut out);
+    let lut = inkspren_core::ikv::h2f_lut();
+    let dst = g * (2 * HD) + HD;
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    let mut mse = 0.0f64;
+    for d in 0..HD {
+        let got = lut[out.keys[dst + d] as usize] as f64;
+        let exp = orig[d] as f64;
+        dot += got * exp;
+        na += got * got;
+        nb += exp * exp;
+        mse += (got - exp) * (got - exp);
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    let rmse = (mse / HD as f64).sqrt();
+    assert!(cos > 0.99, "unexpectedly low WHT-KV4 cosine similarity: {cos}");
+    assert!(rmse < 0.30, "unexpectedly large WHT-KV4 RMSE: {rmse}");
 }

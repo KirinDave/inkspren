@@ -11,8 +11,6 @@ use std::{io::Write, ops::Range, path::Path, time::Instant};
 
 mod verify;
 
-const PREFIX: &str = "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>";
-
 struct Export<'a> {
     engine: &'a Native,
     origin: usize,
@@ -57,17 +55,19 @@ pub(super) fn parse_lines(value: &str) -> CliResult<SliceSpec> {
 fn with_engine(
     settings: &CartridgeSettings,
     drafter: DrafterChoice,
+    kv8_auto_sparse: bool,
     action: impl FnOnce(&mut Native, &Tokenizer) -> CliResult<()>,
 ) -> CliResult<()> {
     let load = Instant::now();
     let (model, registered_iq3) =
         crate::cli::resolve_model_path(settings.model.as_deref().unwrap_or("auto"))?;
-    let mut engine = Native::open(
+    let mut engine = Native::open_with_mode(
         &model,
         registered_iq3,
         settings.ctx,
         Guidance::Hidden,
         drafter,
+        kv8_auto_sparse,
     )
     .map_err(crate::cli::enrich_gpu_error)?;
     if engine.guidance() != Guidance::Hidden {
@@ -79,20 +79,23 @@ fn with_engine(
     }
     let tk = engine.tokenizer();
     eprintln!(
-        "[ikv] effective backend=rocm profile=fast guidance=hidden kv=fp16 load_ms={:.3}",
+        "[ikv] effective backend=rocm profile=fast guidance=hidden kv={} load_ms={:.3}",
+        engine.kv_mode_label(),
         ms(load)
     );
     action(&mut engine, &tk)
 }
 
 pub(super) fn pack_command(args: PackArgs, settings: CartridgeSettings) -> CliResult<()> {
-    with_engine(&settings, DrafterChoice::Off, |engine, tk| {
+    let kv8_auto_sparse = args.kv_bits.unwrap_or(16) != 16;
+    with_engine(&settings, DrafterChoice::Off, kv8_auto_sparse, |engine, tk| {
         pack(engine, tk, &args)
     })
 }
 
 pub(super) fn pack_dir_command(args: PackDirArgs, settings: CartridgeSettings) -> CliResult<()> {
-    with_engine(&settings, DrafterChoice::Off, |engine, tk| {
+    let kv8_auto_sparse = args.kv_bits.unwrap_or(4) != 16;
+    with_engine(&settings, DrafterChoice::Off, kv8_auto_sparse, |engine, tk| {
         pack_dir(engine, tk, &args)
     })
 }
@@ -104,22 +107,40 @@ pub(super) fn read_command(args: ReadArgs, settings: CartridgeSettings) -> CliRe
     }
     let lines = args.lines.as_deref().map(parse_lines).transpose()?;
     let drafter = settings.drafter.unwrap_or(DrafterChoice::Auto);
-    with_engine(&settings, drafter, |engine, tk| {
+    // Use KV8 + auto-sparse KV4 whenever reading lossy cartridges or raw long sources
+    // so >100K-token cartridges mount and run cleanly on 16 GiB GPUs.
+    let kv8_auto_sparse = if args.raw_source {
+        true
+    } else {
+        args.ikv.iter().any(|p| {
+            MountedIkv::open(p)
+                .map(|c| c.header.kv_format != ikv::kv_bits_to_format(16))
+                .unwrap_or(false)
+        })
+    };
+    with_engine(&settings, drafter, kv8_auto_sparse, |engine, tk| {
+        engine
+            .enable_loop_escape()
+            .map_err(crate::cli::enrich_gpu_error)?;
         read(
             engine,
             tk,
             &args,
             &question,
             settings.system.as_deref().unwrap_or_default(),
+            settings.effort.as_deref().unwrap_or("medium"),
+            settings.temp.unwrap_or(1.0),
+            settings.top_p.unwrap_or(0.95),
             lines,
             settings.max_tokens,
+            kv8_auto_sparse,
         )
     })
 }
 
 pub(super) fn verify_command(args: VerifyArgs, settings: CartridgeSettings) -> CliResult<()> {
     let question = settings.question()?;
-    with_engine(&settings, DrafterChoice::Off, |engine, tk| {
+    with_engine(&settings, DrafterChoice::Off, false, |engine, tk| {
         verify::run(engine, tk, &args, &question)
     })
 }
@@ -348,8 +369,12 @@ fn read(
     o: &ReadArgs,
     question: &str,
     system: &str,
+    effort: &str,
+    temp: f32,
+    top_p: f32,
     lines: Option<SliceSpec>,
     max_tokens: Option<usize>,
+    kv8_auto_sparse: bool,
 ) -> CliResult<()> {
     let sources = o
         .source
@@ -365,15 +390,19 @@ fn read(
         })
         .transpose()?;
     let t = Instant::now();
+    let effort_val = inkspren_core::effort_str(effort);
+    let prefix = format!(
+        "<|message_system|><|content_text|>Thinking effort level: {effort_val}<|end_message|><|message_user|><|content_text|>"
+    );
     let sys = if system.contains("<|message_system|>") && system.contains("<|message_user|>") {
         system.to_owned()
     } else if system.contains("<|message_system|>") {
         format!("{}<|message_user|><|content_text|>", system)
     } else if system.is_empty() {
-        PREFIX.to_owned()
+        prefix
     } else {
         format!(
-            "<|message_system|><|content_text|>{}<|end_message|>{PREFIX}",
+            "<|message_system|><|content_text|>{}<|end_message|>{prefix}",
             system
         )
     };
@@ -507,15 +536,21 @@ fn read(
             };
             if !mounted.is_empty() {
                 // No position-dependent transform: Inkling K/V has no RoPE.
-                engine
-                    .mount(mounted, r.start, state, |local| {
-                        let (keys, values, p, b) = cart
-                            .decode_full_kv_range(r.start + local.start, r.start + local.end)?;
-                        pages += p;
-                        bytes += b;
-                        Ok(Planes { keys, values })
-                    })
-                    .map_err(crate::cli::enrich_gpu_error)?;
+                if kv8_auto_sparse {
+                    engine
+                        .splice_cartridge(&cart, mounted, r.clone(), eof)
+                        .map_err(crate::cli::enrich_gpu_error)?;
+                } else {
+                    engine
+                        .mount(mounted, r.start, state, |local| {
+                            let (keys, values, p, b) = cart
+                                .decode_full_kv_range(r.start + local.start, r.start + local.end)?;
+                            pages += p;
+                            bytes += b;
+                            Ok(Planes { keys, values })
+                        })
+                        .map_err(crate::cli::enrich_gpu_error)?;
+                }
             }
             let mount_ms = ms(mount);
             if !tail_ids.is_empty() {
@@ -525,20 +560,22 @@ fn read(
             }
             raw_source_count += lead_ids.len() + tail_ids.len();
             mounts.push(json!({"status":if mounted.is_empty(){"raw-boundary-only"}else{"explicit-import"},"source":cart.header.source_name,"content_hash":format!("{:016x}",cart.header.content_hash),
-                "frame_tokens":original.len(),"source_token_range":[r.start,r.end],"destination_token_range":[start,start+mounted.len()],"mounted_ids":mounted,
-                "source_byte_range":bounds.as_ref().map(|r|[r.start,r.end]),"raw_lead":lead,"raw_tail":tail,"raw_lead_ids":lead_ids,"raw_tail_ids":tail_ids,
+                "frame_tokens":original.len(),"source_token_range":[r.start,r.end],"destination_token_range":[start,start+mounted.len()],"mounted_tokens":mounted.len(),
+                "source_byte_range":bounds.as_ref().map(|r|[r.start,r.end]),"raw_lead":lead,"raw_tail":tail,"raw_lead_tokens":lead_ids.len(),"raw_tail_tokens":tail_ids.len(),
                 "eof_swa_conv":eof,"prefix_conditioned_source":cart.header.flags & IKV_FLAG_PREFIX_CONDITIONED != 0,
                 "pages_read":pages,"payload_bytes_read":bytes,"state_bytes_restored":mounted.len()*ikv::IKV_N_FULL*8*128*4 + if eof { mounted.len().min(SLIDING_ROWS)*ikv::IKV_N_SWA*8*128*4+CONV_WORDS*4 } else { 0 },"token_table_bytes_read":cart.header.tokens_len,"mount_ms":mount_ms,"open_ms":open_ms}));
         }
     }
     let sources_json = sources.iter().map(|s|json!({"name":s.name,"content_hash":format!("{:016x}",s.hash),"framed_tokens":s.ids.len()})).collect::<Vec<_>>();
-    let max = max_tokens.unwrap_or(4096);
+    let max = max_tokens.unwrap_or(usize::MAX);
     let mut ended = generate(
         engine,
         tk,
         initial_question_ids,
         t,
         max,
+        temp,
+        top_p,
         json!({
             "operation":"read","mode":if o.raw_source {"raw-source"}else{"explicit-import"},"approximate":!o.raw_source,"mounts":mounts,
             "sources":sources_json,"raw_system_tokens":sys_count,"raw_source_tokens":raw_source_count,"turn":1
@@ -559,6 +596,8 @@ fn read(
             q,
             started,
             max,
+            temp,
+            top_p,
             json!({
                 "operation":"read","mode":"retained","turn":i+2,"mounts":[],"raw_system_tokens":0,"raw_source_tokens":0,"terminal_ids_replayed":1
             }),
@@ -577,6 +616,8 @@ fn generate(
     q: Vec<u32>,
     t: Instant,
     max: usize,
+    temp: f32,
+    top_p: f32,
     mut fields: serde_json::Value,
 ) -> CliResult<bool> {
     let before = engine.position();
@@ -584,12 +625,15 @@ fn generate(
     let prefill_ms = ms(t);
     let dec = Instant::now();
     let mut out = std::io::stdout().lock();
-    let mut renderer = Renderer::new(false, false);
+    let mut renderer = Renderer::new(true, false);
     let mut selected = Vec::new();
     let cap = max.min(engine.limit().saturating_sub(engine.position()));
     let mut first_visible = None;
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
     let eos = engine
-        .generate_greedy(token, cap, tk.eos, |tok| {
+        .generate_sampled(token, cap, tk.eos, temp, 64, top_p, seed, |tok| {
             selected.push(tok);
             if first_visible.is_none()
                 && !renderer.thinking
@@ -609,7 +653,7 @@ fn generate(
     writeln!(out)?;
     let [full_cache_bytes, sliding_cache_bytes] = engine.cache_bytes();
     let measured = json!({"raw_question_tokens":q.len(),"prefill_ms":prefill_ms,"first_visible_ms":first_visible,
-        "decode_ms":ms(dec),"e2e_ms":ms(t),"selected_ids":selected,"eos":eos,"cap":cap,
+        "decode_ms":ms(dec),"e2e_ms":ms(t),"selected_tokens":selected.len(),"eos":eos,"cap":cap,
         "position_before_question":before,"resident_position":engine.position(),
         "allocated_full_kv_bytes":full_cache_bytes,"allocated_sliding_kv_bytes":sliding_cache_bytes,"process_rss_peak_bytes":peak_rss(),
         "profile":"fast","guidance":"hidden"});

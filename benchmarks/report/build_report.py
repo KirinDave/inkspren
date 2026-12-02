@@ -1056,9 +1056,20 @@ def render_html(data: dict[str, Any]) -> str:
         table: dict[str, list[dict[str, Any]]], bench_name: str
     ) -> list[dict[str, Any]] | None:
         b_slug = _slug(bench_name)
+        b_compact = b_slug.replace("_", "")
+        aliases = {
+            "swebench_pro_hard": "swe_bench_pro_v2_hard",
+        }
         for s_slug, vals in table.items():
             short = s_slug.removeprefix("agent_").removeprefix("eval_")
-            if len(short) >= 4 and (b_slug in s_slug or short in b_slug):
+            short_norm = aliases.get(short, short)
+            s_compact = short_norm.replace("_", "")
+            if len(s_compact) >= 4 and (
+                b_slug in s_slug
+                or short_norm in b_slug
+                or b_compact in s_compact
+                or s_compact in b_compact
+            ):
                 return vals
         return None
 

@@ -240,6 +240,7 @@ impl CartridgeArgs {
                 "prompt",
                 "file",
                 "system",
+                "effort",
                 "temp",
             ],
             Action::Verify(_) if native => &["model", "ctx", "loopcd", "prompt", "file"],

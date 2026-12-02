@@ -339,7 +339,7 @@ impl Cold {
         Ok(())
     }
 
-    pub(super) fn read_page(&self, place: Location) -> Result<Vec<u16>> {
+    pub(crate) fn read_page(&self, place: Location) -> Result<Vec<u16>> {
         let mut out = vec![0u16; self.backing.page_bytes / size_of::<u16>()];
         self.backing.read(place, &mut out)?;
         Ok(out)

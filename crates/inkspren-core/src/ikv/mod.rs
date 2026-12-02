@@ -133,7 +133,7 @@ pub fn h2f_lut() -> &'static [f32] {
 }
 
 #[inline]
-fn f32_to_f16(v: f32) -> u16 {
+pub fn f32_to_f16(v: f32) -> u16 {
     if !v.is_finite() {
         return if v.is_nan() {
             0
