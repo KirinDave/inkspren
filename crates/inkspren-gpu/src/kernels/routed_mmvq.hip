@@ -529,7 +529,7 @@ GROUPED_GU(iq1_s)
 namespace {
 template <Down F>
 __device__ __forceinline__ float down_group(const uint8_t *w, const Q8_1 &q, uint32_t group) {
-#if defined(__gfx1201__)
+#if defined(__GFX11__) || defined(__GFX12__)
     if constexpr (F == Down::q2_0) {
         const uint8_t *block = w + (group / 2) * down_block_bytes<F>;
         uint32_t packed[2];
@@ -669,7 +669,7 @@ __device__ __forceinline__ void down_group_multi(
     INK_GLOBAL_ADDR(uint8_t) w, const Q8_1 *__restrict__ qx, const uint32_t (&tok_base)[TileW],
     uint32_t group, uint32_t count, float (&acc)[TileW]
 ) {
-#if defined(__gfx1201__)
+#if defined(__GFX11__) || defined(__GFX12__)
     if constexpr (F == Down::q2_0) {
         const auto block = w + (group / 2) * down_block_bytes<F>;
         uint32_t packed[2];

@@ -5,11 +5,7 @@
 namespace {
 constexpr float PScale = 2048.0f;
 
-#if !defined(__CUDACC__)
-__device__ __forceinline__ F32x8 matrix(F16x8 a, F16x8 b, F32x8 c) {
-    return ink_wmma_f32_16x16x16_f16(a, b, c);
-}
-#else
+#if defined(__CUDACC__)
 constexpr uint QTile = 16, KTile = 64, Wave = 32, Waves = 4, Fragment = 8;
 
 template<class Lds>
@@ -362,14 +358,16 @@ __device__ __forceinline__ void tensor_attention(
             S_i32[1] = I32x8{};
 #pragma unroll
             for (uint kt = 0; kt < ND; ++kt) {
-                const I32x2 qb = Q_i8[kt];
-                const uint c_raw = kt * 2u + hi;
+                const WmmaS8Frag qb = ink_wmma_prep_s8(Q_i8[kt]);
 #pragma unroll
                 for (uint t = 0; t < NT; ++t) {
                     const uint ki = t * 16u + r;
-                    const uint sc = k_swiz(ki, c_raw);
-                    const uint2 ku = K_lds[ki * 16u + sc];
-                    S_i32[t] = ink_wmma_i32_16x16x16_s8(__builtin_bit_cast(I32x2, ku), qb, S_i32[t]);
+                    const WmmaS8Frag ka = ink_wmma_s8_from_planes(
+                        [&](uint32_t p) {
+                            return __builtin_bit_cast(I32x2, K_lds[ki * 16u + k_swiz(ki, kt * 2u + p)]);
+                        },
+                        hi);
+                    S_i32[t] = ink_wmma_s8_native(ka, qb, S_i32[t]);
                 }
                 __builtin_amdgcn_sched_barrier(0);
             }
@@ -377,7 +375,7 @@ __device__ __forceinline__ void tensor_attention(
             for (uint t = 0; t < NT; ++t) {
 #pragma unroll
                 for (uint e = 0; e < 8u; ++e) {
-                    S[t][e] = float(S_i32[t][e]) * (q_scale * k_scales[t * 16u + hi * 8u + e]);
+                    S[t][e] = float(S_i32[t][e]) * (q_scale * k_scales[t * 16u + ink_wmma_row(hi, e)]);
                 }
             }
         }
@@ -386,14 +384,18 @@ __device__ __forceinline__ void tensor_attention(
         S[1] = F32x8{};
 #pragma unroll
         for (uint kt = 0; kt < ND; ++kt) {
-            const F16x8 qb = Q_reg[kt];
-            const uint c_raw = kt * 2u + hi;
+            const WmmaF16Frag qb = ink_wmma_prep_f16(Q_reg[kt]);
 #pragma unroll
             for (uint t = 0; t < NT; ++t) {
                 const uint ki = t * 16u + r;
-                const uint sc = k_swiz(ki, c_raw);
-                const uint4 ku = *reinterpret_cast<const uint4 *>(KV_lds + ki * HD + sc * 8u);
-                S[t] = matrix(__builtin_bit_cast(F16x8, ku), qb, S[t]);
+                const WmmaF16Frag ka = ink_wmma_f16_from_planes(
+                    [&](uint32_t p) {
+                        return __builtin_bit_cast(
+                            F16x8,
+                            *reinterpret_cast<const uint4 *>(KV_lds + ki * HD + k_swiz(ki, kt * 2u + p) * 8u));
+                    },
+                    hi);
+                S[t] = ink_wmma_f16_native(ka, qb, S[t]);
             }
             __builtin_amdgcn_sched_barrier(0);
         }
@@ -412,7 +414,7 @@ __device__ __forceinline__ void tensor_attention(
             for (uint t = 0; t < NT; ++t) {
 #pragma unroll
                 for (uint e = 0; e < 8u; ++e) {
-                    const uint kp = kb + t * 16u + hi * 8u + e;
+                    const uint kp = kb + t * 16u + ink_wmma_row(hi, e);
                     if (!valid_q || kp > q_pos || (Sliding && (q_pos - kp) >= (uint)EXT)) {
                         S[t][e] = -INFINITY;
                     } else if (tile_has_rel) {
@@ -521,13 +523,18 @@ __device__ __forceinline__ void tensor_attention(
         // 6. O += V^T * P via Wave32 WMMA
 #pragma unroll
         for (uint t = 0; t < NT; ++t) {
-            const F16x8 pt = P[t];
+            const WmmaF16Frag pt = ink_wmma_prep_prob(P[t]);
 #pragma unroll
             for (uint dt = 0; dt < ND; ++dt) {
                 const uint d = dt * 16u + r;
-                const uint sc = v_swiz32(d, t * 2u + hi);
-                const uint4 vu = *reinterpret_cast<const uint4 *>(KV_lds + d * BN + sc * 8u);
-                O[dt] = matrix(__builtin_bit_cast(F16x8, vu), pt, O[dt]);
+                const WmmaF16Frag v = ink_wmma_f16_from_planes(
+                    [&](uint32_t p) {
+                        return __builtin_bit_cast(
+                            F16x8,
+                            *reinterpret_cast<const uint4 *>(KV_lds + d * BN + v_swiz32(d, t * 2u + p) * 8u));
+                    },
+                    hi);
+                O[dt] = ink_wmma_f16_native(v, pt, O[dt]);
                 __builtin_amdgcn_sched_barrier(0);
             }
         }
@@ -541,10 +548,11 @@ __device__ __forceinline__ void tensor_attention(
         const float *gate = query + a.gate_off + head * HD;
 #pragma unroll
         for (uint dt = 0; dt < ND; ++dt) {
+            const F32x8 o_dt = ink_wmma_finish(O[dt]);
 #pragma unroll
             for (uint e = 0; e < 8u; ++e) {
                 const uint d = dt * 16u + hi * 8u + e;
-                out[d] = (O[dt][e] * inv_l) * sigm(gate[d]);
+                out[d] = (o_dt[e] * inv_l) * sigm(gate[d]);
             }
         }
     }

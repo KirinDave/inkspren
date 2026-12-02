@@ -120,7 +120,7 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
     const auto base = Indirect
         ? as_global_ptr<uint8_t>(addresses[tile.expert].down)
         : as_global_ptr<uint8_t>(stack + tile.expert * width * down_row_bytes<F>);
-    float values[8]{};
+    F32x8 values{};
     if (base) {
         const auto w = base + (first_row + column) * down_row_bytes<F>;
         const auto *x = q8 + assignment * q8_groups;
@@ -131,15 +131,15 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
             if constexpr (F != Down::nvfp4) {
                 const auto block = w + (k / groups_per_block) * bytes;
                 const uint32_t word = (k % groups_per_block) * 8 + plane * 2;
-                const auto a0 = down_fragment<F>(block, word);
-                const auto a1 = down_fragment<F>(block, word + 4);
-                const auto b0 = live ? q8_words(x[k], plane) : I32x2{};
-                const auto b1 = live ? q8_words(x[k], 2 + plane) : I32x2{};
-                const auto dots = integer_wmma(a1, b1, integer_wmma(a0, b0, I32x8{}));
+                const WmmaS8Frag a0 = ink_wmma_prep_s8(down_fragment<F>(block, word));
+                const WmmaS8Frag a1 = ink_wmma_prep_s8(down_fragment<F>(block, word + 4));
+                const WmmaS8Frag b0 = live ? q8_wmma_words(x[k], 0, plane) : WmmaS8Frag{};
+                const WmmaS8Frag b1 = live ? q8_wmma_words(x[k], 1, plane) : WmmaS8Frag{};
+                const auto dots = ink_wmma_s8_native(a1, b1, ink_wmma_s8_native(a0, b0, I32x8{}));
                 const float my_dw = __half2float(__ushort_as_half(uint16_t(le16(block))));
                 #pragma unroll
                 for (uint32_t i = 0; i < 8; ++i) {
-                    const float dw = ink_shfl32(my_dw, int(plane * 8 + i));
+                    const float dw = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
                     values[i] += (float(dots[i]) * dw) * d;
                 }
             } else {
@@ -147,18 +147,19 @@ __device__ __forceinline__ void project(const uint8_t *stack, const ExpertAddres
                 #pragma unroll
                 for (uint32_t half = 0; half < 2; ++half) {
                     const uint32_t sub = (k % 2) * 2 + half;
-                    const auto a = down_fragment<F>(block, sub * 4 + plane * 2);
-                    const auto b = live ? q8_words(x[k], half * 2 + plane) : I32x2{};
-                    const auto dots = integer_wmma(a, b, I32x8{});
+                    const WmmaS8Frag a = ink_wmma_prep_s8(down_fragment<F>(block, sub * 4 + plane * 2));
+                    const WmmaS8Frag b = live ? q8_wmma_words(x[k], half, plane) : WmmaS8Frag{};
+                    const auto dots = ink_wmma_s8_native(a, b, I32x8{});
                     const float my_dw = nvfp4_scale(block[sub]);
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) {
-                        const float dw = ink_shfl32(my_dw, int(plane * 8 + i));
+                        const float dw = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
                         values[i] += (float(dots[i]) * dw) * d;
                     }
                 }
             }
         }
+        values = ink_wmma_finish(values);
     }
     if (live) {
         #pragma unroll
@@ -207,7 +208,7 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
         assignments[t] = perm[first_tile.first + t * matrix_width + column];
     }
 
-    float values[NT][8]{};
+    F32x8 values[NT]{};
     if (base) {
         const auto w = base + (first_row + column) * down_row_bytes<F>;
         const uint32_t load_tok = tid & 15u;
@@ -238,17 +239,17 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
                     constexpr uint32_t groups_per_block = down_block_cols<F> / q8_group_width;
                     const auto block = w + (k / groups_per_block) * bytes;
                     const uint32_t word = (k % groups_per_block) * 8 + plane * 2;
-                    const auto a0 = down_fragment<F>(block, word);
-                    const auto a1 = down_fragment<F>(block, word + 4);
+                    const WmmaS8Frag a0 = ink_wmma_prep_s8(down_fragment<F>(block, word));
+                    const WmmaS8Frag a1 = ink_wmma_prep_s8(down_fragment<F>(block, word + 4));
                     const float my_dw = __half2float(__ushort_as_half(uint16_t(le16(block))));
                     float dw[8];
                     #pragma unroll
-                    for (uint32_t i = 0; i < 8; ++i) dw[i] = ink_shfl32(my_dw, int(plane * 8 + i));
+                    for (uint32_t i = 0; i < 8; ++i) dw[i] = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
                     #pragma unroll
                     for (uint32_t t = 0; t < NT; ++t) {
                         const Q8Group &xt = staged[kg][t][column];
-                        const auto dots = integer_wmma(a1, q8_words(xt, 2 + plane),
-                            integer_wmma(a0, q8_words(xt, plane), I32x8{}));
+                        const auto dots = ink_wmma_s8_native(a1, q8_wmma_words(xt, 1, plane),
+                            ink_wmma_s8_native(a0, q8_wmma_words(xt, 0, plane), I32x8{}));
                         #pragma unroll
                         for (uint32_t i = 0; i < 8; ++i) {
                             values[t][i] = fmaf(float(dots[i]) * dw[i], xt.d, values[t][i]);
@@ -260,15 +261,15 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
                     #pragma unroll 1
                     for (uint32_t half = 0; half < 2; ++half) {
                         const uint32_t sub = (k % 2) * 2 + half;
-                        const auto a = down_fragment<F>(block, sub * 4 + plane * 2);
+                        const WmmaS8Frag a = ink_wmma_prep_s8(down_fragment<F>(block, sub * 4 + plane * 2));
                         const float my_dw = nvfp4_scale(block[sub]);
                         float dw[8];
                         #pragma unroll
-                        for (uint32_t i = 0; i < 8; ++i) dw[i] = ink_shfl32(my_dw, int(plane * 8 + i));
+                        for (uint32_t i = 0; i < 8; ++i) dw[i] = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
                         #pragma unroll
                         for (uint32_t t = 0; t < NT; ++t) {
                             const Q8Group &xt = staged[kg][t][column];
-                            const auto dots = integer_wmma(a, q8_words(xt, half * 2 + plane), I32x8{});
+                            const auto dots = ink_wmma_s8_native(a, q8_wmma_words(xt, half, plane), I32x8{});
                             #pragma unroll
                             for (uint32_t i = 0; i < 8; ++i) {
                                 values[t][i] = fmaf(float(dots[i]) * dw[i], xt.d, values[t][i]);
@@ -283,10 +284,11 @@ __device__ __forceinline__ void project_multi(const uint8_t *stack, const Expert
     }
     #pragma unroll
     for (uint32_t rhs = 0; rhs < NT; ++rhs) {
+        const F32x8 v = ink_wmma_finish(values[rhs]);
         #pragma unroll
         for (uint32_t i = 0; i < 8; ++i) {
             out[assignments[rhs] * width + first_row + plane * 8 + i] =
-                base ? values[rhs][i] : __int_as_float(0x7fc00000);
+                base ? v[i] : __int_as_float(0x7fc00000);
         }
     }
 #endif

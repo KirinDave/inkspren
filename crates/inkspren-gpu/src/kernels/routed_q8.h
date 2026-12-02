@@ -29,9 +29,12 @@ __device__ __forceinline__ I32x2 q8_words(const Q8Group &x, uint32_t octet) {
     return {int32_t(x.q[octet * 2]), int32_t(x.q[octet * 2 + 1])};
 }
 
-__device__ __forceinline__ I32x8 integer_wmma(I32x2 a, I32x2 b, I32x8 acc) {
-    return ink_wmma_i32_16x16x16_s8(a, b, acc);
+__device__ __forceinline__ WmmaS8Frag q8_wmma_words(const Q8Group &x, uint32_t half_group, uint32_t plane) {
+    return ink_wmma_s8_from_planes(
+        [&](uint32_t p) { return q8_words(x, half_group * 2u + p); },
+        plane);
 }
+
 __device__ __forceinline__ uint32_t quantize_q8_part(const float *group_start, Q8Group &out, uint32_t part) {
     constexpr uint32_t threads_per_group = 8;
     float values[4];

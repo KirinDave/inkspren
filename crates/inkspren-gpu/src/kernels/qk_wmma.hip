@@ -168,11 +168,12 @@ __device__ __forceinline__ void project_lds(
 
             #pragma unroll 1
             for (uint kl = 0; kl < 4u; ++kl) {
-                const F16x8 wf = fragment(*w, k_base + kl, frag, d, dm);
+                const WmmaF16Frag wf = ink_wmma_prep_f16(fragment(*w, k_base + kl, frag, d, dm));
                 #pragma unroll
                 for (uint t = 0; t < NT; ++t) {
-                    const F16x8 xf = __builtin_bit_cast(F16x8, x_lds[kl][t][plane][col]);
-                    c[t] = ink_wmma_f32_16x16x16_f16(wf, xf, c[t]);
+                    const WmmaF16Frag xf = ink_wmma_f16_from_planes(
+                        [&](uint32_t pl) { return __builtin_bit_cast(F16x8, x_lds[kl][t][pl][col]); }, plane);
+                    c[t] = ink_wmma_f16_native(wf, xf, c[t]);
                     __builtin_amdgcn_sched_barrier(0);
                 }
             }
@@ -182,6 +183,7 @@ __device__ __forceinline__ void project_lds(
 
     #pragma unroll
     for (uint t = 0; t < NT; ++t) {
+        c[t] = ink_wmma_finish(c[t]);
         float *y = A + (token0 + t * 16u + col) * stride + s.out_off + row0 + frag;
         ink_memcpy(y, &c[t], sizeof(c[t]));
     }

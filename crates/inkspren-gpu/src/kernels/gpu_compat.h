@@ -341,6 +341,53 @@ __device__ __forceinline__ F32x8 ink_wmma_f32_16x16x16_f16(const F16x8 &a, const
     return out;
 }
 
+using WmmaS8Frag = I32x2;
+using WmmaF16Frag = F16x8;
+
+__device__ __forceinline__ uint32_t ink_wmma_row(uint32_t plane, uint32_t i) {
+    return (plane << 3) | i;
+}
+
+template <class Vec8>
+__device__ __forceinline__ Vec8 ink_wmma_finish(Vec8 acc) {
+    return acc;
+}
+
+template <class Vec8>
+__device__ __forceinline__ Vec8 ink_wmma_enter(Vec8 acc) {
+    return acc;
+}
+
+__device__ __forceinline__ WmmaS8Frag ink_wmma_prep_s8(I32x2 x) {
+    return x;
+}
+
+__device__ __forceinline__ WmmaF16Frag ink_wmma_prep_f16(const F16x8 &x) {
+    return x;
+}
+
+__device__ __forceinline__ WmmaF16Frag ink_wmma_prep_prob(const F16x8 &x) {
+    return x;
+}
+
+template <class LoadHalf>
+__device__ __forceinline__ WmmaS8Frag ink_wmma_s8_from_planes(LoadHalf &&load_half, uint32_t plane) {
+    return load_half(plane);
+}
+
+template <class LoadHalf>
+__device__ __forceinline__ WmmaF16Frag ink_wmma_f16_from_planes(LoadHalf &&load_half, uint32_t plane) {
+    return load_half(plane);
+}
+
+__device__ __forceinline__ I32x8 ink_wmma_s8_native(WmmaS8Frag a, WmmaS8Frag b, I32x8 acc) {
+    return ink_wmma_i32_16x16x16_s8(a, b, acc);
+}
+
+__device__ __forceinline__ F32x8 ink_wmma_f16_native(const WmmaF16Frag &a, const WmmaF16Frag &b, const F32x8 &c) {
+    return ink_wmma_f32_16x16x16_f16(a, b, c);
+}
+
 #else // __HIPCC__
 
 using ink_f16 = _Float16;
@@ -405,6 +452,196 @@ __device__ __forceinline__ F32x8 ink_u8x8_to_f32x8(const U8x8 &q) {
     return __builtin_convertvector(q, F32x8);
 }
 
+#if defined(__GFX11__)
+namespace ink_gfx11_wmma {
+using F16x16 = _Float16 __attribute__((ext_vector_type(16)));
+using I32x4 = int32_t __attribute__((ext_vector_type(4)));
+static_assert(sizeof(F16x8) == 16 && sizeof(F16x16) == 32 && sizeof(I32x4) == 16);
+
+__device__ __forceinline__ I32x4 widen_i32x2(I32x2 x) {
+    const bool hi = (threadIdx.x & 16u) != 0u;
+    const int32_t p0 = __shfl_xor(x[0], 16, 32);
+    const int32_t p1 = __shfl_xor(x[1], 16, 32);
+    return I32x4{hi ? p0 : x[0], hi ? p1 : x[1], hi ? x[0] : p0, hi ? x[1] : p1};
+}
+
+__device__ __forceinline__ F16x16 widen_f16x8(F16x8 x) {
+    const bool hi = (threadIdx.x & 16u) != 0u;
+    uint32_t u[4];
+    __builtin_memcpy(u, &x, sizeof(u));
+    uint32_t out[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t p = __shfl_xor(u[i], 16, 32);
+        out[i]     = hi ? p : u[i];
+        out[i + 4] = hi ? u[i] : p;
+    }
+    F16x16 r;
+    __builtin_memcpy(&r, out, sizeof(r));
+    return r;
+}
+
+template <class Vec8>
+__device__ __forceinline__ Vec8 acc_gfx12_to_gfx11(Vec8 g12) {
+    const bool hi = (threadIdx.x & 16u) != 0u;
+    Vec8 g11{};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const auto send = hi ? g12[2 * k] : g12[2 * k + 1];
+        const auto recv = __shfl_xor(send, 16, 32);
+        g11[k]     = hi ? recv : g12[2 * k];
+        g11[k + 4] = hi ? g12[2 * k + 1] : recv;
+    }
+    return g11;
+}
+
+template <class Vec8>
+__device__ __forceinline__ Vec8 acc_gfx11_to_gfx12(Vec8 g11) {
+    const bool hi = (threadIdx.x & 16u) != 0u;
+    Vec8 g12{};
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const auto send = hi ? g11[k] : g11[k + 4];
+        const auto recv = __shfl_xor(send, 16, 32);
+        g12[2 * k]     = hi ? recv : g11[k];
+        g12[2 * k + 1] = hi ? g11[k + 4] : recv;
+    }
+    return g12;
+}
+
+// Convert native gfx11 accumulator-order F16x8 (hi=0: k=0,2,4,6,8,10,12,14; hi=1: k=1,3,5,7,9,11,13,15)
+// directly into replicated F16x16 (k=0..15) in 4 lane shuffles.
+__device__ __forceinline__ F16x16 interleave_native_f16x8_to_f16x16(F16x8 x) {
+    const bool hi = (threadIdx.x & 16u) != 0u;
+    uint32_t u[4], out[8];
+    __builtin_memcpy(u, &x, sizeof(u));
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t p = __shfl_xor(u[i], 16, 32);
+        const uint32_t ev = hi ? p : u[i];
+        const uint32_t od = hi ? u[i] : p;
+        out[2 * i]     = (ev & 0xFFFFu) | ((od & 0xFFFFu) << 16);
+        out[2 * i + 1] = (ev >> 16) | (od & 0xFFFF0000u);
+    }
+    F16x16 r;
+    __builtin_memcpy(&r, out, sizeof(r));
+    return r;
+}
+
+__device__ __forceinline__ I32x8 wmma_s8(I32x4 a, I32x4 b, I32x8 acc) {
+    return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, a, true, b, acc, false);
+}
+
+__device__ __forceinline__ F32x8 wmma_f16(F16x16 a, F16x16 b, F32x8 c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+} // namespace ink_gfx11_wmma
+
+using WmmaS8Frag = ink_gfx11_wmma::I32x4;
+using WmmaF16Frag = ink_gfx11_wmma::F16x16;
+
+__device__ __forceinline__ uint32_t ink_wmma_row(uint32_t plane, uint32_t i) {
+    return (i << 1) | plane;
+}
+
+template <class Vec8>
+__device__ __forceinline__ Vec8 ink_wmma_finish(Vec8 acc) {
+    return ink_gfx11_wmma::acc_gfx11_to_gfx12(acc);
+}
+
+template <class Vec8>
+__device__ __forceinline__ Vec8 ink_wmma_enter(Vec8 acc) {
+    return ink_gfx11_wmma::acc_gfx12_to_gfx11(acc);
+}
+
+__device__ __forceinline__ WmmaS8Frag ink_wmma_prep_s8(I32x2 x) {
+    return ink_gfx11_wmma::widen_i32x2(x);
+}
+
+__device__ __forceinline__ WmmaF16Frag ink_wmma_prep_f16(F16x8 x) {
+    return ink_gfx11_wmma::widen_f16x8(x);
+}
+
+__device__ __forceinline__ WmmaF16Frag ink_wmma_prep_prob(F16x8 x) {
+    return ink_gfx11_wmma::interleave_native_f16x8_to_f16x16(x);
+}
+
+template <class LoadHalf>
+__device__ __forceinline__ WmmaS8Frag ink_wmma_s8_from_planes(LoadHalf &&load_half, uint32_t) {
+    const I32x2 lo = load_half(0u);
+    const I32x2 hi = load_half(1u);
+    return WmmaS8Frag{lo[0], lo[1], hi[0], hi[1]};
+}
+
+template <class LoadHalf>
+__device__ __forceinline__ WmmaF16Frag ink_wmma_f16_from_planes(LoadHalf &&load_half, uint32_t) {
+    const F16x8 lo = load_half(0u);
+    const F16x8 hi = load_half(1u);
+    WmmaF16Frag out;
+    __builtin_memcpy(&out, &lo, sizeof(lo));
+    __builtin_memcpy(reinterpret_cast<uint8_t *>(&out) + sizeof(lo), &hi, sizeof(hi));
+    return out;
+}
+
+__device__ __forceinline__ I32x8 ink_wmma_s8_native(WmmaS8Frag a, WmmaS8Frag b, I32x8 acc) {
+    return ink_gfx11_wmma::wmma_s8(a, b, acc);
+}
+
+__device__ __forceinline__ F32x8 ink_wmma_f16_native(WmmaF16Frag a, WmmaF16Frag b, F32x8 c) {
+    return ink_gfx11_wmma::wmma_f16(a, b, c);
+}
+
+// Canonical-layout WMMA wrappers kept for external callers (tests/gpu-kernels/oracle.cu).
+__device__ __forceinline__ I32x8 ink_wmma_i32_16x16x16_s8(I32x2 a, I32x2 b, I32x8 acc) {
+    return acc + ink_wmma_finish(
+        ink_wmma_s8_native(ink_wmma_prep_s8(a), ink_wmma_prep_s8(b), I32x8{}));
+}
+
+__device__ __forceinline__ F32x8 ink_wmma_f32_16x16x16_f16(F16x8 a, F16x8 b, F32x8 c) {
+    return ink_wmma_finish(
+        ink_wmma_f16_native(ink_wmma_prep_f16(a), ink_wmma_prep_f16(b), ink_wmma_enter(c)));
+}
+#else
+using WmmaS8Frag = I32x2;
+using WmmaF16Frag = F16x8;
+
+__device__ __forceinline__ uint32_t ink_wmma_row(uint32_t plane, uint32_t i) {
+    return (plane << 3) | i;
+}
+
+template <class Vec8>
+__device__ __forceinline__ Vec8 ink_wmma_finish(Vec8 acc) {
+    return acc;
+}
+
+template <class Vec8>
+__device__ __forceinline__ Vec8 ink_wmma_enter(Vec8 acc) {
+    return acc;
+}
+
+__device__ __forceinline__ WmmaS8Frag ink_wmma_prep_s8(I32x2 x) {
+    return x;
+}
+
+__device__ __forceinline__ WmmaF16Frag ink_wmma_prep_f16(F16x8 x) {
+    return x;
+}
+
+__device__ __forceinline__ WmmaF16Frag ink_wmma_prep_prob(F16x8 x) {
+    return x;
+}
+
+template <class LoadHalf>
+__device__ __forceinline__ WmmaS8Frag ink_wmma_s8_from_planes(LoadHalf &&load_half, uint32_t plane) {
+    return load_half(plane);
+}
+
+template <class LoadHalf>
+__device__ __forceinline__ WmmaF16Frag ink_wmma_f16_from_planes(LoadHalf &&load_half, uint32_t plane) {
+    return load_half(plane);
+}
+
+#if defined(__GFX12__)
 __device__ __forceinline__ I32x8 ink_wmma_i32_16x16x16_s8(I32x2 a, I32x2 b, I32x8 acc) {
     return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, acc, false);
 }
@@ -412,6 +649,26 @@ __device__ __forceinline__ I32x8 ink_wmma_i32_16x16x16_s8(I32x2 a, I32x2 b, I32x
 __device__ __forceinline__ F32x8 ink_wmma_f32_16x16x16_f16(F16x8 a, F16x8 b, F32x8 c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
 }
+#elif defined(__HIP_DEVICE_COMPILE__)
+#  error "inkspren HIP WMMA requires __GFX11__ (RDNA 3/3.5) or __GFX12__ (RDNA 4)"
+#else
+__device__ __forceinline__ I32x8 ink_wmma_i32_16x16x16_s8(I32x2, I32x2, I32x8 acc) {
+    return acc;
+}
+
+__device__ __forceinline__ F32x8 ink_wmma_f32_16x16x16_f16(F16x8, F16x8, F32x8 c) {
+    return c;
+}
+#endif
+
+__device__ __forceinline__ I32x8 ink_wmma_s8_native(WmmaS8Frag a, WmmaS8Frag b, I32x8 acc) {
+    return ink_wmma_i32_16x16x16_s8(a, b, acc);
+}
+
+__device__ __forceinline__ F32x8 ink_wmma_f16_native(WmmaF16Frag a, WmmaF16Frag b, F32x8 c) {
+    return ink_wmma_f32_16x16x16_f16(a, b, c);
+}
+#endif
 
 #endif // __CUDACC__ vs __HIPCC__
 

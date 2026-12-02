@@ -286,7 +286,8 @@ __device__ __forceinline__ void tensor_gu(const uint8_t *stack, const ExpertAddr
     Tile tile, float beta, float lbeta, float inv_beta, float inv_lbeta) {
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t token = lane % tensor_width;
-    const uint32_t frag = (lane / tensor_width) * 8;
+    const uint32_t plane = lane / tensor_width;
+    const uint32_t frag = plane * 8;
     const uint32_t output = (blockIdx.x * waves + threadIdx.x / 32) * tensor_width;
     const auto base = expert_base<Indirect, true>(stack, addresses, tile.expert, expert_bytes<F>);
     const bool live = token < tile.count;
@@ -297,10 +298,14 @@ __device__ __forceinline__ void tensor_gu(const uint8_t *stack, const ExpertAddr
         const auto w1 = w0 + hidden * row_bytes<F>;
         const float *x = arena + rows.x + int64_t(assignment / slots) * rows.stride;
         for (uint32_t k = 0; k < width; k += tensor_width) {
-            const F16x8 input = live ? half_fragment(x + k + frag) : F16x8{};
-            gate = ink_wmma_f32_16x16x16_f16(gu_fragment<F>(w0, k + frag), input, gate);
-            up = ink_wmma_f32_16x16x16_f16(gu_fragment<F>(w1, k + frag), input, up);
+            const WmmaF16Frag input = live
+                ? ink_wmma_f16_from_planes([&](uint32_t p) { return half_fragment(x + k + p * 8u); }, plane)
+                : WmmaF16Frag{};
+            gate = ink_wmma_f16_native(ink_wmma_prep_f16(gu_fragment<F>(w0, k + frag)), input, gate);
+            up = ink_wmma_f16_native(ink_wmma_prep_f16(gu_fragment<F>(w1, k + frag)), input, up);
         }
+        gate = ink_wmma_finish(gate);
+        up = ink_wmma_finish(up);
     }
     if (!live) return;
     const float scale = scales ? scales[tile.expert] : 1.0f;
@@ -316,7 +321,8 @@ __device__ __forceinline__ void tensor_down(const uint8_t *stack, const ExpertAd
     const float *act, float *out, const uint32_t *perm, Tile tile) {
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t token = lane % tensor_width;
-    const uint32_t frag = (lane / tensor_width) * 8;
+    const uint32_t plane = lane / tensor_width;
+    const uint32_t frag = plane * 8;
     const uint32_t output = (blockIdx.x * waves + threadIdx.x / 32) * tensor_width;
     const auto base = expert_base<Indirect, false>(stack, addresses, tile.expert, width * down_row_bytes<F>);
     const bool live = token < tile.count;
@@ -326,9 +332,12 @@ __device__ __forceinline__ void tensor_down(const uint8_t *stack, const ExpertAd
         const auto w = base + (output + token) * down_row_bytes<F>;
         const float *x = act + assignment * hidden;
         for (uint32_t k = 0; k < hidden; k += tensor_width) {
-            const F16x8 input = live ? half_fragment(x + k + frag) : F16x8{};
-            values = ink_wmma_f32_16x16x16_f16(down_fragment<F>(w, k + frag), input, values);
+            const WmmaF16Frag input = live
+                ? ink_wmma_f16_from_planes([&](uint32_t p) { return half_fragment(x + k + p * 8u); }, plane)
+                : WmmaF16Frag{};
+            values = ink_wmma_f16_native(ink_wmma_prep_f16(down_fragment<F>(w, k + frag)), input, values);
         }
+        values = ink_wmma_finish(values);
     }
     if (!live) return;
     #pragma unroll
@@ -815,22 +824,25 @@ __device__ __forceinline__ void tensor_gu_q8(const uint8_t *stack, const ExpertA
                     #pragma unroll
                     for (uint32_t step = first_step; step < first_step + steps; ++step) {
                         const uint32_t octet = half + 2 * step;
-                        const I32x2 v = q8_words(x, octet);
-                        ng = integer_wmma(quant_words_lds<F>(wg, g, octet, mg, cb), v, ng);
-                        nu = integer_wmma(quant_words_lds<F>(wu, g, octet, mu, cb), v, nu);
+                        const WmmaS8Frag v = q8_wmma_words(x, step, half);
+                        ng = ink_wmma_s8_native(ink_wmma_prep_s8(quant_words_lds<F>(wg, g, octet, mg, cb)), v, ng);
+                        nu = ink_wmma_s8_native(ink_wmma_prep_s8(quant_words_lds<F>(wu, g, octet, mu, cb)), v, nu);
                     }
                     const uint32_t octet = g * 4 + 2 * first_step;
                     const float sg = quant_scale<F>(wg, octet, mg, dg);
                     const float su = quant_scale<F>(wu, octet, mu, du);
                     #pragma unroll
                     for (uint32_t i = 0; i < 8; ++i) {
-                        gate[i] = fmaf(ink_shfl32(sg, int(frag + i)) * x.d, float(ng[i]), gate[i]);
-                        up[i] = fmaf(ink_shfl32(su, int(frag + i)) * x.d, float(nu[i]), up[i]);
+                        const int row = int(ink_wmma_row(half, i));
+                        gate[i] = fmaf(ink_shfl32(sg, row) * x.d, float(ng[i]), gate[i]);
+                        up[i] = fmaf(ink_shfl32(su, row) * x.d, float(nu[i]), up[i]);
                     }
                 }
             }
             __syncthreads();
         }
+        gate = ink_wmma_finish(gate);
+        up = ink_wmma_finish(up);
     }
     if (!live) return;
     const float scale = scales ? scales[tile.expert] : 1.0f;
@@ -908,22 +920,22 @@ __device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const E
                     #pragma unroll 1
                     for (uint32_t first_step = 0; first_step < 2; first_step += steps) {
                         const uint32_t octet_base = g * 4 + 2 * first_step;
-                        I32x2 wg_i8[steps];
+                        WmmaS8Frag wg_i8[steps];
                         #pragma unroll
                         for (uint32_t s = 0; s < steps; ++s) {
-                            wg_i8[s] = quant_words_lds<F>(wg, g, half + 2 * (first_step + s), mg, cb);
+                            wg_i8[s] = ink_wmma_prep_s8(quant_words_lds<F>(wg, g, half + 2 * (first_step + s), mg, cb));
                         }
                         const float sg = quant_scale<F>(wg, octet_base, mg, dg);
                         float gscale[8];
                         #pragma unroll
-                        for (uint32_t i = 0; i < 8; ++i) gscale[i] = ink_shfl32(sg, int(frag + i));
+                        for (uint32_t i = 0; i < 8; ++i) gscale[i] = ink_shfl32(sg, int(ink_wmma_row(half, i)));
                         #pragma unroll
                         for (uint32_t t = 0; t < NT; ++t) {
                             const Q8Group &xt = staged[t][gl][token];
                             I32x8 ng{};
                             #pragma unroll
                             for (uint32_t s = 0; s < steps; ++s) {
-                                ng = integer_wmma(wg_i8[s], q8_words(xt, half + 2 * (first_step + s)), ng);
+                                ng = ink_wmma_s8_native(wg_i8[s], q8_wmma_words(xt, first_step + s, half), ng);
                             }
                             #pragma unroll
                             for (uint32_t i = 0; i < 8; ++i) {
@@ -932,22 +944,22 @@ __device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const E
                             __builtin_amdgcn_sched_barrier(0);
                         }
 
-                        I32x2 wu_i8[steps];
+                        WmmaS8Frag wu_i8[steps];
                         #pragma unroll
                         for (uint32_t s = 0; s < steps; ++s) {
-                            wu_i8[s] = quant_words_lds<F>(wu, g, half + 2 * (first_step + s), mu, cb);
+                            wu_i8[s] = ink_wmma_prep_s8(quant_words_lds<F>(wu, g, half + 2 * (first_step + s), mu, cb));
                         }
                         const float su = quant_scale<F>(wu, octet_base, mu, du);
                         float uscale[8];
                         #pragma unroll
-                        for (uint32_t i = 0; i < 8; ++i) uscale[i] = ink_shfl32(su, int(frag + i));
+                        for (uint32_t i = 0; i < 8; ++i) uscale[i] = ink_shfl32(su, int(ink_wmma_row(half, i)));
                         #pragma unroll
                         for (uint32_t t = 0; t < NT; ++t) {
                             const Q8Group &xt = staged[t][gl][token];
                             I32x8 nu{};
                             #pragma unroll
                             for (uint32_t s = 0; s < steps; ++s) {
-                                nu = integer_wmma(wu_i8[s], q8_words(xt, half + 2 * (first_step + s)), nu);
+                                nu = ink_wmma_s8_native(wu_i8[s], q8_wmma_words(xt, first_step + s, half), nu);
                             }
                             #pragma unroll
                             for (uint32_t i = 0; i < 8; ++i) {
@@ -964,10 +976,12 @@ __device__ __forceinline__ void tensor_gu_q8_multi(const uint8_t *stack, const E
     const float scale = scales ? scales[tile.expert] : 1.0f;
     #pragma unroll
     for (uint32_t t = 0; t < NT; ++t) {
+        const F32x8 g_out = ink_wmma_finish(gate[t]);
+        const F32x8 u_out = ink_wmma_finish(up[t]);
         #pragma unroll
         for (uint32_t i = 0; i < 8; ++i) {
             act[assign[t] * hidden + output + frag + i] = base
-                ? situ(gate[t][i], up[t][i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
+                ? situ(g_out[i], u_out[i], scale, beta, lbeta, inv_beta, inv_lbeta) : invalid_number();
         }
     }
 #endif

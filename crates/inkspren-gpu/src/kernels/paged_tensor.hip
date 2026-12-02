@@ -8,10 +8,6 @@ namespace {
 constexpr uint QTile = 16, KTile = 64, Wave = 32, Waves = 4, Fragment = 8;
 constexpr float PScale = 2048.0f;
 
-__device__ __forceinline__ F32x8 matrix(F16x8 a, F16x8 b, F32x8 c) {
-    return ink_wmma_f32_16x16x16_f16(a, b, c);
-}
-
 struct TensorLds {
     F16x8 q[QTile][HD / Fragment];
     float relative[QTile][NREL];
@@ -74,6 +70,38 @@ __device__ __forceinline__ float relative(const float *r, const float *basis, ui
     }
     return bias;
 }
+
+// Preload query fragments into registers on gfx12/CUDA (32 VGPRs) to avoid
+// re-reading LDS across key tiles; on gfx11 each replicated WmmaF16Frag is
+// twice as wide, so stream directly from LDS with zero extra VGPRs or shuffles.
+struct QueryFragments {
+#if defined(__GFX11__)
+    const F16x8 *q_row = nullptr;
+
+    __device__ __forceinline__ void load_from(const F16x8 *row, uint32_t) {
+        q_row = row;
+    }
+
+    __device__ __forceinline__ WmmaF16Frag at(uint32_t i, uint32_t half_frag) const {
+        return ink_wmma_f16_from_planes(
+            [&](uint32_t p) { return q_row[i * 2 + p]; },
+            half_frag);
+    }
+#else
+    F16x8 qk[HD / 16];
+
+    __device__ __forceinline__ void load_from(const F16x8 *row, uint32_t half_frag) {
+#pragma unroll
+        for (uint32_t i = 0; i < HD / 16; ++i) {
+            qk[i] = row[i * 2 + half_frag];
+        }
+    }
+
+    __device__ __forceinline__ WmmaF16Frag at(uint32_t i, uint32_t) const {
+        return qk[i];
+    }
+#endif
+};
 } // namespace
 
 template<bool Current, bool Value, bool Packed>
@@ -133,9 +161,8 @@ __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
     pack_queries(chunk, PB, A, head, start, valid, warp, lane, lds);
     __syncthreads();
 
-    F16x8 qk[HD / 16];
-#pragma unroll
-    for (uint i = 0; i < HD / 16; ++i) qk[i] = lds.q[q][i * 2 + half_frag];
+    QueryFragments q_frags;
+    q_frags.load_from(lds.q[q], half_frag);
     F32x8 o0{}, o1{};
     float m = 0.0f, l = 1.0f;
     constexpr uint Blocks = HD / Fragment;
@@ -151,10 +178,12 @@ __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
             o0[i] = state[2 + feature + i];
             o1[i] = state[2 + feature + i + 16];
         }
+        o0 = ink_wmma_enter(o0);
+        o1 = ink_wmma_enter(o1);
     }
     for (uint kb = key_first; kb < end; kb += KTile) {
         const uint k_input = kb + warp * 16 + q;
-        const uint k_output = kb + warp * 16 + half_frag * Fragment;
+        const uint k_base = kb + warp * 16;
         F32x8 score{};
 #pragma unroll
         for (uint i = 0; i < HD / 16; ++i) {
@@ -162,13 +191,14 @@ __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
             if (k_input < end) {
                 k = page_fragment<Current, false, Packed>(chunk, A, KV, cache_head, k_input, i * 2 + half_frag);
             }
-            score = matrix(k, qk[i], score);
+            const WmmaF16Frag kf = ink_wmma_prep_f16(k);
+            score = ink_wmma_f16_native(kf, q_frags.at(i, half_frag), score);
         }
 
         float tile_max = -INFINITY;
 #pragma unroll
         for (uint i = 0; i < Fragment; ++i) {
-            const uint key = k_output + i;
+            const uint key = k_base + ink_wmma_row(half_frag, i);
             if (active && key < end && key <= pos) {
                 const float dot = Current && key == pos ? lds.diagonal[q] + a.lastbias : score[i];
                 score[i] = dot + relative(lds.relative[q], bias, pos - key) - sink;
@@ -193,17 +223,23 @@ __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
         F16x8 p{};
         float ll = 0.0f;
         float p_own = 0.0f;
+        bool wrote_own = false;
         const bool has_own = Current && active && pos >= kb && pos < kb + KTile;
 #pragma unroll
         for (uint i = 0; i < Fragment; ++i) {
+            const uint key = k_base + ink_wmma_row(half_frag, i);
             const float weight = expf(score[i] - mx);
             ll += weight;
-            if (has_own && k_output + i == pos) p_own = weight * PScale;
-            else p[i] = ink_to_f16(weight * PScale);
+            if (has_own && key == pos) {
+                p_own = weight * PScale;
+                wrote_own = true;
+            } else {
+                p[i] = ink_to_f16(weight * PScale);
+            }
         }
         lds.sums[warp * 2 + half_frag][q] = ll;
         lds.prob[warp][lane] = p;
-        if (has_own && pos >= k_output && pos < k_output + Fragment) diagonal_prob[q] = p_own;
+        if (wrote_own) diagonal_prob[q] = p_own;
         __syncthreads();
 
         float sum = 0.0f;
@@ -215,29 +251,40 @@ __device__ __forceinline__ void paged_tensor(const PagedArgs &chunk,
         o1 *= scale;
 #pragma unroll
         for (uint i = 0; i < KTile / 16; ++i) {
-            F16x8 v0, v1;
+            auto load_v = [&](uint col) {
+                return ink_wmma_f16_from_planes(
+                    [&](uint32_t p) {
+                        F16x8 half_v;
 #pragma unroll
-            for (uint j = 0; j < Fragment; ++j) {
-                const auto *v = reinterpret_cast<const ink_f16 *>(lds.value[i * 16 + half_frag * Fragment + j]);
-                v0[j] = v[warp * 32 + q];
-                v1[j] = v[warp * 32 + 16 + q];
-            }
-            const F16x8 p_tile = lds.prob[i][lane];
-            o0 = matrix(v0, p_tile, o0);
-            o1 = matrix(v1, p_tile, o1);
+                        for (uint j = 0; j < Fragment; ++j) {
+                            const auto *v = reinterpret_cast<const ink_f16 *>(lds.value[i * 16 + p * Fragment + j]);
+                            half_v[j] = v[col];
+                        }
+                        return half_v;
+                    },
+                    half_frag);
+            };
+            const WmmaF16Frag v0 = load_v(warp * 32 + q);
+            const WmmaF16Frag v1 = load_v(warp * 32 + 16 + q);
+            const WmmaF16Frag p_tile = ink_wmma_prep_prob(lds.prob[i][lane]);
+            o0 = ink_wmma_f16_native(v0, p_tile, o0);
+            o1 = ink_wmma_f16_native(v1, p_tile, o1);
         }
         if (has_own) {
             const float p0 = diagonal_prob[q];
-            const float *current = query + a.v_off + cache_head * HD + warp * 32 + half_frag * Fragment;
+            const float *current = query + a.v_off + cache_head * HD + warp * 32;
 #pragma unroll
             for (uint i = 0; i < Fragment; ++i) {
-                o0[i] += p0 * current[i];
-                o1[i] += p0 * current[i + 16];
+                const uint r = ink_wmma_row(half_frag, i);
+                o0[i] += p0 * current[r];
+                o1[i] += p0 * current[r + 16];
             }
         }
         __syncthreads();
     }
     if (!active) return;
+    o0 = ink_wmma_finish(o0);
+    o1 = ink_wmma_finish(o1);
     if constexpr (!Current) {
         if (warp == 0 && half_frag == 0) { state[0] = m; state[1] = l; }
 #pragma unroll

@@ -58,6 +58,14 @@ union Q8WmmaShared {
     uint32_t staged[4][4][16][9]; // [kg 0..3][tile 0..3][tok 0..15][9 dwords] = 9216 B
 };
 
+template <class Word>
+__device__ __forceinline__ WmmaS8Frag load_q8_b(const Word *xt, uint32_t half_group, uint32_t plane) {
+    const uint32_t base = half_group * 4u;
+    return ink_wmma_s8_from_planes(
+        [&](uint32_t pl) { return I32x2{int32_t(xt[base + pl * 2u]), int32_t(xt[base + pl * 2u + 1u])}; },
+        plane);
+}
+
 template<uint NT>
 __device__ __forceinline__ void project(
     const Seg &s, const uint stride, const uint row0, const uint token0, const uint lane,
@@ -100,22 +108,25 @@ __device__ __forceinline__ void project(
         __syncthreads();
 
         // 2. Load raw Q8_0 int8 weights directly (zero dequant!) and run INT8 WMMA.
-        I32x2 a0, a1;
-        ink_memcpy(&a0, w->qs + plane * 8u, sizeof(a0));
-        ink_memcpy(&a1, w->qs + 16u + plane * 8u, sizeof(a1));
+        I32x2 a0_raw, a1_raw;
+        ink_memcpy(&a0_raw, w->qs + plane * 8u, sizeof(a0_raw));
+        ink_memcpy(&a1_raw, w->qs + 16u + plane * 8u, sizeof(a1_raw));
+        const WmmaS8Frag a0 = ink_wmma_prep_s8(a0_raw);
+        const WmmaS8Frag a1 = ink_wmma_prep_s8(a1_raw);
         const float my_dw = __half2float(w->d);
         float dw[8];
         #pragma unroll
         for (uint i = 0; i < 8u; ++i) {
-            dw[i] = ink_shfl32(my_dw, int(plane * 8u + i));
+            dw[i] = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
         }
 
         #pragma unroll
         for (uint t = 0; t < NT; ++t) {
-            const I32x2 b0{x_q[t][col][plane * 2u], x_q[t][col][plane * 2u + 1u]};
-            const I32x2 b1{x_q[t][col][4u + plane * 2u], x_q[t][col][4u + plane * 2u + 1u]};
-            I32x8 dots = ink_wmma_i32_16x16x16_s8(a0, b0, I32x8{});
-            dots = ink_wmma_i32_16x16x16_s8(a1, b1, dots);
+            const int32_t *xt = x_q[t][col];
+            const WmmaS8Frag b0 = load_q8_b(xt, 0u, plane);
+            const WmmaS8Frag b1 = load_q8_b(xt, 1u, plane);
+            const I32x8 dots = ink_wmma_s8_native(
+                a1, b1, ink_wmma_s8_native(a0, b0, I32x8{}));
             const float xd = x_d[t][col];
             #pragma unroll
             for (uint i = 0; i < 8u; ++i) {
@@ -129,6 +140,7 @@ __device__ __forceinline__ void project(
     // C holds eight contiguous output channels for that same token.
     #pragma unroll
     for (uint t = 0; t < NT; ++t) {
+        c[t] = ink_wmma_finish(c[t]);
         float *y = A + (token0 + t * 16u + col) * stride + s.out_off + row0 + plane * 8u;
         ink_memcpy(y, &c[t], sizeof(c[t]));
     }
@@ -183,21 +195,23 @@ __device__ __forceinline__ void project_prequant(
         #pragma unroll 1
         for (uint kg = 0; kg < kg_end; ++kg) {
             const auto &blk = w[k_base + kg];
-            I32x2 a0, a1;
-            ink_memcpy(&a0, blk.qs + plane * 8u, sizeof(a0));
-            ink_memcpy(&a1, blk.qs + 16u + plane * 8u, sizeof(a1));
+            I32x2 a0_raw, a1_raw;
+            ink_memcpy(&a0_raw, blk.qs + plane * 8u, sizeof(a0_raw));
+            ink_memcpy(&a1_raw, blk.qs + 16u + plane * 8u, sizeof(a1_raw));
+            const WmmaS8Frag a0 = ink_wmma_prep_s8(a0_raw);
+            const WmmaS8Frag a1 = ink_wmma_prep_s8(a1_raw);
             const float my_dw = __half2float(blk.d);
             float dw[8];
             #pragma unroll
-            for (uint i = 0; i < 8u; ++i) dw[i] = ink_shfl32(my_dw, int(plane * 8u + i));
+            for (uint i = 0; i < 8u; ++i) dw[i] = ink_shfl32(my_dw, int(ink_wmma_row(plane, i)));
 
             #pragma unroll
             for (uint t = 0; t < NT; ++t) {
                 const uint32_t *xt = staged[kg][t][col];
-                const I32x2 b0{int(xt[plane * 2u]), int(xt[plane * 2u + 1u])};
-                const I32x2 b1{int(xt[4u + plane * 2u]), int(xt[4u + plane * 2u + 1u])};
-                I32x8 dots = ink_wmma_i32_16x16x16_s8(a1, b1,
-                    ink_wmma_i32_16x16x16_s8(a0, b0, I32x8{}));
+                const WmmaS8Frag b0 = load_q8_b(xt, 0u, plane);
+                const WmmaS8Frag b1 = load_q8_b(xt, 1u, plane);
+                const I32x8 dots = ink_wmma_s8_native(
+                    a1, b1, ink_wmma_s8_native(a0, b0, I32x8{}));
                 const float xd = __uint_as_float(xt[8u]);
                 #pragma unroll
                 for (uint i = 0; i < 8u; ++i) {
@@ -211,6 +225,7 @@ __device__ __forceinline__ void project_prequant(
 
     #pragma unroll
     for (uint t = 0; t < NT; ++t) {
+        c[t] = ink_wmma_finish(c[t]);
         float *y = A + (token0 + t * 16u + col) * stride + s.out_off + row0 + plane * 8u;
         ink_memcpy(y, &c[t], sizeof(c[t]));
     }

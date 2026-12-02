@@ -44,17 +44,18 @@ __device__ __forceinline__ void matrix(const uchar *weights, float *arena, const
         const float ud = __half2float(wu[b].d), um = __half2float(wu[b].dmin);
         for (uint g = 0; g < groups_per_block; ++g) {
             const auto &x = staged[g][column];
-            const auto b0 = q8_words(x.values, plane), b1 = q8_words(x.values, plane + 2);
-            const auto ng = integer_wmma(fragment(wg[b], g, plane + 2), b1,
-                integer_wmma(fragment(wg[b], g, plane), b0, I32x8{}));
-            const auto nu = integer_wmma(fragment(wu[b], g, plane + 2), b1,
-                integer_wmma(fragment(wu[b], g, plane), b0, I32x8{}));
+            const WmmaS8Frag b0 = q8_wmma_words(x.values, 0, plane);
+            const WmmaS8Frag b1 = q8_wmma_words(x.values, 1, plane);
+            const auto ng = ink_wmma_s8_native(ink_wmma_prep_s8(fragment(wg[b], g, plane + 2)), b1,
+                ink_wmma_s8_native(ink_wmma_prep_s8(fragment(wg[b], g, plane)), b0, I32x8{}));
+            const auto nu = ink_wmma_s8_native(ink_wmma_prep_s8(fragment(wu[b], g, plane + 2)), b1,
+                ink_wmma_s8_native(ink_wmma_prep_s8(fragment(wu[b], g, plane)), b0, I32x8{}));
             const auto gs = scale_min(wg[b].scales, g), us = scale_min(wu[b].scales, g);
             const float cgd = gd * gs.scale, cgm = gm * gs.min;
             const float cud = ud * us.scale, cum = um * us.min;
             #pragma unroll
             for (uint i = 0; i < 8; ++i) {
-                const uint row = plane * 8 + i;
+                const uint row = ink_wmma_row(plane, i);
                 const float qsum = float(x.sum), dx = x.values.d;
                 // The unsigned nibble dot alone omits Q4_K's affine minimum.
                 gate[i] += dx * (ink_shfl32(cgd, int(row)) * float(ng[i]) - ink_shfl32(cgm, int(row)) * qsum);
@@ -63,6 +64,8 @@ __device__ __forceinline__ void matrix(const uchar *weights, float *arena, const
         }
         __syncthreads();
     }
+    gate = ink_wmma_finish(gate);
+    up = ink_wmma_finish(up);
     if (column >= tile.count) return;
     const uint assignment = permutation[tile.first + column];
     float *out = batch.arena(arena, assignment / TOPK) + m.act_off + (assignment % TOPK) * FF + channel + plane * 8;
