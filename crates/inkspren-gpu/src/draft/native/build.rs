@@ -1,10 +1,18 @@
 use std::{env, ffi::OsStr, path::Path, process::Command};
 
-pub(super) fn compile(hipcc: &OsStr, out: &Path) {
+pub(super) fn compile(hipcc: &OsStr, out: &Path, targets: &[String], rocm_lib: Option<&Path>) {
     let root = Path::new("src/draft/native");
     let vendor = root.join("vendor/nib");
     println!("cargo:rerun-if-changed={}", root.display());
     println!("cargo:rerun-if-env-changed=AR");
+    assert!(
+        !targets.is_empty(),
+        "draft build requires at least one ROCm offload target"
+    );
+    let offload_args: Vec<String> = targets
+        .iter()
+        .map(|target| format!("--offload-arch={target}"))
+        .collect();
     let archive = out.join("libinkling_native_draft.a");
     let mut objects = Vec::new();
     for source in [
@@ -18,8 +26,8 @@ pub(super) fn compile(hipcc: &OsStr, out: &Path) {
     ] {
         let object = out.join(source.file_name().unwrap()).with_extension("o");
         let status = Command::new(hipcc)
+            .args(&offload_args)
             .args([
-                "--offload-arch=gfx1201",
                 "-mno-wavefrontsize64",
                 "-std=c++17",
                 "-O3",
@@ -53,11 +61,8 @@ pub(super) fn compile(hipcc: &OsStr, out: &Path) {
         .unwrap_or_else(|error| panic!("could not run {ar:?}: {error}"));
     assert!(status.success(), "could not archive the native draft");
     println!("cargo:rustc-link-search=native={}", out.display());
-    if let Some(root) = env::var_os("ROCM_PATH") {
-        println!(
-            "cargo:rustc-link-search=native={}",
-            Path::new(&root).join("lib").display()
-        );
+    if let Some(lib) = rocm_lib {
+        println!("cargo:rustc-link-search=native={}", lib.display());
     }
     println!("cargo:rustc-link-lib=static=inkling_native_draft");
     println!("cargo:rustc-link-lib=dylib=amdhip64");

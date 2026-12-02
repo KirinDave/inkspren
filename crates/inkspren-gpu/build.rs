@@ -124,8 +124,46 @@ fn cuda_gencode_args(nvcc: &OsString) -> Vec<String> {
     args
 }
 
+const SUPPORTED_ROCM_ARCHS: &[&str] = &["gfx1201", "gfx1151"];
+
+fn rocm_archs() -> Vec<String> {
+    let raw = env::var("INK_ROCM_ARCH").unwrap_or_else(|_| "gfx1201".to_owned());
+    let mut targets = Vec::new();
+    for entry in raw.split(',') {
+        let arch = entry.trim();
+        if arch.is_empty() {
+            continue;
+        }
+        assert!(
+            SUPPORTED_ROCM_ARCHS.contains(&arch),
+            "invalid INK_ROCM_ARCH entry {arch:?}; supported Wave32 targets: {}",
+            SUPPORTED_ROCM_ARCHS.join(", ")
+        );
+        if !targets.iter().any(|existing| existing == arch) {
+            targets.push(arch.to_owned());
+        }
+    }
+    assert!(
+        !targets.is_empty(),
+        "INK_ROCM_ARCH must specify at least one supported Wave32 target ({})",
+        SUPPORTED_ROCM_ARCHS.join(", ")
+    );
+    targets
+}
+
+fn rocm_lib_dir() -> Option<PathBuf> {
+    env::var_os("ROCM_PATH")
+        .filter(|path| !path.is_empty())
+        .map(|path| PathBuf::from(path).join("lib"))
+        .or_else(|| {
+            let default = PathBuf::from("/opt/rocm/lib");
+            default.is_dir().then_some(default)
+        })
+}
+
 fn compile_rocm(
     compiler: &OsString,
+    archs: &[String],
     source: &str,
     defines: &[&str],
     iq3: bool,
@@ -136,11 +174,12 @@ fn compile_rocm(
     if module == "matvec" && iq3 {
         command.arg("-DINK_ROCM_IQ3");
     }
+    command.args(defines).arg("--genco");
+    for arch in archs {
+        command.arg(format!("--offload-arch={arch}"));
+    }
     let status = command
-        .args(defines)
         .args([
-            "--genco",
-            "--offload-arch=gfx1201",
             "-mno-wavefrontsize64",
             "-std=c++17",
             "-O3",
@@ -212,6 +251,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kernels");
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
+    println!("cargo:rerun-if-env-changed=INK_ROCM_ARCH");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=INK_CUDA_ARCHS");
 
@@ -259,6 +299,13 @@ fn main() {
     } else {
         Vec::new()
     };
+    let rocm_targets = if rocm {
+        let targets = rocm_archs();
+        println!("cargo:rustc-env=INK_ROCM_ARCH={}", targets.join(","));
+        targets
+    } else {
+        Vec::new()
+    };
 
     let cargo_jobs = env::var("NUM_JOBS")
         .ok()
@@ -278,18 +325,26 @@ fn main() {
                 if cuda {
                     compile_cuda(&compiler, &gencodes, &source, defines, iq3, module, &output);
                 } else {
-                    compile_rocm(&compiler, &source, defines, iq3, module, &output);
+                    compile_rocm(
+                        &compiler,
+                        &rocm_targets,
+                        &source,
+                        defines,
+                        iq3,
+                        module,
+                        &output,
+                    );
                 }
             });
         }
     });
 
     if rocm {
+        let rocm_lib = rocm_lib_dir();
         if iq3 {
-            draft_build::compile(&compiler, &out);
+            draft_build::compile(&compiler, &out, &rocm_targets, rocm_lib.as_deref());
         }
-        if let Some(path) = env::var_os("ROCM_PATH") {
-            let lib = PathBuf::from(path).join("lib");
+        if let Some(lib) = rocm_lib {
             println!("cargo:rustc-link-arg=-Wl,-rpath,{}", lib.display());
         }
     }

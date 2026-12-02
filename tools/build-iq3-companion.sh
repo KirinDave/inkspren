@@ -31,7 +31,18 @@ trap 'rm -rf -- "$tmp"' EXIT
 cat > "$tmp/abi.hip" <<'EOF'
 extern "C" unsigned erisinky_iq3_abi() { return 1; }
 EOF
-NIX_LDFLAGS= NIX_DONT_SET_RPATH=1 "${HIPCC:-hipcc}" --rocm-path="$rocm" --offload-arch=gfx1201 -mno-wavefrontsize64 \
+rocm_arch=${INK_ROCM_ARCH:-gfx1201}
+offload_args=()
+IFS=',' read -ra arch_list <<< "$rocm_arch"
+for arch in "${arch_list[@]}"; do
+    arch=${arch//[[:space:]]/}
+    [[ -n "$arch" ]] && offload_args+=("--offload-arch=$arch")
+done
+if [[ ${#offload_args[@]} -eq 0 ]]; then
+    printf '%s\n' 'INK_ROCM_ARCH must specify at least one ROCm target' >&2
+    exit 2
+fi
+NIX_LDFLAGS= NIX_DONT_SET_RPATH=1 "${HIPCC:-hipcc}" --rocm-path="$rocm" "${offload_args[@]}" -mno-wavefrontsize64 \
     -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -Werror -fPIC -shared \
     -isystem "$source/ggml/include" -isystem "$source/ggml/src" \
     -iquote "$bridge" "$bridge/bridge.hip" "$tmp/abi.hip" -L "$libs" -L "$rocm/lib" \

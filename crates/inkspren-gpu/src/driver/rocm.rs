@@ -91,13 +91,20 @@ pub(crate) fn sync_raw_stream(stream: &Stream) -> std::result::Result<(), Error>
     result::stream::synchronize(stream.hip_stream())
 }
 
+fn hsaco_tag_for(ctx: &Context) -> rocmrc::hiprtc::GfxVersion {
+    // rocmrc 0.5.1's GfxVersion enum omits gfx1151, while HipContext::load_module ignores the
+    // tag and compile_hsaco_with_opts honors explicit CompileOptions::arch.
+    ctx.gfx_version()
+        .unwrap_or(rocmrc::hiprtc::GfxVersion::Gfx1100)
+}
+
 pub(crate) fn load_module(
     ctx: &Arc<Context>,
     bytes: &[u8],
 ) -> std::result::Result<Arc<Module>, Error> {
     ctx.load_module(rocmrc::hiprtc::Hsaco::from_binary(
         bytes.to_vec(),
-        ctx.gfx_version()?,
+        hsaco_tag_for(ctx),
     ))
 }
 
@@ -106,11 +113,16 @@ pub(crate) fn compile_module(
     ctx: &Arc<Context>,
     source: &str,
 ) -> crate::Result<Arc<Module>> {
-    let hsaco = rocmrc::hiprtc::compile_hsaco(source, ctx.gfx_version()?).map_err(|err| {
-        crate::GpuErrorKind::KernelCompile {
+    let arch = ctx.gfx_arch()?;
+    let base_arch = arch.split(':').next().unwrap_or(&arch).to_string();
+    let opts = rocmrc::hiprtc::CompileOptions {
+        arch: Some(base_arch),
+        ..Default::default()
+    };
+    let hsaco = rocmrc::hiprtc::compile_hsaco_with_opts(source, hsaco_tag_for(ctx), opts)
+        .map_err(|err| crate::GpuErrorKind::KernelCompile {
             detail: err.to_string().into(),
-        }
-    })?;
+        })?;
     Ok(ctx.load_module(hsaco)?)
 }
 
@@ -203,56 +215,121 @@ pub(crate) fn device_ordinal() -> crate::Result<usize> {
         .unwrap_or(0))
 }
 
+const COMPILED_ROCM_ARCH: &str = env!("INK_ROCM_ARCH");
+
+fn arch_matches_compiled(device_arch: &str, compiled_list: &str) -> bool {
+    let Some(base) = device_arch.split(':').next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    compiled_list
+        .split(',')
+        .map(str::trim)
+        .any(|target| !target.is_empty() && target == base)
+}
+
+fn pci_sysfs_path(domain: i32, bus: i32, device: i32) -> PathBuf {
+    PathBuf::from(format!(
+        "/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.0"
+    ))
+}
+
+fn sysfs_read_usize(sysfs: &Path, name: &str) -> crate::Result<usize> {
+    Ok(std::fs::read_to_string(sysfs.join(name))?.trim().parse()?)
+}
+
+fn sysfs_free_pool(sysfs: &Path, pool: &str) -> crate::Result<usize> {
+    let total = sysfs_read_usize(sysfs, &format!("mem_info_{pool}_total"))?;
+    let used = sysfs_read_usize(sysfs, &format!("mem_info_{pool}_used"))?;
+    Ok(total.saturating_sub(used))
+}
+
+fn proc_mem_available_usize() -> Option<usize> {
+    host_mem_available_bytes()
+        .ok()
+        .and_then(|bytes| usize::try_from(bytes).ok())
+}
+
+fn apu_effective_free(
+    hip_free: usize,
+    hip_total: usize,
+    vram_total: usize,
+    gtt_free: usize,
+    mem_available: Option<usize>,
+) -> (usize, usize) {
+    let apu_free = mem_available.map_or(gtt_free, |avail| gtt_free.min(avail));
+    // On integrated APUs with a small BIOS UMA carveout (e.g. 512 MiB on Strix Halo),
+    // hipMemGetInfo may report only that carveout instead of the full unified GTT pool.
+    let effective_hip_free = if hip_total > vram_total.saturating_mul(2) {
+        hip_free.min(apu_free)
+    } else {
+        apu_free
+    };
+    (effective_hip_free, apu_free)
+}
+
+fn resolve_device_free(
+    hip_free: usize,
+    hip_total: usize,
+    integrated: bool,
+    sysfs: &Path,
+) -> crate::Result<(usize, usize)> {
+    if !integrated {
+        let vram_free = sysfs_free_pool(sysfs, "vram")?;
+        // HIP can report substantially more free memory than the desktop has left on the card.
+        return Ok((hip_free, vram_free));
+    }
+    let gtt_free = sysfs_free_pool(sysfs, "gtt")?;
+    let vram_total = sysfs_read_usize(sysfs, "mem_info_vram_total").unwrap_or(0);
+    Ok(apu_effective_free(
+        hip_free,
+        hip_total,
+        vram_total,
+        gtt_free,
+        proc_mem_available_usize(),
+    ))
+}
+
 pub(crate) fn validate_device(ctx: &Arc<Context>) -> crate::Result<PathBuf> {
     let arch = ctx.gfx_arch()?;
     let props = ctx.properties()?;
-    if arch.split(':').next() != Some("gfx1201") || props.warpSize != 32 {
+    if !arch_matches_compiled(&arch, COMPILED_ROCM_ARCH) || props.warpSize != 32 {
         return Err(crate::GpuErrorKind::UnsupportedDevice {
             arch: arch.into(),
             warp_size: props.warpSize,
-            required: "gfx1201 wave32",
+            required: concat!(env!("INK_ROCM_ARCH"), " wave32"),
         }
         .into());
     }
-    Ok(PathBuf::from(format!(
-        "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.0",
-        props.pciDomainID, props.pciBusID, props.pciDeviceID
-    )))
+    Ok(pci_sysfs_path(
+        props.pciDomainID,
+        props.pciBusID,
+        props.pciDeviceID,
+    ))
 }
 
 pub(crate) fn device_free(ctx: &Context, sysfs: &Path) -> crate::Result<(usize, usize)> {
-    let (hip_free, _) = ctx.mem_get_info()?;
-    let read = |name| -> crate::Result<usize> {
-        Ok(std::fs::read_to_string(sysfs.join(name))?.trim().parse()?)
-    };
-    let total = read("mem_info_vram_total")?;
-    let used = read("mem_info_vram_used")?;
-    // HIP can report substantially more free memory than the desktop has left on the card.
-    Ok((hip_free, total.saturating_sub(used)))
+    let (hip_free, hip_total) = ctx.mem_get_info()?;
+    let integrated = ctx.attribute(sys::hipDeviceAttribute_t::hipDeviceAttributeIntegrated)? != 0;
+    resolve_device_free(hip_free, hip_total, integrated, sysfs)
 }
 
 pub(crate) fn available_vram_bytes() -> Option<u64> {
     let ordinal = device_ordinal().ok()?;
     let ctx = Context::new(ordinal).ok()?;
-    let (hip_free, _) = ctx.mem_get_info().ok()?;
-    let sysfs_free = ctx.properties().ok().and_then(|props| {
-        let sysfs = PathBuf::from(format!(
-            "/sys/bus/pci/devices/{:04x}:{:02x}:{:02x}.0",
-            props.pciDomainID, props.pciBusID, props.pciDeviceID
-        ));
-        let total: usize = std::fs::read_to_string(sysfs.join("mem_info_vram_total"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        let used: usize = std::fs::read_to_string(sysfs.join("mem_info_vram_used"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        Some(total.saturating_sub(used))
-    });
-    Some(sysfs_free.map_or(hip_free, |sysfs| hip_free.min(sysfs)) as u64)
+    let (hip_free, hip_total) = ctx.mem_get_info().ok()?;
+    let Ok(props) = ctx.properties() else {
+        return Some(hip_free as u64);
+    };
+    let integrated = props.integrated != 0;
+    let sysfs = pci_sysfs_path(props.pciDomainID, props.pciBusID, props.pciDeviceID);
+    let free = match resolve_device_free(hip_free, hip_total, integrated, &sysfs) {
+        Ok((effective_hip_free, sysfs_free)) => effective_hip_free.min(sysfs_free),
+        Err(_) if integrated => {
+            proc_mem_available_usize().map_or(hip_free, |avail| hip_free.min(avail))
+        }
+        Err(_) => hip_free,
+    };
+    Some(free as u64)
 }
 
 #[cfg(all(feature = "rocm", feature = "iq3"))]
@@ -376,3 +453,53 @@ pub(crate) fn new_context(ordinal: usize) -> Result<Arc<Context>, Error> {
 pub(crate) const Q4_FEATURE_ERROR: &str = "Q4_K_M requires a build with --features rocm-q4 (or default features)";
 #[allow(dead_code)]
 pub(crate) const IQ3_FEATURE_ERROR: &str = "IQ3 requires a build with --features rocm-iq3 (or default features)";
+
+#[cfg(test)]
+mod unit_tests {
+    use super::{apu_effective_free, arch_matches_compiled};
+
+    #[test]
+    fn arch_matches_single_and_multi_target_lists() {
+        assert!(arch_matches_compiled("gfx1151", "gfx1151"));
+        assert!(arch_matches_compiled(
+            "gfx1151:sramecc-:xnack-",
+            "gfx1151"
+        ));
+        assert!(arch_matches_compiled(
+            "gfx1151:xnack-",
+            "gfx1201, gfx1151"
+        ));
+        assert!(arch_matches_compiled("gfx1201", "gfx1201,gfx1151"));
+        assert!(!arch_matches_compiled("gfx1151", "gfx1201"));
+        assert!(!arch_matches_compiled("gfx1100", "gfx1201,gfx1151"));
+        assert!(!arch_matches_compiled("", "gfx1151"));
+        assert!(!arch_matches_compiled(":xnack-", "gfx1151"));
+    }
+
+    #[test]
+    fn apu_free_handles_uma_carveout_and_unified_hip_reporting() {
+        const MIB: usize = 1 << 20;
+        const GIB: usize = 1 << 30;
+
+        // Strix Halo 512 MiB UMA carveout reported by hipMemGetInfo -> ignore carveout, use min(gtt, MemAvailable).
+        assert_eq!(
+            apu_effective_free(31 * MIB, 512 * MIB, 512 * MIB, 91 * GIB, Some(69 * GIB)),
+            (69 * GIB, 69 * GIB)
+        );
+        // Unified pool reported by hipMemGetInfo (> 2x vram_total), hip_free > apu_free -> clamp to apu_free.
+        assert_eq!(
+            apu_effective_free(90 * GIB, 125 * GIB, 512 * MIB, 91 * GIB, Some(69 * GIB)),
+            (69 * GIB, 69 * GIB)
+        );
+        // Unified pool reported by hipMemGetInfo, hip_free < apu_free -> keep hip_free as lower bound.
+        assert_eq!(
+            apu_effective_free(40 * GIB, 125 * GIB, 512 * MIB, 91 * GIB, Some(69 * GIB)),
+            (40 * GIB, 69 * GIB)
+        );
+        // Missing /proc/meminfo falls back to gtt_free.
+        assert_eq!(
+            apu_effective_free(31 * MIB, 512 * MIB, 512 * MIB, 91 * GIB, None),
+            (91 * GIB, 91 * GIB)
+        );
+    }
+}

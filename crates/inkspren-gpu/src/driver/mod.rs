@@ -88,5 +88,73 @@ impl<T, S: HostSlice<T> + ?Sized> HostSlice<T> for HostRange<'_, S> {
     }
 }
 
+pub(crate) fn parse_proc_mem_available_bytes(meminfo: &str) -> Option<u64> {
+    let line = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?;
+    let mut parts = line.split_whitespace();
+    let value: u64 = parts.next()?.parse().ok()?;
+    let unit = parts.next().unwrap_or("kB");
+    match unit {
+        "kB" | "KiB" => value.checked_mul(1024),
+        "B" => Some(value),
+        "MB" | "MiB" => value.checked_mul(1024 * 1024),
+        "GB" | "GiB" => value.checked_mul(1024 * 1024 * 1024),
+        _ => None,
+    }
+}
+
+/// Read Linux `/proc/meminfo` `MemAvailable` in bytes. Lives in `driver` because it is
+/// shared by integrated-APU GTT memory headroom accounting and KV pager host-RAM spill placement.
+pub(crate) fn host_mem_available_bytes() -> std::io::Result<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo")?;
+    parse_proc_mem_available_bytes(&info).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "missing or malformed MemAvailable",
+        )
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn proc_meminfo_parses_mem_available_bytes() {
+    let sample = "\
+MemTotal:       131007028 kB
+MemFree:        48210112 kB
+MemAvailable:   72850564 kB
+Buffers:          210432 kB
+";
+    assert_eq!(
+        parse_proc_mem_available_bytes(sample),
+        Some(72_850_564u64 * 1024)
+    );
+    assert_eq!(
+        parse_proc_mem_available_bytes("MemAvailable: 512 MiB\n"),
+        Some(512 * 1024 * 1024)
+    );
+    assert_eq!(
+        parse_proc_mem_available_bytes("MemAvailable: 2048 B\n"),
+        Some(2048)
+    );
+    assert_eq!(
+        parse_proc_mem_available_bytes("MemAvailable: 4 GiB\n"),
+        Some(4 * 1024 * 1024 * 1024)
+    );
+    assert_eq!(
+        parse_proc_mem_available_bytes("MemAvailable: 1024\n"),
+        Some(1024 * 1024)
+    );
+    assert_eq!(parse_proc_mem_available_bytes("MemFree: 100 kB\n"), None);
+    assert_eq!(
+        parse_proc_mem_available_bytes("MemAvailable: invalid kB\n"),
+        None
+    );
+    assert_eq!(
+        parse_proc_mem_available_bytes("MemAvailable: 100 widgets\n"),
+        None
+    );
+}
+
 #[cfg(test)]
 mod tests;

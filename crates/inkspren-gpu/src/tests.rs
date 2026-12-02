@@ -3,11 +3,12 @@ use super::Result;
 use crate::driver::{LaunchConfig, PushKernelArg};
 
 #[test]
-#[ignore = "requires a gfx1201 wave32 GPU"]
+#[ignore = "requires a supported ROCm wave32 or CUDA GPU"]
 fn attention_matches_closed_form_after_ring_wrap() -> Result<()> {
     let ctx = crate::driver::new_context(crate::driver::device_ordinal()?)?;
-    crate::driver::validate_device(&ctx)?;
-    assert!(ctx.mem_get_info()?.0 >= 2 * (1 << 30));
+    let sysfs = crate::driver::validate_device(&ctx)?;
+    let (hip_free, sysfs_free) = crate::driver::device_free(&ctx, &sysfs)?;
+    assert!(hip_free.min(sysfs_free) >= 2 * (1 << 30));
     let stream = ctx.new_stream()?;
     let module = crate::driver::load_module(
         &ctx,

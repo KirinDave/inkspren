@@ -23,7 +23,8 @@
 // Compile-time target architecture classification (device pass)
 // ----------------------------------------------------------------------------
 #if defined(__GFX11__) || defined(__gfx1100__) || defined(__gfx1101__) || \
-    defined(__gfx1102__) || defined(__gfx1103__)
+    defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
 #  define NIB_ARCH_RDNA3 1
 #else
 #  define NIB_ARCH_RDNA3 0
@@ -38,7 +39,7 @@
 #define NIB_ARCH_RDNA (NIB_ARCH_RDNA3 || NIB_ARCH_RDNA4)
 
 #if defined(__HIP_DEVICE_COMPILE__) && !NIB_ARCH_RDNA
-#  error "Nib device kernels require AMD RDNA3 (gfx1100-gfx1103) or RDNA4 (gfx1200-gfx1201)."
+#  error "Nib device kernels require AMD RDNA3/3.5 (gfx1100-gfx1103, gfx1150-gfx1151) or RDNA4 (gfx1200-gfx1201)."
 #endif
 
 // Tight amdgpu_num_vgpr() caps tuned for RDNA3's 512-VGPR/SIMD occupancy grid.

@@ -847,16 +847,8 @@ fn row_offset(rows: usize, row_words: usize) -> Result<u64> {
 fn host_fits_page(tile_bytes: usize) -> io::Result<bool> {
     // Linux can overcommit successful heap reservations. Check tier placement before
     // touching another page; low available RAM selects disk, not request rejection.
-    let info = std::fs::read_to_string("/proc/meminfo")?;
-    let kib = info
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("MemAvailable:")
-                .and_then(|v| v.split_whitespace().next())
-        })
-        .and_then(|v| v.parse::<u64>().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing MemAvailable"))?;
-    Ok(kib >= tile_bytes.div_ceil(1024) as u64)
+    let avail = crate::driver::host_mem_available_bytes()?;
+    Ok(avail >= tile_bytes as u64)
 }
 
 fn open_disk(dir: &mut Option<PathBuf>, limit: u64) -> io::Result<PageBacking> {
