@@ -504,6 +504,13 @@ def main() -> int:
                     final_text = "\n".join(texts).strip()
 
             wall_s = round(time.monotonic() - t0, 3)
+            traj_dir = Path.home() / ".cache" / "inkspren-bench" / "trajectories" / f"mcp_atlas_{args.arm}"
+            traj_dir.mkdir(parents=True, exist_ok=True)
+            safe_tid = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(tid))
+            (traj_dir / f"{safe_tid}.json").write_text(
+                json.dumps({"system": sys_prompt, "tools": ant_tools, "messages": messages}, indent=2),
+                encoding="utf-8",
+            )
             jres = judge_mcp_claims(
                 task_id=tid,
                 prompt=prompt,
