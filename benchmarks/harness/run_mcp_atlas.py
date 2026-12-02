@@ -307,7 +307,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run ScaleAI/MCP-Atlas against local inkspren serve")
     ap.add_argument("--limit", type=int, default=1, help="Number of runnable tasks to execute")
     ap.add_argument("--max-turns", type=int, default=40, help="Max tool-use turns per task")
-    ap.add_argument("--effort", default="medium")
+    ap.add_argument("--effort", default="high")
     ap.add_argument("--arm", default="kv8_default")
     ap.add_argument("--binary", default=str(REPO_ROOT / "target" / "release" / "inkspren"))
     ap.add_argument("--judge-model", default=DEFAULT_JUDGE_MODEL)

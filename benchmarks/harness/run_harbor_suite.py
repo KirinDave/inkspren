@@ -350,7 +350,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run Harbor official benchmarks on local inkspren serve")
     ap.add_argument("--suite", required=True, choices=sorted(SUITES.keys()))
     ap.add_argument("--arm", default="kv8_default", choices=sorted(ARMS.keys()))
-    ap.add_argument("--effort", default="medium", choices=("low", "medium", "high", "xhigh"))
+    ap.add_argument("--effort", default="high", choices=("low", "medium", "high", "xhigh"))
     ap.add_argument("--n-tasks", type=int, default=None, help="Max tasks to run (defaults to suite sub-sample)")
     ap.add_argument("--include", action="append", default=[], help="Glob task name(s) to include")
     ap.add_argument("--exclude", action="append", default=[], help="Glob task name(s) to exclude")

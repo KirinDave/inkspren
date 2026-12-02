@@ -133,7 +133,7 @@ def main() -> int:
     ap.add_argument("--suite", required=True, choices=("swebench_verified", "swebench_pro_hard"))
     ap.add_argument("--slice", default="0:1", help="Instance slice (e.g. 0:1 for smoke, 0:16 for sub-sample)")
     ap.add_argument("--filter", default="", help="Optional regex filter on instance_id (passed to mini-extra swebench --filter)")
-    ap.add_argument("--effort", default="medium")
+    ap.add_argument("--effort", default="high")
     ap.add_argument("--arm", default="kv8_default")
     ap.add_argument("--step-limit", type=int, default=250, help="Agent step limit (0 = unlimited; default 250 matches upstream swebench.yaml)")
     ap.add_argument("--cartridge-dir", action="append", default=[], help="Pre-indexed .ikv cartridge directory or file for serve splicing (repeatable)")

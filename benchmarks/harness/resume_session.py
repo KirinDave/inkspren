@@ -394,7 +394,7 @@ def main() -> int:
     ap.add_argument("--step", type=int, default=None, help="1-based assistant step to resume after (default: end of trajectory)")
     ap.add_argument("--url", default="", help="Existing inkspren serve URL (e.g. http://127.0.0.1:8080); spawns one if omitted")
     ap.add_argument("--binary", default=str(REPO_ROOT / "target" / "release" / "inkspren"))
-    ap.add_argument("--effort", default="medium")
+    ap.add_argument("--effort", default="high")
     ap.add_argument("--max-tokens", type=int, default=16384)
     ap.add_argument("--hide-thinking", action="store_true")
     ap.add_argument("--prompt", default="", help="Send a single prompt non-interactively and exit")
