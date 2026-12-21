@@ -10,6 +10,7 @@ pub mod error;
 #[cfg(feature = "iq3")]
 mod experts;
 pub mod implant;
+mod hidden_tap;
 mod indexer;
 mod indexer_tap;
 mod l5_tap;
@@ -113,6 +114,10 @@ pub fn available_vram_bytes() -> Option<u64> {
 #[cfg(feature = "rocm")]
 pub fn run_multistream(args: inkspren_core::MultistreamRun, options: &Opts) -> Result<()> {
     multistream::runner::run(args, options)
+}
+
+pub fn run_dump_hidden(config: &inkspren_core::DumpHiddenConfig, options: &Opts) -> Result<()> {
+    hidden_tap::run_dump_hidden(config, options)
 }
 
 // Private sibling aliases so internal submodules keep short paths.
@@ -1239,6 +1244,53 @@ impl Engine {
     /// absolute prompt indices, so a chunked caller can pass the whole prompt's set: whatever
     /// falls outside this call's span waits for the call that covers it. Wide-scratch
     /// admission stays with the caller, exactly as it does around `prefill_range`.
+    fn prefill_with_hidden_tap(
+        &mut self,
+        pos: usize,
+        tokens: &[u32],
+        tap: &mut hidden_tap::HiddenTap,
+    ) -> Result<()> {
+        const WHT_LEASE_SPAN: usize = 32_768;
+        let wht_active =
+            self.pager_policy.kv4.is_some() || self.pager.as_ref().is_some_and(|p| p.wht.is_some());
+        let span = if wht_active { WHT_LEASE_SPAN } else { tokens.len().max(1) };
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let end = (offset + span).min(tokens.len());
+            let chunk = &tokens[offset..end];
+            let chunk_pos = pos + offset;
+            if self.try_wide_prefill(chunk_pos + chunk.len(), chunk.len(), true)? {
+                let result = self.prefill_span(
+                    chunk_pos,
+                    chunk,
+                    false,
+                    None::<&fn() -> bool>,
+                    None,
+                    &[],
+                    Some(tap),
+                );
+                if let Err(error) = &result {
+                    driver::before_cleanup(error);
+                }
+                let cleanup = self.device.finish_wide_prefill(self.arena, false);
+                result?;
+                cleanup?;
+            } else {
+                self.prefill_span(
+                    chunk_pos,
+                    chunk,
+                    false,
+                    None::<&fn() -> bool>,
+                    None,
+                    &[],
+                    Some(tap),
+                )?;
+            }
+            offset = end;
+        }
+        Ok(())
+    }
+
     fn prefill_range_media(
         &mut self,
         pos: usize,
@@ -1256,9 +1308,10 @@ impl Engine {
             }
             .into());
         }
-        self.prefill_span(pos, tokens, emit_last, cancelled, readout, images)
+        self.prefill_span(pos, tokens, emit_last, cancelled, readout, images, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prefill_span(
         &mut self,
         pos: usize,
@@ -1267,6 +1320,7 @@ impl Engine {
         cancelled: Option<&impl Fn() -> bool>,
         mut readout: Option<LogitReadout<'_>>,
         images: &[ImageRows],
+        mut hidden_tap: Option<&mut hidden_tap::HiddenTap>,
     ) -> Result<bool> {
         let end = pos
             .checked_add(tokens.len())
@@ -1301,7 +1355,11 @@ impl Engine {
         let l5_inject = l5_tap::L5Inject::from_env()?;
         let has_l5_hook = l5_tap.is_some() || l5_inject.is_some();
         #[cfg(all(feature = "rocm", feature = "iq3"))]
-        if indexer_tap.is_none() && !has_l5_hook && self.device.indexer.is_none() {
+        if indexer_tap.is_none()
+            && !has_l5_hook
+            && hidden_tap.is_none()
+            && self.device.indexer.is_none()
+        {
             match self.try_prefill_wavefront(
                 pos,
                 tokens,
@@ -1333,7 +1391,7 @@ impl Engine {
             // A media row's residual replaces the embedding stage's write, so its chunk
             // runs the ordinary multi-row path where that write can be placed.
             let media = images.iter().any(|rows| rows.covers(start, stop));
-            let single = if indexer_tap.is_some() || has_l5_hook {
+            let single = if indexer_tap.is_some() || has_l5_hook || hidden_tap.is_some() {
                 None
             } else {
                 match ids {
@@ -1365,6 +1423,7 @@ impl Engine {
                 step.use_indexer_tap(indexer_tap.as_mut());
                 step.use_l5_tap(l5_tap.as_mut());
                 step.use_l5_inject(l5_inject.as_ref());
+                step.use_hidden_tap(hidden_tap.as_deref_mut());
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 if tapped {
                     step.enable_draft_taps(ids.len());
@@ -2261,7 +2320,7 @@ impl Engine {
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 impl Engine {
     fn configure_sparse_migration(&mut self, cmd: &str, options: &Opts) {
-        self.pager_policy.auto_sparse = matches!(cmd, "run" | "chat" | "serve")
+        self.pager_policy.auto_sparse = matches!(cmd, "run" | "chat" | "serve" | "dump-hidden")
             && self.prefill.is_fast()
             && self.guidance() == Guidance::Hidden
             && !options.kv_exact && !options.kv8 && !options.kv_v8_on_spill
@@ -2386,10 +2445,10 @@ fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<(
     if options.kv4.is_none() {
         return Ok(());
     }
-    if !matches!(cmd, "run" | "chat" | "serve") {
+    if !matches!(cmd, "run" | "chat" | "serve" | "dump-hidden") {
         return Err(ScheduleError::UnsupportedOption {
             option: "--kv4",
-            requirement: "available for native GPU run, chat, and serve",
+            requirement: "available for native GPU run, chat, serve, and dump-hidden",
         }
         .into());
     }
@@ -2413,7 +2472,7 @@ fn validate_kv4_options(cmd: &str, options: &Opts, profile: Profile) -> Result<(
 fn default_auto_sparse_kv8(cmd: &str, options: &Opts, profile: Profile) -> bool {
     #[cfg(all(feature = "rocm", feature = "iq3"))]
     {
-        matches!(cmd, "run" | "chat" | "serve")
+        matches!(cmd, "run" | "chat" | "serve" | "dump-hidden")
             && matches!(profile, Profile::Fast | Profile::Ws3p)
             && options.guidance == Guidance::Hidden
             && !options.kv_exact
@@ -2436,10 +2495,10 @@ fn cache_encoding(cmd: &str, options: &Opts, profile: Profile) -> Result<cache::
         }
         .into());
     }
-    if options.kv8 && !matches!(cmd, "run" | "chat" | "serve") {
+    if options.kv8 && !matches!(cmd, "run" | "chat" | "serve" | "dump-hidden") {
         return Err(ScheduleError::UnsupportedOption {
             option: "--kv8",
-            requirement: "available for native GPU run, chat, and serve",
+            requirement: "available for native GPU run, chat, serve, and dump-hidden",
         }
         .into());
     }

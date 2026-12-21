@@ -346,3 +346,95 @@ fn options_config(args: &[&str], config: Option<&str>) -> (String, Opts) {
     let options = startup_options(&command, &parsed).unwrap();
     (command, options)
 }
+
+#[cfg(all(target_os = "linux", any(feature = "rocm", feature = "cuda")))]
+#[test]
+fn dump_hidden_subcommand_parses_flags_and_validates_settings() {
+    let parsed = layers(
+        &[
+            "dump-hidden",
+            "--model",
+            "iq3",
+            "--input",
+            "traj.jsonl",
+            "--output",
+            "out.safetensors",
+            "--ikv",
+            "a.ikv",
+            "--ikv",
+            "b.ikv",
+            "--ikv-dir",
+            "/cartridges",
+            "--taps",
+            "fout,loop2,loop3",
+            "--dtype",
+            "bf16",
+            "--ctx",
+            "8192",
+            "--kv-exact",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(parsed.command.as_str(), "dump-hidden");
+    assert_eq!(validate("dump-hidden", &parsed), Ok(()));
+    let o = startup_options("dump-hidden", &parsed).unwrap();
+    assert_eq!(o.model, "iq3");
+    assert_eq!(o.ctx, Some(8192));
+    assert!(o.kv_exact);
+    assert_eq!(o.guidance, inkspren_core::guidance::Guidance::Hidden);
+    let startup::Command::DumpHidden(args) = parsed.command else {
+        panic!("expected DumpHidden command");
+    };
+    let cfg = args.into_config().unwrap();
+    assert_eq!(cfg.input, PathBuf::from("traj.jsonl"));
+    assert_eq!(cfg.output, PathBuf::from("out.safetensors"));
+    assert_eq!(cfg.ikv, vec![PathBuf::from("a.ikv"), PathBuf::from("b.ikv")]);
+    assert_eq!(cfg.ikv_dir, Some(PathBuf::from("/cartridges")));
+    assert_eq!(
+        cfg.taps,
+        inkspren_core::HiddenTapSet {
+            fout: true,
+            loop2: true,
+            loop3: true,
+        }
+    );
+    assert_eq!(cfg.dtype, inkspren_core::HiddenDtype::Bf16);
+
+    // Invalid taps / dtype fail cleanly with UsageError.
+    let bad_tap = layers(
+        &[
+            "dump-hidden",
+            "--input",
+            "traj.jsonl",
+            "--output",
+            "out.safetensors",
+            "--taps",
+            "bogus",
+        ],
+        &[],
+        None,
+    );
+    let startup::Command::DumpHidden(args) = bad_tap.command else {
+        unreachable!()
+    };
+    assert!(args.into_config().is_err());
+
+    let bad_dtype = layers(
+        &[
+            "dump-hidden",
+            "--input",
+            "traj.jsonl",
+            "--output",
+            "out.safetensors",
+            "--dtype",
+            "int4",
+        ],
+        &[],
+        None,
+    );
+    let startup::Command::DumpHidden(args) = bad_dtype.command else {
+        unreachable!()
+    };
+    assert!(args.into_config().is_err());
+}

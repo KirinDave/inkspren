@@ -58,6 +58,9 @@ pub(crate) enum Command {
         target_os = "linux"
     ))]
     ForkExact(#[facet(flatten)] super::fork_exact::ForkExactArgs),
+    /// Batch-extract exact pre-`lm_head` (and optional loop-2/3) hidden states to `.safetensors`.
+    #[cfg(all(target_os = "linux", any(feature = "rocm", feature = "cuda")))]
+    DumpHidden(#[facet(flatten)] super::dump_hidden::DumpHiddenArgs),
     /// Work with pre-compiled IKV cartridges: inspect, pack, read, verify, check, task-bench,
     /// harness.
     Cartridge(#[facet(flatten)] super::cartridge::CartridgeArgs),
@@ -142,6 +145,8 @@ impl Command {
                 target_os = "linux"
             ))]
             Self::ForkExact(_) => "fork-exact",
+            #[cfg(all(target_os = "linux", any(feature = "rocm", feature = "cuda")))]
+            Self::DumpHidden(_) => "dump-hidden",
             Self::Cartridge(args) => args.name(),
             Self::CheckSpec => "check-spec",
             Self::BenchSpec => "bench-spec",

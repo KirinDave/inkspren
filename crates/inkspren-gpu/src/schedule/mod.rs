@@ -119,6 +119,7 @@ pub(super) struct Step<'a> {
     indexer_tap: Option<&'a mut crate::indexer_tap::IndexerTap>,
     l5_tap: Option<&'a mut crate::l5_tap::L5Tap>,
     l5_inject: Option<&'a crate::l5_tap::L5Inject>,
+    hidden_tap: Option<&'a mut crate::hidden_tap::HiddenTap>,
     last_attn_xin: [u32; 3],
 }
 
@@ -204,6 +205,7 @@ impl<'a> Step<'a> {
             indexer_tap: None,
             l5_tap: None,
             l5_inject: None,
+            hidden_tap: None,
             last_attn_xin: [0; 3],
         }
     }
@@ -230,6 +232,27 @@ impl<'a> Step<'a> {
 
     pub(super) fn use_l5_inject(&mut self, inject: Option<&'a crate::l5_tap::L5Inject>) {
         self.l5_inject = inject;
+    }
+
+    pub(super) fn use_hidden_tap(&mut self, tap: Option<&'a mut crate::hidden_tap::HiddenTap>) {
+        self.hidden_tap = tap;
+    }
+
+    fn handle_hidden_slot_hooks(
+        &mut self,
+        slot: usize,
+        positions: Range<usize>,
+        out: usize,
+    ) -> Result<()> {
+        let wants = self.hidden_tap.as_ref().is_some_and(|tap| tap.wants_slot(slot));
+        if !wants {
+            return Ok(());
+        }
+        let (arenas, arena_stride) = self.act_rows(positions.len());
+        if let Some(tap) = self.hidden_tap.as_deref_mut() {
+            tap.record_slot(self.device, slot, positions, arenas, arena_stride, out)?;
+        }
+        Ok(())
     }
 
     fn handle_l5_hooks(&mut self, positions: Range<usize>, out: usize) -> Result<()> {
@@ -1185,7 +1208,15 @@ impl<'a> Step<'a> {
         all_argmax: bool,
     ) -> Result<()> {
         let positions = start..start + count;
-        let first_readout = readout.as_ref().map(|readout| readout.first);
+        let logit_first_readout = readout.as_ref().map(|readout| readout.first);
+        let tap_first_readout = self
+            .hidden_tap
+            .as_ref()
+            .and_then(|tap| tap.first_target_in(&positions));
+        let first_readout = match (logit_first_readout, tap_first_readout) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         #[cfg(all(feature = "rocm", feature = "iq3"))]
         let captured = if images.is_empty()
             && first_readout.is_none()
@@ -1193,6 +1224,7 @@ impl<'a> Step<'a> {
             && self.indexer_tap.is_none()
             && self.l5_tap.is_none()
             && self.l5_inject.is_none()
+            && self.hidden_tap.is_none()
             && self.device.indexer.is_none()
         {
             self.try_prefill_graph(positions.clone(), cancel)?
@@ -1213,12 +1245,25 @@ impl<'a> Step<'a> {
             blocks.push(cur);
             return self.verify_output(live, positions, &blocks);
         }
-        if all_argmax || first_readout.is_some_and(|first| first <= last) {
+        if let Some(min_target) = tap_first_readout {
+            if self.hidden_tap.as_ref().is_some_and(|tap| tap.wants_fout()) {
+                let mix_rows = positions.end - min_target;
+                blocks.push(cur);
+                self.mix_head(0..mix_rows, &blocks)?;
+                blocks.pop();
+                let (arenas, stride) = self.act_rows(count);
+                let fout_off = self.ar.fout;
+                if let Some(tap) = self.hidden_tap.as_deref_mut() {
+                    tap.record_fout(self.device, positions.clone(), arenas, stride, fout_off)?;
+                }
+            }
+        }
+        if all_argmax || logit_first_readout.is_some_and(|first| first <= last) {
             let mut readout = readout;
             let first = if all_argmax {
                 start
             } else {
-                start.max(first_readout.unwrap())
+                start.max(logit_first_readout.unwrap())
             };
             blocks.push(cur);
             for pos in first..=last {
@@ -1367,6 +1412,7 @@ impl<'a> Step<'a> {
                     if visit.slot == crate::l5_tap::L5_SLOT {
                         self.handle_l5_hooks(positions.clone(), out)?;
                     }
+                    self.handle_hidden_slot_hooks(visit.slot, positions.clone(), out)?;
                     self.prefill_checkpoint(cancel)?;
                     #[cfg(all(feature = "rocm", feature = "iq3"))]
                     if self.visit.is_multiple_of(4) && self.visit < N_SLOT {
@@ -1430,6 +1476,7 @@ impl<'a> Step<'a> {
                 if visit.slot == crate::l5_tap::L5_SLOT {
                     self.handle_l5_hooks(positions.clone(), out)?;
                 }
+                self.handle_hidden_slot_hooks(visit.slot, positions.clone(), out)?;
                 Ok(out)
             })
     }

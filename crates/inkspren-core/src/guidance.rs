@@ -24,10 +24,10 @@ pub fn select(
     rocm: bool,
     command: &str,
 ) -> Result<Guidance, &'static str> {
-    if rocm && matches!(command, "run" | "chat" | "serve") {
+    if rocm && matches!(command, "run" | "chat" | "serve" | "dump-hidden") {
         Ok(request.unwrap_or(Guidance::Hidden))
     } else if request == Some(Guidance::Hidden) {
-        Err("--loopcd hidden requires ROCm run, chat, or serve")
+        Err("--loopcd hidden requires ROCm run, chat, serve, or dump-hidden")
     } else {
         Ok(Guidance::Off)
     }

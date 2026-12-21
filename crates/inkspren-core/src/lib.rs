@@ -22,7 +22,8 @@ pub mod traversal;
 pub use error::{BackendError, ConfigError, CoreError, CoreErrorKind, Error, IkvError, Result};
 pub use multistream::{imsa as multistream_imsa, tick as multistream_tick, webui};
 pub use runtime::{
-    effort_str, first_turn, softcap, ChatExit, ConcurrencyOptions, DrafterChoice, ForkExactConfig,
-    GpuProfile, InferenceSession, Kv4Selection, MultistreamRun, Opts, Scheduling, Stats,
+    effort_str, first_turn, softcap, ChatExit, ConcurrencyOptions, DrafterChoice, DumpHiddenConfig,
+    ForkExactConfig, GpuProfile, HiddenDtype, HiddenTapSet, InferenceSession, Kv4Selection,
+    MultistreamRun, Opts, Scheduling, Stats,
 };
 pub use tokenizer::Tokenizer;

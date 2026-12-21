@@ -1,4 +1,6 @@
 pub(crate) mod cartridge;
+#[cfg(all(target_os = "linux", any(feature = "rocm", feature = "cuda")))]
+pub(crate) mod dump_hidden;
 #[cfg(all(
     feature = "serve",
     all(feature = "rocm", feature = "iq3"),
@@ -159,11 +161,11 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
         if c.profile.is_some() && !GpuProfile::selectable(command) {
             return Err(UsageError::ProfileCommand);
         }
-        if !matches!(command, "run" | "chat" | "serve") && c.kv_v8_on_spill {
+        if !matches!(command, "run" | "chat" | "serve" | "dump-hidden") && c.kv_v8_on_spill {
             return Err(UsageError::SpillFlagCommand);
         }
         #[cfg(feature = "rocm")]
-        if !matches!(command, "run" | "chat" | "serve" | "fork-exact") && c.kv_exact {
+        if !matches!(command, "run" | "chat" | "serve" | "fork-exact" | "dump-hidden") && c.kv_exact {
             return Err(UsageError::ExactFlagCommand);
         }
         #[cfg(feature = "rocm")]
@@ -703,6 +705,20 @@ pub(crate) fn main() -> Result<()> {
                 config.model = std::path::PathBuf::from(resolved);
             }
             return gpu::local_fork::run(config).map_err(enrich_gpu_error);
+        }
+        #[cfg(all(target_os = "linux", any(feature = "rocm", feature = "cuda")))]
+        startup::Command::DumpHidden(args) => {
+            let config = match args.into_config() {
+                Ok(config) => config,
+                Err(error) => {
+                    usage(Err(error))?;
+                    unreachable!()
+                }
+            };
+            let (model, registered_iq3) = resolve_model_path(&options.model)?;
+            options.model = model;
+            options.registered_iq3 = registered_iq3;
+            return gpu::run_dump_hidden(&config, &options).map_err(enrich_gpu_error);
         }
         #[cfg(all(target_os = "macos", feature = "metal"))]
         startup::Command::Multistream(args) => {

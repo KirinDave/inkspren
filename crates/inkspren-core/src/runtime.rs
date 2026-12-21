@@ -87,7 +87,7 @@ pub enum GpuProfile {
 
 impl GpuProfile {
     pub fn selectable(command: &str) -> bool {
-        matches!(command, "run" | "chat" | "serve" | "bench" | "check")
+        matches!(command, "run" | "chat" | "serve" | "bench" | "check" | "dump-hidden")
     }
 
     pub fn select(command: &str, requested: Option<Self>) -> Self {
@@ -153,6 +153,107 @@ pub struct ForkExactConfig {
     pub model: PathBuf,
     pub plan: PathBuf,
     pub kv_exact: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenDtype {
+    #[default]
+    F16,
+    Bf16,
+    F32,
+}
+
+impl HiddenDtype {
+    pub fn as_safetensors_dtype(self) -> &'static str {
+        match self {
+            Self::F16 => "F16",
+            Self::Bf16 => "BF16",
+            Self::F32 => "F32",
+        }
+    }
+
+    pub fn elem_bytes(self) -> usize {
+        match self {
+            Self::F16 | Self::Bf16 => 2,
+            Self::F32 => 4,
+        }
+    }
+
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" => Ok(Self::F16),
+            "bf16" => Ok(Self::Bf16),
+            "f32" | "fp32" => Ok(Self::F32),
+            other => Err(format!("unsupported --dtype `{other}` (expected f16, bf16, or f32)")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HiddenTapSet {
+    pub fout: bool,
+    pub loop2: bool,
+    pub loop3: bool,
+}
+
+impl Default for HiddenTapSet {
+    fn default() -> Self {
+        Self {
+            fout: true,
+            loop2: false,
+            loop3: false,
+        }
+    }
+}
+
+impl HiddenTapSet {
+    pub fn parse(raw: &str) -> std::result::Result<Self, String> {
+        let mut set = Self {
+            fout: false,
+            loop2: false,
+            loop3: false,
+        };
+        for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match part.to_ascii_lowercase().as_str() {
+                "fout" | "final" => set.fout = true,
+                "loop2" | "pass1" => set.loop2 = true,
+                "loop3" | "pass2" => set.loop3 = true,
+                other => {
+                    return Err(format!(
+                        "unsupported tap `{other}` in --taps (expected fout, loop2, loop3)"
+                    ))
+                }
+            }
+        }
+        if !set.fout && !set.loop2 && !set.loop3 {
+            return Err("--taps must select at least one tap (fout, loop2, loop3)".into());
+        }
+        Ok(set)
+    }
+
+    pub fn label(self) -> String {
+        let mut parts = Vec::with_capacity(3);
+        if self.fout {
+            parts.push("fout");
+        }
+        if self.loop2 {
+            parts.push("loop2");
+        }
+        if self.loop3 {
+            parts.push("loop3");
+        }
+        parts.join(",")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DumpHiddenConfig {
+    pub input: PathBuf,
+    pub output: PathBuf,
+    pub ikv: Vec<PathBuf>,
+    pub ikv_dir: Option<PathBuf>,
+    pub taps: HiddenTapSet,
+    pub dtype: HiddenDtype,
 }
 
 #[derive(Clone, Debug)]
