@@ -698,3 +698,29 @@ extern "C" __global__ __launch_bounds__(256) void k_sample_cands_stage2(
         if (lane == 0 && v > 0.0f) atomicAdd(reinterpret_cast<float *>(&out[2]), v);
     }
 }
+
+// Lossless D2D ring-slice snapshot/restore for ephemeral suffix probes (SWA and WHT full_recent).
+extern "C" __global__ __launch_bounds__(128) void k_kv_ring_snapshot(
+    ushort *plane,
+    ushort *scratch,
+    uint n_heads,
+    uint cap,
+    uint start_pos,
+    uint rows,
+    uint vector_words,
+    uint restore
+) {
+    const uint w = threadIdx.x;
+    if (w >= vector_words) return;
+    const uint r = blockIdx.x;
+    const uint h = blockIdx.y;
+    if (r >= rows || h >= n_heads) return;
+    const uint phys = (start_pos + r) % cap;
+    const size_t p_off = (size_t(h) * cap + phys) * vector_words + w;
+    const size_t s_off = (size_t(h) * rows + r) * vector_words + w;
+    if (restore) {
+        plane[p_off] = scratch[s_off];
+    } else {
+        scratch[s_off] = plane[p_off];
+    }
+}

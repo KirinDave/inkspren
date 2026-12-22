@@ -44,8 +44,8 @@ pub mod tools;
 
 pub use prefix::PrefixAccess;
 pub use streams::{
-    AppendStreamReq, CreateStreamReq, ProbeStreamReq, StreamError, StreamJob, StreamOp,
-    StreamReply, TapStreamReq,
+    AppendStreamReq, ChoiceProbeSpec, CreateStreamReq, ProbeMode, ProbeStreamReq, StreamError,
+    StreamJob, StreamOp, StreamReply, TapStreamReq,
 };
 #[cfg(test)]
 use prefix::PrefixScope;
@@ -2978,6 +2978,137 @@ mod tests {
             .body(Body::from(json!({ "taps": ["fout"] }).to_string()))
             .unwrap();
         assert_eq!(app.clone().oneshot(bad_tap).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        // Dynamic choice probe forwards typed Probe op and rejects invalid K / conflicting modes.
+        let probe_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/streams/mc-004/probe")
+            .header(HOST, "127.0.0.1:8899")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "head": "head-v1",
+                    "choice": {
+                        "question": "Which option fits best?",
+                        "options": ["Option A", "Option B", "Option C"]
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let probe_fut = tokio::spawn(app.clone().oneshot(probe_req));
+        let sj = within(stream_rx.recv()).await.unwrap();
+        match &sj.op {
+            StreamOp::Probe { id, req } => {
+                assert_eq!(id, "mc-004");
+                assert_eq!(req.head.as_deref(), Some("head-v1"));
+                assert!(!req.return_hidden);
+                match &req.mode {
+                    ProbeMode::Choice(spec) => {
+                        assert_eq!(spec.question, "Which option fits best?");
+                        assert_eq!(spec.options.len(), 3);
+                        assert!(!spec.symmetric);
+                    }
+                    other => panic!("expected Choice probe mode, got {other:?}"),
+                }
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+        sj.finish(Ok(StreamReply::ok(json!({
+            "stream_id": "mc-004",
+            "pos": 2088,
+            "probe_tokens": 24,
+            "head": "head-v1",
+            "choice": { "probs": [0.1, 0.2, 0.7], "selected_index": 2 }
+        }))));
+        assert_eq!(within(probe_fut).await.unwrap().unwrap().status(), StatusCode::OK);
+
+        // Raw suffix probe with return_hidden=true and no head (prototyping mode).
+        let proto_probe = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/streams/mc-004/probe")
+            .header(HOST, "127.0.0.1:8899")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "suffix_text": "\nAnswer: ",
+                    "return_hidden": true,
+                    "taps": ["fout", "loop2"]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let proto_fut = tokio::spawn(app.clone().oneshot(proto_probe));
+        let sj = within(stream_rx.recv()).await.unwrap();
+        assert!(matches!(
+            sj.op,
+            StreamOp::Probe { ref id, ref req }
+                if id == "mc-004" && req.head.is_none() && req.return_hidden
+        ));
+        sj.finish(Ok(StreamReply::ok(json!({
+            "stream_id": "mc-004",
+            "pos": 2088,
+            "probe_tokens": 3,
+            "hidden": { "fout": [], "loop2": [] }
+        }))));
+        assert_eq!(within(proto_fut).await.unwrap().unwrap().status(), StatusCode::OK);
+
+        // Symmetric binary choice probe (`choice.symmetric: true`) forwards cleanly for K=2.
+        let sym_probe = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/streams/mc-004/probe")
+            .header(HOST, "127.0.0.1:8899")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "head": "head-v1",
+                    "choice": {
+                        "question": "Is this spam?",
+                        "options": ["Yes", "No"],
+                        "symmetric": true
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let sym_fut = tokio::spawn(app.clone().oneshot(sym_probe));
+        let sj = within(stream_rx.recv()).await.unwrap();
+        assert!(matches!(
+            sj.op,
+            StreamOp::Probe { ref id, ref req }
+                if id == "mc-004"
+                    && matches!(
+                        &req.mode,
+                        ProbeMode::Choice(spec) if spec.symmetric && spec.options == vec!["Yes", "No"]
+                    )
+        ));
+        sj.finish(Ok(StreamReply::ok(json!({
+            "stream_id": "mc-004",
+            "pos": 2088,
+            "probe_tokens": 30,
+            "head": "head-v1",
+            "choice": { "probs": [0.9, 0.1], "selected_index": 0, "symmetric": true }
+        }))));
+        assert_eq!(within(sym_fut).await.unwrap().unwrap().status(), StatusCode::OK);
+
+        for bad_probe in [
+            json!({ "choice": { "question": "Q", "options": ["only one"] } }),
+            json!({ "choice": { "question": "Q", "options": ["A", "B", "C"], "symmetric": true } }),
+            json!({ "choice": { "question": "Q", "options": ["A", "B"], "symmetric": "yes" } }),
+            json!({ "choice": { "question": "Q", "options": ["A", "B"] }, "suffix_text": "extra" }),
+            json!({ "head": "head-v1" }),
+            json!({ "suffix_text": "hi", "taps": ["fout"] }),
+        ] {
+            let bad = HttpRequest::builder()
+                .method("POST")
+                .uri("/v1/streams/mc-004/probe")
+                .header(HOST, "127.0.0.1:8899")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_probe.to_string()))
+                .unwrap();
+            let resp = app.clone().oneshot(bad).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "body={bad_probe}");
+        }
 
         // GET /v1/heads and GET /v1/streams and DELETE /v1/streams/{id}.
         for (method, uri, check_op) in [

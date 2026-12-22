@@ -46,6 +46,7 @@ kernels! {
     WholeArgmax2 => "k_whole_argmax2",
     DraftTap => "k_draft_tap",
     RingXfer => "k_ring_xfer",
+    KvRingSnapshot => "k_kv_ring_snapshot",
     VerifyEmbed => "k_verify_embed",
     VerifyPack => "k_verify_pack",
     VerifyCollect => "k_verify_collect",

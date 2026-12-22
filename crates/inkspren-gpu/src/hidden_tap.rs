@@ -458,10 +458,21 @@ pub(crate) enum TrajectoryBody {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChoiceProbeInput {
+    pub(crate) probe_id: String,
+    pub(crate) at_step_idx: i32,
+    pub(crate) suffix_text: String,
+    pub(crate) expected_options: Option<usize>,
+    pub(crate) mark_token_offsets: Option<Vec<usize>>,
+    pub(crate) eval_token_offset: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TrajectoryInput {
     pub(crate) id: String,
     pub(crate) ikv_prefixes: Vec<String>,
     pub(crate) body: TrajectoryBody,
+    pub(crate) choice_probes: Vec<ChoiceProbeInput>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -670,10 +681,213 @@ pub(crate) fn parse_trajectory_line(line: &str, line_num: usize) -> io::Result<T
         TrajectoryBody::Steps { prefix_text, steps }
     };
 
+    let valid_step_ids: Vec<i32> = match &body {
+        TrajectoryBody::Tokens { offsets, .. } => (0..offsets.len() as i32).collect(),
+        TrajectoryBody::Steps { steps, .. } => steps.iter().map(|s| s.step_idx).collect(),
+    };
+
+    let mut choice_probes = Vec::new();
+    if let Some(cp_val) = obj.get("choice_probes").filter(|v| !v.is_null()) {
+        let cp_arr = cp_val.as_array().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("line {line_num} ({id}): `choice_probes` must be an array"),
+            )
+        })?;
+        for (p_idx, item) in cp_arr.iter().enumerate() {
+            let po = item.as_object().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("line {line_num} ({id}): choice_probes[{p_idx}] must be an object"),
+                )
+            })?;
+            let probe_id = po
+                .get("probe_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("{id}:probe_{p_idx}"));
+            let at_step_idx = po
+                .get("at_step_idx")
+                .and_then(Value::as_i64)
+                .and_then(|v| i32::try_from(v).ok())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "line {line_num} ({id}): choice_probes[{p_idx}] requires integer `at_step_idx`"
+                        ),
+                    )
+                })?;
+            if !valid_step_ids.contains(&at_step_idx) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "line {line_num} ({id}): choice_probes[{p_idx}] at_step_idx={at_step_idx} not in steps"
+                    ),
+                ));
+            }
+            let (suffix_text, expected_options) = if let Some(s) =
+                po.get("suffix_text").and_then(Value::as_str)
+            {
+                if s.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "line {line_num} ({id}): choice_probes[{p_idx}].suffix_text must not be empty"
+                        ),
+                    ));
+                }
+                (s.to_owned(), None)
+            } else {
+                let question = po
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "line {line_num} ({id}): choice_probes[{p_idx}] requires `suffix_text` or `question` + `options`"
+                            ),
+                        )
+                    })?;
+                let opts_arr = po
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "line {line_num} ({id}): choice_probes[{p_idx}].options must be an array of strings"
+                            ),
+                        )
+                    })?;
+                let mut options = Vec::with_capacity(opts_arr.len());
+                for (oi, ov) in opts_arr.iter().enumerate() {
+                    let os = ov.as_str().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "line {line_num} ({id}): choice_probes[{p_idx}].options[{oi}] must be a string"
+                            ),
+                        )
+                    })?;
+                    options.push(os.to_owned());
+                }
+                let rendered = crate::probe::render_choice_suffix(question, &options)?;
+                (rendered, Some(options.len()))
+            };
+
+            let mark_token_offsets = match po.get("mark_token_offsets") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for mv in arr {
+                        let off = mv
+                            .as_u64()
+                            .and_then(|u| usize::try_from(u).ok())
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "line {line_num} ({id}): choice_probes[{p_idx}].mark_token_offsets entries must be non-negative integers"
+                                    ),
+                                )
+                            })?;
+                        out.push(off);
+                    }
+                    Some(out)
+                }
+                Some(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "line {line_num} ({id}): choice_probes[{p_idx}].mark_token_offsets must be an array"
+                        ),
+                    ));
+                }
+            };
+            let eval_token_offset = match po.get("eval_token_offset") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .and_then(|u| usize::try_from(u).ok())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "line {line_num} ({id}): choice_probes[{p_idx}].eval_token_offset must be a non-negative integer"
+                                ),
+                            )
+                        })?,
+                ),
+            };
+            choice_probes.push(ChoiceProbeInput {
+                probe_id,
+                at_step_idx,
+                suffix_text,
+                expected_options,
+                mark_token_offsets,
+                eval_token_offset,
+            });
+        }
+    }
+
+    if choice_probes.is_empty() {
+        if let Some(eph_val) = obj.get("ephemeral_suffixes").filter(|v| !v.is_null()) {
+            let eph_arr = eph_val.as_array().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("line {line_num} ({id}): `ephemeral_suffixes` must be an array"),
+                )
+            })?;
+            if eph_arr.len() > valid_step_ids.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "line {line_num} ({id}): `ephemeral_suffixes` length {} exceeds steps length {}",
+                        eph_arr.len(),
+                        valid_step_ids.len()
+                    ),
+                ));
+            }
+            for (step_pos, list_val) in eph_arr.iter().enumerate() {
+                let list = list_val.as_array().ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "line {line_num} ({id}): ephemeral_suffixes[{step_pos}] must be an array of strings"
+                        ),
+                    )
+                })?;
+                let step_idx = valid_step_ids[step_pos];
+                for (local_idx, item) in list.iter().enumerate() {
+                    let s = item.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "line {line_num} ({id}): ephemeral_suffixes[{step_pos}][{local_idx}] must be a non-empty string"
+                            ),
+                        )
+                    })?;
+                    choice_probes.push(ChoiceProbeInput {
+                        probe_id: format!("{id}:s{step_idx}:p{local_idx}"),
+                        at_step_idx: step_idx,
+                        suffix_text: s.to_owned(),
+                        expected_options: None,
+                        mark_token_offsets: None,
+                        eval_token_offset: None,
+                    });
+                }
+            }
+        }
+    }
+
     Ok(TrajectoryInput {
         id,
         ikv_prefixes,
         body,
+        choice_probes,
     })
 }
 
@@ -826,6 +1040,23 @@ fn model_fingerprint(path: &str) -> io::Result<String> {
     Ok(hex)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ManifestKind {
+    Tip,
+    ChoiceMark,
+    ChoiceEval,
+}
+
+impl ManifestKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Tip => "tip",
+            Self::ChoiceMark => "choice_mark",
+            Self::ChoiceEval => "choice_eval",
+        }
+    }
+}
+
 struct ManifestRow {
     row_idx: usize,
     id: String,
@@ -833,6 +1064,9 @@ struct ManifestRow {
     step_idx: i32,
     token_pos: i32,
     byte_len: usize,
+    kind: ManifestKind,
+    probe_id: Option<String>,
+    option_idx: Option<usize>,
 }
 
 fn write_manifest_atomic(path: &Path, rows: &[ManifestRow]) -> io::Result<()> {
@@ -846,15 +1080,21 @@ fn write_manifest_atomic(path: &Path, rows: &[ManifestRow]) -> io::Result<()> {
         let f = File::create(&tmp)?;
         let mut w = BufWriter::with_capacity(1024 * 1024, f);
         for r in rows {
-            let line = json!({
-                "row_idx": r.row_idx,
-                "id": r.id,
-                "traj_idx": r.traj_idx,
-                "step_idx": r.step_idx,
-                "token_pos": r.token_pos,
-                "byte_len": r.byte_len,
-            });
-            serde_json::to_writer(&mut w, &line)
+            let mut obj = serde_json::Map::new();
+            obj.insert("row_idx".into(), json!(r.row_idx));
+            obj.insert("id".into(), json!(r.id));
+            obj.insert("traj_idx".into(), json!(r.traj_idx));
+            obj.insert("step_idx".into(), json!(r.step_idx));
+            obj.insert("token_pos".into(), json!(r.token_pos));
+            obj.insert("byte_len".into(), json!(r.byte_len));
+            obj.insert("kind".into(), json!(r.kind.as_str()));
+            if let Some(pid) = &r.probe_id {
+                obj.insert("probe_id".into(), json!(pid));
+            }
+            if let Some(oidx) = r.option_idx {
+                obj.insert("option_idx".into(), json!(oidx));
+            }
+            serde_json::to_writer(&mut w, &Value::Object(obj))
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             w.write_all(b"\n")?;
         }
@@ -984,19 +1224,15 @@ pub fn run_dump_hidden(config: &DumpHiddenConfig, options: &Opts) -> Result<()> 
             }
         }
 
-        let abs_targets: Vec<usize> = resolved
-            .targets
-            .iter()
-            .map(|t| pos + t.rel_offset)
-            .collect();
-        let mut tap = HiddenTap::new(config.taps, config.dtype, abs_targets);
-        engine.prefill_with_hidden_tap(pos, &resolved.tokens, &mut tap)?;
-        tap.verify_complete()?;
-        total_prefill_tokens += resolved.tokens.len();
-
         let traj_idx_i32 = i32::try_from(traj_i)?;
-        for t in &resolved.targets {
-            let abs_pos = pos + t.rel_offset;
+        let mut append_tap_row = |tap: &HiddenTap,
+                                  abs_pos: usize,
+                                  step_idx: i32,
+                                  byte_len: usize,
+                                  kind: ManifestKind,
+                                  probe_id: Option<String>,
+                                  option_idx: Option<usize>|
+         -> Result<()> {
             let row_idx = manifest_rows.len();
             if config.taps.fout {
                 let slice = tap.fout_slice(abs_pos).expect("verified fout target");
@@ -1014,16 +1250,182 @@ pub fn run_dump_hidden(config: &DumpHiddenConfig, options: &Opts) -> Result<()> 
                 all_loop3.extend_from_slice(slice);
             }
             all_traj_idx.push(traj_idx_i32);
-            all_step_idx.push(t.step_idx);
-            all_token_pos.push(i32::try_from(abs_pos)?);
+            all_step_idx.push(step_idx);
+            let pos_i32 = i32::try_from(abs_pos)?;
+            all_token_pos.push(pos_i32);
             manifest_rows.push(ManifestRow {
                 row_idx,
                 id: traj.id.clone(),
                 traj_idx: traj_idx_i32,
-                step_idx: t.step_idx,
-                token_pos: i32::try_from(abs_pos)?,
-                byte_len: t.byte_len,
+                step_idx,
+                token_pos: pos_i32,
+                byte_len,
+                kind,
+                probe_id,
+                option_idx,
             });
+            Ok(())
+        };
+
+        let mut traj_emitted_rows = 0usize;
+        if traj.choice_probes.is_empty() {
+            let abs_targets: Vec<usize> = resolved
+                .targets
+                .iter()
+                .map(|t| pos + t.rel_offset)
+                .collect();
+            let mut tap = HiddenTap::new(config.taps, config.dtype, abs_targets);
+            engine.prefill_with_hidden_tap(pos, &resolved.tokens, &mut tap)?;
+            tap.verify_complete()?;
+            total_prefill_tokens += resolved.tokens.len();
+
+            for t in &resolved.targets {
+                let abs_pos = pos + t.rel_offset;
+                append_tap_row(
+                    &tap,
+                    abs_pos,
+                    t.step_idx,
+                    t.byte_len,
+                    ManifestKind::Tip,
+                    None,
+                    None,
+                )?;
+                traj_emitted_rows += 1;
+            }
+        } else {
+            // Group choice probes by target step_idx so we batch all tokens up to each probed
+            // step, run each ephemeral probe inside ProbeGuard (bit-exact rollback), then continue.
+            let mut probes_by_step: HashMap<i32, Vec<&ChoiceProbeInput>> = HashMap::new();
+            for p in &traj.choice_probes {
+                probes_by_step.entry(p.at_step_idx).or_default().push(p);
+            }
+
+            let mut seg_tok_start = 0usize;
+            let mut seg_target_start = 0usize;
+            let n_targets = resolved.targets.len();
+
+            for t_idx in 0..n_targets {
+                let target = &resolved.targets[t_idx];
+                let has_probes = probes_by_step.contains_key(&target.step_idx);
+                let is_last_target = t_idx + 1 == n_targets;
+                if !has_probes && !is_last_target {
+                    continue;
+                }
+
+                let seg_tok_end = if is_last_target && !has_probes {
+                    resolved.tokens.len()
+                } else {
+                    target.rel_offset + 1
+                };
+                let seg_tokens = &resolved.tokens[seg_tok_start..seg_tok_end];
+                let seg_targets = &resolved.targets[seg_target_start..=t_idx];
+                let seg_base_pos = pos + seg_tok_start;
+                let abs_targets: Vec<usize> =
+                    seg_targets.iter().map(|t| pos + t.rel_offset).collect();
+
+                let mut tap = HiddenTap::new(config.taps, config.dtype, abs_targets);
+                engine.prefill_with_hidden_tap(seg_base_pos, seg_tokens, &mut tap)?;
+                tap.verify_complete()?;
+                total_prefill_tokens += seg_tokens.len();
+
+                for t in seg_targets {
+                    let abs_pos = pos + t.rel_offset;
+                    append_tap_row(
+                        &tap,
+                        abs_pos,
+                        t.step_idx,
+                        t.byte_len,
+                        ManifestKind::Tip,
+                        None,
+                        None,
+                    )?;
+                    traj_emitted_rows += 1;
+                }
+
+                let cur_pos = pos + seg_tok_end;
+                if let Some(step_probes) = probes_by_step.get(&target.step_idx) {
+                    for probe in step_probes {
+                        let (probe_tokens, mark_offsets, eval_offset) =
+                            if let (Some(marks), Some(eval_off)) =
+                                (&probe.mark_token_offsets, probe.eval_token_offset)
+                            {
+                                let toks = tk.encode(&probe.suffix_text, false);
+                                if toks.is_empty() {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "probe `{}` suffix_text encoded to zero tokens",
+                                            probe.probe_id
+                                        ),
+                                    )
+                                    .into());
+                                }
+                                if marks.iter().any(|&o| o >= toks.len()) || eval_off >= toks.len()
+                                {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        format!(
+                                            "probe `{}` explicit token offset out of range for {} tokens",
+                                            probe.probe_id,
+                                            toks.len()
+                                        ),
+                                    )
+                                    .into());
+                                }
+                                (toks, marks.clone(), eval_off)
+                            } else {
+                                let tok = crate::probe::tokenize_choice_suffix(
+                                    &probe.suffix_text,
+                                    probe.expected_options,
+                                    &tk,
+                                )?;
+                                (tok.tokens, tok.mark_offsets, tok.eval_offset)
+                            };
+
+                        let mut probe_targets: Vec<usize> =
+                            mark_offsets.iter().map(|&o| cur_pos + o).collect();
+                        probe_targets.push(cur_pos + eval_offset);
+                        let mut ptap = HiddenTap::new(config.taps, config.dtype, probe_targets);
+
+                        let mut guard =
+                            crate::probe::ProbeGuard::enter(&mut engine, cur_pos, probe_tokens.len())?;
+                        let prefill_res = guard
+                            .engine()
+                            .prefill_with_hidden_tap(cur_pos, &probe_tokens, &mut ptap)
+                            .and_then(|()| ptap.verify_complete());
+                        let restore_res = guard.commit_restore();
+                        restore_res?;
+                        prefill_res?;
+                        total_prefill_tokens += probe_tokens.len();
+
+                        for (opt_idx, &mark_off) in mark_offsets.iter().enumerate() {
+                            append_tap_row(
+                                &ptap,
+                                cur_pos + mark_off,
+                                probe.at_step_idx,
+                                probe.suffix_text.len(),
+                                ManifestKind::ChoiceMark,
+                                Some(probe.probe_id.clone()),
+                                Some(opt_idx),
+                            )?;
+                            traj_emitted_rows += 1;
+                        }
+                        append_tap_row(
+                            &ptap,
+                            cur_pos + eval_offset,
+                            probe.at_step_idx,
+                            probe.suffix_text.len(),
+                            ManifestKind::ChoiceEval,
+                            Some(probe.probe_id.clone()),
+                            None,
+                        )?;
+                        traj_emitted_rows += 1;
+                    }
+                }
+
+                seg_tok_start = seg_tok_end;
+                seg_target_start = t_idx + 1;
+            }
         }
 
         if !options.quiet {
@@ -1035,7 +1437,7 @@ pub fn run_dump_hidden(config: &DumpHiddenConfig, options: &Opts) -> Result<()> 
                 traj.id,
                 pos,
                 resolved.tokens.len(),
-                resolved.targets.len(),
+                traj_emitted_rows,
                 manifest_rows.len(),
                 total_prefill_tokens as f64 / secs,
             );
@@ -1344,5 +1746,92 @@ mod tests {
             manifest_path_for(Path::new("/tmp/out.bin")),
             PathBuf::from("/tmp/out.bin.manifest.jsonl")
         );
+    }
+
+    #[test]
+    fn parses_choice_probes_and_ephemeral_suffixes_and_writes_tagged_manifest() {
+        let line_cp = r#"{
+            "trajectory_id": "mc_001",
+            "steps": [{"step_idx": 0, "delta_text": "ev0"}, {"step_idx": 1, "delta_text": "ev1"}],
+            "choice_probes": [
+                {"probe_id": "p1", "at_step_idx": 1, "question": "Next action?", "options": ["Ignore", "Watch", "Wake"]}
+            ]
+        }"#;
+        let parsed = parse_trajectory_line(line_cp, 1).unwrap();
+        assert_eq!(parsed.choice_probes.len(), 1);
+        assert_eq!(parsed.choice_probes[0].probe_id, "p1");
+        assert_eq!(parsed.choice_probes[0].at_step_idx, 1);
+        assert_eq!(parsed.choice_probes[0].expected_options, Some(3));
+        assert!(parsed.choice_probes[0].suffix_text.contains("(3) Wake [MARK]\n[EVAL]"));
+
+        let line_eph = r#"{
+            "id": "doc_001",
+            "steps": ["a", "b"],
+            "ephemeral_suffixes": [[], ["\n[DECIDE]\nQ: Tone?\n(1) Formal [MARK]\n(2) Casual [MARK]\n[EVAL]"]]
+        }"#;
+        let parsed_eph = parse_trajectory_line(line_eph, 2).unwrap();
+        assert_eq!(parsed_eph.choice_probes.len(), 1);
+        assert_eq!(parsed_eph.choice_probes[0].probe_id, "doc_001:s1:p0");
+        assert_eq!(parsed_eph.choice_probes[0].at_step_idx, 1);
+
+        let bad_step = r#"{
+            "id": "bad",
+            "steps": ["a"],
+            "choice_probes": [{"probe_id": "p", "at_step_idx": 5, "question": "Q", "options": ["A", "B"]}]
+        }"#;
+        assert!(parse_trajectory_line(bad_step, 3).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mpath = dir.path().join("shard.manifest.jsonl");
+        let rows = vec![
+            ManifestRow {
+                row_idx: 0,
+                id: "mc_001".into(),
+                traj_idx: 0,
+                step_idx: 1,
+                token_pos: 20,
+                byte_len: 10,
+                kind: ManifestKind::Tip,
+                probe_id: None,
+                option_idx: None,
+            },
+            ManifestRow {
+                row_idx: 1,
+                id: "mc_001".into(),
+                traj_idx: 0,
+                step_idx: 1,
+                token_pos: 32,
+                byte_len: 50,
+                kind: ManifestKind::ChoiceMark,
+                probe_id: Some("p1".into()),
+                option_idx: Some(0),
+            },
+            ManifestRow {
+                row_idx: 2,
+                id: "mc_001".into(),
+                traj_idx: 0,
+                step_idx: 1,
+                token_pos: 41,
+                byte_len: 50,
+                kind: ManifestKind::ChoiceEval,
+                probe_id: Some("p1".into()),
+                option_idx: None,
+            },
+        ];
+        write_manifest_atomic(&mpath, &rows).unwrap();
+        let lines: Vec<Value> = fs::read_to_string(&mpath)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["kind"], "tip");
+        assert!(lines[0].get("probe_id").is_none());
+        assert_eq!(lines[1]["kind"], "choice_mark");
+        assert_eq!(lines[1]["probe_id"], "p1");
+        assert_eq!(lines[1]["option_idx"], 0);
+        assert_eq!(lines[2]["kind"], "choice_eval");
+        assert_eq!(lines[2]["probe_id"], "p1");
+        assert!(lines[2].get("option_idx").is_none());
     }
 }

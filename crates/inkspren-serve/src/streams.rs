@@ -42,8 +42,29 @@ pub struct AppendStreamReq {
 }
 
 #[derive(Clone, Debug)]
+pub struct ChoiceProbeSpec {
+    pub question: String,
+    pub options: Vec<String>,
+    pub symmetric: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum ProbeMode {
+    Choice(ChoiceProbeSpec),
+    Suffix {
+        text: Option<String>,
+        tokens: Option<Vec<u32>>,
+        parse_special: bool,
+        rubrics: Option<Vec<String>>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub struct ProbeStreamReq {
-    pub body: Value,
+    pub head: Option<String>,
+    pub mode: ProbeMode,
+    pub return_hidden: bool,
+    pub taps: Option<Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -301,17 +322,8 @@ pub(crate) async fn probe_stream(
         return Err(ApiError::invalid("invalid stream_id"));
     }
     let body = read_json_body(req).await?;
-    if !body.is_object() {
-        return Err(ApiError::invalid("probe body must be a JSON object"));
-    }
-    dispatch_stream(
-        &app,
-        StreamOp::Probe {
-            id,
-            req: ProbeStreamReq { body },
-        },
-    )
-    .await
+    let parsed = decode_probe_req(&body)?;
+    dispatch_stream(&app, StreamOp::Probe { id, req: parsed }).await
 }
 
 pub(crate) async fn list_heads(State(app): State<App>) -> Result<Response, ApiError> {
@@ -541,5 +553,145 @@ fn decode_append_req(body: &Value) -> Result<AppendStreamReq, ApiError> {
         tokens,
         parse_special,
         tap,
+    })
+}
+
+fn decode_probe_req(body: &Value) -> Result<ProbeStreamReq, ApiError> {
+    let obj = object(body, "probe body")?;
+    check_fields(
+        obj,
+        &[
+            "head",
+            "choice",
+            "suffix_text",
+            "suffix_tokens",
+            "parse_special",
+            "rubrics",
+            "return_hidden",
+            "taps",
+        ],
+        "probe request",
+    )?;
+    let head = decode_opt_string(obj, "head")?;
+    if let Some(h) = &head {
+        if !valid_stream_id(h) {
+            return Err(ApiError::invalid("head must be a valid identifier"));
+        }
+    }
+    let has_choice = obj.get("choice").is_some_and(|v| !v.is_null());
+    let suffix_text = decode_opt_string(obj, "suffix_text")?;
+    let suffix_tokens = match obj.get("suffix_tokens") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(decode_u32_array(v, "suffix_tokens")?),
+    };
+    let mode_count = usize::from(has_choice)
+        + usize::from(suffix_text.is_some())
+        + usize::from(suffix_tokens.is_some());
+    if mode_count != 1 {
+        return Err(ApiError::invalid(
+            "probe requires exactly one of `choice`, `suffix_text`, or `suffix_tokens`",
+        ));
+    }
+    let parse_special = match obj.get("parse_special") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::invalid("parse_special must be a boolean")),
+    };
+    let rubrics = match obj.get("rubrics") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(decode_string_array(v, "rubrics")?),
+    };
+    let return_hidden = match obj.get("return_hidden") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(ApiError::invalid("return_hidden must be a boolean")),
+    };
+    let taps = match obj.get("taps") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let list = decode_string_array(v, "taps")?;
+            if list.is_empty() {
+                return Err(ApiError::invalid("taps must not be empty"));
+            }
+            for t in &list {
+                if !matches!(t.as_str(), "fout" | "loop2" | "loop3") {
+                    return Err(ApiError::invalid(format!(
+                        "unsupported tap `{t}` (expected fout, loop2, or loop3)"
+                    )));
+                }
+            }
+            Some(list)
+        }
+    };
+    if taps.is_some() && !return_hidden {
+        return Err(ApiError::invalid(
+            "`taps` filter is only valid when `return_hidden: true`",
+        ));
+    }
+    let mode = if has_choice {
+        if rubrics.is_some() {
+            return Err(ApiError::invalid(
+                "`rubrics` cannot be combined with `choice` probe",
+            ));
+        }
+        let cobj = object(obj.get("choice").unwrap(), "choice")?;
+        check_fields(cobj, &["question", "options", "symmetric"], "probe.choice")?;
+        let question = decode_opt_string(cobj, "question")?
+            .filter(|q| !q.trim().is_empty())
+            .ok_or_else(|| ApiError::invalid("choice.question must be a non-empty string"))?;
+        let options = match cobj.get("options") {
+            Some(v) => decode_string_array(v, "choice.options")?,
+            None => return Err(ApiError::invalid("choice.options is required")),
+        };
+        if !(2..=8).contains(&options.len()) {
+            return Err(ApiError::invalid(format!(
+                "choice.options must contain 2..=8 items, got {}",
+                options.len()
+            )));
+        }
+        if options.iter().any(|o| o.trim().is_empty()) {
+            return Err(ApiError::invalid(
+                "choice.options entries must not be blank",
+            ));
+        }
+        let symmetric = match cobj.get("symmetric") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(ApiError::invalid("choice.symmetric must be a boolean")),
+        };
+        if symmetric && options.len() != 2 {
+            return Err(ApiError::invalid(format!(
+                "choice.symmetric is only supported when choice.options has exactly 2 items, got {}",
+                options.len()
+            )));
+        }
+        ProbeMode::Choice(ChoiceProbeSpec {
+            question,
+            options,
+            symmetric,
+        })
+    } else {
+        if let Some(s) = &suffix_text {
+            if s.is_empty() {
+                return Err(ApiError::invalid("suffix_text must not be empty"));
+            }
+        }
+        if let Some(ids) = &suffix_tokens {
+            if ids.is_empty() {
+                return Err(ApiError::invalid("suffix_tokens must not be empty"));
+            }
+        }
+        ProbeMode::Suffix {
+            text: suffix_text,
+            tokens: suffix_tokens,
+            parse_special,
+            rubrics,
+        }
+    };
+    Ok(ProbeStreamReq {
+        head,
+        mode,
+        return_hidden,
+        taps,
     })
 }

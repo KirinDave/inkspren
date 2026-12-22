@@ -222,6 +222,10 @@ impl Geometry {
         self.cap
     }
 
+    pub(crate) fn family_heads(&self, family: usize) -> usize {
+        self.count[family] * HEAD_ROWS
+    }
+
     pub fn is_full(&self, slot: usize) -> bool {
         self.slots[slot].0 == 1
     }

@@ -120,6 +120,7 @@ pub(super) struct Step<'a> {
     l5_tap: Option<&'a mut crate::l5_tap::L5Tap>,
     l5_inject: Option<&'a crate::l5_tap::L5Inject>,
     hidden_tap: Option<&'a mut crate::hidden_tap::HiddenTap>,
+    pause_wht_import: bool,
     last_attn_xin: [u32; 3],
 }
 
@@ -206,6 +207,7 @@ impl<'a> Step<'a> {
             l5_tap: None,
             l5_inject: None,
             hidden_tap: None,
+            pause_wht_import: false,
             last_attn_xin: [0; 3],
         }
     }
@@ -236,6 +238,10 @@ impl<'a> Step<'a> {
 
     pub(super) fn use_hidden_tap(&mut self, tap: Option<&'a mut crate::hidden_tap::HiddenTap>) {
         self.hidden_tap = tap;
+    }
+
+    pub(super) fn set_pause_wht_import(&mut self, paused: bool) {
+        self.pause_wht_import = paused;
     }
 
     fn handle_hidden_slot_hooks(
@@ -516,11 +522,18 @@ impl<'a> Step<'a> {
         let kv8 = encoding.is_kv8();
         let vw = encoding.vector_words();
         if hybrid {
-            pool.import_until(self.device, overhead, slot, [k, v, cap], pos, encoding, false)?;
+            if !self.pause_wht_import {
+                pool.import_until(self.device, overhead, slot, [k, v, cap], pos, encoding, false)?;
+            }
         } else {
             assert_eq!(pool.visits[slot].rows, pos);
             pool.reserve(self.device, overhead, slot, end)?;
         }
+        let sealed_pages = if hybrid && self.pause_wht_import {
+            pool.visits[slot].rows / PAGE_ROWS
+        } else {
+            far_pages(pos)
+        };
         let stream = self.device.stream.clone();
         let launch = |device: &mut Device,
                       name,
@@ -591,7 +604,7 @@ impl<'a> Step<'a> {
         let head_grid = (rows as u32, NKV as u32, 1);
         // Compute exact recent partials before the sparse query transform overwrites Q/R.
         let recent = if let Some(recent) = &mut pool.recent {
-            let start = far_pages(pos) * PAGE_ROWS;
+            let start = sealed_pages * PAGE_ROWS;
             assert!(end - start <= cap);
             let grid = (rows as u32, SPLITS as u32, NKV as u32);
             let mut first = start;
@@ -625,7 +638,7 @@ impl<'a> Step<'a> {
             super::cache::pager::wht::Mode::K3V2 => KernelId::WhtFoldPages,
         };
         let visit = &mut pool.visits[slot];
-        let logical_pages = if hybrid { far_pages(pos) } else { end.div_ceil(PAGE_ROWS) };
+        let logical_pages = if hybrid { sealed_pages } else { end.div_ceil(PAGE_ROWS) };
         let hot = visit.first_device..logical_pages;
         let table_slice = (!hot.is_empty()).then(|| visit.table.as_ref().unwrap().slice(hot.clone()));
         let (table, table_guard) = table_slice.as_ref().map_or((0, None), |table| {
@@ -647,7 +660,7 @@ impl<'a> Step<'a> {
         let salsa_oracle = &mut pool.salsa_oracle;
         let cross_pass = if rows <= 8 {
             if let Some(s) = &mut pool.selection {
-                s.prepare_cross_pass(self.device, slot, far_pages(pos))?
+                s.prepare_cross_pass(self.device, slot, sealed_pages)?
             } else {
                 None
             }
@@ -1070,7 +1083,8 @@ impl<'a> Step<'a> {
             Ok(())
         };
         if let Some(s) = &mut pool.selection {
-            s.dispatch(self.device, slot, pos, rows, prepared, |device, args| {
+            let far_override = (hybrid && self.pause_wht_import).then_some(sealed_pages);
+            s.dispatch(self.device, slot, pos, far_override, rows, prepared, |device, args| {
                 attend(device, Some(args))
             })?;
         } else {
@@ -2102,7 +2116,8 @@ impl<'a> Step<'a> {
         self.layer_attention_head(visit, cur, blocks, msg)?;
         // No route-dependent copies in this region. A staged set aliases the
         // next cold bind, so only a stable per-layer allocation can be recorded.
-        let recordable = self.generation && self.device.can_record_decode(self.weight);
+        let recordable =
+            self.generation && !self.device.probe_readonly && self.device.can_record_decode(self.weight);
         #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
         let recordable = recordable && self.shared_history.is_none();
         #[cfg(all(feature = "rocm", feature = "iq3"))]

@@ -68,6 +68,7 @@ const MODULES: &[(&[u8], &[KernelId])] = &[
             #[cfg(all(feature = "rocm", feature = "iq3"))]
             KernelId::DraftTap,
             KernelId::RingXfer,
+            KernelId::KvRingSnapshot,
         ],
     ),
     (
@@ -636,6 +637,7 @@ pub(super) struct Device {
     live_packed_capacity: Option<(usize, usize)>,
     #[cfg(feature = "serve")]
     serve_graphs_enabled: bool,
+    pub(crate) probe_readonly: bool,
 }
 
 #[cfg(feature = "serve")]
@@ -1055,6 +1057,7 @@ impl Device {
                 live_packed_capacity: None,
                 #[cfg(feature = "serve")]
                 serve_graphs_enabled: true,
+                probe_readonly: false,
                 stream: Arc::clone(&stream),
                 ctx,
                 sysfs,
@@ -2880,6 +2883,9 @@ impl Device {
     }
 
     pub(super) fn can_record_decode(&self, weight: usize) -> bool {
+        if self.probe_readonly {
+            return false;
+        }
         #[cfg(feature = "serve")]
         if !self.serve_graphs_enabled {
             return false;
@@ -3107,6 +3113,20 @@ impl PrefixState {
             && self.cs.iter().zip(&other.cs).all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
+    #[cfg(all(test, all(feature = "rocm", feature = "iq3")))]
+    pub(super) fn diff_summary(&self, other: &Self) -> String {
+        let swa_diff = self.swa.iter().zip(&other.swa).position(|(a, b)| a != b);
+        let full_diff = self.full.iter().zip(&other.full).position(|(a, b)| a != b);
+        let toks_diff = self.toks.iter().zip(&other.toks).position(|(a, b)| a != b);
+        let cs_diff = self.cs.iter().zip(&other.cs).position(|(a, b)| a.to_bits() != b.to_bits());
+        format!(
+            "pos=({},{}) dense=({},{}) swa_len=({},{}) swa_diff={swa_diff:?} full_diff={full_diff:?} toks_diff={toks_diff:?} cs_diff={cs_diff:?}",
+            self.shape.pos, other.shape.pos,
+            self.shape.dense_rows, other.shape.dense_rows,
+            self.swa.len(), other.swa.len(),
+        )
+    }
+
     pub(super) fn pos(&self) -> usize {
         self.shape.pos
     }
@@ -3122,6 +3142,74 @@ impl PrefixState {
 }
 
 impl Device {
+    pub(crate) fn save_cs_into(&self, dst: &mut Buffer<f32>) -> Result<()> {
+        self.stream.memcpy_dtod(&self.cs, dst)?;
+        Ok(())
+    }
+
+    pub(crate) fn restore_cs_from(&mut self, src: &Buffer<f32>) -> Result<()> {
+        self.stream.memcpy_dtod(src, &mut self.cs)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn snapshot_swa_ring(
+        &mut self,
+        scratch: &mut Buffer<u16>,
+        n_heads: usize,
+        cap: usize,
+        start_pos: usize,
+        rows: usize,
+        vector_words: usize,
+        restore: bool,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let plane = self.swa.buffer_mut();
+        launch_kv_ring_snapshot(
+            &self.stream,
+            self.functions.require(KernelId::KvRingSnapshot),
+            plane,
+            scratch,
+            n_heads,
+            cap,
+            start_pos,
+            rows,
+            vector_words,
+            restore,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn snapshot_full_ring(
+        &mut self,
+        scratch: &mut Buffer<u16>,
+        n_heads: usize,
+        cap: usize,
+        start_pos: usize,
+        rows: usize,
+        vector_words: usize,
+        restore: bool,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        let plane = self.full.buffer_mut();
+        launch_kv_ring_snapshot(
+            &self.stream,
+            self.functions.require(KernelId::KvRingSnapshot),
+            plane,
+            scratch,
+            n_heads,
+            cap,
+            start_pos,
+            rows,
+            vector_words,
+            restore,
+        )
+    }
+
     #[cfg(feature = "cartridge")]
     pub(super) fn cartridge_conv(&self) -> Result<Vec<f32>> {
         Ok(self.stream.clone_dtoh(&self.cs)?)
@@ -3225,6 +3313,46 @@ impl Device {
 mod parked_prefix;
 #[cfg(all(feature = "serve", all(feature = "rocm", feature = "iq3")))]
 mod shared_history;
+
+#[allow(clippy::too_many_arguments)]
+fn launch_kv_ring_snapshot(
+    stream: &Arc<Stream>,
+    func: &crate::driver::Function,
+    plane: &mut Buffer<u16>,
+    scratch: &mut Buffer<u16>,
+    n_heads: usize,
+    cap: usize,
+    start_pos: usize,
+    rows: usize,
+    vector_words: usize,
+    restore: bool,
+) -> Result<()> {
+    let n_heads_u = n_heads as u32;
+    let cap_u = cap as u32;
+    let start_u = start_pos as u32;
+    let rows_u = rows as u32;
+    let vw_u = vector_words as u32;
+    let restore_u = u32::from(restore);
+    let cfg = LaunchConfig {
+        grid_dim: (rows_u, n_heads_u, 1),
+        block_dim: (128, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    unsafe {
+        stream
+            .launch_builder(func)
+            .arg(plane)
+            .arg(scratch)
+            .arg(&n_heads_u)
+            .arg(&cap_u)
+            .arg(&start_u)
+            .arg(&rows_u)
+            .arg(&vw_u)
+            .arg(&restore_u)
+            .launch(cfg)?;
+    }
+    Ok(())
+}
 
 // The K and V heads are strided by allocated capacity. Copy only live rows,
 // in physical order, so a snapshot can survive an elastic allocation growth.

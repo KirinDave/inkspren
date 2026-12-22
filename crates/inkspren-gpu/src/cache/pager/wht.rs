@@ -632,16 +632,18 @@ impl Selection {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn dispatch<T>(
         &mut self,
         device: &mut Device,
         slot: usize,
         first: usize,
+        far_override: Option<usize>,
         rows: usize,
         base: WhtArgs,
         issue: impl FnOnce(&mut Device, SparseArgs) -> Result<T>,
     ) -> Result<T> {
-        let far = far_pages(first);
+        let far = far_override.unwrap_or_else(|| far_pages(first));
         let stream = device.stream.clone();
         let (summary, sw) = self.summaries[slot].as_mut().map_or((0, None), |owner| {
             let (ptr, guard) = owner.buffer_mut().device_ptr_mut(&stream);

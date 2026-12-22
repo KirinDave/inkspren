@@ -12,6 +12,7 @@ pub mod error;
 mod experts;
 pub mod implant;
 mod hidden_tap;
+mod probe;
 mod indexer;
 mod indexer_tap;
 mod l5_tap;
@@ -228,6 +229,8 @@ struct Engine {
     cache: Geometry,
     pager: Option<cache::pager::Pager>,
     pager_policy: PagerPolicy,
+    probe_scratch: Option<probe::ProbeScratch>,
+    pause_wht_import: bool,
     context_cap: Option<usize>,
     prefill_width: usize,
     prefill: PrefillPolicy,
@@ -444,6 +447,8 @@ impl Engine {
             cache,
             pager: None,
             pager_policy: PagerPolicy::default(),
+            probe_scratch: None,
+            pause_wht_import: false,
             context_cap,
             prefill_width,
             prefill,
@@ -1260,6 +1265,9 @@ impl Engine {
             let end = (offset + span).min(tokens.len());
             let chunk = &tokens[offset..end];
             let chunk_pos = pos + offset;
+            // Reserve dense capacity upfront so wide-prefill selection is deterministic across
+            // fresh streams, incremental appends, and post-probe continuations.
+            self.reserve(chunk_pos + chunk.len())?;
             if self.try_wide_prefill(chunk_pos + chunk.len(), chunk.len(), true)? {
                 let result = self.prefill_span(
                     chunk_pos,
@@ -1425,6 +1433,7 @@ impl Engine {
                 step.use_l5_tap(l5_tap.as_mut());
                 step.use_l5_inject(l5_inject.as_ref());
                 step.use_hidden_tap(hidden_tap.as_deref_mut());
+                step.set_pause_wht_import(self.pause_wht_import);
                 #[cfg(all(feature = "rocm", feature = "iq3"))]
                 if tapped {
                     step.enable_draft_taps(ids.len());

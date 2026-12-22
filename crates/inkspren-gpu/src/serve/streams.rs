@@ -6,10 +6,15 @@ use super::cartridge_store::CartridgeStore;
 use super::concurrent_state::{ActiveBudget, Live};
 use crate::decision_head::{DecisionHead, DecisionHeadSpec, TapSource, TapVectors};
 use crate::hidden_tap::HiddenTap;
+use crate::probe::{
+    render_choice_suffix_with_template, tokenize_choice_suffix, ProbeGuard, MAX_PROBE_TOKENS_DENSE,
+    MAX_PROBE_TOKENS_WHT,
+};
 use crate::{Engine, Result, Tokenizer};
 use inkspren_core::{HiddenDtype, HiddenTapSet};
 use inkspren_serve::{
-    AppendStreamReq, CreateStreamReq, StreamError, StreamJob, StreamOp, StreamReply, TapStreamReq,
+    AppendStreamReq, CreateStreamReq, ProbeMode, ProbeStreamReq, StreamError, StreamJob, StreamOp,
+    StreamReply, TapStreamReq,
 };
 use serde_json::{json, Value};
 use smol_str::SmolStr;
@@ -268,9 +273,15 @@ impl StreamManager {
                 active_device_bytes,
             ),
             StreamOp::Tap { id, req } => self.handle_tap(&id, req),
-            StreamOp::Probe { .. } => Err(StreamError::not_implemented(
-                "ephemeral suffix probe is scheduled for PR 3",
-            )),
+            StreamOp::Probe { id, req } => self.handle_probe(
+                &id,
+                req,
+                engine,
+                tk,
+                budget,
+                device_cap,
+                active_device_bytes,
+            ),
             StreamOp::List => Ok(self.handle_list(budget)),
             StreamOp::Delete { id } => self.handle_delete(&id, engine, budget),
             StreamOp::ListHeads => Ok(self.handle_list_heads()),
@@ -807,6 +818,499 @@ impl StreamManager {
         Ok(StreamReply::ok(Value::Object(resp)))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_probe(
+        &mut self,
+        id: &str,
+        req: ProbeStreamReq,
+        engine: &mut Engine,
+        tk: &Tokenizer,
+        budget: &mut ActiveBudget,
+        device_cap: Option<usize>,
+        active_device_bytes: usize,
+    ) -> std::result::Result<StreamReply, StreamError> {
+        let started = Instant::now();
+        let Some(session) = self.streams.get(id) else {
+            return Err(StreamError::not_found(format!("unknown stream `{id}`")));
+        };
+        if session.poisoned {
+            return Err(StreamError::conflict(format!(
+                "stream `{id}` is poisoned after a prior GPU error; delete and recreate it"
+            )));
+        }
+
+        // Pre-validate head (if any), tap sources, rubric/choice capability, return_hidden taps,
+        // tokenization, and length limits BEFORE touching ActiveBudget or GPU KV state.
+        let head_key = req.head.as_deref().or(session.default_head.as_deref());
+        if head_key.is_none() && !req.return_hidden {
+            return Err(StreamError::invalid(
+                "probe requires `head` (stream has no default_head) or `return_hidden: true`",
+            ));
+        }
+        let head_opt = if let Some(key) = head_key {
+            let Some(head) = self.heads.get(key) else {
+                return Err(StreamError::not_found(format!(
+                    "unknown decision head `{key}`"
+                )));
+            };
+            for &src in head.required_sources() {
+                if !session.taps_enabled.has_source(src) {
+                    return Err(StreamError::conflict(format!(
+                        "head `{key}` requires tap `{}` which is not enabled on stream `{id}`",
+                        src.as_str()
+                    )));
+                }
+            }
+            Some((SmolStr::new(key), head))
+        } else {
+            None
+        };
+
+        let hidden_sources = if req.return_hidden {
+            resolve_hidden_sources(id, session.taps_enabled, req.taps.as_deref())?
+        } else {
+            Vec::new()
+        };
+
+        struct ReversedChoiceProbe {
+            tokens: Vec<u32>,
+            mark_offsets: Vec<usize>,
+            eval_offset: usize,
+        }
+
+        enum PreparedProbe {
+            Choice {
+                options: Vec<String>,
+                tokens: Vec<u32>,
+                mark_offsets: Vec<usize>,
+                eval_offset: usize,
+                reverse: Option<ReversedChoiceProbe>,
+                head_max_probe: Option<usize>,
+            },
+            Suffix {
+                tokens: Vec<u32>,
+                rubrics: Option<Vec<String>>,
+            },
+        }
+
+        let prepared = match req.mode {
+            ProbeMode::Choice(spec) => {
+                if spec.symmetric && spec.options.len() != 2 {
+                    return Err(StreamError::invalid(format!(
+                        "choice.symmetric requires exactly 2 options, got {}",
+                        spec.options.len()
+                    )));
+                }
+                let default_tmpl = crate::decision_head::SuffixTemplate::default();
+                let (tmpl, head_max_probe) = if let Some((hname, head)) = &head_opt {
+                    let Some(cfg) = head.choice_config() else {
+                        return Err(StreamError::invalid(format!(
+                            "head `{hname}` does not include `dynamic_choice` weights"
+                        )));
+                    };
+                    if !(cfg.k_min..=cfg.k_max).contains(&spec.options.len()) {
+                        return Err(StreamError::invalid(format!(
+                            "head `{hname}` dynamic_choice requires {}..={} options, got {}",
+                            cfg.k_min,
+                            cfg.k_max,
+                            spec.options.len()
+                        )));
+                    }
+                    (cfg.suffix_template.clone(), Some(cfg.max_probe_tokens))
+                } else {
+                    (default_tmpl, None)
+                };
+                let rendered = render_choice_suffix_with_template(&spec.question, &spec.options, &tmpl)
+                    .map_err(|e| StreamError::invalid(e.to_string()))?;
+                let tok = tokenize_choice_suffix(&rendered, Some(spec.options.len()), tk)
+                    .map_err(|e| StreamError::invalid(e.to_string()))?;
+                let reverse = if spec.symmetric {
+                    let rev_opts = [spec.options[1].clone(), spec.options[0].clone()];
+                    let rev_rendered =
+                        render_choice_suffix_with_template(&spec.question, &rev_opts, &tmpl)
+                            .map_err(|e| StreamError::invalid(e.to_string()))?;
+                    let rev_tok = tokenize_choice_suffix(&rev_rendered, Some(2), tk)
+                        .map_err(|e| StreamError::invalid(e.to_string()))?;
+                    Some(ReversedChoiceProbe {
+                        tokens: rev_tok.tokens,
+                        mark_offsets: rev_tok.mark_offsets,
+                        eval_offset: rev_tok.eval_offset,
+                    })
+                } else {
+                    None
+                };
+                PreparedProbe::Choice {
+                    options: spec.options,
+                    tokens: tok.tokens,
+                    mark_offsets: tok.mark_offsets,
+                    eval_offset: tok.eval_offset,
+                    reverse,
+                    head_max_probe,
+                }
+            }
+            ProbeMode::Suffix {
+                text,
+                tokens,
+                parse_special,
+                rubrics,
+            } => {
+                if let Some((_, head)) = &head_opt {
+                    head.validate_rubrics(rubrics.as_deref())
+                        .map_err(|e| StreamError::invalid(e.to_string()))?;
+                } else if rubrics.is_some() {
+                    return Err(StreamError::invalid(
+                        "`rubrics` requires `head` (stream has no default_head)",
+                    ));
+                }
+                let ids: Vec<u32> = if let Some(t) = &text {
+                    let encoded = tk.encode(t, parse_special);
+                    if encoded.is_empty() {
+                        return Err(StreamError::invalid("suffix_text encoded to zero tokens"));
+                    }
+                    encoded
+                } else if let Some(ids) = tokens {
+                    if ids.is_empty() {
+                        return Err(StreamError::invalid("suffix_tokens must not be empty"));
+                    }
+                    if ids.iter().any(|&tok| tok as usize >= engine.model.n_vocab) {
+                        return Err(StreamError::invalid(
+                            "suffix_tokens contains out-of-vocab id",
+                        ));
+                    }
+                    ids
+                } else {
+                    return Err(StreamError::invalid(
+                        "suffix probe requires either `suffix_text` or `suffix_tokens`",
+                    ));
+                };
+                PreparedProbe::Suffix {
+                    tokens: ids,
+                    rubrics,
+                }
+            }
+        };
+
+        let (probe_tokens, rev_tokens): (&[u32], Option<&[u32]>) = match &prepared {
+            PreparedProbe::Choice {
+                tokens, reverse, ..
+            } => (tokens, reverse.as_ref().map(|r| r.tokens.as_slice())),
+            PreparedProbe::Suffix { tokens, .. } => (tokens, None),
+        };
+        let m_fwd = probe_tokens.len();
+        let m_rev = rev_tokens.map_or(0, <[u32]>::len);
+        let max_m = m_fwd.max(m_rev);
+        let total_probe_tokens = m_fwd + m_rev;
+        let is_wht = session.live.pager.is_some();
+        let mut max_probe = if is_wht {
+            MAX_PROBE_TOKENS_WHT
+        } else {
+            MAX_PROBE_TOKENS_DENSE
+        };
+        if let PreparedProbe::Choice {
+            head_max_probe: Some(cap),
+            ..
+        } = &prepared
+        {
+            max_probe = max_probe.min(*cap);
+        }
+        if max_m > max_probe {
+            return Err(StreamError::invalid(format!(
+                "probe length {max_m} exceeds max_probe_tokens ({max_probe}) for {} mode",
+                if is_wht { "WHT hybrid" } else { "dense" }
+            )));
+        }
+
+        let start_pos = session.live.pos;
+        let end_pos = start_pos
+            .checked_add(max_m)
+            .ok_or_else(|| StreamError::invalid("probe position overflow"))?;
+        if end_pos > engine.position_limit() {
+            return Err(StreamError::invalid(format!(
+                "probe end position {end_pos} exceeds position limit {}",
+                engine.position_limit()
+            )));
+        }
+
+        let old_charge = session.charge;
+        let needed_charge = engine.sequence_charge(end_pos, 0).max(old_charge);
+        if needed_charge > old_charge && !budget.resize_pinned_bytes(old_charge, needed_charge) {
+            return Err(StreamError::overloaded(
+                "probe buffer growth would exceed active KV budget",
+            ));
+        }
+
+        let other_device =
+            active_device_bytes + self.device_bytes().saturating_sub(session.live.bytes().0);
+        if let Some(cap) = device_cap {
+            let min_device = engine.live_device_minimum(end_pos);
+            if min_device > cap.saturating_sub(other_device) {
+                if needed_charge > old_charge {
+                    let _ = budget.resize_pinned_bytes(needed_charge, old_charge);
+                }
+                return Err(StreamError::overloaded(
+                    "probe buffer growth would exceed active device KV cap",
+                ));
+            }
+        }
+
+        if engine.device.has_wide_prefill() {
+            if let Err(err) = engine.device.finish_wide_prefill(engine.arena, false) {
+                if needed_charge > old_charge {
+                    let _ = budget.resize_pinned_bytes(needed_charge, old_charge);
+                }
+                return Err(StreamError::internal(format!(
+                    "failed to retire wide prefill scratch: {err}"
+                )));
+            }
+        }
+
+        let head_name = head_opt.map(|(k, _)| k);
+        let (abs_targets, rev_abs_targets): (Vec<usize>, Option<Vec<usize>>) = match &prepared {
+            PreparedProbe::Choice {
+                mark_offsets,
+                eval_offset,
+                reverse,
+                ..
+            } => {
+                let mut v: Vec<usize> = mark_offsets.iter().map(|&o| start_pos + o).collect();
+                v.push(start_pos + *eval_offset);
+                let rv = reverse.as_ref().map(|r| {
+                    let mut rv: Vec<usize> =
+                        r.mark_offsets.iter().map(|&o| start_pos + o).collect();
+                    rv.push(start_pos + r.eval_offset);
+                    rv
+                });
+                (v, rv)
+            }
+            PreparedProbe::Suffix { .. } => (vec![start_pos + m_fwd - 1], None),
+        };
+
+        let session = self.streams.get_mut(id).unwrap();
+        if needed_charge > old_charge {
+            session.charge = needed_charge;
+        }
+        let tap_set = session.taps_enabled.to_hidden_tap_set();
+        let mut tap = HiddenTap::new(tap_set, HiddenDtype::F32, abs_targets);
+        let mut rev_tap = rev_abs_targets
+            .map(|targets| HiddenTap::new(tap_set, HiddenDtype::F32, targets));
+
+        let run = engine.with_live(&mut session.live, tk.eos, |s| {
+            let mut guard = ProbeGuard::enter(s.engine, start_pos, max_m)?;
+            let mut prefill_res = guard
+                .engine()
+                .prefill_with_hidden_tap(start_pos, probe_tokens, &mut tap)
+                .and_then(|()| tap.verify_complete());
+            if prefill_res.is_ok() {
+                if let (Some(rtoks), Some(rtap)) = (rev_tokens, rev_tap.as_mut()) {
+                    prefill_res = guard.restore_between_passes().and_then(|()| {
+                        guard
+                            .engine()
+                            .prefill_with_hidden_tap(start_pos, rtoks, rtap)
+                            .and_then(|()| rtap.verify_complete())
+                    });
+                }
+            }
+            let restore_res = guard.commit_restore();
+            Ok::<(Result<()>, Result<()>), crate::Error>((prefill_res, restore_res))
+        });
+
+        match run {
+            Err(err) => {
+                // Failed before ProbeGuard entered (e.g. OOM in reserve/scratch): stream intact,
+                // sync and release any excess budget reservation.
+                let _ = engine.device.stream.synchronize();
+                let actual_bytes = session.live.total_bytes();
+                if budget.resize_pinned_bytes(session.charge, actual_bytes) {
+                    session.charge = actual_bytes;
+                }
+                if err.is_oom() {
+                    return Err(StreamError::overloaded(format!(
+                        "probe allocation exceeded device memory: {err}"
+                    )));
+                }
+                return Err(StreamError::invalid(format!("probe preparation failed: {err}")));
+            }
+            Ok((prefill_res, restore_res)) => {
+                if let Err(err) = restore_res {
+                    let _ = engine.device.stream.synchronize();
+                    session.poisoned = true;
+                    return Err(StreamError::internal(format!(
+                        "probe rollback failed (stream poisoned): {err}"
+                    )));
+                }
+                if let Err(err) = prefill_res {
+                    let _ = engine.device.stream.synchronize();
+                    session.poisoned = true;
+                    return Err(StreamError::internal(format!(
+                        "probe prefill failed (stream poisoned): {err}"
+                    )));
+                }
+            }
+        }
+
+        // Committed pos and cached tip-tap hidden states MUST remain unchanged at start_pos.
+        debug_assert_eq!(session.live.pos, start_pos);
+        session.last_used_at = Instant::now();
+        let actual_bytes = session.live.total_bytes();
+        if budget.resize_pinned_bytes(session.charge, actual_bytes) {
+            session.charge = actual_bytes;
+        }
+
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let mut resp = serde_json::Map::new();
+        resp.insert("stream_id".into(), json!(id));
+        resp.insert("pos".into(), json!(start_pos));
+        resp.insert("probe_tokens".into(), json!(total_probe_tokens));
+
+        match prepared {
+            PreparedProbe::Choice {
+                options,
+                mark_offsets,
+                eval_offset,
+                reverse,
+                ..
+            } => {
+                let (q_fout, q_loop2, q_loop3) = extract_f32_taps(&tap, start_pos + eval_offset);
+                let q_taps = TapVectors {
+                    fout: q_fout.as_deref(),
+                    loop2: q_loop2.as_deref(),
+                    loop3: q_loop3.as_deref(),
+                };
+                let opt_vecs: Vec<(Option<Vec<f32>>, Option<Vec<f32>>, Option<Vec<f32>>)> =
+                    mark_offsets
+                        .iter()
+                        .map(|&off| extract_f32_taps(&tap, start_pos + off))
+                        .collect();
+                let opt_taps: Vec<TapVectors<'_>> = opt_vecs
+                    .iter()
+                    .map(|(f, l2, l3)| TapVectors {
+                        fout: f.as_deref(),
+                        loop2: l2.as_deref(),
+                        loop3: l3.as_deref(),
+                    })
+                    .collect();
+
+                let rev_extracted = reverse.as_ref().zip(rev_tap.as_ref()).map(|(r, rtap)| {
+                    let q = extract_f32_taps(rtap, start_pos + r.eval_offset);
+                    let opts: Vec<(Option<Vec<f32>>, Option<Vec<f32>>, Option<Vec<f32>>)> = r
+                        .mark_offsets
+                        .iter()
+                        .map(|&off| extract_f32_taps(rtap, start_pos + off))
+                        .collect();
+                    (q, opts)
+                });
+
+                if let Some(hname) = head_name {
+                    let head = self.heads.get(hname.as_str()).unwrap();
+                    let fwd = head
+                        .eval_choice(&q_taps, &opt_taps)
+                        .map_err(|e| StreamError::internal(format!("choice head evaluation failed: {e}")))?;
+                    let (probs, selected_index, entropy, temperature, symmetric) =
+                        if let Some(((rf, rl2, rl3), ropt_vecs)) = &rev_extracted {
+                            let rq_taps = TapVectors {
+                                fout: rf.as_deref(),
+                                loop2: rl2.as_deref(),
+                                loop3: rl3.as_deref(),
+                            };
+                            let ropt_taps: Vec<TapVectors<'_>> = ropt_vecs
+                                .iter()
+                                .map(|(f, l2, l3)| TapVectors {
+                                    fout: f.as_deref(),
+                                    loop2: l2.as_deref(),
+                                    loop3: l3.as_deref(),
+                                })
+                                .collect();
+                            let rev = head.eval_choice(&rq_taps, &ropt_taps).map_err(|e| {
+                                StreamError::internal(format!(
+                                    "reverse choice head evaluation failed: {e}"
+                                ))
+                            })?;
+                            let (p, sel, ent) =
+                                combine_symmetric_binary_choice(&fwd.probs, &rev.probs);
+                            (p, sel, ent, fwd.temperature, true)
+                        } else {
+                            (
+                                fwd.probs,
+                                fwd.selected_index,
+                                fwd.entropy,
+                                fwd.temperature,
+                                false,
+                            )
+                        };
+                    resp.insert("head".into(), json!(hname.as_str()));
+                    resp.insert(
+                        "choice".into(),
+                        json!({
+                            "options": options,
+                            "probs": probs,
+                            "selected_index": selected_index,
+                            "entropy": entropy,
+                            "temperature": temperature,
+                            "symmetric": symmetric,
+                        }),
+                    );
+                }
+                if !hidden_sources.is_empty() {
+                    let q_hidden = build_hidden_json(id, &q_taps, &hidden_sources)?;
+                    let mut opt_hidden = Vec::with_capacity(opt_taps.len());
+                    for ot in &opt_taps {
+                        opt_hidden.push(build_hidden_json(id, ot, &hidden_sources)?);
+                    }
+                    let mut hobj = serde_json::Map::new();
+                    hobj.insert("query".into(), q_hidden);
+                    hobj.insert("options".into(), Value::Array(opt_hidden));
+                    if let Some(((rf, rl2, rl3), ropt_vecs)) = &rev_extracted {
+                        let rq_taps = TapVectors {
+                            fout: rf.as_deref(),
+                            loop2: rl2.as_deref(),
+                            loop3: rl3.as_deref(),
+                        };
+                        let rq_hidden = build_hidden_json(id, &rq_taps, &hidden_sources)?;
+                        let mut ropt_hidden = Vec::with_capacity(ropt_vecs.len());
+                        for (f, l2, l3) in ropt_vecs {
+                            let ot = TapVectors {
+                                fout: f.as_deref(),
+                                loop2: l2.as_deref(),
+                                loop3: l3.as_deref(),
+                            };
+                            ropt_hidden.push(build_hidden_json(id, &ot, &hidden_sources)?);
+                        }
+                        hobj.insert(
+                            "reverse".into(),
+                            json!({
+                                "query": rq_hidden,
+                                "options": ropt_hidden,
+                            }),
+                        );
+                    }
+                    resp.insert("hidden".into(), Value::Object(hobj));
+                }
+            }
+            PreparedProbe::Suffix { rubrics, .. } => {
+                let (s_fout, s_loop2, s_loop3) = extract_f32_taps(&tap, start_pos + m_fwd - 1);
+                let s_taps = TapVectors {
+                    fout: s_fout.as_deref(),
+                    loop2: s_loop2.as_deref(),
+                    loop3: s_loop3.as_deref(),
+                };
+                if let Some(hname) = head_name {
+                    let head = self.heads.get(hname.as_str()).unwrap();
+                    let eval = head
+                        .eval_tip(&s_taps, rubrics.as_deref())
+                        .map_err(|e| StreamError::internal(format!("suffix head evaluation failed: {e}")))?;
+                    resp.insert("head".into(), json!(hname.as_str()));
+                    resp.insert("rubrics".into(), eval.to_json());
+                }
+                if !hidden_sources.is_empty() {
+                    let hidden = build_hidden_json(id, &s_taps, &hidden_sources)?;
+                    resp.insert("hidden".into(), hidden);
+                }
+            }
+        }
+        resp.insert("elapsed_ms".into(), json!(elapsed_ms));
+        Ok(StreamReply::ok(Value::Object(resp)))
+    }
+
     fn handle_list(&self, budget: &ActiveBudget) -> StreamReply {
         let now = Instant::now();
         let list: Vec<Value> = self
@@ -902,6 +1406,28 @@ fn build_hidden_json(
         map.insert(src.as_str().to_string(), json!(vec));
     }
     Ok(Value::Object(map))
+}
+
+fn combine_symmetric_binary_choice(fwd: &[f32], rev: &[f32]) -> (Vec<f32>, usize, f32) {
+    debug_assert_eq!(fwd.len(), 2);
+    debug_assert_eq!(rev.len(), 2);
+    let mut p0 = 0.5 * (fwd[0] as f64 + rev[1] as f64);
+    let mut p1 = 0.5 * (fwd[1] as f64 + rev[0] as f64);
+    let sum = p0 + p1;
+    if sum > 0.0 && sum.is_finite() {
+        p0 /= sum;
+        p1 /= sum;
+    } else {
+        p0 = 0.5;
+        p1 = 0.5;
+    }
+    let selected_index = usize::from(p1 > p0);
+    let entropy = [p0, p1]
+        .iter()
+        .filter(|&&p| p > 0.0)
+        .map(|&p| -p * p.ln())
+        .sum::<f64>() as f32;
+    (vec![p0 as f32, p1 as f32], selected_index, entropy)
 }
 
 fn decode_le_f32(bytes: &[u8]) -> Vec<f32> {
@@ -1116,5 +1642,23 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err_head.status.as_u16(), 404);
+    }
+
+    #[test]
+    fn combine_symmetric_binary_choice_cancels_order_bias_and_computes_entropy() {
+        // Pure first-position bias ([0.7, 0.3] in both orders) cancels cleanly to [0.5, 0.5].
+        let (probs, sel, ent) = combine_symmetric_binary_choice(&[0.7, 0.3], &[0.7, 0.3]);
+        assert!((probs[0] - 0.5).abs() < 1e-6);
+        assert!((probs[1] - 0.5).abs() < 1e-6);
+        assert_eq!(sel, 0);
+        assert!((ent - std::f32::consts::LN_2).abs() < 1e-5);
+
+        // Genuine preference for option 1 ([0.1, 0.9] fwd, [0.8, 0.2] rev) averages to [0.15, 0.85].
+        let (probs2, sel2, ent2) = combine_symmetric_binary_choice(&[0.1, 0.9], &[0.8, 0.2]);
+        assert!((probs2[0] - 0.15).abs() < 1e-6);
+        assert!((probs2[1] - 0.85).abs() < 1e-6);
+        assert_eq!(sel2, 1);
+        let expected_ent = -(0.15f32 * 0.15f32.ln() + 0.85f32 * 0.85f32.ln());
+        assert!((ent2 - expected_ent).abs() < 1e-5);
     }
 }
