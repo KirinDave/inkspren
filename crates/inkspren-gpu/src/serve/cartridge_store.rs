@@ -10,12 +10,14 @@ use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const ANCHOR_LEN: usize = 32;
 const ANCHOR_STRIDE: usize = 16;
 
 pub(super) struct Entry {
     pub(super) name: String,
+    pub(super) file_name: String,
     pub(super) cart: MountedIkv,
     pub(super) tokens: Vec<u32>,
 }
@@ -28,7 +30,12 @@ pub(super) struct Splice {
     pub(super) is_eof: bool,
 }
 
+type CartridgeFingerprint = Vec<(PathBuf, u64, Option<SystemTime>)>;
+
 pub(super) struct CartridgeStore {
+    dirs: Vec<PathBuf>,
+    model_vocab: usize,
+    fingerprint: CartridgeFingerprint,
     entries: Vec<Entry>,
     anchors: FxHashMap<u64, SmallVec<[(u32, u32); 2]>>,
     min_tokens: usize,
@@ -38,6 +45,9 @@ pub(super) struct CartridgeStore {
 impl Default for CartridgeStore {
     fn default() -> Self {
         Self {
+            dirs: Vec::new(),
+            model_vocab: 0,
+            fingerprint: Vec::new(),
             entries: Vec::new(),
             anchors: FxHashMap::default(),
             min_tokens: 128,
@@ -76,6 +86,25 @@ fn collect_ikv_paths(path: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()>
     Ok(())
 }
 
+fn scan_fingerprint(dirs: &[PathBuf]) -> crate::Result<CartridgeFingerprint> {
+    let mut paths = Vec::new();
+    for dir in dirs {
+        collect_ikv_paths(dir, &mut paths).map_err(|e| {
+            inkspren_core::CoreError::io_context("scan cartridge directory", dir, e)
+        })?;
+    }
+    paths.sort();
+    paths.dedup();
+    let mut fp = Vec::with_capacity(paths.len());
+    for path in paths {
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            inkspren_core::CoreError::io_context("stat cartridge file", &path, e)
+        })?;
+        fp.push((path, meta.len(), meta.modified().ok()));
+    }
+    Ok(fp)
+}
+
 impl CartridgeStore {
     pub(super) fn load(
         dirs: &[PathBuf],
@@ -86,22 +115,21 @@ impl CartridgeStore {
         let min_tokens = min_tokens.max(ANCHOR_LEN);
         if dirs.is_empty() {
             return Ok(Self {
+                dirs: Vec::new(),
+                model_vocab,
+                fingerprint: Vec::new(),
                 entries: Vec::new(),
                 anchors: FxHashMap::default(),
                 min_tokens,
                 warm_tail,
             });
         }
-        let mut paths = Vec::new();
-        for dir in dirs {
-            collect_ikv_paths(dir, &mut paths).map_err(|e| {
-                inkspren_core::CoreError::io_context("scan cartridge directory", dir, e)
-            })?;
-        }
-        paths.sort();
-        paths.dedup();
+        let fingerprint = scan_fingerprint(dirs)?;
 
         let mut store = Self {
+            dirs: dirs.to_vec(),
+            model_vocab,
+            fingerprint: fingerprint.clone(),
             entries: Vec::new(),
             anchors: FxHashMap::default(),
             min_tokens,
@@ -111,7 +139,7 @@ impl CartridgeStore {
         let mut skipped_vocab: usize = 0;
         let mut skipped_short: usize = 0;
 
-        for path in paths {
+        for (path, _, _) in &fingerprint {
             let p_str = path.to_string_lossy().to_string();
             let cart = MountedIkv::open(&p_str)?;
             if cart.header.model_vocab as usize != model_vocab {
@@ -123,16 +151,18 @@ impl CartridgeStore {
                 skipped_short += 1;
                 continue;
             }
+            let file_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cartridge.ikv")
+                .to_string();
             let name = if !cart.header.source_name.is_empty() {
                 cart.header.source_name.clone()
             } else {
-                path.file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("cartridge.ikv")
-                    .to_string()
+                file_name.clone()
             };
             total_tokens += tokens.len();
-            store.push_entry(Entry { name, cart, tokens });
+            store.push_entry(Entry { name, file_name, cart, tokens });
         }
         eprintln!(
             "[cartridge-serve] event=index entries={} total_tokens={} anchors={} min_tokens={} warm_tail={} skipped_vocab={} skipped_short={}",
@@ -145,6 +175,29 @@ impl CartridgeStore {
             skipped_short
         );
         Ok(store)
+    }
+
+    /// Check configured `--cartridge-dir` paths for added, removed, or modified `.ikv` files
+    /// (by path, byte length, and mtime) and reload the index if anything changed.
+    ///
+    /// Callers must ensure no in-flight request holds pending `Splice` indices referencing
+    /// `self.entries` before invoking this method.
+    pub(super) fn refresh_if_changed(&mut self) -> crate::Result<bool> {
+        if self.dirs.is_empty() {
+            return Ok(false);
+        }
+        let next_fp = scan_fingerprint(&self.dirs)?;
+        if next_fp == self.fingerprint {
+            return Ok(false);
+        }
+        let reloaded = Self::load(&self.dirs, self.min_tokens, self.warm_tail, self.model_vocab)?;
+        eprintln!(
+            "[cartridge-serve] event=refresh entries={} anchors={}",
+            reloaded.entries.len(),
+            reloaded.anchors.len(),
+        );
+        *self = reloaded;
+        Ok(true)
     }
 
     fn push_entry(&mut self, entry: Entry) {
@@ -168,6 +221,18 @@ impl CartridgeStore {
 
     pub(super) fn entry(&self, idx: usize) -> &Entry {
         &self.entries[idx]
+    }
+
+    /// Resolve a cartridge by exact filename (e.g. `profile.ikv`), stem (`profile`),
+    /// or `source_name` inside the loaded `CartridgeStore`.
+    pub(super) fn find_by_name(&self, query: &str) -> Option<&Entry> {
+        let stem = query.strip_suffix(".ikv").unwrap_or(query);
+        self.entries.iter().find(|e| {
+            e.file_name == query
+                || e.name == query
+                || e.file_name.strip_suffix(".ikv") == Some(stem)
+                || e.name.strip_suffix(".ikv") == Some(stem)
+        })
     }
 
     /// Find non-overlapping cartridge splices inside `tokens[start..end]`.
@@ -335,5 +400,53 @@ mod tests {
         assert_eq!(splices[1].dst, 190..350);
         assert_eq!(splices[1].src, 140..300);
         assert!(splices[1].is_eof);
+    }
+
+    #[test]
+    fn fingerprint_detects_create_modify_and_remove_and_empty_store_is_noop() {
+        let mut empty = CartridgeStore::default();
+        assert!(!empty.refresh_if_changed().unwrap());
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "inkspren_cart_fp_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fp0 = scan_fingerprint(std::slice::from_ref(&dir)).unwrap();
+        assert!(fp0.is_empty());
+
+        let mut store = CartridgeStore::load(std::slice::from_ref(&dir), 128, 0, 1000).unwrap();
+        assert!(!store.refresh_if_changed().unwrap());
+
+        // Ignore non-.ikv files.
+        std::fs::write(dir.join("notes.txt"), b"hello").unwrap();
+        assert!(!store.refresh_if_changed().unwrap());
+
+        // Adding or resizing a .ikv file changes the fingerprint.
+        let ikv = dir.join("sample.ikv");
+        std::fs::write(&ikv, b"not-a-valid-ikv").unwrap();
+        let fp1 = scan_fingerprint(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(fp1.len(), 1);
+        assert_ne!(fp1, fp0);
+        // Invalid .ikv triggers reload attempt and returns an error without mutating `store`.
+        assert!(store.refresh_if_changed().is_err());
+        assert_eq!(store.fingerprint, fp0);
+
+        std::fs::write(&ikv, b"not-a-valid-ikv-longer").unwrap();
+        let fp2 = scan_fingerprint(std::slice::from_ref(&dir)).unwrap();
+        assert_ne!(fp2, fp1);
+
+        std::fs::remove_file(&ikv).unwrap();
+        let fp3 = scan_fingerprint(std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(fp3, fp0);
+        assert!(!store.refresh_if_changed().unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -125,6 +125,25 @@ impl Engine {
         })
     }
 
+    /// Allocate a non-generative `Live` spine for `StreamSession` (`draft = None`,
+    /// zero drafter VRAM overhead).
+    pub(crate) fn new_stream_live(&self, extent: usize) -> Result<Live> {
+        let extent = extent.max(1);
+        let cache = self.cache.initial_sequence(extent);
+        let buffers = self.device.new_sequence(cache.allocation(), extent + 1)?;
+        Ok(Live {
+            cache,
+            pager: None,
+            buffers,
+            #[cfg(all(feature = "rocm", feature = "iq3"))]
+            draft: None,
+            draft_charge: 0,
+            pos: 0,
+            pending: None,
+            stats: Stats::default(),
+        })
+    }
+
     pub(crate) fn with_live<T>(
         &mut self,
         live: &mut Live,
@@ -168,6 +187,7 @@ pub(crate) struct ActiveBudget {
     max_bytes: usize,
     pub active: usize,
     pub bytes: usize,
+    pub pinned_bytes: usize,
 }
 
 impl ActiveBudget {
@@ -178,7 +198,12 @@ impl ActiveBudget {
             max_bytes,
             active: 0,
             bytes: 0,
+            pinned_bytes: 0,
         }
+    }
+
+    pub(crate) fn max_bytes(&self) -> usize {
+        self.max_bytes
     }
 
     pub(crate) fn fits_empty(&self, charge: usize) -> bool {
@@ -186,11 +211,11 @@ impl ActiveBudget {
     }
 
     pub(crate) fn check(&self, charge: usize) -> Capacity {
-        if self.active == 0 {
+        if self.active == self.max_requests {
+            Capacity::Wait
+        } else if self.active == 0 && self.pinned_bytes == 0 {
             Capacity::Available
-        } else if self.active == self.max_requests
-            || charge > self.max_bytes.saturating_sub(self.bytes)
-        {
+        } else if charge > self.max_bytes.saturating_sub(self.bytes) {
             Capacity::Wait
         } else {
             Capacity::Available
@@ -204,12 +229,16 @@ impl ActiveBudget {
     }
 
     pub(crate) fn limit_with_others(&self, charge: usize) -> Option<usize> {
-        (self.active > 1).then(|| self.max_bytes.saturating_sub(self.bytes - charge))
+        (self.active > 1 || self.pinned_bytes > 0)
+            .then(|| self.max_bytes.saturating_sub(self.bytes - charge))
     }
 
     pub(crate) fn resize(&mut self, old: usize, next: usize) -> bool {
         let others = self.bytes - old;
-        if next > old && self.active > 1 && next > self.max_bytes.saturating_sub(others) {
+        if next > old
+            && (self.active > 1 || self.pinned_bytes > 0)
+            && next > self.max_bytes.saturating_sub(others)
+        {
             return false;
         }
         self.bytes = others + next;
@@ -219,6 +248,39 @@ impl ActiveBudget {
     pub(crate) fn release(&mut self, charge: usize) {
         self.active -= 1;
         self.bytes -= charge;
+    }
+
+    /// Reserve KV budget for a resident `StreamSession` without consuming a transient
+    /// `--active-requests` slot. Strictly bounded by `max_bytes` even when `active == 0`.
+    pub(crate) fn reserve_pinned_bytes(&mut self, bytes: usize) -> bool {
+        let Some(next) = self.bytes.checked_add(bytes) else {
+            return false;
+        };
+        if next > self.max_bytes {
+            return false;
+        }
+        self.bytes = next;
+        self.pinned_bytes += bytes;
+        true
+    }
+
+    /// Resize an already-reserved `StreamSession`'s KV byte charge.
+    pub(crate) fn resize_pinned_bytes(&mut self, old: usize, next: usize) -> bool {
+        debug_assert!(self.bytes >= old && self.pinned_bytes >= old);
+        let others = self.bytes - old;
+        if next > self.max_bytes.saturating_sub(others) {
+            return false;
+        }
+        self.bytes = others + next;
+        self.pinned_bytes = (self.pinned_bytes - old) + next;
+        true
+    }
+
+    /// Release KV budget owned by a deleted or TTL-evicted `StreamSession`.
+    pub(crate) fn release_pinned_bytes(&mut self, bytes: usize) {
+        debug_assert!(self.bytes >= bytes && self.pinned_bytes >= bytes);
+        self.bytes -= bytes;
+        self.pinned_bytes -= bytes;
     }
 }
 
@@ -274,5 +336,47 @@ mod tests {
         }
         assert_eq!((budget.active, budget.bytes), (0, 0));
         assert_eq!(budget.check(100), Capacity::Available);
+    }
+
+    #[test]
+    fn pinned_stream_bytes_enforce_budget_without_consuming_active_request_slots() {
+        let mut budget = ActiveBudget::new(3, 100);
+        assert!(budget.reserve_pinned_bytes(40));
+        assert_eq!((budget.active, budget.bytes, budget.pinned_bytes), (0, 40, 40));
+        // Second pinned stream cannot exceed max_bytes even when active == 0.
+        assert!(!budget.reserve_pinned_bytes(61));
+        assert!(budget.reserve_pinned_bytes(20));
+        assert_eq!((budget.active, budget.bytes, budget.pinned_bytes), (0, 60, 60));
+
+        // Lone transient request (active == 0) must respect pinned_bytes headroom (40 left).
+        assert_eq!(budget.check(41), Capacity::Wait);
+        assert_eq!(budget.check(40), Capacity::Available);
+        budget.acquire(15);
+        assert_eq!(budget.limit_with_others(15), Some(40));
+        assert!(!budget.resize(15, 41));
+        assert!(budget.resize(15, 25));
+
+        // All 3 transient slots remain available if bytes fit.
+        assert_eq!(budget.check(10), Capacity::Available);
+        budget.acquire(10);
+        assert_eq!(budget.check(5), Capacity::Available);
+        budget.acquire(5);
+        assert_eq!(budget.active, 3);
+        assert_eq!(budget.check(0), Capacity::Wait);
+
+        // Resizing a pinned stream enforces total bytes against active requests.
+        assert!(!budget.resize_pinned_bytes(40, 41));
+        assert!(budget.resize_pinned_bytes(40, 35));
+        assert_eq!(budget.pinned_bytes, 55);
+        assert_eq!(budget.bytes, 95);
+
+        budget.release(25);
+        budget.release(10);
+        budget.release(5);
+        budget.release_pinned_bytes(35);
+        budget.release_pinned_bytes(20);
+        assert_eq!((budget.active, budget.bytes, budget.pinned_bytes), (0, 0, 0));
+        // With pinned_bytes == 0 and active == 0, lone oversized request is again allowed.
+        assert_eq!(budget.check(150), Capacity::Available);
     }
 }

@@ -16,6 +16,7 @@ mod prefix;
 mod quantum;
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 pub(crate) mod sharing;
+mod streams;
 mod tool_codec;
 mod tool_prefix;
 mod vision;
@@ -527,7 +528,7 @@ fn request_seed_from(seed: u64, seed_set: bool, request_id: &str) -> u64 {
 pub(super) fn run(options: &Opts, tk: &Tokenizer, session: &mut Session<'_>) -> Result<()> {
     let protocol = Protocol::load(tk)?;
     let effort = effort_str(&options.effort);
-    if options.concurrency.active_requests > 1 {
+    if options.concurrency.active_requests > 1 || !options.decision_heads.is_empty() {
         return concurrent::run(options, tk, &protocol, &effort, session.engine);
     }
     if !options.tool_prefix_files.is_empty() {

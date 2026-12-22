@@ -466,6 +466,15 @@ pub(crate) struct Settings {
     /// Trailing tokens of each spliced span to prefill normally for SWA/conv warmup (default 0).
     #[facet(default)]
     pub(crate) cartridge_warm_tail: usize,
+    /// Calibrated decision heads (`name=path/head.safetensors[:path/decision_config.json]`) for serve.
+    #[facet(default)]
+    pub(crate) decision_heads: Vec<String>,
+    /// Maximum concurrent resident incremental KV streams in serve (default 8).
+    #[facet(default = 8)]
+    pub(crate) max_streams: usize,
+    /// Default idle TTL in seconds for incremental KV streams in serve (default 1800; 0 = pinned).
+    #[facet(default = 1800)]
+    pub(crate) stream_default_ttl_secs: u64,
     /// Enable or disable the fast preset (WS3P + DSpark + L17-Coda; Metal today; ROCm/CUDA pending).
     #[facet(default)]
     pub(crate) fast: Option<bool>,
@@ -578,6 +587,9 @@ pub(crate) struct Cli {
     /// Register a directory or `.ikv` file of pre-indexed cartridges for serve splicing (Linux serve, repeatable).
     #[facet(args::named, default)]
     pub(crate) cartridge_dir: Vec<PathBuf>,
+    /// Load a calibrated decision head (`name=path/head.safetensors[:path/decision_config.json]`, Linux serve, repeatable).
+    #[facet(args::named, default)]
+    pub(crate) decision_head: Vec<String>,
     #[facet(args::config, args::env_prefix = "INKSPREN")]
     #[facet(flatten)]
     pub(crate) cfg: Settings,
@@ -609,6 +621,7 @@ pub(crate) struct Parsed {
     pub(crate) no_patch: bool,
     pub(crate) tool_prefix_file: Vec<PathBuf>,
     pub(crate) cartridge_dir: Vec<PathBuf>,
+    pub(crate) decision_head: Vec<String>,
     pub(crate) startup: Settings,
     /// The setting layers that were read, lowest priority first: file, environment, command line.
     layers: [Option<figue::ConfigValue>; 3],
@@ -789,7 +802,8 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
             | "parking_disk_mib" | "parking_disk_after" | "active_requests" | "active_kv_mib"
             | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
             | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "tool_prefix_files"
-            | "cartridge_dirs" | "cartridge_min_tokens" | "cartridge_warm_tail", "serve") => Some(Fallback::WebuiNoScheduler),
+            | "cartridge_dirs" | "cartridge_min_tokens" | "cartridge_warm_tail"
+            | "decision_heads" | "max_streams" | "stream_default_ttl_secs", "serve") => Some(Fallback::WebuiNoScheduler),
         (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
         (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),
         (Backend::Metal, "device", "multistream") => Some(Fallback::MetalDevice),
@@ -1097,6 +1111,7 @@ pub(crate) fn parse<S: Into<String>>(
                 no_patch: output.value.no_patch,
                 tool_prefix_file: output.value.tool_prefix_file,
                 cartridge_dir: output.value.cartridge_dir,
+                decision_head: output.value.decision_head,
                 startup: output.value.cfg,
                 layers: [layers.file.value, layers.env.value, layers.cli.value],
             })

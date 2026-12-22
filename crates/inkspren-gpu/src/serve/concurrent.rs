@@ -1,5 +1,6 @@
 #[cfg(feature = "cartridge")]
 use super::cartridge_store;
+use super::streams;
 use super::{
     check_budget, prefix, quantum, tool_codec, tool_prefix, vision, Failure, Opts, Protocol,
     Result, Sampler, Tokenizer,
@@ -545,6 +546,7 @@ struct Scheduler<'a> {
     approved: tool_prefix::ApprovedFiles,
     #[cfg(feature = "cartridge")]
     cartridges: cartridge_store::CartridgeStore,
+    streams: streams::StreamManager,
     packs: VecDeque<tool_prefix::Plan>,
     packing: Option<tool_prefix::Pack>,
     /// Per-quantum telemetry is opt-in (`--serve-trace` / `INKSPREN__SERVE_TRACE`): it costs a formatted
@@ -596,7 +598,8 @@ impl Scheduler<'_> {
             .requests
             .iter()
             .map(|request| request.live.bytes().0)
-            .sum();
+            .sum::<usize>()
+            + self.streams.device_bytes();
         let capacity = match self.budget.check(waiting.charge) {
             Capacity::Available => match self.device_cap {
                 Some(cap) if device_minimum > cap => Capacity::TooLarge,
@@ -702,8 +705,12 @@ impl Scheduler<'_> {
                     let solo = self.budget.active == 1;
                     self.engine.device.serve_graphs_enabled(solo);
                     let before = request.live.pos;
-                    let other_device: usize =
-                        self.requests.iter().map(|other| other.live.bytes().0).sum();
+                    let other_device: usize = self
+                        .requests
+                        .iter()
+                        .map(|other| other.live.bytes().0)
+                        .sum::<usize>()
+                        + self.streams.device_bytes();
                     self.engine
                         .device
                         .set_live_device_capacity(self.device_cap, other_device + request.live.draft_bytes());
@@ -978,21 +985,65 @@ impl Scheduler<'_> {
         Ok(true)
     }
 
+    fn drain_streams(&mut self, worker: &mut Worker) -> bool {
+        let mut handled = false;
+        while let Ok(job) = worker.try_recv_stream() {
+            #[cfg(feature = "cartridge")]
+            if matches!(
+                job.op,
+                inkspren_serve::streams::StreamOp::Create(ref r) if !r.cartridges.is_empty()
+            ) && self.requests.iter().all(|r| r.splices.is_empty())
+            {
+                if let Err(err) = self.cartridges.refresh_if_changed() {
+                    eprintln!("[cartridge-serve] event=refresh_error error={err}");
+                }
+            }
+            let active_device: usize = self
+                .requests
+                .iter()
+                .map(|r| r.live.bytes().0)
+                .sum();
+            self.streams.handle_job(
+                job,
+                self.engine,
+                self.tk,
+                &mut self.budget,
+                self.device_cap,
+                active_device,
+                #[cfg(feature = "cartridge")]
+                &self.cartridges,
+            );
+            handled = true;
+        }
+        handled
+    }
+
     fn drive(&mut self, mut worker: Worker) -> Result<()> {
         loop {
             prefix::maintain(&mut self.cache, self.origin.elapsed());
+            self.streams
+                .evict_expired(self.engine, &mut self.budget, Instant::now())?;
+            let streams_handled = self.drain_streams(&mut worker);
             let (admitted, closed) = self.admit(&mut worker)?;
             let (advanced, blocked_until) = self.advance()?;
             if closed && self.requests.is_empty() {
+                self.streams.shutdown(self.engine, &mut self.budget)?;
                 return Ok(());
             }
-            if !admitted && !advanced {
+            if !streams_handled && !admitted && !advanced {
                 if self.requests.is_empty() && self.waiting.is_none() && self.pack_idle()? {
                     continue;
                 }
                 let maintenance =
                     prefix::next_deadline(&self.cache).and_then(|t| self.origin.checked_add(t));
-                worker.wait(blocked_until.into_iter().chain(maintenance).min());
+                let stream_expiry = self.streams.next_expiry();
+                worker.wait(
+                    blocked_until
+                        .into_iter()
+                        .chain(maintenance)
+                        .chain(stream_expiry)
+                        .min(),
+                );
             }
         }
     }
@@ -1017,6 +1068,11 @@ pub(super) fn run(
         opts.cartridge_warm_tail,
         engine.model.n_vocab,
     )?;
+    let streams = streams::StreamManager::load(
+        &opts.decision_heads,
+        opts.max_streams,
+        opts.stream_default_ttl_secs,
+    )?;
     let limits = QueueLimits::new(cfg.admitted_requests, cfg.output_buffer_kib * 1024)?;
     let bytes = cfg.active_kv_mib * 1024 * 1024;
     let device_cap = cfg.active_device_kv_mib.map(|mib| mib * 1024 * 1024);
@@ -1039,6 +1095,7 @@ pub(super) fn run(
         approved,
         #[cfg(feature = "cartridge")]
         cartridges,
+        streams,
         packs: VecDeque::new(),
         packing: None,
         trace: cfg.serve_trace,

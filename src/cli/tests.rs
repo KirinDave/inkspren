@@ -438,3 +438,51 @@ fn dump_hidden_subcommand_parses_flags_and_validates_settings() {
     };
     assert!(args.into_config().is_err());
 }
+
+#[cfg(all(feature = "serve", target_os = "linux"))]
+#[test]
+fn serve_decision_head_and_stream_flags_are_scoped_and_repeatable() {
+    let (command, o) = options(&[
+        "serve",
+        "--decision-head",
+        "dec-v1=/tmp/head.safetensors",
+        "--decision-head",
+        "alt=/tmp/alt.safetensors:/tmp/decision_config.json",
+        "--max-streams",
+        "4",
+        "--stream-default-ttl-secs",
+        "0",
+    ]);
+    assert_eq!(command, "serve");
+    assert_eq!(
+        o.decision_heads,
+        vec![
+            "dec-v1=/tmp/head.safetensors".to_string(),
+            "alt=/tmp/alt.safetensors:/tmp/decision_config.json".to_string(),
+        ]
+    );
+    assert_eq!(o.max_streams, 4);
+    assert_eq!(o.stream_default_ttl_secs, 0);
+
+    assert_eq!(
+        usage_error(&["run", "--decision-head", "dec=/tmp/head.safetensors"]),
+        UsageError::CommandScope {
+            flag: "decision-head".into(),
+            commands: "serve",
+        }
+    );
+    assert_eq!(
+        usage_error(&["run", "--max-streams", "4"]),
+        UsageError::CommandScope {
+            flag: "max-streams".into(),
+            commands: "serve",
+        }
+    );
+    assert_eq!(
+        usage_error(&["run", "--stream-default-ttl-secs", "60"]),
+        UsageError::CommandScope {
+            flag: "stream-default-ttl-secs".into(),
+            commands: "serve",
+        }
+    );
+}

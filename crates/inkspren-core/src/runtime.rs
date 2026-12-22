@@ -453,6 +453,12 @@ pub struct Opts {
     pub cartridge_dirs: Vec<PathBuf>,
     pub cartridge_min_tokens: usize,
     pub cartridge_warm_tail: usize,
+    /// Decision head specs (`name=path/head.safetensors[:path/decision_config.json]`) for `serve`.
+    pub decision_heads: Vec<String>,
+    /// Maximum concurrent resident incremental KV streams in `serve`.
+    pub max_streams: usize,
+    /// Default idle TTL in seconds for incremental KV streams in `serve` (0 = pinned).
+    pub stream_default_ttl_secs: u64,
     pub concurrency: ConcurrencyOptions,
     pub kv8: bool,
     pub kv_disk: bool,

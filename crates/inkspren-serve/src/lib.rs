@@ -15,7 +15,7 @@ use axum::http::{
 };
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures_util::{
     future::{select, Either},
@@ -39,9 +39,14 @@ pub mod media;
 pub mod parking;
 pub mod prefix;
 mod stream;
+pub mod streams;
 pub mod tools;
 
 pub use prefix::PrefixAccess;
+pub use streams::{
+    AppendStreamReq, CreateStreamReq, ProbeStreamReq, StreamError, StreamJob, StreamOp,
+    StreamReply, TapStreamReq,
+};
 #[cfg(test)]
 use prefix::PrefixScope;
 
@@ -327,6 +332,7 @@ impl Job {
 #[derive(Clone)]
 struct App {
     jobs: mpsc::Sender<Job>,
+    streams: mpsc::Sender<StreamJob>,
     sampling: Sampling,
     admission: Arc<Semaphore>,
     wake: Arc<Wake>,
@@ -372,14 +378,39 @@ impl Wake {
     }
 }
 
+/// Multiplexed work item delivered to the single GPU worker thread.
+pub enum WorkItem {
+    Messages(Job),
+    Stream(StreamJob),
+}
+
 pub struct Worker {
     jobs: mpsc::Receiver<Job>,
+    streams: mpsc::Receiver<StreamJob>,
     wake: Arc<Wake>,
 }
 
 impl Worker {
     pub fn try_recv(&mut self) -> Result<Job, mpsc::error::TryRecvError> {
         self.jobs.try_recv()
+    }
+
+    pub fn try_recv_stream(&mut self) -> Result<StreamJob, mpsc::error::TryRecvError> {
+        self.streams.try_recv()
+    }
+
+    /// Receive the next pending item, prioritizing stream control/tap/append jobs
+    /// over queued `/v1/messages` admissions.
+    pub fn try_recv_item(&mut self) -> Result<WorkItem, mpsc::error::TryRecvError> {
+        use mpsc::error::TryRecvError;
+        match self.streams.try_recv() {
+            Ok(job) => Ok(WorkItem::Stream(job)),
+            Err(TryRecvError::Empty) => self.jobs.try_recv().map(WorkItem::Messages),
+            Err(TryRecvError::Disconnected) => match self.jobs.try_recv() {
+                Ok(job) => Ok(WorkItem::Messages(job)),
+                Err(err) => Err(err),
+            },
+        }
     }
 
     pub fn wait(&self, deadline: Option<Instant>) {
@@ -421,9 +452,18 @@ pub fn run_worker_on(
     // Binding is startup, not a worker failure (for example, a configured port in use).
     let listener = std::net::TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
-    let (sender, worker, wake) = channel(limits);
+    let (sender, stream_sender, worker, wake) = channel(limits);
     let (shutdown, stopped) = oneshot::channel::<()>();
-    let http = spawn_http(listener, bind.ip(), limits, sender, wake, stopped, sampling)?;
+    let http = spawn_http(
+        listener,
+        bind.ip(),
+        limits,
+        sender,
+        stream_sender,
+        wake,
+        stopped,
+        sampling,
+    )?;
     let previous = DRIVING_WORKER.replace(true);
     let result = drive(worker);
     DRIVING_WORKER.set(previous);
@@ -439,13 +479,23 @@ pub fn run_worker_on(
 }
 
 /// The queue halves of one worker: the router side and the inference side.
-fn channel(limits: QueueLimits) -> (mpsc::Sender<Job>, Worker, Arc<Wake>) {
+fn channel(
+    limits: QueueLimits,
+) -> (
+    mpsc::Sender<Job>,
+    mpsc::Sender<StreamJob>,
+    Worker,
+    Arc<Wake>,
+) {
     let (sender, jobs) = mpsc::channel(limits.admitted);
+    let (stream_sender, streams) = mpsc::channel(streams::STREAM_QUEUE_CAP);
     let wake = Arc::new(Wake::default());
     (
         sender,
+        stream_sender,
         Worker {
             jobs,
+            streams,
             wake: wake.clone(),
         },
         wake,
@@ -453,11 +503,13 @@ fn channel(limits: QueueLimits) -> (mpsc::Sender<Job>, Worker, Arc<Wake>) {
 }
 
 /// The listener thread of `run_worker_on`.
+#[allow(clippy::too_many_arguments)]
 fn spawn_http(
     listener: std::net::TcpListener,
     bind_ip: IpAddr,
     limits: QueueLimits,
     sender: mpsc::Sender<Job>,
+    stream_sender: mpsc::Sender<StreamJob>,
     wake: Arc<Wake>,
     stopped: oneshot::Receiver<()>,
     sampling: Sampling,
@@ -473,7 +525,14 @@ fn spawn_http(
                 runtime.block_on(async move {
                     let listener = tokio::net::TcpListener::from_std(listener)?;
                     let addr = listener.local_addr()?;
-                    let app = router_with_bind(sender, bind_ip, limits, wake, sampling);
+                    let app = router_with_bind(
+                        sender,
+                        stream_sender,
+                        bind_ip,
+                        limits,
+                        wake,
+                        sampling,
+                    );
                     eprintln!("[inkspren] Messages ready at http://{addr}/v1/messages");
                     let serve = axum::serve(listener, app).into_future();
                     match select(pin!(serve), stopped).await {
@@ -535,6 +594,11 @@ fn drive_serial<T>(
 ) -> inkspren_core::Result<()> {
     loop {
         use mpsc::error::TryRecvError;
+        while let Ok(stream_job) = worker.try_recv_stream() {
+            stream_job.finish(Err(StreamError::not_implemented(
+                "incremental streams require concurrent serve (--active-requests >= 2 or --decision-head)",
+            )));
+        }
         match worker.try_recv() {
             Ok(mut job) => {
                 job.output.serial = true;
@@ -561,8 +625,14 @@ where
     D: FnMut(&mut T) -> inkspren_core::Result<Option<Instant>>,
 {
     let limits = serial_limits()?;
-    let (sender, worker, wake) = channel(limits);
-    let router = router_with_limits(sender, limits, wake.clone(), Sampling::default());
+    let (sender, stream_sender, worker, wake) = channel(limits);
+    let router = router_with_streams(
+        sender,
+        stream_sender,
+        limits,
+        wake.clone(),
+        Sampling::default(),
+    );
     Ok((router, OfflineSerial { worker, state, infer, idle }, wake))
 }
 
@@ -603,11 +673,31 @@ fn router_with_limits(
     wake: Arc<Wake>,
     sampling: Sampling,
 ) -> Router {
-    router_with_bind(jobs, IpAddr::V4(Ipv4Addr::LOCALHOST), limits, wake, sampling)
+    let (streams, _rx) = mpsc::channel(streams::STREAM_QUEUE_CAP);
+    router_with_streams(jobs, streams, limits, wake, sampling)
+}
+
+#[cfg(test)]
+fn router_with_streams(
+    jobs: mpsc::Sender<Job>,
+    streams: mpsc::Sender<StreamJob>,
+    limits: QueueLimits,
+    wake: Arc<Wake>,
+    sampling: Sampling,
+) -> Router {
+    router_with_bind(
+        jobs,
+        streams,
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        limits,
+        wake,
+        sampling,
+    )
 }
 
 fn router_with_bind(
     jobs: mpsc::Sender<Job>,
+    streams: mpsc::Sender<StreamJob>,
     bind_ip: IpAddr,
     limits: QueueLimits,
     wake: Arc<Wake>,
@@ -616,6 +706,15 @@ fn router_with_bind(
     Router::new()
         .route("/v1/messages", post(messages))
         .route("/v1/models", get(models))
+        .route(
+            "/v1/streams",
+            post(streams::create_stream).get(streams::list_streams),
+        )
+        .route("/v1/streams/{id}", delete(streams::delete_stream))
+        .route("/v1/streams/{id}/append", post(streams::append_stream))
+        .route("/v1/streams/{id}/tap", post(streams::tap_stream))
+        .route("/v1/streams/{id}/probe", post(streams::probe_stream))
+        .route("/v1/heads", get(streams::list_heads))
         .method_not_allowed_fallback(|| async {
             ApiError::new(
                 StatusCode::METHOD_NOT_ALLOWED,
@@ -630,6 +729,7 @@ fn router_with_bind(
         .layer(middleware::from_fn_with_state(bind_ip, native_host_check))
         .with_state(App {
             jobs,
+            streams,
             admission: Arc::new(Semaphore::new(limits.admitted)),
             wake,
             output_bytes: limits.output_bytes,
@@ -1824,9 +1924,11 @@ mod tests {
     #[tokio::test]
     async fn non_loopback_bind_allows_bound_ip_and_rejects_browsers() {
         let (sender, _worker) = mpsc::channel(1);
+        let (streams, _srx) = mpsc::channel(1);
         let bridge: IpAddr = "172.17.0.1".parse().unwrap();
         let app = router_with_bind(
             sender.clone(),
+            streams.clone(),
             bridge,
             QueueLimits::new(1, 64 * 1024).unwrap(),
             Arc::new(Wake::default()),
@@ -1863,6 +1965,7 @@ mod tests {
 
         let any_app = router_with_bind(
             sender,
+            streams,
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             QueueLimits::new(1, 64 * 1024).unwrap(),
             Arc::new(Wake::default()),
@@ -2770,6 +2873,168 @@ mod tests {
         }
         assert!(within(c).await.unwrap().unwrap().status().is_success());
         assert!(within(d).await.unwrap().unwrap().status().is_success());
+    }
+
+    #[tokio::test]
+    async fn stream_routes_validate_payloads_enforce_host_and_bypass_messages_semaphore() {
+        let (sender, mut msg_rx) = mpsc::channel(1);
+        let (stream_tx, mut stream_rx) = mpsc::channel(8);
+        let wake = Arc::new(Wake::default());
+        let app = router_with_streams(
+            sender,
+            stream_tx,
+            QueueLimits::new(1, 4096).unwrap(),
+            wake,
+            Sampling::default(),
+        );
+
+        // Fill the single /v1/messages admission permit so any new /v1/messages returns 429.
+        let held_msg = tokio::spawn(app.clone().oneshot(post_request(valid_body())));
+        let msg_job = within(msg_rx.recv()).await.unwrap();
+
+        // /v1/streams still succeeds (not starved by /v1/messages semaphore)!
+        let create_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/streams")
+            .header(HOST, "127.0.0.1:8899")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "stream_id": "mc-004",
+                    "cartridges": ["profile.ikv", "topology.ikv"],
+                    "taps": ["fout", "loop2"],
+                    "default_head": "dec-v1",
+                    "ttl_secs": 0
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let create_fut = tokio::spawn(app.clone().oneshot(create_req));
+        let sj = within(stream_rx.recv()).await.unwrap();
+        match &sj.op {
+            StreamOp::Create(req) => {
+                assert_eq!(req.stream_id.as_deref(), Some("mc-004"));
+                assert_eq!(req.cartridges, vec!["profile.ikv", "topology.ikv"]);
+                assert_eq!(req.taps, vec!["fout", "loop2"]);
+                assert_eq!(req.ttl_secs, Some(0));
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+        sj.finish(Ok(StreamReply::created(json!({ "stream_id": "mc-004", "pos": 2074 }))));
+        let resp = within(create_fut).await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(json_body(resp).await["pos"], 2074);
+
+        // Append with fused tap.
+        let append_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/streams/mc-004/append")
+            .header(HOST, "127.0.0.1:8899")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "text": "[EVENT seq=1] {}\n",
+                    "tap": { "head": "head-v1", "rubrics": ["category_a"], "return_hidden": true, "taps": ["fout"] }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let append_fut = tokio::spawn(app.clone().oneshot(append_req));
+        let sj = within(stream_rx.recv()).await.unwrap();
+        match &sj.op {
+            StreamOp::Append { id, req } => {
+                assert_eq!(id, "mc-004");
+                assert!(!req.parse_special);
+                assert_eq!(req.text.as_deref(), Some("[EVENT seq=1] {}\n"));
+                let tap = req.tap.as_ref().expect("fused tap");
+                assert!(tap.return_hidden);
+                assert_eq!(tap.taps.as_deref(), Some(&["fout".to_string()][..]));
+            }
+            other => panic!("unexpected op: {other:?}"),
+        }
+        sj.finish(Ok(StreamReply::ok(json!({ "stream_id": "mc-004", "pos": 2088 }))));
+        assert_eq!(within(append_fut).await.unwrap().unwrap().status(), StatusCode::OK);
+
+        // Tap with return_hidden=true and no head forwards Tap op cleanly.
+        let tap_req = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/streams/mc-004/tap")
+            .header(HOST, "127.0.0.1:8899")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "return_hidden": true, "taps": ["fout", "loop2"] }).to_string()))
+            .unwrap();
+        let tap_fut = tokio::spawn(app.clone().oneshot(tap_req));
+        let sj = within(stream_rx.recv()).await.unwrap();
+        assert!(matches!(sj.op, StreamOp::Tap { ref id, ref req } if id == "mc-004" && req.return_hidden && req.head.is_none()));
+        sj.finish(Ok(StreamReply::ok(json!({ "stream_id": "mc-004", "hidden": { "fout": [] } }))));
+        assert_eq!(within(tap_fut).await.unwrap().unwrap().status(), StatusCode::OK);
+
+        // `taps` without `return_hidden: true` returns 400.
+        let bad_tap = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/streams/mc-004/tap")
+            .header(HOST, "127.0.0.1:8899")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "taps": ["fout"] }).to_string()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(bad_tap).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        // GET /v1/heads and GET /v1/streams and DELETE /v1/streams/{id}.
+        for (method, uri, check_op) in [
+            ("GET", "/v1/heads", "heads"),
+            ("GET", "/v1/streams", "list"),
+            ("DELETE", "/v1/streams/mc-004", "delete"),
+        ] {
+            let req = HttpRequest::builder()
+                .method(method)
+                .uri(uri)
+                .header(HOST, "127.0.0.1:8899")
+                .body(Body::empty())
+                .unwrap();
+            let fut = tokio::spawn(app.clone().oneshot(req));
+            let sj = within(stream_rx.recv()).await.unwrap();
+            match (check_op, &sj.op) {
+                ("heads", StreamOp::ListHeads)
+                | ("list", StreamOp::List)
+                | ("delete", StreamOp::Delete { .. }) => {}
+                _ => panic!("unexpected op for {uri}: {:?}", sj.op),
+            }
+            sj.finish(Ok(StreamReply::ok(json!({ "ok": true }))));
+            assert_eq!(within(fut).await.unwrap().unwrap().status(), StatusCode::OK);
+        }
+
+        // Validation errors reject before hitting worker.
+        let bad_append = HttpRequest::builder()
+            .method("POST")
+            .uri("/v1/streams/mc-004/append")
+            .header(HOST, "127.0.0.1:8899")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "text": "a", "tokens": [1] }).to_string()))
+            .unwrap();
+        assert_error(
+            app.clone().oneshot(bad_append).await.unwrap(),
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+        )
+        .await;
+
+        // Host check still enforces loopback on /v1/streams.
+        let foreign = HttpRequest::builder()
+            .method("GET")
+            .uri("/v1/streams")
+            .header(HOST, "evil.example:8899")
+            .body(Body::empty())
+            .unwrap();
+        assert_error(
+            app.clone().oneshot(foreign).await.unwrap(),
+            StatusCode::FORBIDDEN,
+            "permission_error",
+        )
+        .await;
+
+        // Release held /v1/messages job cleanly.
+        msg_job.execute(&mut |_, _, _| Ok(reply("done")));
+        assert!(within(held_msg).await.unwrap().unwrap().status().is_success());
     }
 
     #[tokio::test]

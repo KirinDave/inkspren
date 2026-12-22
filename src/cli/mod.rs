@@ -68,6 +68,9 @@ const COMMAND_SETTINGS: &[(&str, &[&str], &str)] = &[
     ("cartridge_dirs", &["serve"], "serve"),
     ("cartridge_min_tokens", &["serve"], "serve"),
     ("cartridge_warm_tail", &["serve"], "serve"),
+    ("decision_heads", &["serve"], "serve"),
+    ("max_streams", &["serve"], "serve"),
+    ("stream_default_ttl_secs", &["serve"], "serve"),
     ("reference", &["check"], "check"),
 ];
 
@@ -98,6 +101,9 @@ pub(crate) fn validate(command: &str, parsed: &startup::Parsed) -> std::result::
     }
     if command != "serve" && parsed.origin("tool_prefix_file") == Some(startup::Origin::Cli) {
         return Err(UsageError::CommandScope { flag: "tool-prefix-file".into(), commands: "serve" });
+    }
+    if command != "serve" && !parsed.decision_head.is_empty() {
+        return Err(UsageError::CommandScope { flag: "decision-head".into(), commands: "serve" });
     }
     #[cfg(all(target_os = "linux", feature = "rocm"))]
     if command == "serve" {
@@ -298,6 +304,12 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         },
         cartridge_min_tokens: c.cartridge_min_tokens,
         cartridge_warm_tail: c.cartridge_warm_tail,
+        decision_heads: match parsed.decision_head.as_slice() {
+            [] => c.decision_heads.clone(),
+            repeated => repeated.to_vec(),
+        },
+        max_streams: c.max_streams,
+        stream_default_ttl_secs: c.stream_default_ttl_secs,
         concurrency: ConcurrencyOptions {
             active_requests: c.active_requests,
             active_kv_mib: c.active_kv_mib,

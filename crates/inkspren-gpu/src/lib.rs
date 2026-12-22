@@ -2,6 +2,7 @@ pub mod cache;
 #[cfg(feature = "cartridge")]
 pub mod cartridge;
 pub mod chat;
+pub mod decision_head;
 mod device;
 #[cfg(all(feature = "rocm", feature = "iq3"))]
 mod draft;
@@ -1244,7 +1245,7 @@ impl Engine {
     /// absolute prompt indices, so a chunked caller can pass the whole prompt's set: whatever
     /// falls outside this call's span waits for the call that covers it. Wide-scratch
     /// admission stays with the caller, exactly as it does around `prefill_range`.
-    fn prefill_with_hidden_tap(
+    pub(crate) fn prefill_with_hidden_tap(
         &mut self,
         pos: usize,
         tokens: &[u32],
