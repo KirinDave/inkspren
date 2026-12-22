@@ -1,0 +1,46 @@
+{
+  "schema_version": "inkspren-head.v1",
+  "weights_file": "head.safetensors",
+  "backbone": {
+    "model_id": "inkling-2-mini-iq3",
+    "d_model": 2304,
+    "input_dtype": "fp16",
+    "tap": {
+      "sources": [
+        "fout",
+        "loop2",
+        "loop3"
+      ],
+      "combine": "weighted_sum",
+      "apply_per_tap_rmsnorm_when_multi": true
+    }
+  },
+  "trunk": {
+    "arch": "linear",
+    "num_blocks": 0,
+    "d_in": 2304,
+    "d_trunk": 2304,
+    "d_ff": 2304,
+    "norm": "rmsnorm",
+    "norm_eps": 1e-06,
+    "activation": "silu",
+    "inference_dtype": "fp32"
+  },
+  "heads_spec": [
+    {
+      "name": "dynamic_choice",
+      "kind": "dynamic_choice",
+      "tensor_prefix": "heads.dynamic_choice",
+      "k_min": 2,
+      "k_max": 8,
+      "max_probe_tokens": 512,
+      "proj_dim": 256,
+      "scale_factor": 0.0625,
+      "suffix_template": {
+        "header": "\n[DECIDE]\nQ: {question}\n",
+        "option_line": "({idx}) {text} [MARK]\n",
+        "footer": "[EVAL]"
+      }
+    }
+  ]
+}

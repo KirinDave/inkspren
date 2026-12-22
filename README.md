@@ -2,6 +2,70 @@
 
 `inkspren` is a native inference engine for Thinking Machines' Inkling 2 Mini, based on Eris's [`erisinky`](https://github.com/Eriskii/erisinky). It reads GGUF model files and runs on Linux (ROCm on `gfx1201`, with experimental CUDA support for kernel testing) or Apple Silicon MacOS (Metal 4).
 
+## Incremental KV Streams & Decision Heads
+
+This fork's `main` branch bundles the full 3-PR stack (`pr/dump-hidden` · `pr/incremental-streams` · `pr/probe-guard`) together with a ready-to-run **4.55 MiB** calibrated Yes/No & K-way choice starter head ([`examples/decision-heads/yesno-choice-v1/MODEL_CARD.md`](examples/decision-heads/yesno-choice-v1/MODEL_CARD.md)).
+
+### Try it in 2 minutes
+
+1. **Build:** On macOS run `cargo build --release --locked`; on Linux ROCm run `nix develop --command cargo build --release --locked` (set `INK_ROCM_ARCH=<arch>`, e.g. `INK_ROCM_ARCH=gfx1151`, when targeting a Wave32 GPU other than `gfx1201`).
+2. **Start `inkspren serve` with the starter head** (default port `8899`; `--model iq3` downloads/uses the cached IQ3 checkpoint, or pass `--model /path/to/Inkling-2-Mini-UD-IQ3_XXS.gguf`):
+
+```sh
+./target/release/inkspren serve \
+  --model iq3 \
+  --decision-head yesno=examples/decision-heads/yesno-choice-v1/head.safetensors
+```
+
+3. **Create an incremental stream, append context, and run zero-mutation probes (`ProbeGuard`):**
+
+```sh
+# 1. Create an incremental KV stream with multi-tap capture
+curl -s http://127.0.0.1:8899/v1/streams \
+  -H 'content-type: application/json' \
+  -d '{"stream_id":"demo","taps":["fout","loop2","loop3"],"default_head":"yesno"}'
+
+# 2. Append context into the stream
+curl -s http://127.0.0.1:8899/v1/streams/demo/append \
+  -H 'content-type: application/json' \
+  -d '{"text":"Status log: backup job completed with 0 errors and checksum verified.\n"}'
+
+# 3. Evaluate a calibrated Yes/No or K-way (K = 2..8) choice probe (KV state rolls back bit-exactly)
+curl -s http://127.0.0.1:8899/v1/streams/demo/probe \
+  -H 'content-type: application/json' \
+  -d '{
+    "head": "yesno",
+    "choice": {
+      "question": "Did the backup job succeed without errors?",
+      "options": ["Yes", "No"],
+      "symmetric": true
+    }
+  }'
+
+# 4. Inspect raw hidden vectors over HTTP (also works without loading any --decision-head)
+curl -s http://127.0.0.1:8899/v1/streams/demo/tap \
+  -H 'content-type: application/json' \
+  -d '{"return_hidden":true,"taps":["fout","loop2"]}'
+```
+
+4. **Extract offline training shards for your own custom heads:**
+
+```sh
+./target/release/inkspren dump-hidden \
+  --model iq3 \
+  --input trajectories.jsonl \
+  --output activations.safetensors \
+  --taps fout,loop2,loop3 \
+  --dtype f16
+```
+
+### Bundled starter head (`yesno-choice-v1`)
+
+- **Artifact:** `examples/decision-heads/yesno-choice-v1/head.safetensors` (`4.55 MiB`, self-contained `inkspren-head.v1` FP32).
+- **Held-out metrics (`n = 338`):** **86.8%** binary `Yes/No` (`n = 235`), **85.6%** all non-tie `K = 2..8` (`n = 306`), **94.9%** `boolean_logic`, **94.0%** `vocab_lexical`, **92.0%** `format_constraint`, `ECE-15 = 0.0640`, and **0.512** mean max probability on `[0.50, 0.50]` uncertainty traps (`Brier = 0.0303`).
+- **Multi-tap weighting:** Learned softmax weights put **58.1%** on intermediate Loop-2 (`slot 35`, `loop2`), `28.2%` on `fout`, and `13.7%` on `loop3`.
+- **Full card & per-stratum breakdown:** See [examples/decision-heads/yesno-choice-v1/MODEL_CARD.md](examples/decision-heads/yesno-choice-v1/MODEL_CARD.md).
+
 ## Quick start
 
 On macOS, build with `cargo build --release --locked`. On Linux, build inside the ROCm Nix shell:
