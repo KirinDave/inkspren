@@ -889,10 +889,13 @@ impl Engine {
         {
             return Ok(None);
         }
-        if self.pager.is_none()
-            && self.pager_policy.kv4.is_some()
-            && !self.pager_policy.auto_sparse
-        {
+        // The automatic dense -> sparse KV4 migration exists only in the ROCm build; elsewhere a
+        // KV4 policy always means the ordinary pager, which has no recent ring to splice into.
+        #[cfg(feature = "rocm")]
+        let auto_sparse = self.pager_policy.auto_sparse;
+        #[cfg(not(feature = "rocm"))]
+        let auto_sparse = false;
+        if self.pager.is_none() && self.pager_policy.kv4.is_some() && !auto_sparse {
             return Ok(None);
         }
 
