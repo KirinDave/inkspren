@@ -15,9 +15,7 @@ use crate::model::E;
 use crate::{load_command_engine, Result, Tokenizer};
 use inkspren_core::{DumpHiddenConfig, HiddenDtype, HiddenTapSet, Opts};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
-#[cfg(feature = "cartridge")]
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::ops::Range;
@@ -1162,6 +1160,8 @@ pub fn run_dump_hidden(config: &DumpHiddenConfig, options: &Opts) -> Result<()> 
     let mut all_step_idx: Vec<i32> = Vec::new();
     let mut all_token_pos: Vec<i32> = Vec::new();
     let mut manifest_rows: Vec<ManifestRow> = Vec::new();
+    // Only a mounted cartridge adds a name or moves the start position.
+    #[cfg_attr(not(feature = "cartridge"), allow(unused_mut))]
     let mut used_ikv_names: Vec<String> = Vec::new();
     let mut total_prefill_tokens: usize = 0;
 
@@ -1169,6 +1169,7 @@ pub fn run_dump_hidden(config: &DumpHiddenConfig, options: &Opts) -> Result<()> 
         let resolved = resolve_trajectory(traj, &tk)?;
         engine.reset()?;
 
+        #[cfg_attr(not(feature = "cartridge"), allow(unused_mut))]
         let mut pos = 0usize;
         if !ikv_paths.is_empty() {
             #[cfg(not(feature = "cartridge"))]

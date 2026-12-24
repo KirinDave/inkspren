@@ -12,6 +12,8 @@ use crate::{CacheError, Engine, Result};
 use inkspren_core::Tokenizer;
 use std::io;
 
+// Read only by the stream handler of `serve`.
+#[cfg_attr(not(feature = "serve"), allow(dead_code))]
 pub(crate) const MAX_PROBE_TOKENS_DENSE: usize = 512;
 pub(crate) const MAX_PROBE_TOKENS_WHT: usize = 128;
 
