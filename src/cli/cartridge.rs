@@ -56,6 +56,10 @@ struct PackArgs {
     /// On-disk codec: 3, 4, or 16 (ROCm defaults to 16; Metal defaults to 3).
     #[facet(args::named, default)]
     kv_bits: Option<u32>,
+    /// Store one file's text alone, with no frame line and no conditioning prefix, so that
+    /// a stream made from the cartridge holds what a prefill of the text holds (Linux cartridge).
+    #[facet(args::named, default)]
+    plain: bool,
 }
 
 #[derive(Debug, Facet)]
@@ -305,6 +309,9 @@ impl CartridgeArgs {
             Action::Pack(args) if args.kv_bits.is_some_and(|bits| !matches!(bits, 3 | 4 | 16)) => {
                 Err("--kv-bits expects 3, 4, or 16".into())
             }
+            Action::Pack(args) if metal && args.plain => {
+                Err("--plain requires Linux cartridge pack".into())
+            }
             Action::Read(args) if native || metal => {
                 if (settings.prompt.as_deref().is_none_or(str::is_empty) && settings.file.is_none())
                     || (metal && args.ikv.is_empty())
@@ -468,5 +475,24 @@ mod tests {
         assert!(validate(true, false, cartridge()).is_err());
         assert!(validate(false, false, cartridge()).is_err());
         assert!(validate(false, true, cartridge()).is_ok());
+    }
+
+    #[test]
+    fn pack_plain_refuses_a_directory_before_it_loads_a_model() {
+        let args = |plain| PackArgs {
+            input: env!("CARGO_MANIFEST_DIR").into(),
+            output: "/nonexistent/out.ikv".into(),
+            kv_bits: None,
+            plain,
+        };
+        // The model does not exist, so an error that names the input came before the load.
+        let settings = || CartridgeSettings {
+            model: Some("/nonexistent/model.gguf".into()),
+            ..Default::default()
+        };
+        let error = native::pack_command(args(true), settings()).unwrap_err().to_string();
+        assert!(error.contains("--plain packs one file"), "{error}");
+        let error = native::pack_command(args(false), settings()).unwrap_err().to_string();
+        assert!(!error.contains("--plain"), "{error}");
     }
 }
