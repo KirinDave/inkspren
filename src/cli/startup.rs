@@ -475,6 +475,9 @@ pub(crate) struct Settings {
     /// Default idle TTL in seconds for incremental KV streams in serve (default 1800; 0 = pinned).
     #[facet(default = 1800)]
     pub(crate) stream_default_ttl_secs: u64,
+    /// Load a decision head whose `model_id` names another model than the loaded one, with a warning.
+    #[facet(default)]
+    pub(crate) decision_head_any_model: bool,
     /// Enable or disable the fast preset (WS3P + DSpark + L17-Coda; Metal today; ROCm/CUDA pending).
     #[facet(default)]
     pub(crate) fast: Option<bool>,
@@ -803,7 +806,8 @@ pub(crate) fn ignored(setting: &str, backend: Backend, command: &str) -> Option<
             | "active_device_kv_mib" | "admitted_requests" | "output_buffer_kib"
             | "serve_progress_secs" | "serve_log_tokens" | "serve_trace" | "strict_tool_json" | "tool_prefix_files"
             | "cartridge_dirs" | "cartridge_min_tokens" | "cartridge_warm_tail"
-            | "decision_heads" | "max_streams" | "stream_default_ttl_secs", "serve") => Some(Fallback::WebuiNoScheduler),
+            | "decision_heads" | "max_streams" | "stream_default_ttl_secs"
+            | "decision_head_any_model", "serve") => Some(Fallback::WebuiNoScheduler),
         (Backend::Metal, "tick_script", "multistream") => Some(Fallback::PromptDrivenTicks),
         (Backend::Metal, "layout" | "scheduling", "multistream") => Some(Fallback::AdapterLayout),
         (Backend::Metal, "device", "multistream") => Some(Fallback::MetalDevice),

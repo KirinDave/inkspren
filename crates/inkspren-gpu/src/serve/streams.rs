@@ -143,6 +143,7 @@ impl StreamManager {
         head_specs: &[String],
         max_streams: usize,
         default_ttl_secs: u64,
+        model: HeadModel<'_>,
     ) -> Result<Self> {
         let mut heads = BTreeMap::new();
         for raw in head_specs {
@@ -161,6 +162,7 @@ impl StreamManager {
                 spec.config_path.as_deref(),
             )?;
             let meta = head.meta();
+            model.check(&meta.name, &meta.model_id)?;
             eprintln!(
                 "[decision-head] loaded name={} arch={} d_model={} d_trunk={} d_ff={} taps={:?} combine={} rubrics={:?} choice={} bytes={}",
                 meta.name,
@@ -1350,6 +1352,54 @@ impl StreamManager {
     }
 }
 
+/// The loaded model as a head names it, and what to do with a head that names another.
+///
+/// A head is trained on the hidden states of one set of weights. Its file gives no more than
+/// a `model_id`, and `d_model` is equal for every quantization, so the id is the only guard
+/// against scores from states that the head never saw.
+#[derive(Clone, Copy)]
+pub(crate) struct HeadModel<'a> {
+    pub(crate) id: &'a str,
+    /// Load a head for another model with a warning, to try it out.
+    pub(crate) any: bool,
+}
+
+impl HeadModel<'_> {
+    fn check(self, head: &str, head_model: &str) -> Result<()> {
+        if head_model == self.id {
+            return Ok(());
+        }
+        if self.any {
+            eprintln!(
+                "[decision-head] warning: head `{head}` is for `{head_model}`, the loaded model is `{}`; loaded as --decision-head-any-model asks, its scores are not calibrated for this model",
+                self.id
+            );
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "decision head `{head}` is for `{head_model}`, the loaded model is `{}` (--decision-head-any-model loads it anyway)",
+                self.id
+            ),
+        )
+        .into())
+    }
+}
+
+/// The id that a head's `model_id` must equal for the loaded weights. The model keeps no name
+/// or hash of its file, so the id follows the one property that tells the supported files
+/// apart: the packed IQ output head of the 3-bit files. `inkling-2-mini-iq3` is the id that
+/// the head format's starter head carries; `inkling-2-mini-q4` is the same pattern for the
+/// 4-bit files.
+pub(crate) fn head_model_id(model: &crate::model::RuntimeModel) -> &'static str {
+    if model.uses_packed_iq() {
+        "inkling-2-mini-iq3"
+    } else {
+        "inkling-2-mini-q4"
+    }
+}
+
 #[derive(Debug)]
 struct ValidatedTap {
     head_name: Option<SmolStr>,
@@ -1467,8 +1517,26 @@ mod tests {
     }
 
     #[test]
+    fn a_head_for_another_model_is_refused_unless_asked_for() {
+        let head = format!(
+            "yesno={}/../../examples/decision-heads/yesno-choice-v1/head.safetensors",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let load = |id, any| StreamManager::load(std::slice::from_ref(&head), 8, 1800, HeadModel { id, any });
+        // The starter head names the 3-bit model.
+        let own = load("inkling-2-mini-iq3", false).unwrap();
+        assert_eq!(own.handle_list_heads().body["heads"][0]["model_id"], "inkling-2-mini-iq3");
+        let refused = load("inkling-2-mini-q4", false).err().expect("another model's head").to_string();
+        assert!(refused.contains("`yesno` is for `inkling-2-mini-iq3`"), "{refused}");
+        assert!(refused.contains("loaded model is `inkling-2-mini-q4`"), "{refused}");
+        assert!(refused.contains("--decision-head-any-model"), "{refused}");
+        let tried = load("inkling-2-mini-q4", true).unwrap();
+        assert_eq!(tried.handle_list_heads().body["heads"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
     fn stream_manager_lists_heads_and_rejects_duplicates() {
-        let mgr = StreamManager::load(&[], 8, 1800).unwrap();
+        let mgr = StreamManager::load(&[], 8, 1800, HeadModel { id: "inkling-2-mini-iq3", any: false }).unwrap();
         let reply = mgr.handle_list_heads();
         assert_eq!(reply.body["heads"], json!([]));
         let budget = ActiveBudget::new(3, 1024);
@@ -1522,7 +1590,7 @@ mod tests {
 
         let blob = encode_safetensors(&specs, &meta).unwrap();
         let head = DecisionHead::from_safetensors_bytes("dec", &blob, None).unwrap();
-        let mut mgr = StreamManager::load(&[], 8, 1800).unwrap();
+        let mut mgr = StreamManager::load(&[], 8, 1800, HeadModel { id: "inkling-2-mini-iq3", any: false }).unwrap();
         mgr.heads.insert(SmolStr::new("dec"), head);
 
         let mask_fout = TapMask::from_names(&["fout".into()]).unwrap();

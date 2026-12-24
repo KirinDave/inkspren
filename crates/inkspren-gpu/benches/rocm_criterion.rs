@@ -42,6 +42,7 @@ fn base_opts(model: &str, kv_exact: bool, kv4: Option<Kv4Selection>, drafter: Dr
         decision_heads: Vec::new(),
         max_streams: 8,
         stream_default_ttl_secs: 1800,
+        decision_head_any_model: false,
         concurrency: ConcurrencyOptions::default(),
         kv8: false,
         kv_disk: false,

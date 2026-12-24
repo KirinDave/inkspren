@@ -71,6 +71,7 @@ const COMMAND_SETTINGS: &[(&str, &[&str], &str)] = &[
     ("decision_heads", &["serve"], "serve"),
     ("max_streams", &["serve"], "serve"),
     ("stream_default_ttl_secs", &["serve"], "serve"),
+    ("decision_head_any_model", &["serve"], "serve"),
     ("reference", &["check"], "check"),
 ];
 
@@ -310,6 +311,7 @@ pub(crate) fn startup_options(command: &str, parsed: &startup::Parsed) -> std::r
         },
         max_streams: c.max_streams,
         stream_default_ttl_secs: c.stream_default_ttl_secs,
+        decision_head_any_model: c.decision_head_any_model,
         concurrency: ConcurrencyOptions {
             active_requests: c.active_requests,
             active_kv_mib: c.active_kv_mib,
