@@ -33,3 +33,5 @@ fn missing_prompt_file_is_a_runtime_error() {
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
 }
+
+// Live end-to-end verification marker for sealab inkspren-maintainer.
