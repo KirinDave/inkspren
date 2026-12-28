@@ -87,6 +87,10 @@ fn with_engine(
 }
 
 pub(super) fn pack_command(args: PackArgs, settings: CartridgeSettings) -> CliResult<()> {
+    // Checked before the model loads.
+    if args.plain && !Path::new(&args.input).is_file() {
+        bail!("--plain packs one file, and `{}` is not a file", args.input);
+    }
     let kv8_auto_sparse = args.kv_bits.unwrap_or(16) != 16;
     with_engine(&settings, DrafterChoice::Off, kv8_auto_sparse, |engine, tk| {
         pack(engine, tk, &args)
@@ -150,12 +154,17 @@ fn pack(engine: &mut Native, tk: &Tokenizer, o: &PackArgs) -> CliResult<()> {
     let output = Path::new(&o.output);
     let bits = o.kv_bits.unwrap_or(16);
     let started = Instant::now();
-    let (doc, name, files, _) = ikv::collect_input_document(file).map_err(crate::cli::enrich_core_error)?;
+    // A plain cartridge is the prefill of the file's own text from position 0. The framed one
+    // is made for a place inside a chat prompt: a frame line, behind a prefix that is left out.
+    let (framed, name, files, _) = ikv::collect_input_document(file).map_err(crate::cli::enrich_core_error)?;
+    let doc = if o.plain { std::fs::read_to_string(file)? } else { framed };
     let ids = tk.encode(&doc, false);
     let hash = ikv::fnv1a_bytes(doc.as_bytes());
-    engine
-        .prefill(&ikv::canonical_file_prefix(tk))
-        .map_err(crate::cli::enrich_gpu_error)?;
+    if !o.plain {
+        engine
+            .prefill(&ikv::canonical_file_prefix(tk))
+            .map_err(crate::cli::enrich_gpu_error)?;
+    }
     let origin = engine.position();
     engine.prefill(&ids).map_err(crate::cli::enrich_gpu_error)?;
     let prefill_ms = ms(started);
@@ -169,10 +178,15 @@ fn pack(engine: &mut Native, tk: &Tokenizer, o: &PackArgs) -> CliResult<()> {
         engine.vocab() as u32,
         &ids,
         ikv::kv_bits_to_format(bits),
-        true,
+        !o.plain,
         &src,
         || {
-            if ikv::collect_input_document(file)?.0 != doc {
+            let now = if o.plain {
+                std::fs::read_to_string(file).map_err(|_| IkvError::SourceChanged)?
+            } else {
+                ikv::collect_input_document(file)?.0
+            };
+            if now != doc {
                 return Err(IkvError::SourceChanged.into());
             }
             Ok(())
