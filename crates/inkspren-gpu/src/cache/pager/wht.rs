@@ -29,7 +29,6 @@ fn recent_ring_covers_a_full_tile_past_256k() {
     assert!(far_pages(262_145) > 2_000);
 }
 
-#[cfg(any(test, feature = "rocm"))]
 pub(crate) const RECENT_ROWS: usize = EXT + 2 * PAGE_ROWS;
 // A legacy packed trial may write reserved suffix rows, but never expose them
 // to eviction. A rejected summary is overwritten when its page really seals.
