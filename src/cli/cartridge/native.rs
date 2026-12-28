@@ -79,7 +79,8 @@ fn with_engine(
     }
     let tk = engine.tokenizer();
     eprintln!(
-        "[ikv] effective backend=rocm profile=fast guidance=hidden kv={} load_ms={:.3}",
+        "[ikv] effective backend={} profile=fast guidance=hidden kv={} load_ms={:.3}",
+        if cfg!(feature = "cuda") { "cuda" } else { "rocm" },
         engine.kv_mode_label(),
         ms(load)
     );
