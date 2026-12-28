@@ -133,7 +133,7 @@ __device__ __forceinline__ void q3k_matrix_multi(const uchar *weights, float *ar
                         gate[t][i] = fmaf(fmaf(cgd0[i], float(ng0[i]), cgd1[i] * float(ng1[i])), dx, gate[t][i]);
                         up[t][i]   = fmaf(fmaf(cud0[i], float(nu0[i]), cud1[i] * float(nu1[i])), dx, up[t][i]);
                     }
-                    __builtin_amdgcn_sched_barrier(0);
+                    ink_sched_barrier();
                 }
             }
             __syncthreads();
@@ -392,7 +392,7 @@ __device__ __forceinline__ void q3k_route_down_multi(const uchar *weights, float
                     for (uint i = 0; i < 8; ++i) {
                         acc[t][i] = fmaf(fmaf(cd0[i], float(n0[i]), cd1[i] * float(n1[i])), dx, acc[t][i]);
                     }
-                    __builtin_amdgcn_sched_barrier(0);
+                    ink_sched_barrier();
                 }
             }
             __syncthreads();

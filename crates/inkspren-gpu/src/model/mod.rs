@@ -13,7 +13,7 @@ pub(crate) mod embedding;
 #[cfg(any(test, feature = "iq3"))]
 mod iq3;
 pub(crate) mod kernel;
-#[cfg(feature = "iq3")]
+#[cfg(any(feature = "iq3", test))]
 use smol_str::SmolStr;
 #[cfg(feature = "iq3")]
 use iq3::{Bf16Projection, DenseProjection, Iq3, Q5KOutput};
