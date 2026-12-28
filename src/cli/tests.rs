@@ -463,6 +463,14 @@ fn serve_decision_head_and_stream_flags_are_scoped_and_repeatable() {
     );
     assert_eq!(o.max_streams, 4);
     assert_eq!(o.stream_default_ttl_secs, 0);
+    // A head for another model than the loaded one must be asked for.
+    assert!(!o.decision_head_any_model);
+    let (_, asked) = options(&["serve", "--decision-head-any-model"]);
+    assert!(asked.decision_head_any_model);
+    assert!(matches!(
+        usage_error(&["run", "--decision-head-any-model"]),
+        UsageError::CommandScope { commands: "serve", .. }
+    ));
 
     assert_eq!(
         usage_error(&["run", "--decision-head", "dec=/tmp/head.safetensors"]),

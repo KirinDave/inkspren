@@ -1072,6 +1072,10 @@ pub(super) fn run(
         &opts.decision_heads,
         opts.max_streams,
         opts.stream_default_ttl_secs,
+        streams::HeadModel {
+            id: streams::head_model_id(&engine.model),
+            any: opts.decision_head_any_model,
+        },
     )?;
     let limits = QueueLimits::new(cfg.admitted_requests, cfg.output_buffer_kib * 1024)?;
     let bytes = cfg.active_kv_mib * 1024 * 1024;

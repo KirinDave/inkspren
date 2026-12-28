@@ -459,6 +459,8 @@ pub struct Opts {
     pub max_streams: usize,
     /// Default idle TTL in seconds for incremental KV streams in `serve` (0 = pinned).
     pub stream_default_ttl_secs: u64,
+    /// A decision head that names another model than the loaded one is loaded with a warning.
+    pub decision_head_any_model: bool,
     pub concurrency: ConcurrencyOptions,
     pub kv8: bool,
     pub kv_disk: bool,
